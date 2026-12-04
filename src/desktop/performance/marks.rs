@@ -2,10 +2,13 @@ use gpui::{App, ClickEvent, Context, Div, Stateful, Window, div, prelude::*, px,
 
 use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
-use super::Side;
+use super::{Channel, Side};
 use crate::desktop::{
     ACCENT, Icon, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
-    audio::LoopFrames, icon_button, preparation::HOT_SLOTS, wave_pointer::WaveDeck,
+    audio::{AudioOutput, LoopFrames},
+    icon_button,
+    preparation::HOT_SLOTS,
+    wave_pointer::WaveDeck,
 };
 
 const LOOP_COLOR: u32 = 0xceced4;
@@ -58,7 +61,68 @@ fn hot_pad(loaded: &LoadedTrack, slot: usize) -> HotPad {
         .map_or(HotPad::Unavailable, HotPad::Assigned)
 }
 
+#[derive(Clone, Copy)]
+enum MemoryStep {
+    Previous,
+    Next,
+}
+
+impl Channel {
+    fn memory_cue_target(&self, step: MemoryStep) -> Option<usize> {
+        let loaded = self.loaded.as_ref()?;
+        let frame = self.transport.frame();
+        // Browse from the last recalled cue while the playhead is near it, so
+        // consecutive button presses can step through cues during playback.
+        let reference = self
+            .recalled_memory_cue
+            .filter(|&cue| {
+                self.transport.is_playing()
+                    && frame.abs_diff(cue) <= loaded.audio.sample_rate.get() as usize / 4
+            })
+            .unwrap_or(frame);
+        let frames = marks(loaded)
+            .iter()
+            .filter(|mark| mark.kind == MarkKind::Cue && mark.slot.is_none() && mark.start_us >= 0)
+            .map(|mark| loaded.audio.frame_at_us(mark.start_us))
+            .filter(|&frame| frame < loaded.audio.frames);
+        match step {
+            MemoryStep::Previous => frames.filter(|&frame| frame < reference).max(),
+            MemoryStep::Next => frames.filter(|&frame| frame > reference).min(),
+        }
+    }
+
+    fn recall_memory_cue(
+        &mut self,
+        step: MemoryStep,
+        output: &mut AudioOutput,
+    ) -> Result<(), String> {
+        if let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none())
+            && let Some(frame) = self.memory_cue_target(step)
+        {
+            self.transport
+                .beat_jump(frame, None, &loaded.audio, output)
+                .map_err(|error| format!("Could not recall memory cue: {error}"))?;
+            self.recalled_memory_cue = Some(frame);
+        }
+        Ok(())
+    }
+}
+
 impl PreviewDeck {
+    fn recall_memory_cue(&mut self, side: Side, step: MemoryStep, cx: &mut Context<Self>) {
+        if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
+            return;
+        }
+        self.finish_wave_for(WaveDeck::Performance(side));
+        self.performance.target = side;
+        let channel = &mut self.performance.channels[side as usize];
+        channel.error = channel.recall_memory_cue(step, &mut self.output).err();
+        if channel.error.is_none() {
+            self.performance.output_error = None;
+        }
+        cx.notify();
+    }
+
     pub(in crate::desktop) fn trigger_hot_pad(
         &mut self,
         side: Side,
@@ -249,10 +313,10 @@ impl PreviewDeck {
         let index = channel.selected_loop.min(count.saturating_sub(1));
         let selection = saved_loops(loaded).nth(index);
         let loop_label = selection.map_or_else(
-            || "No saved loops".to_owned(),
+            || "No loops".to_owned(),
             |(mark, _)| {
                 if mark.name.trim().is_empty() {
-                    format!("Saved loop {} / {count}", index + 1)
+                    format!("Loop {} / {count}", index + 1)
                 } else {
                     format!("{} · {} / {count}", mark.name, index + 1)
                 }
@@ -363,7 +427,47 @@ impl PreviewDeck {
                             deck.table_focus.focus(window);
                             deck.engage_saved_loop(side, cx);
                         }),
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .ml_1()
+                            .pl_2()
+                            .border_l_1()
+                            .border_color(rgb(LINE))
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Memory"),
+                    )
+                    .children(
+                        [
+                            (
+                                "perf-previous-memory",
+                                Icon::Previous,
+                                "Previous memory cue",
+                                MemoryStep::Previous,
+                            ),
+                            (
+                                "perf-next-memory",
+                                Icon::Next,
+                                "Next memory cue",
+                                MemoryStep::Next,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(id, icon, label, step)| {
+                            loop_button(
+                                id,
+                                icon,
+                                label,
+                                can_launch && channel.memory_cue_target(step).is_some(),
+                                cx.listener(move |deck, _, window, cx| {
+                                    deck.table_focus.focus(window);
+                                    deck.recall_memory_cue(side, step, cx);
+                                }),
+                            )
+                        }),
+                    ),
             )
     }
 }
@@ -375,7 +479,7 @@ pub(super) fn loop_button(
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let button = icon_button(id, glyph, label).h_6().w_6();
+    let button = icon_button(id, glyph, label).h_6().w_5();
     if enabled {
         button.on_click(handler)
     } else {
@@ -394,6 +498,59 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn performance_memory_cue_recall_uses_time_order_and_preserves_play_state() {
+        use rodio::nz;
+
+        let memory = |start_us| PositionMark {
+            name: String::new(),
+            kind: MarkKind::Cue,
+            slot: None,
+            start_us,
+            end_us: None,
+        };
+        let mut channel = Channel {
+            loaded: Some(LoadedTrack {
+                track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+                audio: PreviewAudio::fixture(110),
+                preparation: Some(Arc::new(TrackPreparation {
+                    marks: vec![
+                        memory(800_000),
+                        memory(100_000),
+                        PositionMark::hot_cue(0, 40_000),
+                        memory(200_000),
+                        memory(i64::MAX),
+                    ],
+                    ..TrackPreparation::default()
+                })),
+            }),
+            transport: crate::desktop::audio::Transport::default(),
+            ..Default::default()
+        };
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        channel
+            .recall_memory_cue(MemoryStep::Next, &mut output)
+            .unwrap();
+        assert_eq!(channel.transport.frame(), 4_410);
+        assert!(!channel.transport.is_playing());
+        channel
+            .recall_memory_cue(MemoryStep::Next, &mut output)
+            .unwrap();
+        assert_eq!(channel.transport.frame(), 8_820);
+        channel
+            .transport
+            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        assert_eq!(samples.by_ref().take(12).count(), 12);
+        channel
+            .recall_memory_cue(MemoryStep::Previous, &mut output)
+            .unwrap();
+        assert_eq!(channel.transport.frame(), 4_410);
+        assert!(channel.transport.is_playing());
+        assert!(channel.memory_cue_target(MemoryStep::Previous).is_none());
+    }
 
     #[test]
     fn pads_resolve_saved_cue_and_hot_loop_without_exposing_invalid_marks() {

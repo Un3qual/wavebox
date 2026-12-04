@@ -94,6 +94,8 @@ struct Channel {
     vinyl: bool,
     wave_scale: f64,
     selected_loop: usize,
+    manual_loop_in: Option<usize>,
+    recalled_memory_cue: Option<usize>,
     beat_count: i32,
     quantize: bool,
     error: Option<String>,
@@ -118,9 +120,22 @@ impl Default for Channel {
             vinyl: false,
             wave_scale: 1.0,
             selected_loop: 0,
+            manual_loop_in: None,
+            recalled_memory_cue: None,
             beat_count: 4,
             quantize: true,
             error: None,
+        }
+    }
+}
+
+impl Channel {
+    fn allow_load(&mut self) -> bool {
+        if self.transport.is_playing() {
+            self.error = Some("Pause this deck before loading another track".into());
+            false
+        } else {
+            true
         }
     }
 }
@@ -254,6 +269,42 @@ impl Performance {
             }
         }
         changed | self.release_stopped_master()
+    }
+
+    fn replace_track(
+        &mut self,
+        side: Side,
+        mut track: TrackRow,
+        audio: PreviewAudio,
+        preparation: Option<Arc<TrackPreparation>>,
+    ) -> bool {
+        if !self.channels[side as usize].allow_load() {
+            return false;
+        }
+        self.update_sync_preparation(side);
+        if self.bending.is_some_and(|(deck, _)| deck == side) {
+            self.release_bend();
+        }
+        let channel = &mut self.channels[side as usize];
+        channel.transport.reset();
+        channel.level = Level::default();
+        channel.selected_loop = 0;
+        channel.manual_loop_in = None;
+        channel.recalled_memory_cue = None;
+        if let Some(prep) = &preparation {
+            track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
+        }
+        channel
+            .transport
+            .set_echo_preparation(preparation.clone(), track.bpm);
+        channel.loaded = Some(LoadedTrack {
+            track,
+            audio,
+            preparation,
+        });
+        channel.error = None;
+        self.update_sync_preparation(side);
+        true
     }
 
     pub fn row_status(&self, track: TrackId) -> &'static str {
@@ -391,6 +442,10 @@ impl PreviewDeck {
             return;
         };
         let channel = &mut self.performance.channels[side as usize];
+        if !channel.allow_load() {
+            cx.notify();
+            return;
+        }
         channel.load = None;
         channel.error = None;
         match &track.media {
@@ -420,20 +475,28 @@ impl PreviewDeck {
                         })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
-                        let updated = deck.performance.channels[side as usize]
+                        let channel = &mut deck.performance.channels[side as usize];
+                        if channel
                             .load
-                            .take()
-                            .and_then(|pending| pending.preparation);
+                            .as_ref()
+                            .is_none_or(|pending| pending.id != track_id)
+                        {
+                            return;
+                        }
+                        let updated = channel.load.take().and_then(|pending| pending.preparation);
                         match result {
                             Ok((audio, prep)) => match updated.map_or_else(
                                 || prep.map(|preparation| preparation.map(sorted_preparation)),
                                 |current| Ok(Some(current)),
                             ) {
-                                Ok(prep) => deck.accept_performance(side, track, audio, prep),
+                                Ok(prep) => {
+                                    deck.accept_performance(side, track, audio, prep);
+                                }
                                 Err(error) => {
-                                    deck.accept_performance(side, track, audio, None);
-                                    deck.performance.channels[side as usize].error =
-                                        Some(format!("Could not read beatgrid: {error}"));
+                                    if deck.accept_performance(side, track, audio, None) {
+                                        deck.performance.channels[side as usize].error =
+                                            Some(format!("Could not read beatgrid: {error}"));
+                                    }
                                 }
                             },
                             Err(error) => {
@@ -457,36 +520,19 @@ impl PreviewDeck {
     fn accept_performance(
         &mut self,
         side: Side,
-        mut track: TrackRow,
+        track: TrackRow,
         audio: PreviewAudio,
         preparation: Option<Arc<TrackPreparation>>,
-    ) {
-        self.clear_wave(WaveDeck::Performance(side));
-        self.performance.update_sync_preparation(side);
+    ) -> bool {
         if self
             .performance
-            .bending
-            .is_some_and(|(deck, _)| deck == side)
+            .replace_track(side, track, audio, preparation)
         {
-            self.performance.release_bend();
+            self.clear_wave(WaveDeck::Performance(side));
+            true
+        } else {
+            false
         }
-        let channel = &mut self.performance.channels[side as usize];
-        channel.transport.reset();
-        channel.level = Level::default();
-        channel.selected_loop = 0;
-        if let Some(prep) = &preparation {
-            track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
-        }
-        channel
-            .transport
-            .set_echo_preparation(preparation.clone(), track.bpm);
-        channel.loaded = Some(LoadedTrack {
-            track,
-            audio,
-            preparation,
-        });
-        channel.error = None;
-        self.performance.update_sync_preparation(side);
     }
 
     pub(super) fn toggle_performance(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -1109,6 +1155,57 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playing_decks_reject_starting_or_finishing_a_load() {
+        use rodio::nz;
+
+        let mut performance = Performance::default();
+        let a = crate::fixture::FIXTURE_TRACKS[0];
+        let b = crate::fixture::FIXTURE_TRACKS[1];
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::fixture(a),
+            PreviewAudio::fixture(a.tone_hz),
+            None
+        ));
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
+        let mut output = super::super::audio::AudioOutput::with_test_mixer(mixer);
+        let channel = &mut performance.channels[0];
+        let loaded = channel.loaded.as_ref().unwrap();
+        channel
+            .transport
+            .toggle(&loaded.audio, &mut output)
+            .unwrap();
+        assert_eq!(samples.by_ref().take(10).count(), 10);
+        assert!(!channel.allow_load());
+
+        // A decode that was already in flight can finish after the transport starts.
+        assert!(!performance.replace_track(
+            Side::A,
+            TrackRow::fixture(b),
+            PreviewAudio::fixture(b.tone_hz),
+            None
+        ));
+        assert!(performance.replace_track(
+            Side::B,
+            TrackRow::fixture(b),
+            PreviewAudio::fixture(b.tone_hz),
+            None
+        ));
+        let channel = &mut performance.channels[0];
+        assert!(channel.loaded.as_ref().unwrap().track.id == TrackId::Fixture(a.id));
+        assert!(channel.transport.is_playing());
+        assert_eq!(channel.transport.frame(), 10);
+        channel.transport.park();
+        assert!(channel.allow_load());
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::fixture(b),
+            PreviewAudio::fixture(b.tone_hz),
+            None
+        ));
+    }
 
     #[test]
     fn waveform_zoom_is_local_to_the_hovered_deck_and_clamped() {

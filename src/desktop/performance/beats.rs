@@ -5,9 +5,10 @@ use crate::GridAnchor;
 use super::{Channel, Side, marks::loop_button};
 use crate::desktop::{
     Icon, LoadedTrack, MUTED, PreviewDeck, SELECTED,
-    audio::{LoopFrames, PreviewAudio},
+    audio::{AudioOutput, LoopFrames, PreviewAudio},
     beatgrid::BeatGrid,
     header_button,
+    style::ControlHint,
     wave_pointer::WaveDeck,
 };
 
@@ -104,7 +105,65 @@ enum BeatAction {
     Jump(i32),
 }
 
+#[derive(Clone, Copy)]
+enum ManualLoopAction {
+    In,
+    Out,
+    Reloop,
+}
+
+impl Channel {
+    fn apply_manual_loop(
+        &mut self,
+        action: ManualLoopAction,
+        output: &mut AudioOutput,
+    ) -> Result<(), String> {
+        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+            return Ok(());
+        };
+        let audio = &loaded.audio;
+        let frame = self.transport.frame();
+        match action {
+            ManualLoopAction::In => {
+                if frame >= audio.frames {
+                    return Err("Move the playhead before the end to set Loop In".into());
+                }
+                self.manual_loop_in = Some(frame);
+                Ok(())
+            }
+            ManualLoopAction::Out => {
+                let start = self.manual_loop_in.ok_or("Set Loop In first")?;
+                let range = LoopFrames::new(start, frame, audio.frames)
+                    .ok_or("Set Loop Out after Loop In")?;
+                self.transport
+                    .beat_jump(range.start, Some(range), audio, output)
+                    .map_err(|error| format!("Could not engage manual loop: {error}"))?;
+                self.manual_loop_in = None;
+                Ok(())
+            }
+            ManualLoopAction::Reloop => self
+                .transport
+                .reloop(audio, output)
+                .map_err(|error| format!("Could not reloop: {error}")),
+        }
+    }
+}
+
 impl PreviewDeck {
+    fn apply_manual_loop(&mut self, side: Side, action: ManualLoopAction, cx: &mut Context<Self>) {
+        if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
+            return;
+        }
+        self.finish_wave_for(WaveDeck::Performance(side));
+        self.performance.target = side;
+        let channel = &mut self.performance.channels[side as usize];
+        channel.error = channel.apply_manual_loop(action, &mut self.output).err();
+        if channel.error.is_none() && !matches!(action, ManualLoopAction::In) {
+            self.performance.output_error = None;
+        }
+        cx.notify();
+    }
+
     fn apply_beat_action(&mut self, side: Side, action: BeatAction, cx: &mut Context<Self>) {
         if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
             return;
@@ -240,45 +299,84 @@ impl PreviewDeck {
                 BeatAction::Loop,
             ),
         ] {
-            if matches!(action, BeatAction::Loop) {
-                commands =
-                    commands.child(div().ml_2().text_xs().text_color(rgb(MUTED)).child("Loop"));
-            }
-            commands = commands.child(
-                loop_button(
-                    id,
-                    icon,
-                    label,
-                    ready,
-                    cx.listener(move |deck, _, window, cx| {
-                        deck.table_focus.focus(window);
-                        deck.apply_beat_action(side, action, cx);
-                    }),
-                )
-                .w_6(),
-            );
-        }
-        let commands = commands.child(
-            loop_button(
-                "perf-exit-loop",
-                Icon::ExitLoop,
-                if exit_pending {
-                    "Cancel queued loop exit"
-                } else {
-                    "Exit loop"
-                },
-                active,
+            commands = commands.child(loop_button(
+                id,
+                icon,
+                label,
+                ready,
                 cx.listener(move |deck, _, window, cx| {
                     deck.table_focus.focus(window);
-                    deck.exit_performance_loop(side, cx);
+                    deck.apply_beat_action(side, action, cx);
                 }),
+            ));
+        }
+        let manual = [
+            (
+                "perf-loop-in",
+                "In",
+                "Set Loop In at the playhead",
+                ManualLoopAction::In,
+                channel.load.is_none(),
+            ),
+            (
+                "perf-loop-out",
+                "Out",
+                "Set Loop Out and engage the manual loop",
+                ManualLoopAction::Out,
+                channel.load.is_none() && channel.manual_loop_in.is_some(),
+            ),
+            (
+                "perf-reloop",
+                "Reloop",
+                "Return to the last loop",
+                ManualLoopAction::Reloop,
+                channel.load.is_none() && channel.transport.can_reloop(),
+            ),
+        ];
+        let commands = commands
+            .children(
+                manual
+                    .into_iter()
+                    .map(|(id, label, hint, action, enabled)| {
+                        header_button(id, label)
+                            .h_6()
+                            .px_1()
+                            .text_xs()
+                            .when(
+                                matches!(action, ManualLoopAction::In)
+                                    && channel.manual_loop_in.is_some(),
+                                |button| button.bg(rgb(SELECTED)),
+                            )
+                            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                            .when(!enabled, |button| button.opacity(0.45).cursor_default())
+                            .when(enabled, |button| {
+                                button.on_click(cx.listener(move |deck, _, window, cx| {
+                                    deck.table_focus.focus(window);
+                                    deck.apply_manual_loop(side, action, cx);
+                                }))
+                            })
+                    }),
             )
-            .w_6()
-            .when(active, |button| button.bg(rgb(SELECTED)))
-            .when(exit_pending, |button| {
-                button.border_1().border_color(rgb(MUTED))
-            }),
-        );
+            .child(
+                loop_button(
+                    "perf-exit-loop",
+                    Icon::ExitLoop,
+                    if exit_pending {
+                        "Cancel queued loop exit"
+                    } else {
+                        "Exit loop"
+                    },
+                    active,
+                    cx.listener(move |deck, _, window, cx| {
+                        deck.table_focus.focus(window);
+                        deck.exit_performance_loop(side, cx);
+                    }),
+                )
+                .when(active, |button| button.bg(rgb(SELECTED)))
+                .when(exit_pending, |button| {
+                    button.border_1().border_color(rgb(MUTED))
+                }),
+            );
         div()
             .flex()
             .flex_col()
@@ -300,13 +398,69 @@ impl PreviewDeck {
 mod tests {
     use std::sync::Arc;
 
-    use crate::{
-        TrackPreparation,
-        desktop::{TrackRow, audio::AudioOutput},
-        fixture::FIXTURE_TRACKS,
-    };
+    use crate::{TrackPreparation, desktop::TrackRow, fixture::FIXTURE_TRACKS};
 
     use super::*;
+
+    #[test]
+    fn manual_loop_and_reloop_keep_exact_frames_and_play_state_without_a_grid() {
+        use rodio::nz;
+
+        let mut channel = Channel {
+            loaded: Some(LoadedTrack {
+                track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+                audio: PreviewAudio::fixture(110),
+                preparation: None,
+            }),
+            transport: crate::desktop::audio::Transport::default(),
+            ..Channel::default()
+        };
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        channel
+            .transport
+            .seek_frame(1_001, &channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        channel
+            .apply_manual_loop(ManualLoopAction::In, &mut output)
+            .unwrap();
+        assert!(
+            channel
+                .apply_manual_loop(ManualLoopAction::Out, &mut output)
+                .is_err()
+        );
+        assert!(channel.transport.loop_frames().is_none());
+        channel
+            .transport
+            .seek_frame(1_018, &channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        channel
+            .apply_manual_loop(ManualLoopAction::Out, &mut output)
+            .unwrap();
+        let range = channel.transport.loop_frames().unwrap();
+        assert_eq!((range.start, range.end), (1_001, 1_018));
+        assert_eq!(channel.transport.frame(), range.start);
+        assert!(!channel.transport.is_playing());
+        channel
+            .transport
+            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        assert_eq!(samples.by_ref().take(21).count(), 21);
+        assert_eq!(channel.transport.frame(), 1_005);
+        channel.transport.exit_loop();
+        assert!(channel.transport.loop_frames().is_none());
+        channel
+            .apply_manual_loop(ManualLoopAction::Reloop, &mut output)
+            .unwrap();
+        assert!(channel.transport.is_playing());
+        assert_eq!(channel.transport.frame(), 1_001);
+        assert_eq!(samples.by_ref().take(35).count(), 35);
+        assert_eq!(channel.transport.frame(), 1_002);
+        channel.transport.exit_loop();
+        assert!(channel.transport.can_reloop());
+        channel.transport.reset();
+        assert!(!channel.transport.can_reloop());
+    }
 
     #[test]
     fn shifting_a_loop_keeps_its_length_when_an_anchor_rounds_down() {

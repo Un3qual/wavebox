@@ -727,6 +727,7 @@ pub(super) struct Transport {
     playback: Option<(Player, Arc<PlaybackControl>)>,
     anchor: usize,
     loop_frames: Option<LoopFrames>,
+    last_loop: Option<LoopFrames>,
     volume: f32,
     speed: f32,
     beat_link: Option<BeatLink>,
@@ -742,6 +743,7 @@ impl Default for Transport {
             playback: None,
             anchor: 0,
             loop_frames: None,
+            last_loop: None,
             volume: 1.0,
             speed: 1.0,
             beat_link: None,
@@ -960,7 +962,7 @@ impl Transport {
             self.play_from(Some(frame), range, audio, output)
         } else {
             self.stop_at(frame);
-            self.loop_frames = range;
+            self.remember_loop(range);
             Ok(())
         }
     }
@@ -994,6 +996,24 @@ impl Transport {
     ) -> AudioResult<()> {
         let start = (!range.contains(self.frame())).then_some(range.start);
         self.play_from(start, Some(range), audio, output)
+    }
+
+    pub fn can_reloop(&self) -> bool {
+        self.last_loop.is_some() && self.loop_frames().is_none()
+    }
+
+    pub fn reloop(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
+        if let Some(range) = self.last_loop.filter(|_| self.can_reloop()) {
+            self.beat_jump(range.start, Some(range), audio, output)?;
+        }
+        Ok(())
+    }
+
+    fn remember_loop(&mut self, range: Option<LoopFrames>) {
+        self.loop_frames = range;
+        if range.is_some() {
+            self.last_loop = range;
+        }
     }
 
     pub fn exit_loop(&mut self) {
@@ -1045,12 +1065,12 @@ impl Transport {
             }
         {
             self.wave = None;
-            self.loop_frames = range;
+            self.remember_loop(range);
             return Ok(());
         }
         let mixer = output.mixer()?;
         self.stop_at(frame.unwrap_or_else(|| self.frame()));
-        self.loop_frames = range;
+        self.remember_loop(range);
         self.start_player(mixer, audio);
         Ok(())
     }
@@ -1070,6 +1090,7 @@ impl Transport {
     pub fn reset(&mut self) {
         self.stop_at(0);
         self.loop_frames = None;
+        self.last_loop = None;
         self.reset_peak();
     }
 
