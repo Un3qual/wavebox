@@ -2,7 +2,10 @@ use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, rgba, size};
 
 use crate::GridAnchor;
 
-use super::{LINE, MUTED};
+use super::{
+    LINE, MUTED,
+    waveform::{Waveform, paint_columns},
+};
 
 const DISPLAY_US: f64 = 8_000_000.0;
 
@@ -27,12 +30,11 @@ impl Timeline {
         ((track_us - self.start) / self.span) as f32
     }
 
-    fn at(self, fraction: f64) -> f64 {
-        self.start + self.span * fraction
-    }
-
-    pub fn seek_fraction(self, fraction: f32) -> f32 {
-        (self.at(f64::from(fraction)) / self.duration).clamp(0.0, 1.0) as f32
+    pub fn track_range(self) -> (f64, f64) {
+        (
+            self.start / self.duration,
+            (self.start + self.span) / self.duration,
+        )
     }
 }
 
@@ -93,15 +95,14 @@ pub(super) fn paint_timeline(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     timeline: Timeline,
-    peaks: &[f32],
+    waveform: &Waveform,
     grid: &[GridAnchor],
     color: u32,
 ) {
     let width = bounds.size.width;
     let height = bounds.size.height;
     let mid = bounds.top() + height / 2.0;
-    let columns = (f32::from(width) / 3.0).floor() as usize;
-    if columns == 0 {
+    if width <= px(0.0) {
         return;
     }
     window.paint_quad(fill(
@@ -125,30 +126,7 @@ pub(super) fn paint_timeline(
             },
         ));
     }
-    let bar_width = width / columns as f32;
-    for column in 0..columns {
-        let left = timeline.at(column as f64 / columns as f64);
-        let right = timeline.at((column + 1) as f64 / columns as f64);
-        if right <= 0.0 || left >= timeline.duration {
-            continue;
-        }
-        let sample = |time: f64| {
-            (time / timeline.duration * peaks.len() as f64).clamp(0.0, peaks.len() as f64)
-        };
-        let begin = sample(left).floor() as usize;
-        let end = sample(right).ceil() as usize;
-        let peak = peaks[begin..end].iter().copied().fold(0.0, f32::max);
-        let bar = height * (peak.min(1.0).powf(0.55) * 0.84);
-        if bar >= px(1.0) {
-            window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.left() + bar_width * column as f32, mid - bar / 2.0),
-                    size((bar_width * 0.7).max(px(1.0)), bar),
-                ),
-                rgb(color),
-            ));
-        }
-    }
+    paint_columns(window, bounds, waveform, timeline.track_range(), |_| color);
     window.paint_quad(fill(
         Bounds::new(
             point(bounds.left() + width / 2.0, bounds.top()),
@@ -216,6 +194,7 @@ mod tests {
             (a.fraction(10_500_000.0) - b.fraction(10_000_000.0 + 60_000_000.0 / 124.0)).abs()
                 < 1.0e-6
         );
-        assert!((a.seek_fraction(0.5) - 1.0 / 6.0).abs() < 1.0e-6);
+        let (start, end) = a.track_range();
+        assert!(((start + end) / 2.0 - 1.0 / 6.0).abs() < 1.0e-6);
     }
 }

@@ -247,6 +247,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn jump_to(&mut self, position: i64, cx: &mut Context<Self>) {
+        self.finish_wave_for(super::WaveDeck::Preview);
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             let frame = audio.frame_at_us(position);
             self.error = self

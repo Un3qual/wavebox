@@ -38,6 +38,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - The GPUI workspace keeps a playlist sidebar and searchable track table visible below the preview deck. Browse while a track plays and load the next selection explicitly. [Workspace design](superpowers/specs/2026-12-03-wavebox-library-preview-workspace-design.md) · [Desktop verification](superpowers/plans/2026-12-03-library-preview-workspace.md#verification)
 - The preparation panel shows cues, saved loop ranges, and grid anchors on the loaded waveform. It saves hot cues, memory cues, downbeats, and BPM corrections to the catalog. [Preparation design](superpowers/specs/2026-12-03-wavebox-cue-beatgrid-preparation-design.md) · [Desktop verification](superpowers/plans/2026-12-03-cue-beatgrid-preparation.md#verification)
 - The Loops tab can save, recall, and audition a playhead-defined range. Automated checks cover frame-aligned playback and catalog persistence. [Loop and Performance design](superpowers/specs/2026-12-03-wavebox-saved-loops-and-two-deck-design.md) · [Verification](superpowers/plans/2026-12-03-saved-loops-and-two-deck.md#verification)
+- Preparation and Performance waveforms support drag scrubbing. Each Performance deck has a Vinyl toggle for forward and reverse scratching. [Waveform transport design](superpowers/specs/2026-12-04-wavebox-waveform-transport-design.md) · [Implementation and verification](superpowers/plans/2026-12-04-waveform-transport.md)
 
 ### 2. Library migration and set preparation
 

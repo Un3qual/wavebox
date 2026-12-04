@@ -121,6 +121,7 @@ impl PreviewDeck {
     }
 
     fn audition_loop(&mut self, cx: &mut Context<Self>) {
+        self.finish_wave_for(super::WaveDeck::Preview);
         let Some(loaded) = &self.loaded else {
             return;
         };
@@ -140,6 +141,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn leave_loop(&mut self, cx: &mut Context<Self>) {
+        self.finish_wave_for(super::WaveDeck::Preview);
         if let Some(loaded) = &self.loaded {
             self.error = self
                 .transport

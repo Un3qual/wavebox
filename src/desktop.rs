@@ -6,26 +6,29 @@ mod loops;
 mod performance;
 mod preparation;
 mod text_field;
+mod wave_pointer;
+mod waveform;
 
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    App, Application, Bounds, Context, DispatchPhase, Entity, FocusHandle, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, Pixels, ScrollStrategy, Task, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, canvas, div, fill,
-    point, prelude::*, px, rgb, size, uniform_list,
+    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
+    Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size, uniform_list,
 };
 
 use crate::{
     CatalogTrack, TrackPreparation, catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
-use audio::{AudioOutput, PreviewAudio, Transport};
+use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
 use browser::Browser;
 use library::Library;
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use text_field::TextField;
+use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
+use waveform::{Waveform, paint_columns};
 
 const BACKGROUND: u32 = 0x141719;
 const SURFACE: u32 = 0x191e21;
@@ -105,8 +108,11 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 let deck = cx.new(|cx| {
                     let deck = PreviewDeck::new(catalog, cx);
                     cx.observe_window_activation(window, |deck, window, cx| {
-                        if !window.is_window_active() && deck.performance.cancel_interaction() {
-                            cx.notify();
+                        if !window.is_window_active() {
+                            let waveform = deck.finish_wave();
+                            if deck.performance.cancel_interaction() || waveform {
+                                cx.notify();
+                            }
                         }
                     })
                     .detach();
@@ -214,6 +220,7 @@ struct PreviewDeck {
     loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
+    wave_pointer: Option<WavePointer>,
     output: AudioOutput,
     performance: Performance,
     table_focus: FocusHandle,
@@ -252,6 +259,7 @@ impl PreviewDeck {
             loaded: None,
             load: None,
             transport: Transport::default(),
+            wave_pointer: None,
             output: AudioOutput::default(),
             performance: Performance::default(),
             table_focus: cx.focus_handle(),
@@ -304,6 +312,7 @@ impl PreviewDeck {
                     .is_some_and(|loaded| self.transport.tick(loaded.audio.frames))
             };
         };
+        self.wave_pointer = None;
         if self.performance.active {
             self.performance.output_failed(&error);
         } else if self.loaded.is_some() {
@@ -318,6 +327,7 @@ impl PreviewDeck {
             self.toggle_performance(self.performance.target, cx);
             return;
         }
+        self.finish_wave_for(WaveDeck::Preview);
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
@@ -329,6 +339,7 @@ impl PreviewDeck {
     }
 
     fn seek(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.finish_wave_for(WaveDeck::Preview);
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
@@ -448,6 +459,7 @@ impl PreviewDeck {
         notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.clear_wave(WaveDeck::Preview);
         self.transport.reset();
         self.loaded = Some(LoadedTrack {
             track,
@@ -468,7 +480,7 @@ impl PreviewDeck {
             .min_h(px(98.0))
             .w_full()
             .bg(rgb(SURFACE))
-            .cursor_pointer()
+            .cursor_ew_resize()
             .child(
                 canvas(
                     |_, _, _| (),
@@ -477,17 +489,14 @@ impl PreviewDeck {
                         if let Some(preparation) = preparation.as_deref() {
                             paint_preparation(bounds, preparation, duration_us, window);
                         }
-                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble
-                                && event.button == MouseButton::Left
-                                && bounds.contains(&event.position)
-                                && bounds.size.width > px(0.0)
-                            {
-                                let fraction =
-                                    (event.position.x - bounds.origin.x) / bounds.size.width;
-                                let _ = entity.update(cx, |deck, cx| deck.seek(fraction, cx));
-                            }
-                        });
+                        bind_wave_pointer(
+                            window,
+                            entity,
+                            bounds,
+                            WaveDeck::Preview,
+                            (0.0, 1.0),
+                            WaveMotion::Scrub,
+                        );
                     },
                 )
                 .size_full(),
@@ -1016,7 +1025,7 @@ fn deck_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Di
         .child(label)
 }
 
-fn paint_waveform(bounds: Bounds<Pixels>, peaks: &[f32], played: f32, window: &mut Window) {
+fn paint_waveform(bounds: Bounds<Pixels>, waveform: &Waveform, played: f32, window: &mut Window) {
     let width = bounds.size.width;
     let height = bounds.size.height;
     let mid = bounds.origin.y + height / 2.0;
@@ -1032,21 +1041,9 @@ fn paint_waveform(bounds: Bounds<Pixels>, peaks: &[f32], played: f32, window: &m
         rgb(LINE),
     ));
 
-    let step = width / peaks.len() as f32;
-    let bar_width = (step * 0.63).max(px(1.0));
-    for (column, &peak) in peaks.iter().enumerate() {
-        let x = bounds.origin.x + step * column as f32;
-        let magnitude = (height * (peak.powf(0.54) * 0.77)).max(px(2.0));
-        let color = if (column as f32) < played * peaks.len() as f32 {
-            ACCENT
-        } else {
-            0x819398
-        };
-        window.paint_quad(fill(
-            Bounds::new(point(x, mid - magnitude / 2.0), size(bar_width, magnitude)),
-            rgb(color),
-        ));
-    }
+    paint_columns(window, bounds, waveform, (0.0, 1.0), |fraction| {
+        if fraction < played { ACCENT } else { 0x819398 }
+    });
 
     let playhead = bounds.origin.x + (width * played).min(width - px(1.0));
     window.paint_quad(fill(

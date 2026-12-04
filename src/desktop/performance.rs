@@ -9,9 +9,10 @@ use crate::{TrackPreparation, catalog_track_preparation};
 
 use super::{
     ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SURFACE, TrackId, TrackRow, WARNING,
-    audio::{PreviewAudio, Transport},
+    audio::{PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock, header_button,
+    wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
 };
 
 const TEMPO_RANGE: f32 = 0.08;
@@ -54,6 +55,7 @@ struct Channel {
     transport: Transport,
     gain: f32,
     tempo: f32,
+    vinyl: bool,
     error: Option<String>,
 }
 
@@ -71,6 +73,7 @@ impl Default for Channel {
             transport: Transport::default(),
             gain: 1.0,
             tempo: 0.0,
+            vinyl: false,
             error: None,
         }
     }
@@ -113,6 +116,15 @@ fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation
 }
 
 impl Performance {
+    pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
+        let channel = &mut self.channels[side as usize];
+        Some(WaveDeckAudio {
+            audio: &channel.loaded.as_ref()?.audio,
+            transport: &mut channel.transport,
+            error: &mut channel.error,
+        })
+    }
+
     fn speed(&self, side: Side) -> f32 {
         let bend = match self.bending {
             Some((deck, Bend::Slower)) if deck == side => -BEND_RANGE,
@@ -252,6 +264,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         if self.performance.active != enabled {
+            self.wave_pointer = None;
             if self.performance.active {
                 self.performance.park();
             } else {
@@ -344,6 +357,7 @@ impl PreviewDeck {
         audio: PreviewAudio,
         preparation: Option<Arc<TrackPreparation>>,
     ) {
+        self.clear_wave(WaveDeck::Performance(side));
         if self
             .performance
             .bending
@@ -369,6 +383,7 @@ impl PreviewDeck {
             return;
         }
         self.performance.target = side;
+        self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if channel.load.is_some() && !channel.transport.is_playing() {
             cx.notify();
@@ -391,6 +406,7 @@ impl PreviewDeck {
             return;
         }
         self.performance.target = side;
+        self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if let Some(loaded) = &channel.loaded {
             channel.error = channel
@@ -509,7 +525,12 @@ impl PreviewDeck {
             let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
             let duration = audio.duration_at(audio.frames).as_secs_f64() * 1_000_000.0;
             let timeline = Timeline::new(center, duration, self.performance.speed(side));
-            let peaks = audio.detail.clone();
+            let motion = if channel.vinyl {
+                WaveMotion::Scratch
+            } else {
+                WaveMotion::Scrub
+            };
+            let peaks = audio.waveform.clone();
             let preparation = loaded.preparation.clone();
             let entity = cx.weak_entity();
             let color = match side {
@@ -518,7 +539,7 @@ impl PreviewDeck {
             };
 
             lane = lane.child(
-                surface.cursor_pointer().child(
+                surface.cursor_ew_resize().child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
@@ -526,23 +547,14 @@ impl PreviewDeck {
                                 .as_ref()
                                 .map_or(&[][..], |prep| prep.grid.as_slice());
                             paint_timeline(window, bounds, timeline, &peaks, grid, color);
-                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Bubble
-                                    && event.button == MouseButton::Left
-                                    && bounds.contains(&event.position)
-                                    && bounds.size.width > px(0.0)
-                                {
-                                    let fraction =
-                                        (event.position.x - bounds.left()) / bounds.size.width;
-                                    let _ = entity.update(cx, |deck, cx| {
-                                        deck.seek_performance(
-                                            side,
-                                            timeline.seek_fraction(fraction),
-                                            cx,
-                                        );
-                                    });
-                                }
-                            });
+                            bind_wave_pointer(
+                                window,
+                                entity,
+                                bounds,
+                                WaveDeck::Performance(side),
+                                timeline.track_range(),
+                                motion,
+                            );
                         },
                     )
                     .size_full(),
@@ -663,6 +675,17 @@ impl PreviewDeck {
                                 clock(position, true),
                                 clock(audio.duration_at(audio.frames), false)
                             )),
+                    )
+                    .child(
+                        header_button("vinyl-mode", "Vinyl")
+                            .px_2()
+                            .text_color(rgb(if channel.vinyl { ACCENT } else { MUTED }))
+                            .on_click(cx.listener(move |deck, _, _, cx| {
+                                deck.finish_wave_for(WaveDeck::Performance(side));
+                                let channel = &mut deck.performance.channels[side as usize];
+                                channel.vinyl = !channel.vinyl;
+                                cx.notify();
+                            })),
                     )
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Gain"))
                     .child(div().w(px(64.0)).child(self.mixer_slider(

@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -13,12 +13,15 @@ use std::{
 
 use rodio::{
     Decoder, Player, Source,
+    cpal::BufferSize,
     mixer::Mixer,
     nz,
     stream::{DeviceSinkBuilder, MixerDeviceSink},
 };
 
 use crate::fixture::{SAMPLE_RATE, fixture_samples};
+
+use super::waveform::Waveform;
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -27,8 +30,7 @@ pub(super) struct PreviewAudio {
     channels: rodio::ChannelCount,
     pub frames: usize,
     pub sample_rate: NonZeroU32,
-    pub waveform: Arc<[f32]>,
-    pub detail: Arc<[f32]>,
+    pub waveform: Arc<Waveform>,
 }
 
 impl PreviewAudio {
@@ -53,17 +55,19 @@ impl PreviewAudio {
     }
 
     fn new(samples: Vec<f32>, channels: rodio::ChannelCount, sample_rate: NonZeroU32) -> Self {
-        let frames = samples.len() / usize::from(channels.get());
-        let columns = (frames.saturating_mul(160) / sample_rate.get() as usize).max(480);
-        let detail = peaks(&samples, columns);
-        let waveform = peaks(&detail, 480).into();
+        let channel_count = usize::from(channels.get());
+        let frames = samples.len() / channel_count;
+        let waveform = Arc::new(Waveform::new(
+            &samples,
+            channel_count,
+            sample_rate.get() as usize,
+        ));
         Self {
             samples: samples.into(),
             channels,
             frames,
             sample_rate,
             waveform,
-            detail: detail.into(),
         }
     }
 
@@ -92,8 +96,19 @@ impl PreviewAudio {
             rate: self.sample_rate,
             phase: start.min(end) as f64,
             channel: 0,
+            linear: true,
+            frames: self.frames,
             end,
             repeat: looping.map(|range| range.start),
+            step: 0.0,
+            gain: if control.command.load(Ordering::Relaxed) == 0 {
+                1.0
+            } else {
+                0.0
+            },
+            fade: None,
+            fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
+            chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
             control,
         }
     }
@@ -115,9 +130,23 @@ impl LoopFrames {
     }
 }
 
+// Pack the motion and its target into one atomic so the audio thread sees a
+// coherent command even when the pointer updates again before the next buffer.
+const COMMAND_MASK: usize = 7;
+const RESUME: usize = 3;
+const PARK: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum WaveMotion {
+    Scrub = 1,
+    Scratch = 2,
+}
+
 struct PlaybackControl {
     frame: AtomicUsize,
     speed: AtomicU32,
+    command: AtomicUsize,
+    loop_disabled: AtomicBool,
 }
 
 impl PlaybackControl {
@@ -125,11 +154,38 @@ impl PlaybackControl {
         Self {
             frame: AtomicUsize::new(frame),
             speed: AtomicU32::new(speed.to_bits()),
+            command: AtomicUsize::new(0),
+            loop_disabled: AtomicBool::new(false),
         }
     }
 
     fn frame(&self) -> usize {
-        self.frame.load(Ordering::Relaxed)
+        let command = self.command.load(Ordering::Relaxed);
+        match command & COMMAND_MASK {
+            RESUME | PARK => command >> 3,
+            _ => self.frame.load(Ordering::Relaxed),
+        }
+    }
+
+    fn move_to(&self, motion: WaveMotion, frame: usize) {
+        self.command
+            .store(frame << 3 | motion as usize, Ordering::Relaxed);
+    }
+
+    fn resume_at(&self, frame: usize) {
+        self.command.store(frame << 3 | RESUME, Ordering::Release);
+    }
+
+    fn park_at(&self, frame: usize) {
+        self.command.store(frame << 3 | PARK, Ordering::Relaxed);
+    }
+
+    fn parking(&self) -> bool {
+        self.command.load(Ordering::Relaxed) & COMMAND_MASK == PARK
+    }
+
+    fn finished(&self, frames: usize) -> bool {
+        self.command.load(Ordering::Acquire) == 0 && self.frame.load(Ordering::Relaxed) >= frames
     }
 
     fn set_speed(&self, speed: f32) {
@@ -147,45 +203,156 @@ struct PlaybackSource {
     rate: NonZeroU32,
     phase: f64,
     channel: usize,
+    linear: bool,
+    frames: usize,
     end: usize,
     repeat: Option<usize>,
+    step: f64,
+    gain: f32,
+    fade: Option<Fade>,
+    fade_step: f32,
+    chase_frames: f64,
     control: Arc<PlaybackControl>,
+}
+
+struct Fade {
+    phase: f64,
+    gain: f32,
+    remaining: f32,
+}
+
+impl PlaybackSource {
+    fn sample(&self, phase: f64, end: usize, repeat: Option<usize>) -> f32 {
+        let frame = phase as usize;
+        if frame >= end {
+            return 0.0;
+        }
+        let channels = usize::from(self.channels.get());
+        let first = self.samples[frame * channels + self.channel];
+        let next = if frame + 1 < end {
+            frame + 1
+        } else {
+            repeat.unwrap_or(frame)
+        };
+        let second = self.samples[next * channels + self.channel];
+        first + (second - first) * phase.fract() as f32
+    }
+
+    fn jump(&mut self, phase: f64) {
+        self.fade = Some(Fade {
+            phase: self.phase,
+            gain: self.gain,
+            remaining: 1.0,
+        });
+        self.phase = phase;
+    }
+
+    fn normal_motion(&mut self) {
+        self.step = self.control.speed();
+        self.gain = (self.gain + self.fade_step).min(1.0);
+    }
+
+    fn begin_frame(&mut self, command: usize) -> bool {
+        let target = (command >> 3) as f64;
+        self.linear = command == 0;
+        match command & COMMAND_MASK {
+            0 => self.normal_motion(),
+            PARK => {
+                self.step = 0.0;
+                self.gain = (self.gain - self.fade_step).max(0.0);
+                if self.gain == 0.0 && self.fade.is_none() {
+                    return false;
+                }
+            }
+            RESUME => {
+                if self.fade.is_none() {
+                    if (self.phase - target).abs() >= 1.0 {
+                        self.jump(target);
+                    } else {
+                        self.phase = target;
+                    }
+                    if self.control.loop_disabled.load(Ordering::Relaxed) {
+                        self.repeat = None;
+                        self.end = self.frames;
+                    }
+                    self.control.frame.store(target as usize, Ordering::Relaxed);
+                    let _ = self.control.command.compare_exchange(
+                        command,
+                        0,
+                        Ordering::Release,
+                        Ordering::Relaxed,
+                    );
+                    self.linear = true;
+                    self.normal_motion();
+                }
+            }
+            mode => {
+                let target = target.min(self.frames.saturating_sub(1) as f64);
+                let distance = target - self.phase;
+                // An overview drag or rapid scratch can outrun the playhead.
+                // Crossfade into a short pass near the newest requested position.
+                let max_distance = if mode == WaveMotion::Scrub as usize {
+                    self.chase_frames * 18.0
+                } else {
+                    self.chase_frames * 24.0
+                };
+                if distance.abs() > max_distance && self.fade.is_none() {
+                    self.jump(target - distance.signum() * self.chase_frames * 3.0);
+                }
+                let distance = target - self.phase;
+                self.step = (distance / self.chase_frames).clamp(-8.0, 8.0);
+                if distance.abs() >= 0.25 {
+                    self.gain = (self.gain + self.fade_step).min(1.0);
+                } else {
+                    self.phase = target;
+                    self.step = 0.0;
+                    self.gain = (self.gain - self.fade_step).max(0.0);
+                }
+            }
+        }
+        true
+    }
 }
 
 impl Iterator for PlaybackSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let frame = self.phase as usize;
-        if frame >= self.end {
-            return None;
+        // Latch the command at the start of each interleaved frame.
+        if self.channel == 0 {
+            let command = self.control.command.load(Ordering::Acquire);
+            if !self.begin_frame(command) {
+                return None;
+            }
         }
-        let channels = usize::from(self.channels.get());
-        let first = self.samples[frame * channels + self.channel];
-        let fraction = self.phase.fract() as f32;
-        let sample = if fraction == 0.0 {
-            first
+        let (end, repeat) = if self.linear {
+            (self.end, self.repeat)
         } else {
-            let next = if frame + 1 < self.end {
-                frame + 1
-            } else {
-                self.repeat.unwrap_or(frame)
-            };
-            let second = self.samples[next * channels + self.channel];
-            first + (second - first) * fraction
+            (self.frames, None)
         };
+        let mut sample = self.sample(self.phase, end, repeat) * self.gain;
+        if let Some(fade) = &self.fade {
+            let from = self.sample(fade.phase, self.frames, None) * fade.gain;
+            sample += (from - sample) * fade.remaining;
+        }
         self.channel += 1;
-        if self.channel == channels {
+        if self.channel == usize::from(self.channels.get()) {
             self.channel = 0;
-            self.phase += self.control.speed();
-            if self.phase >= self.end as f64 {
-                self.phase = self.repeat.map_or(self.end as f64, |start| {
-                    start as f64 + (self.phase - self.end as f64) % (self.end - start) as f64
+            self.phase = (self.phase + self.step).max(0.0);
+            if self.phase >= end as f64 {
+                self.phase = repeat.map_or(end as f64, |start| {
+                    start as f64 + (self.phase - end as f64) % (end - start) as f64
                 });
             }
             self.control
                 .frame
                 .store(self.phase as usize, Ordering::Relaxed);
+            if let Some(fade) = &mut self.fade {
+                fade.remaining -= self.fade_step;
+                if fade.remaining <= 0.0 {
+                    self.fade = None;
+                }
+            }
         }
         Some(sample)
     }
@@ -206,20 +373,6 @@ impl Source for PlaybackSource {
     }
 }
 
-fn peaks(samples: &[f32], columns: usize) -> Vec<f32> {
-    let columns = columns.min(samples.len());
-    (0..columns)
-        .map(|column| {
-            let start = column * samples.len() / columns;
-            let end = (column + 1) * samples.len() / columns;
-            samples[start..end]
-                .iter()
-                .map(|sample| sample.abs())
-                .fold(0.0, f32::max)
-        })
-        .collect()
-}
-
 pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
     (fraction.clamp(0.0, 1.0) * frames as f32).round() as usize
 }
@@ -234,11 +387,18 @@ impl AudioOutput {
     fn mixer(&mut self) -> AudioResult<&Mixer> {
         if self.sink.is_none() {
             let (sender, errors) = mpsc::sync_channel(1);
-            let sink = DeviceSinkBuilder::from_default_device()?
-                .with_error_callback(move |error| {
-                    let _ = sender.try_send(error.to_string());
+            let builder = || {
+                let sender = sender.clone();
+                DeviceSinkBuilder::from_default_device().map(|builder| {
+                    builder.with_error_callback(move |error| {
+                        let _ = sender.try_send(error.to_string());
+                    })
                 })
-                .open_sink_or_fallback()?;
+            };
+            let sink = builder()?
+                .with_buffer_size(BufferSize::Fixed(256))
+                .open_stream()
+                .or_else(|_| builder()?.open_sink_or_fallback())?;
             self.sink = Some(sink);
             self.errors = Some(errors);
         }
@@ -256,12 +416,19 @@ impl AudioOutput {
     }
 }
 
+struct WaveDrag {
+    frame: usize,
+    resume: bool,
+    dirty: bool,
+}
+
 pub(super) struct Transport {
     playback: Option<(Player, Arc<PlaybackControl>)>,
     anchor: usize,
     loop_frames: Option<LoopFrames>,
     volume: f32,
     speed: f32,
+    wave: Option<WaveDrag>,
 }
 
 impl Default for Transport {
@@ -272,21 +439,88 @@ impl Default for Transport {
             loop_frames: None,
             volume: 1.0,
             speed: 1.0,
+            wave: None,
         }
     }
 }
 
 impl Transport {
     pub fn is_playing(&self) -> bool {
+        if let Some(wave) = &self.wave {
+            return wave.resume;
+        }
         self.playback
             .as_ref()
-            .is_some_and(|(player, _)| !player.empty())
+            .is_some_and(|(player, control)| !player.empty() && !control.parking())
     }
 
     pub fn frame(&self) -> usize {
+        if let Some(wave) = &self.wave {
+            return wave.frame;
+        }
         self.playback
             .as_ref()
             .map_or(self.anchor, |(_, control)| control.frame())
+    }
+
+    pub fn begin_wave(
+        &mut self,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+        motion: WaveMotion,
+        frame: usize,
+    ) -> AudioResult<()> {
+        let mixer = if self.is_playing() {
+            None
+        } else {
+            Some(output.mixer()?)
+        };
+        self.begin_wave_on(audio, motion, frame, mixer);
+        Ok(())
+    }
+
+    fn begin_wave_on(
+        &mut self,
+        audio: &PreviewAudio,
+        motion: WaveMotion,
+        frame: usize,
+        paused_mixer: Option<&Mixer>,
+    ) {
+        if let Some(mixer) = paused_mixer {
+            self.stop_at(self.frame());
+            let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
+            control.move_to(motion, frame);
+            self.start_player_with(mixer, audio, control);
+        }
+        self.wave = Some(WaveDrag {
+            frame,
+            resume: paused_mixer.is_none(),
+            dirty: false,
+        });
+        self.move_wave(motion, frame);
+    }
+
+    pub fn move_wave(&mut self, motion: WaveMotion, frame: usize) {
+        if let (Some(wave), Some((_, control))) = (&mut self.wave, &self.playback) {
+            wave.dirty |= wave.frame != frame;
+            wave.frame = frame;
+            if self.loop_frames.is_some_and(|range| !range.contains(frame)) {
+                self.loop_frames = None;
+                control.loop_disabled.store(true, Ordering::Relaxed);
+            }
+            control.move_to(motion, frame);
+        }
+    }
+
+    pub fn finish_wave(&mut self) {
+        if let (Some(wave), Some((_, control))) = (self.wave.take(), &self.playback) {
+            if wave.resume {
+                control.resume_at(wave.frame);
+            } else {
+                self.anchor = wave.frame;
+                control.park_at(wave.frame);
+            }
+        }
     }
 
     pub fn toggle(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
@@ -366,6 +600,7 @@ impl Transport {
     }
 
     fn stop_at(&mut self, frame: usize) {
+        self.wave = None;
         if let Some((player, _)) = self.playback.take() {
             player.stop();
         }
@@ -373,13 +608,22 @@ impl Transport {
     }
 
     pub fn tick(&mut self, frames: usize) -> bool {
-        if let Some((player, _)) = &self.playback {
-            if player.empty() {
-                self.stop_at(self.loop_frames.map_or(frames, |range| range.start));
-            }
-            return true;
+        if let Some(wave) = &mut self.wave {
+            return std::mem::take(&mut wave.dirty);
         }
-        false
+        let Some((player, control)) = &self.playback else {
+            return false;
+        };
+        if control.parking() {
+            if player.empty() {
+                self.stop_at(self.anchor);
+            }
+            return false;
+        }
+        if player.empty() || control.finished(frames) {
+            self.stop_at(self.loop_frames.map_or(frames, |range| range.start));
+        }
+        true
     }
 
     pub fn set_volume(&mut self, volume: f32) {
@@ -402,8 +646,17 @@ impl Transport {
     }
 
     fn start_player(&mut self, mixer: &Mixer, audio: &PreviewAudio) {
-        let (player, source) = Player::new();
         let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
+        self.start_player_with(mixer, audio, control);
+    }
+
+    fn start_player_with(
+        &mut self,
+        mixer: &Mixer,
+        audio: &PreviewAudio,
+        control: Arc<PlaybackControl>,
+    ) {
+        let (player, source) = Player::new();
         player.set_volume(self.volume);
         player.append(audio.source(self.anchor, self.loop_frames, control.clone()));
         // Rodio reads the queue's channel count and rate as soon as the mixer receives it.
@@ -516,6 +769,111 @@ mod tests {
     }
 
     #[test]
+    fn scratch_reverses_whole_stereo_frames_and_settles_at_both_track_edges() {
+        let audio = PreviewAudio::new(
+            (0..4_000)
+                .flat_map(|frame| [frame as f32 / 4_000.0, -frame as f32 / 4_000.0])
+                .collect(),
+            nz!(2),
+            nz!(48_000),
+        );
+        let control = Arc::new(PlaybackControl::new(2_500, 1.0));
+        let mut source = audio.source(2_500, None, control.clone());
+        control.move_to(WaveMotion::Scratch, 800);
+        let reversed: Vec<_> = source.by_ref().take(1_400).collect();
+        assert!(reversed.chunks_exact(2).all(|frame| frame[0] == -frame[1]));
+        assert!(reversed[600] > reversed[1_000]);
+        assert!(control.frame() < 1_100);
+        control.move_to(WaveMotion::Scratch, 0);
+        assert_eq!(source.by_ref().nth(9_999), Some(0.0));
+        assert_eq!(control.frame(), 0);
+
+        control.move_to(WaveMotion::Scratch, audio.frames);
+        assert!(source.by_ref().nth(999).unwrap().abs() > 0.1);
+        assert_eq!(source.by_ref().nth(19_999), Some(0.0));
+        assert_eq!(control.frame(), audio.frames - 1);
+
+        control.resume_at(1_000);
+        assert_eq!(source.by_ref().take(800).count(), 800);
+        assert_eq!(control.frame(), 1_400);
+    }
+
+    #[test]
+    fn a_large_scratch_reads_near_the_new_target_within_one_audio_buffer() {
+        let audio = PreviewAudio::new(
+            (0..240_000)
+                .map(|frame| if frame > 210_000 { 0.8 } else { 0.2 })
+                .collect(),
+            nz!(1),
+            nz!(48_000),
+        );
+        let control = Arc::new(PlaybackControl::new(4_000, 1.0));
+        let mut source = audio.source(4_000, None, control.clone());
+        control.move_to(WaveMotion::Scratch, 230_000);
+        assert!(source.by_ref().nth(255).unwrap() > 0.75);
+        assert!(control.frame() > 229_000);
+    }
+
+    #[test]
+    fn drag_reuses_a_playing_source_and_preserves_the_other_deck() {
+        let rate = nz!(48_000);
+        let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.25; 64_000], nz!(1), rate);
+        let mut a = Transport::default();
+        let mut b = Transport::default();
+        a.start_player(&mixer, &audio);
+        b.start_player(&mixer, &audio);
+        assert_eq!(output.by_ref().take(200).count(), 200);
+        let control = a.playback.as_ref().unwrap().1.clone();
+
+        a.begin_wave_on(&audio, WaveMotion::Scrub, 8_000, None);
+        a.move_wave(WaveMotion::Scrub, 16_000);
+        assert_eq!(a.frame(), 16_000);
+        let audition: Vec<_> = output.by_ref().take(1_200).collect();
+        assert!(audition.iter().all(|&sample| sample >= 0.25));
+        assert!(audition.iter().any(|&sample| sample > 0.4));
+        assert_eq!(b.frame(), 1_400);
+        a.finish_wave();
+        assert!(Arc::ptr_eq(&a.playback.as_ref().unwrap().1, &control));
+        assert_eq!(output.by_ref().take(400).count(), 400);
+        assert_eq!(a.frame(), 16_400);
+        assert_eq!(b.frame(), 1_800);
+    }
+
+    #[test]
+    fn paused_drag_parks_and_leaving_a_loop_disengages_it() {
+        let rate = nz!(48_000);
+        let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.2; 6_000], nz!(1), rate);
+        let range = LoopFrames::new(1_000, 2_000, audio.frames).unwrap();
+        let mut deck = Transport {
+            anchor: 1_100,
+            loop_frames: Some(range),
+            ..Transport::default()
+        };
+        deck.begin_wave_on(&audio, WaveMotion::Scrub, 1_400, Some(&mixer));
+        assert!(!deck.is_playing());
+        assert_eq!(output.by_ref().take(300).count(), 300);
+        deck.finish_wave();
+        assert_eq!(deck.frame(), 1_400);
+        assert_eq!(deck.loop_frames(), Some(range));
+        assert_eq!(output.by_ref().take(240).count(), 240);
+        deck.tick(audio.frames);
+        assert!(deck.playback.is_none());
+
+        deck.start_player(&mixer, &audio);
+        deck.begin_wave_on(&audio, WaveMotion::Scratch, 2_100, None);
+        deck.finish_wave();
+        // A second pointer gesture can supersede the first release
+        // before the mixer has pulled any audio.
+        deck.begin_wave_on(&audio, WaveMotion::Scratch, 1_900, None);
+        deck.finish_wave();
+        assert_eq!(deck.loop_frames(), None);
+        assert_eq!(output.by_ref().take(300).count(), 300);
+        assert_eq!(deck.frame(), 2_200);
+    }
+
+    #[test]
     fn mixer_receives_the_first_stereo_frame_in_order() {
         let (mixer, output) = rodio::mixer::mixer(nz!(2), nz!(48_000));
         let audio = PreviewAudio::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], nz!(2), nz!(48_000));
@@ -608,14 +966,6 @@ mod tests {
         assert_eq!(audio.frame_at_us(200_000), 4_800);
         assert_eq!(audio.duration_at(audio.frames), Duration::from_millis(100));
         assert_eq!(audio.channels.get(), 2);
-        assert!(audio.waveform.iter().all(|peak| *peak > 0.9));
-    }
-
-    #[test]
-    fn waveform_captures_each_bucket_and_the_last_sample() {
-        assert_eq!(peaks(&[0.1, -0.4, 0.2, -0.6, 0.9], 2), [0.4, 0.9]);
-        assert_eq!(peaks(&[0.6, -0.5], 10), [0.6, 0.5]);
-        assert!(peaks(&[], 10).is_empty());
     }
 
     #[test]
