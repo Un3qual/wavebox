@@ -1,6 +1,10 @@
 use std::{ops::Range, sync::Arc};
 
 const MAX_SPEED_DELTA: f64 = 0.55;
+const OVERLAP_MS: usize = 8;
+const CORRELATION_RATE: usize = 8_000;
+// Rounding the sample stride down can nearly double the correlation rate.
+const MAX_OVERLAP_POINTS: usize = OVERLAP_MS * CORRELATION_RATE * 2 / 1_000;
 
 /// Track sharp increases in the high-frequency envelope. Keeping these
 /// neighborhoods on the direct transport read prevents two grains from
@@ -75,13 +79,13 @@ pub(super) struct KeyLock {
 impl KeyLock {
     pub fn new(rate: u32, attacks: Arc<[usize]>) -> Self {
         let hop = (rate as usize * 16 / 1_000).max(1);
-        let overlap = (rate as usize * 8 / 1_000).max(1);
+        let overlap = (rate as usize * OVERLAP_MS / 1_000).max(1);
         let search = (rate as usize * 22 / 1_000).max(1);
         Self {
             hop,
             overlap,
             search,
-            stride: (rate as usize / 8_000).max(1),
+            stride: (rate as usize / CORRELATION_RATE).max(1),
             ramp: (rate as f32 * 0.006).max(1.0).recip(),
             pitch_slew: (f64::from(rate) * 0.020).max(1.0).recip(),
             pitch_step: 1.0,
@@ -254,15 +258,21 @@ fn best_join(
             .filter(|&attack| attack <= start + after + margin)
     };
     let reference_attack = attack_near(reference);
+    // Every candidate uses the same pitched offsets relative to its start.
+    let mut offsets = [0; MAX_OVERLAP_POINTS];
+    let offsets = &mut offsets[..overlap.div_ceil(stride)];
+    for (value, frame) in offsets.iter_mut().zip((0..overlap).step_by(stride)) {
+        *value = offset(frame);
+    }
     let sample = |frame, channel| f64::from(input.samples[frame * input.channels + channel]);
 
     // A single offset applies to all channels. Score the two strongest
     // separately, including when the main signal is a surround center channel.
     let mut strongest = [(0, 0.0), (0, 0.0)];
     for channel in 0..input.channels {
-        let energy = (0..overlap)
-            .step_by(stride)
-            .map(|frame| reference.saturating_add_signed(offset(frame)))
+        let energy = offsets
+            .iter()
+            .map(|&offset| reference.saturating_add_signed(offset))
             .filter(|&frame| reference_attack.is_none_or(|attack| frame.abs_diff(attack) > margin))
             .map(|frame| sample(frame, channel).powi(2))
             .sum();
@@ -277,15 +287,14 @@ fn best_join(
         return input.position;
     }
     let active = &strongest[..if strongest[1].1 > 1.0e-10 { 2 } else { 1 }];
-    let minimum_pairs = overlap.div_ceil(stride) / 3;
+    let minimum_pairs = offsets.len() / 3;
     let score = |candidate: usize| {
         let candidate_attack = attack_near(candidate);
         let mut product = 0.0;
         let mut energy = 0.0;
         let mut reference_energy = 0.0;
         let mut pairs = 0;
-        for frame in (0..overlap).step_by(stride) {
-            let offset = offset(frame);
+        for &offset in offsets.iter() {
             let original = reference.saturating_add_signed(offset);
             let shifted = candidate.saturating_add_signed(offset);
             if reference_attack.is_some_and(|attack| original.abs_diff(attack) <= margin)
