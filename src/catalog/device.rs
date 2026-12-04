@@ -19,8 +19,8 @@ use super::{
     HOT_CUE_COUNT, MarkKind, PositionMark, PreparationEdit, Result, TrackPreparation, invalid,
     preparation::{read_preparation, save_preparation_in},
     sqlite::{
-        check_catalog, import_playlist_id, import_source, open_read_only, replace_playlist_entries,
-        update_catalog,
+        Id, check_catalog, import_playlist_id, import_source, open_read_only,
+        replace_playlist_entries, update_catalog,
     },
 };
 
@@ -57,7 +57,65 @@ pub struct DeviceReview {
     pub missing_analysis: usize,
     pub unmatched_tracks: usize,
     catalog: PathBuf,
+    history_source: PathBuf,
     matched: HashMap<i64, CatalogMedia>,
+}
+
+impl DeviceReview {
+    pub(crate) fn require_imported(&self) -> Result<()> {
+        let additions: usize = self.cues.iter().map(|track| track.additions.len()).sum();
+        let conflicts: usize = self.cues.iter().map(|track| track.conflicts.len()).sum();
+        let unmatched_marks: usize = self
+            .unmatched_cues
+            .iter()
+            .map(|(_, marks)| marks.len())
+            .sum();
+        let mut connection = open_read_only(&self.catalog)?;
+        let mut unimported_plays = 0;
+        for history in &self.histories {
+            let saved = sql_query(
+                "SELECT e.track_id AS id
+                 FROM playlist_entries e JOIN playlists p ON p.id = e.playlist_id
+                 JOIN sources s ON s.id = p.source_id
+                 WHERE s.xml_path = ? AND p.path_json = ? ORDER BY e.position",
+            )
+            .bind::<Text, _>(
+                self.history_source
+                    .to_str()
+                    .ok_or("USB path is not UTF-8")?,
+            )
+            .bind::<Text, _>(serde_json::to_string(&history_path(history))?)
+            .load::<Id>(&mut connection)?;
+            if !history
+                .plays
+                .iter()
+                .map(|play| play.catalog_id)
+                .eq(saved.iter().map(|row| Some(row.id)))
+            {
+                unimported_plays += history.plays.len();
+            }
+        }
+        if unimported_plays + additions + conflicts + unmatched_marks + self.missing_analysis != 0 {
+            return Err(invalid(format!(
+                "Use Inspect USB to import and resolve player edits before syncing. \
+                 {unimported_plays} unimported plays, {additions} new marks, \
+                 {conflicts} slot conflicts, {unmatched_marks} unmatched marks, \
+                 {} analysis issues.",
+                self.missing_analysis
+            ))
+            .into());
+        }
+        Ok(())
+    }
+}
+
+fn history_path(history: &DeviceHistoryReview) -> [String; 2] {
+    let name = if history.name.trim().is_empty() {
+        "History"
+    } else {
+        &history.name
+    };
+    ["USB History".to_owned(), format!("{name} #{}", history.id)]
 }
 
 #[derive(Debug, Default)]
@@ -154,6 +212,11 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
     }
     let (library, database) =
         library.ok_or_else(|| invalid("No Device Library export.pdb at this USB root"))?;
+    let generation = crate::export::managed::history_generation(&root, library)?;
+    let history_source = match &generation {
+        Some(generation) => PathBuf::from(format!("wavebox-usb-generation:{generation}")),
+        None => PathBuf::from(format!("wavebox-usb:{}", root.display())),
+    };
     let mut database = DeviceLibrary::from_paths(database, None)?;
     let mut review = DeviceReview {
         root,
@@ -163,6 +226,7 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
         missing_analysis: 0,
         unmatched_tracks: 0,
         catalog,
+        history_source,
         matched: HashMap::new(),
     };
     let mut by_size: HashMap<u64, Vec<CatalogMedia>> = HashMap::new();
@@ -292,6 +356,9 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
             }
             Ok(())
         })?;
+    }
+    if crate::export::managed::history_generation(&review.root, library)? != generation {
+        return Err(invalid("The USB library changed during inspection. Inspect it again.").into());
     }
     Ok(review)
 }
@@ -468,7 +535,6 @@ pub fn import_usb_device(
                 still_matches.insert(*id);
             }
         }
-        let source = PathBuf::from(format!("wavebox-usb:{}", review.root.display()));
         for history in &review.histories {
             let entries: Vec<_> = history
                 .plays
@@ -480,14 +546,8 @@ pub fn import_usb_device(
             if entries.is_empty() {
                 continue;
             }
-            let source = import_source(connection, &source)?;
-            let name = if history.name.trim().is_empty() {
-                "History"
-            } else {
-                &history.name
-            };
-            let path = ["USB History".to_owned(), format!("{name} #{}", history.id)];
-            let playlist = import_playlist_id(connection, source, &path)?;
+            let source = import_source(connection, &review.history_source)?;
+            let playlist = import_playlist_id(connection, source, &history_path(history))?;
             report.plays += entries.len();
             replace_playlist_entries(connection, playlist, entries)?;
             report.playlist_ids.push(playlist);

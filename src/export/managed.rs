@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 mod delta;
+mod player;
 pub(super) use delta::add_file;
 
 #[cfg(test)]
@@ -78,6 +79,10 @@ struct Inventory {
     library: Tree,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     audio_ignores_sidecars: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    player_edits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -127,6 +132,8 @@ pub(super) struct SyncTarget {
     handle: same_file::Handle,
     layout: Layout,
     previous: Option<Inventory>,
+    reviewed_library: Option<Tree>,
+    player_edits: bool,
 }
 
 impl SyncTarget {
@@ -152,21 +159,38 @@ impl SyncTarget {
             None
         };
         verify_layout(&root, previous.as_ref(), layout)?;
-        verify_live(&root, previous.as_ref())?;
-        if let Some(previous) = &previous
-            && !previous.audio_ignores_sidecars
-            && read_audio_tree(&root.join(CONTENTS), false, true)?.as_ref() != Some(&previous.audio)
-        {
-            return Err(conflict(
-                &root,
-                "this older fixture export cannot be converted to managed catalog sync; choose a fresh destination",
-            ));
+        let mut reviewed_library = None;
+        let mut player_edits = false;
+        if let Some(previous) = &previous {
+            check_root_names(&root, &[STATE, CONTENTS, layout.name()])?;
+            let library = root.join(layout.name());
+            verify_audio(&root.join(CONTENTS), previous)?;
+            let live = read_tree(&library, false)?
+                .ok_or_else(|| conflict(&library, "managed library is missing"))?;
+            player_edits = previous.player_edits;
+            if live != previous.library {
+                player_edits |= player::changed(&library, &previous.library, &live)?;
+                reviewed_library = Some(live);
+            }
+            if !previous.audio_ignores_sidecars
+                && read_audio_tree(&root.join(CONTENTS), false, true)?.as_ref()
+                    != Some(&previous.audio)
+            {
+                return Err(conflict(
+                    &root,
+                    "this older fixture export cannot be converted to managed catalog sync; choose a fresh destination",
+                ));
+            }
+        } else {
+            verify_live(&root, None)?;
         }
         Ok(Self {
             root,
             handle,
             layout,
             previous,
+            reviewed_library,
+            player_edits,
         })
     }
 
@@ -176,6 +200,22 @@ impl SyncTarget {
 
     pub(super) fn library_dir(&self) -> &'static str {
         self.layout.name()
+    }
+
+    pub(super) fn has_player_edits(&self) -> bool {
+        self.player_edits
+    }
+
+    pub(super) fn verify_player_snapshot(&self) -> io::Result<()> {
+        if let Some(previous) = &self.previous {
+            let library = self.root.join(self.layout.name());
+            verify_tree(
+                &library,
+                self.reviewed_library.as_ref().unwrap_or(&previous.library),
+                "the device library changed since preview",
+            )?;
+        }
+        Ok(())
     }
 
     pub(super) fn previous_audio(&self) -> Option<&Tree> {
@@ -191,7 +231,7 @@ impl SyncTarget {
     }
 
     fn publish_with_checkpoint(
-        self,
+        mut self,
         next_audio: Tree,
         build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
         checkpoint: impl FnMut(Boundary) -> io::Result<()>,
@@ -207,6 +247,15 @@ impl SyncTarget {
             || file_type(&destination.state.join(CLEANUP))?.is_some()
         {
             return Err(conflict(&self.root, "the Wavebox sync changed since preview").into());
+        }
+        if let (Some(previous), Some(library)) = (&mut self.previous, self.reviewed_library.take())
+        {
+            previous.library = library;
+            previous.player_edits = self.player_edits;
+            // Adopt only the exact approved snapshot under the writer lock. It
+            // becomes the complete previous generation if publication rolls back.
+            verify_live(&self.root, Some(previous))?;
+            write_json(&destination.state.join(CURRENT), previous)?;
         }
         publish(
             destination,
@@ -271,8 +320,32 @@ fn publish(
             }
             staged_audio
         };
-        let library = read_tree(&candidate.join(library_dir), true)?
+        let stage_library = candidate.join(library_dir);
+        if audio_ignores_sidecars && let Some(previous) = &previous {
+            player::preserve(
+                &destination.root.join(library_dir),
+                &stage_library,
+                &previous.library,
+            )?;
+        }
+        let library = read_tree(&stage_library, true)?
             .ok_or_else(|| conflict(&candidate, "missing staged library"))?;
+        if audio_ignores_sidecars
+            && let Some(previous) = &previous
+            && !player::verify_sidecars(&previous.library, &library)
+        {
+            return Err(conflict(&stage_library, "player files changed during staging").into());
+        }
+        let generation = tempfile::Builder::new()
+            .rand_bytes(16)
+            .tempdir_in(&candidate)?;
+        let generation_id = generation
+            .path()
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or("missing export generation ID")?
+            .to_owned();
+        generation.close()?;
         sync_dir(&candidate)?;
         Ok::<_, Box<dyn Error>>((
             Inventory {
@@ -280,6 +353,8 @@ fn publish(
                 audio,
                 library,
                 audio_ignores_sidecars,
+                player_edits: false,
+                generation: Some(generation_id),
             },
             incremental_audio,
         ))
@@ -292,7 +367,10 @@ fn publish(
         }
     };
     checkpoint(Boundary::Staging)?;
-    verify_live(&destination.root, previous.as_ref())?;
+    if let Err(error) = verify_live(&destination.root, previous.as_ref()) {
+        destination.retire(&transaction)?;
+        return Err(error.into());
+    }
     let intent = Intent {
         previous,
         next,
@@ -353,6 +431,21 @@ pub fn recover_managed_export(destination: &Path) -> Result<(), Box<dyn Error>> 
         destination.recover()?;
     }
     Ok(())
+}
+
+/// Read the current generation without opening the destination for writing.
+pub(crate) fn history_generation(root: &Path, library: &str) -> io::Result<Option<String>> {
+    let state = root.join(STATE);
+    let lock = state.join(LOCK);
+    if !file_type(&state)?.is_some_and(|kind| kind.is_dir())
+        || !file_type(&lock)?.is_some_and(|kind| kind.is_file())
+        || fs::read(lock)? != SIGNATURE
+    {
+        return Ok(None);
+    }
+    Ok(read_json::<Inventory>(&state.join(CURRENT))?
+        .filter(|current| current.layout.name() == library)
+        .and_then(|current| current.generation))
 }
 
 impl Destination {

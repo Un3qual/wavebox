@@ -540,3 +540,41 @@ fn catalog_audio_inventory_ignores_only_valid_companion_sidecars() -> io::Result
     assert!(tree.contains_key(Path::new("._second.wav")));
     Ok(())
 }
+
+#[test]
+fn interrupted_resync_recovers_the_exact_reviewed_player_generation() -> Result<(), Box<dyn Error>>
+{
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    publish(root, "PIONEER", "original")?;
+    let generation = super::history_generation(root, "PIONEER")?;
+    assert!(generation.is_some());
+    let sidecar = root.join("PIONEER/.DS_Store");
+    fs::write(&sidecar, "player-era metadata")?;
+    let target = super::SyncTarget::inspect(root, false)?;
+    let planned_audio = target.previous_audio().cloned().ok_or("missing audio")?;
+    let result = target.publish_with_checkpoint(
+        planned_audio,
+        |stage| {
+            fs::create_dir(stage.join("Contents"))?;
+            fs::create_dir(stage.join("PIONEER"))?;
+            fs::write(stage.join("PIONEER/legacy"), "edited")?;
+            fs::write(stage.join("PIONEER/modern"), "edited")?;
+            Ok(())
+        },
+        |boundary| {
+            if boundary == Stop::Installed {
+                return Err(io::Error::other("simulated interruption"));
+            }
+            Ok(())
+        },
+    );
+    assert_eq!(result.unwrap_err().to_string(), "simulated interruption");
+    recover_managed_export(root)?;
+    assert_eq!(fs::read_to_string(root.join("PIONEER/legacy"))?, "original");
+    assert_eq!(fs::read_to_string(sidecar)?, "player-era metadata");
+    assert_eq!(super::history_generation(root, "PIONEER")?, generation);
+    assert!(!root.join(STATE).join(TRANSACTION).exists());
+    assert!(!root.join(STATE).join(CLEANUP).exists());
+    Ok(())
+}

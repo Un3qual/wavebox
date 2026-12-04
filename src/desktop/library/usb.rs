@@ -228,13 +228,56 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let changes = plan.changes();
-        div().flex().items_center().flex_none().gap_2().px_3().py_1().border_t_1().border_color(rgb(LINE))
-            .child(div().flex_1().min_w_0().flex().flex_col().text_sm()
-                .child(div().truncate().child(format!("{} → {}", plan.playlist_name(), plan.destination().display())))
-                .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!("{} added · {} changed · {} removed · {} unchanged · {:.1} MiB to copy",
-                    changes.added, changes.changed, changes.removed, changes.unchanged, changes.bytes_to_copy as f64 / 1_048_576.0))))
-            .child(header_button("cancel-usb-sync", "Cancel").on_click(cx.listener(|deck, _, _, cx| { deck.library.sync_plan = None; cx.notify(); })))
-            .child(header_button("apply-usb-sync", "Sync both libraries").on_click(cx.listener(|deck, _, _, cx| deck.apply_usb_sync(cx))))
+        let player_edits = plan.has_player_edits();
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .text_sm()
+                    .child(div().truncate().child(format!(
+                        "{} → {}",
+                        plan.playlist_name(),
+                        plan.destination().display()
+                    )))
+                    .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!(
+                        "{} added · {} changed · {} removed · {} unchanged · {:.1} MiB to copy",
+                        changes.added, changes.changed, changes.removed, changes.unchanged,
+                        changes.bytes_to_copy as f64 / 1_048_576.0
+                    )))
+                    .when(player_edits, |summary| {
+                        summary.child(div().text_xs().child(
+                            "Player edits are in the catalog. Resync rebuilds both libraries and clears device history.",
+                        ))
+                    }),
+            )
+            .child(header_button("cancel-usb-sync", "Cancel").on_click(cx.listener(
+                |deck, _, _, cx| {
+                    deck.library.sync_plan = None;
+                    cx.notify();
+                },
+            )))
+            .child(
+                header_button(
+                    "apply-usb-sync",
+                    if player_edits {
+                        "Resync both libraries"
+                    } else {
+                        "Sync both libraries"
+                    },
+                )
+                .on_click(cx.listener(|deck, _, _, cx| deck.apply_usb_sync(cx))),
+            )
     }
 
     fn choose_sync_drive(&mut self, hfs_plus: Option<bool>, cx: &mut Context<Self>) {

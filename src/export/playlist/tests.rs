@@ -409,3 +409,192 @@ fn tree_sync_rejects_colliding_folder_paths_from_different_collections() -> Resu
     assert_eq!(fs::read_dir(volume)?.count(), 0);
     Ok(())
 }
+
+#[test]
+fn managed_resync_imports_player_history_and_cues_before_rebuilding() -> Result<()> {
+    use crate::{
+        add_local_audio, create_native_folder, create_native_playlist_in, import_usb_device,
+        inspect_usb_device,
+    };
+
+    let scratch = tempfile::tempdir()?;
+    let fixture = crate::export_fixture(scratch.path()).map_err(|error| error.to_string())?;
+    let catalog = scratch.path().join("catalog.sqlite");
+    let usb = scratch.path().join("usb");
+    fs::create_dir(&usb)?;
+    let folder = create_native_folder(&catalog, "Weekend", &[])?;
+    let intro = create_native_playlist_in(&catalog, "Intro", &folder)?;
+    let finale = create_native_playlist_in(&catalog, "Finale", &folder)?;
+    add_local_audio(&catalog, intro, &[fixture.join("Contents/01 Intro.wav")])?;
+    add_local_audio(&catalog, finale, &[fixture.join("Contents/03 Finale.wav")])?;
+    let intro_id = catalog_playlist_tracks(&catalog, intro)?[0].id;
+    let catalog_hot_cue = [crate::PositionMark::hot_cue(0, 1_250_000)];
+    crate::save_track_preparation(
+        &catalog,
+        intro_id,
+        PreparationEdit::Marks {
+            before: &[],
+            after: &catalog_hot_cue,
+        },
+    )?;
+    let chosen = [CatalogExportSelection::Folder {
+        source: crate::catalog_playlists(&catalog)?[0].source.clone(),
+        path: folder,
+    }];
+    let preview = || preview_catalog_tree_sync(&catalog, &chosen, &usb, true);
+    sync_catalog_playlist(preview()?)?;
+
+    let library = usb.join(".PIONEER");
+    let database = library.join("rekordbox/export.pdb");
+    let mut player = DeviceLibrary::from_paths(&database, None)?;
+    let track = player
+        .get_tracks()?
+        .into_iter()
+        .find(|track| track.title.as_deref() == Some("01 Intro"))
+        .ok_or("missing exported Intro")?;
+    let track_id = track.id.as_deref().ok_or("missing track ID")?.parse()?;
+    let history = player.create_history("Booth Test")?;
+    player.create_history_content(history.id, track_id, 1)?;
+    player.create_history_content(history.id, track_id, 2)?;
+    player.save()?;
+
+    let mut source = DeviceLibrary::new(fixture.join("PIONEER/rekordbox"))?;
+    let source_track = source
+        .get_tracks()?
+        .into_iter()
+        .find(|track| track.title.as_deref() == Some("Intro"))
+        .ok_or("missing reference Intro")?;
+    let analysis = |root: &Path, track: &rbox::Track| -> Result<PathBuf> {
+        Ok(root.join(
+            track
+                .analysis_data_path
+                .as_deref()
+                .ok_or("missing analysis path")?
+                .strip_prefix("/")?,
+        ))
+    };
+    let original = analysis(&usb, &track)?;
+    let mut recorded = Anlz::load(&original)?;
+    let mut cues = Anlz::load(analysis(&fixture, &source_track)?)?;
+    recorded.set_hot_cues(cues.get_hot_cues()?.cloned().ok_or("missing hot cues")?)?;
+    recorded.set_memory_cues(cues.get_memory_cues()?.cloned().ok_or("missing cues")?)?;
+    recorded.dump()?;
+    let extended = library.join("rekordbox/exportExt.pdb");
+    let mut bytes = fs::read(&extended)?;
+    bytes[0x10] = 5;
+    bytes[0x14] += 1;
+    fs::write(&extended, bytes)?;
+    let log = library.join("log/00112233445566778899aabbccddeeff-alog_1.json");
+    fs::create_dir(log.parent().ok_or("missing log directory")?)?;
+    fs::write(&log, "{}")?;
+    let filter = library.join("rekordbox/RBFLTR.DAT");
+    fs::write(&filter, "player filter")?;
+    fs::write(library.join("USBANLZ/.DS_Store"), "Finder metadata")?;
+    fs::write(usb.join("other.txt"), "keep")?;
+    assert!(
+        preview()
+            .err()
+            .ok_or("expected an import requirement")?
+            .to_string()
+            .contains("Inspect USB")
+    );
+
+    let review = inspect_usb_device(&usb, &catalog)?;
+    assert_eq!(review.histories[0].plays.len(), 2);
+    assert_eq!(review.cues[0].additions.len(), 2);
+    let added = import_usb_device(&review, false)?;
+    assert_eq!(added.added_marks, 2);
+    assert_eq!(added.skipped_conflicts, 1);
+    assert!(
+        preview()
+            .err()
+            .ok_or("expected a cue conflict")?
+            .to_string()
+            .contains("1 slot conflicts")
+    );
+    let report = import_usb_device(&inspect_usb_device(&usb, &catalog)?, true)?;
+    assert_eq!(report.replaced_marks, 1);
+    let saved = catalog_track_preparation(&catalog, intro_id)?.marks;
+    assert!(saved.iter().any(|mark| mark.kind == MarkKind::Cue));
+    assert!(saved.iter().any(|mark| mark.kind == MarkKind::Loop));
+    assert!(
+        saved
+            .iter()
+            .any(|mark| mark.slot == Some(0) && mark.start_us == 1_000_000)
+    );
+
+    let stale = preview()?;
+    fs::write(&log, "{ changed after preview }")?;
+    assert!(sync_catalog_playlist(stale).is_err());
+    assert_eq!(
+        inspect_usb_device(&usb, &catalog)?.histories[0].plays.len(),
+        2
+    );
+
+    let unknown = library.join("unrelated.txt");
+    fs::write(&unknown, "untouched")?;
+    assert!(preview().is_err());
+    assert_eq!(fs::read_to_string(&unknown)?, "untouched");
+    fs::remove_file(unknown)?;
+
+    let one_library = library.join("rekordbox/exportLibrary.db");
+    let previous_modern = fs::read(&one_library)?;
+    fs::write(&one_library, "unexpected OneLibrary change")?;
+    assert!(preview().is_err());
+    assert_eq!(
+        fs::read_to_string(&one_library)?,
+        "unexpected OneLibrary change"
+    );
+    fs::write(&one_library, previous_modern)?;
+
+    let next = preview()?;
+    assert!(next.has_player_edits());
+    assert_eq!(next.playlist_count(), 2);
+    assert_eq!(next.changes().unchanged, 2);
+    sync_catalog_playlist(next)?;
+    assert_eq!(fs::read_to_string(&log)?, "{ changed after preview }");
+    assert_eq!(fs::read_to_string(filter)?, "player filter");
+    assert_eq!(fs::read_to_string(usb.join("other.txt"))?, "keep");
+    assert_eq!(
+        catalog_playlist_tracks(&catalog, report.playlist_ids[0])?
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>(),
+        [intro_id, intro_id]
+    );
+    let mut legacy = DeviceLibrary::from_paths(&database, None)?;
+    let modern = OneLibrary::from_path(library.join("rekordbox/exportLibrary.db"))?;
+    assert_eq!(legacy.get_playlists()?.len(), 3);
+    assert_eq!(modern.get_playlists()?.len(), 3);
+    let mut marks = Anlz::load(original)?;
+    assert_eq!(
+        marks
+            .get_memory_cues()?
+            .ok_or("missing resynced cues")?
+            .cues
+            .len(),
+        2
+    );
+    assert!(legacy.get_histories()?.is_empty());
+    let later = legacy.create_history("Booth Test")?;
+    assert_eq!(later.id, history.id);
+    let later_track = legacy
+        .get_tracks()?
+        .into_iter()
+        .find(|track| track.title.as_deref() == Some("01 Intro"))
+        .ok_or("missing resynced Intro")?;
+    legacy.create_history_content(later.id, later_track.id.ok_or("missing ID")?.parse()?, 1)?;
+    legacy.save()?;
+    let later_import = import_usb_device(&inspect_usb_device(&usb, &catalog)?, false)?;
+    assert_ne!(later_import.playlist_ids, report.playlist_ids);
+    assert_eq!(
+        catalog_playlist_tracks(&catalog, later_import.playlist_ids[0])?.len(),
+        1
+    );
+    assert_eq!(
+        catalog_playlist_tracks(&catalog, report.playlist_ids[0])?.len(),
+        2
+    );
+    assert!(preview()?.has_player_edits());
+    Ok(())
+}

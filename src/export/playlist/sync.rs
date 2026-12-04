@@ -55,6 +55,11 @@ impl CatalogSyncPlan {
     pub fn changes(&self) -> &CatalogSyncChanges {
         &self.changes
     }
+
+    /// This sync will rebuild a Device Library that has imported player edits.
+    pub fn has_player_edits(&self) -> bool {
+        self.target.has_player_edits()
+    }
 }
 
 /// Inspect one playlist and a destination without changing either. Existing
@@ -94,6 +99,7 @@ fn preview(
     let catalog = catalog.canonicalize()?;
     let target = SyncTarget::inspect(destination, hfs_plus)?;
     let tree = ExportTree::load(&catalog, selection, preserve_folders)?;
+    verify_player_import(&target, &catalog)?;
     let previous = target.previous_audio();
     let mut inventory = Tree::new();
     let mut changes = CatalogSyncChanges::default();
@@ -171,6 +177,7 @@ pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
     if !tree.matches(&ExportTree::load(&catalog, &selection, preserve_folders)?) {
         return Err("The playlist changed since preview. Preview the sync again.".into());
     }
+    verify_player_import(&target, &catalog)?;
     let destination = target.path().to_path_buf();
     let library_dir = target.library_dir();
     target
@@ -205,6 +212,14 @@ pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
             })
         })
         .map_err(|error| std::io::Error::other(error.to_string()).into())
+}
+
+fn verify_player_import(target: &SyncTarget, catalog: &Path) -> Result<()> {
+    if target.has_player_edits() {
+        crate::inspect_usb_device(target.path(), catalog)?.require_imported()?;
+        target.verify_player_snapshot()?;
+    }
+    Ok(())
 }
 
 fn digest_media(path: &Path) -> Result<([u8; 32], u64)> {
