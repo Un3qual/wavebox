@@ -1,3 +1,4 @@
+mod beat_sync;
 mod eq;
 mod meter;
 
@@ -22,10 +23,15 @@ use rodio::{
     stream::{DeviceSinkBuilder, MixerDeviceSink},
 };
 
-use crate::fixture::{SAMPLE_RATE, fixture_samples};
+use crate::{
+    TrackPreparation,
+    fixture::{SAMPLE_RATE, fixture_samples},
+};
 
 use super::waveform::Waveform;
 
+use beat_sync::{BeatFollower, BeatLink, SyncInbox};
+pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 pub(super) use eq::EqBand;
 use eq::{DeckEq, DeckProcessor};
 use meter::{Peak, metered_mixer};
@@ -105,6 +111,7 @@ impl PreviewAudio {
             rate: self.sample_rate,
             phase: start.min(end) as f64,
             channel: 0,
+            started: false,
             linear: true,
             frames: self.frames,
             end,
@@ -121,6 +128,7 @@ impl PreviewAudio {
             fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
             chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
             control,
+            beat_follower: BeatFollower::default(),
         }
     }
 }
@@ -170,8 +178,11 @@ pub(super) enum WaveMotion {
 }
 
 struct PlaybackControl {
-    frame: AtomicUsize,
+    phase: AtomicU64,
+    seek_epoch: AtomicUsize,
     speed: AtomicU32,
+    follow_speed: AtomicU32,
+    sync_inbox: SyncInbox,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
     loop_revision: AtomicUsize,
@@ -181,8 +192,11 @@ struct PlaybackControl {
 impl PlaybackControl {
     fn new(frame: usize, speed: f32) -> Self {
         Self {
-            frame: AtomicUsize::new(frame),
+            phase: AtomicU64::new((frame as f64).to_bits()),
+            seek_epoch: AtomicUsize::new(0),
             speed: AtomicU32::new(speed.to_bits()),
+            follow_speed: AtomicU32::new(0),
+            sync_inbox: SyncInbox::default(),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
             loop_revision: AtomicUsize::new(0),
@@ -194,8 +208,12 @@ impl PlaybackControl {
         let command = self.command.load(Ordering::Relaxed);
         match command & COMMAND_MASK {
             RESUME | PARK => command >> 3,
-            _ => self.frame.load(Ordering::Relaxed),
+            _ => self.phase() as usize,
         }
+    }
+
+    fn phase(&self) -> f64 {
+        f64::from_bits(self.phase.load(Ordering::Relaxed))
     }
 
     fn move_to(&self, motion: WaveMotion, frame: usize) {
@@ -261,7 +279,7 @@ impl PlaybackControl {
     }
 
     fn finished(&self, frames: usize) -> bool {
-        self.command.load(Ordering::Acquire) == 0 && self.frame.load(Ordering::Relaxed) >= frames
+        self.command.load(Ordering::Acquire) == 0 && self.phase() >= frames as f64
     }
 
     fn set_speed(&self, speed: f32) {
@@ -279,6 +297,7 @@ struct PlaybackSource {
     rate: NonZeroU32,
     phase: f64,
     channel: usize,
+    started: bool,
     linear: bool,
     frames: usize,
     end: usize,
@@ -291,6 +310,7 @@ struct PlaybackSource {
     fade_step: f32,
     chase_frames: f64,
     control: Arc<PlaybackControl>,
+    beat_follower: BeatFollower,
 }
 
 struct Fade {
@@ -327,6 +347,7 @@ impl PlaybackSource {
             remaining: 1.0,
         });
         self.phase = phase;
+        self.control.seek_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     fn apply_loop_change(&mut self, bounds: u64) {
@@ -398,7 +419,9 @@ impl PlaybackSource {
                     } else {
                         self.phase = target;
                     }
-                    self.control.frame.store(target as usize, Ordering::Relaxed);
+                    self.control
+                        .phase
+                        .store(target.to_bits(), Ordering::Relaxed);
                     let _ = self.control.command.compare_exchange(
                         command,
                         0,
@@ -455,6 +478,32 @@ impl Iterator for PlaybackSource {
                     return None;
                 }
                 self.apply_loop_change(bounds);
+                if self.linear {
+                    let looping =
+                        self.repeat
+                            .filter(|_| exit != LOOP_EXITED)
+                            .map(|start| LoopFrames {
+                                start,
+                                end: self.end,
+                            });
+                    if let Some(position) = self.beat_follower.advance(
+                        &self.control,
+                        self.phase,
+                        self.rate.get(),
+                        self.frames,
+                        looping,
+                        command & COMMAND_MASK == RESUME,
+                    ) {
+                        if self.fade.is_some() || !self.started {
+                            self.phase = position;
+                        } else {
+                            self.jump(position);
+                        }
+                    }
+                    if let Some(speed) = self.beat_follower.speed() {
+                        self.step = speed;
+                    }
+                }
                 // Latch the exit for the entire stereo frame, including
                 // interpolation across Loop Out at fractional speeds.
                 if self.linear && self.repeat.is_some() && self.loop_exit_reached(exit) {
@@ -465,6 +514,7 @@ impl Iterator for PlaybackSource {
                 processor.begin_frame();
             }
         }
+        self.started = true;
         let (end, repeat) = if self.linear {
             (self.end, self.repeat)
         } else {
@@ -488,8 +538,8 @@ impl Iterator for PlaybackSource {
                 });
             }
             self.control
-                .frame
-                .store(self.phase as usize, Ordering::Relaxed);
+                .phase
+                .store(self.phase.to_bits(), Ordering::Relaxed);
             if let Some(fade) = &mut self.fade {
                 fade.remaining -= self.fade_step;
                 if fade.remaining <= 0.0 {
@@ -531,7 +581,7 @@ pub(super) struct AudioOutput {
 
 impl AudioOutput {
     #[cfg(test)]
-    fn with_test_mixer(mixer: Mixer) -> Self {
+    pub(super) fn with_test_mixer(mixer: Mixer) -> Self {
         Self {
             test_mixer: Some(mixer),
             ..Self::default()
@@ -598,6 +648,7 @@ pub(super) struct Transport {
     loop_frames: Option<LoopFrames>,
     volume: f32,
     speed: f32,
+    beat_link: Option<BeatLink>,
     wave: Option<WaveDrag>,
     eq: Option<Arc<DeckEq>>,
     peak: Arc<Peak>,
@@ -611,6 +662,7 @@ impl Default for Transport {
             loop_frames: None,
             volume: 1.0,
             speed: 1.0,
+            beat_link: None,
             wave: None,
             eq: None,
             peak: Arc::default(),
@@ -752,15 +804,13 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
-        let resume = self.is_playing();
         let frame = frame.min(audio.frames);
-        if self.loop_frames.is_some_and(|range| !range.contains(frame)) {
-            self.loop_frames = None;
+        let range = self.loop_frames().filter(|range| range.contains(frame));
+        if self.is_playing() && frame < audio.frames {
+            return self.play_from(Some(frame), range, audio, output);
         }
         self.stop_at(frame);
-        if resume && frame < audio.frames {
-            self.play(audio, output)?;
-        }
+        self.loop_frames = range;
         Ok(())
     }
 
@@ -926,6 +976,57 @@ impl Transport {
         }
     }
 
+    pub fn beat_link(
+        &self,
+        audio: &PreviewAudio,
+        master_grid: Arc<TrackPreparation>,
+        follower_grid: Arc<TrackPreparation>,
+    ) -> Option<BeatLink> {
+        let (_, control) = self.playback.as_ref()?;
+        self.is_playing().then(|| {
+            BeatLink::new(
+                control,
+                master_grid,
+                follower_grid,
+                audio.sample_rate.get(),
+                audio.frames,
+            )
+        })
+    }
+
+    pub fn set_beat_sync(&mut self, link: Option<BeatLink>, speed: f32) {
+        self.set_speed(speed);
+        if let Some((_, control)) = &self.playback {
+            control.sync_inbox.send(link.clone());
+        }
+        self.beat_link = link;
+    }
+
+    pub fn follows_source(&self, master: &Self) -> bool {
+        self.beat_link
+            .as_ref()
+            .zip(master.playback.as_ref())
+            .is_some_and(|(link, (_, control))| link.points_to(control))
+    }
+
+    pub fn is_synced(&self) -> bool {
+        self.beat_link.is_some()
+    }
+
+    pub fn synced_speed(&self) -> Option<f32> {
+        self.beat_link.as_ref()?;
+        let (_, control) = self.playback.as_ref()?;
+        let speed = f32::from_bits(control.follow_speed.load(Ordering::Relaxed));
+        (speed != 0.0).then_some(speed.abs())
+    }
+
+    pub fn sync_limited(&self) -> Option<bool> {
+        self.beat_link.as_ref()?;
+        let (_, control) = self.playback.as_ref()?;
+        let speed = f32::from_bits(control.follow_speed.load(Ordering::Relaxed));
+        (speed != 0.0).then_some(speed.is_sign_negative())
+    }
+
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
         if let Some((_, control)) = &self.playback {
@@ -951,6 +1052,9 @@ impl Transport {
     ) {
         let (player, source) = Player::new();
         player.set_volume(self.volume);
+        if let Some(link) = &self.beat_link {
+            control.sync_inbox.send(Some(link.clone()));
+        }
         let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
         playback.processor = self.eq.as_ref().map(|eq| {
             DeckProcessor::new(
@@ -970,6 +1074,163 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn beat_sync_holds_phase_through_tempo_change_loop_and_jump() {
+        use crate::{GridAnchor, TrackPreparation};
+
+        let rate = nz!(8_000);
+        let click_track = |bpm, left| {
+            let period = f64::from(rate.get()) * 60.0 / bpm;
+            let samples = (0..200_000)
+                .flat_map(|frame| {
+                    let click = if f64::from(frame) % period < 16.0 {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    if left { [click, 0.0] } else { [0.0, click] }
+                })
+                .collect();
+            let preparation = Arc::new(TrackPreparation {
+                grid: vec![GridAnchor {
+                    start_us: 0,
+                    bpm,
+                    meter: "4/4".into(),
+                    beat: 1,
+                }],
+                ..TrackPreparation::default()
+            });
+            (PreviewAudio::new(samples, nz!(2), rate), preparation)
+        };
+        let (a, a_grid) = click_track(120.0, true);
+        let (b, b_grid) = click_track(124.0, false);
+        let (mixer, mut mixed) = rodio::mixer::mixer(nz!(2), rate);
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut master = Transport::default();
+        let mut follower = Transport::default();
+        master.toggle(&a, &mut output).unwrap();
+        follower
+            .launch(b.frame_at_us(17_650_000), &b, &mut output)
+            .unwrap();
+        mixed.by_ref().take(1_184).for_each(drop);
+
+        let link = master.beat_link(&a, a_grid, b_grid).unwrap();
+        follower.set_beat_sync(Some(link), 120.0 / 124.0);
+
+        let assert_aligned = |frames: usize, mixed: &mut dyn Iterator<Item = f32>| {
+            let samples = mixed.take(frames * 2).collect::<Vec<_>>();
+            let beats = |channel: usize| {
+                samples
+                    .chunks_exact(2)
+                    .enumerate()
+                    .filter(|&(index, frame)| {
+                        index > 64
+                            && index + 18 < frames
+                            && frame[channel] > 0.23
+                            && samples[(index - 1) * 2 + channel] <= 0.23
+                    })
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>()
+            };
+            let left = beats(0);
+            let right = beats(1);
+            assert!(!left.is_empty());
+            assert_eq!(left.len(), right.len(), "{left:?} vs {right:?}");
+            assert!(
+                left.iter().zip(&right).all(|(a, b)| a.abs_diff(*b) <= 10),
+                "{left:?} vs {right:?}"
+            );
+        };
+        assert_aligned(9_600, &mut mixed);
+
+        master.set_speed(1.04);
+        assert_aligned(9_600, &mut mixed);
+        let ratio = follower.synced_speed().unwrap();
+        assert!((ratio * 124.0 - 124.8).abs() < 0.001);
+
+        let beat_frame = |beat| b.frame_at_us((beat as f64 * 60_000_000.0 / 124.0).round() as i64);
+        let current = (follower.frame() as f64 * 124.0 / (8_000.0 * 60.0)).floor() as i32;
+        let range =
+            LoopFrames::new(beat_frame(current), beat_frame(current + 4), b.frames).unwrap();
+        follower.engage_loop(range, &b, &mut output).unwrap();
+        assert_aligned(20_000, &mut mixed);
+
+        let shifted = LoopFrames::new(
+            beat_frame(current - 32),
+            beat_frame(current + 4 - 32),
+            b.frames,
+        )
+        .unwrap();
+        let target = shifted.start + follower.frame() - range.start;
+        follower
+            .beat_jump(target, Some(shifted), &b, &mut output)
+            .unwrap();
+        assert_aligned(12_400, &mut mixed);
+        follower.exit_loop();
+        follower.set_beat_sync(None, ratio);
+        master.set_speed(0.98);
+        let before = follower.frame();
+        mixed.by_ref().take(8_000).for_each(drop);
+        assert!((follower.frame() - before).abs_diff((4_000.0 * ratio) as usize) <= 3);
+        assert!(master.is_playing() && follower.is_playing());
+    }
+
+    #[test]
+    fn a_paused_follower_starts_in_phase_at_a_different_sample_rate_and_relocks_after_a_master_seek()
+     {
+        use crate::GridAnchor;
+
+        let lead_rate = nz!(48_000);
+        let follow_rate = nz!(44_100);
+        let a = PreviewAudio::new(vec![0.2; 48_000], nz!(1), lead_rate);
+        let mut follower_samples = vec![0.0; 44_100];
+        follower_samples[0] = 0.6;
+        let b = PreviewAudio::new(follower_samples, nz!(1), follow_rate);
+        let preparation = Arc::new(TrackPreparation {
+            grid: vec![GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            }],
+            ..TrackPreparation::default()
+        });
+        let (mixer, mut mixed) = rodio::mixer::mixer(nz!(1), lead_rate);
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut master = Transport::default();
+        let mut follower = Transport::default();
+        master
+            .launch(a.frame_at_us(375_000), &a, &mut output)
+            .unwrap();
+
+        let link = master
+            .beat_link(&a, preparation.clone(), preparation)
+            .unwrap();
+        follower.set_beat_sync(Some(link), 1.0);
+        assert!(!follower.is_playing());
+        follower.toggle(&b, &mut output).unwrap();
+
+        let assert_aligned = |master: &Transport, follower: &Transport| {
+            let lead = a.duration_at(master.frame()).as_secs_f64();
+            let follow = b.duration_at(follower.frame()).as_secs_f64();
+            let error = (lead - follow + 0.25).rem_euclid(0.5) - 0.25;
+            assert!(error.abs() < 0.001, "lead {lead}, follower {follow}");
+        };
+        let first = mixed.next().unwrap();
+        assert!(
+            (first - 0.2).abs() < 0.001,
+            "unexpected follower click: {first}"
+        );
+        mixed.by_ref().take(959).for_each(drop);
+        assert_aligned(&master, &follower);
+
+        master
+            .seek_frame(a.frame_at_us(175_000), &a, &mut output)
+            .unwrap();
+        mixed.by_ref().take(960).for_each(drop);
+        assert_aligned(&master, &follower);
+    }
 
     #[test]
     fn manual_beatmatch_corrects_phase_and_crossfades_two_playing_tracks() {

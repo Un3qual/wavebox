@@ -1,6 +1,7 @@
 mod beats;
 mod marks;
 mod meter;
+mod sync;
 
 use std::{sync::Arc, time::Instant};
 
@@ -35,6 +36,13 @@ pub(super) enum Side {
 impl Side {
     const ALL: [Self; 2] = [Self::A, Self::B];
 
+    fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+
     fn deck(self) -> &'static str {
         match self {
             Self::A => "Deck A",
@@ -64,6 +72,7 @@ struct Channel {
     level: Level,
     gain: f32,
     tempo: f32,
+    tempo_range: f32,
     vinyl: bool,
     wave_scale: f64,
     selected_loop: usize,
@@ -87,6 +96,7 @@ impl Default for Channel {
             level: Level::default(),
             gain: 1.0,
             tempo: 0.0,
+            tempo_range: TEMPO_RANGE,
             vinyl: false,
             wave_scale: 1.0,
             selected_loop: 0,
@@ -103,6 +113,7 @@ pub(super) struct Performance {
     channels: [Channel; 2],
     crossfader: f32,
     master: Level,
+    sync_master: Option<Side>,
     drag: Option<Fader>,
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
@@ -116,6 +127,7 @@ impl Default for Performance {
             channels: std::array::from_fn(|_| Channel::default()),
             crossfader: 0.5,
             master: Level::default(),
+            sync_master: None,
             drag: None,
             bending: None,
             output_error: None,
@@ -150,7 +162,7 @@ impl Performance {
         })
     }
 
-    fn speed(&self, side: Side) -> f32 {
+    fn manual_speed(&self, side: Side) -> f32 {
         let bend = match self.bending {
             Some((deck, Bend::Slower)) if deck == side => -BEND_RANGE,
             Some((deck, Bend::Faster)) if deck == side => BEND_RANGE,
@@ -165,7 +177,7 @@ impl Performance {
     }
 
     fn bend(&mut self, side: Side, direction: Bend) {
-        if self.channels[side as usize].transport.is_playing() {
+        if !self.following(side) && self.channels[side as usize].transport.is_playing() {
             self.release_bend();
             self.bending = Some((side, direction));
             self.update_speed(side);
@@ -197,6 +209,7 @@ impl Performance {
 
     pub fn park(&mut self) {
         self.cancel_interaction();
+        self.release_all_sync();
         self.master = Level::default();
         for channel in &mut self.channels {
             channel.transport.park();
@@ -219,7 +232,7 @@ impl Performance {
                 changed |= channel.transport.tick(loaded.audio.frames);
             }
         }
-        changed
+        changed | self.release_stopped_master()
     }
 
     pub fn row_status(&self, track: TrackId) -> &'static str {
@@ -239,7 +252,8 @@ impl Performance {
 
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
         let mut sorted = None;
-        for channel in &mut self.channels {
+        let mut updated = [false; 2];
+        for (side, channel) in self.channels.iter_mut().enumerate() {
             if let Some(track) = channel
                 .loaded
                 .as_mut()
@@ -249,11 +263,20 @@ impl Performance {
                 if matches!(id, TrackId::Catalog(_)) {
                     track.track.bpm = current.grid.first().map(|anchor| anchor.bpm);
                 }
+                updated[side] = track
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|old| old.grid != current.grid);
                 track.preparation = Some(current.clone());
             }
             if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
                 let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
                 pending.preparation = Some(current.clone());
+            }
+        }
+        for side in Side::ALL {
+            if updated[side as usize] {
+                self.update_sync_preparation(side);
             }
         }
     }
@@ -275,8 +298,11 @@ impl Performance {
             }
             Fader::Tempo(side) => {
                 self.target = side;
-                self.channels[side as usize].tempo = (value * 2.0 - 1.0) * TEMPO_RANGE;
-                self.update_speed(side);
+                if !self.following(side) {
+                    let channel = &mut self.channels[side as usize];
+                    channel.tempo = (value * 2.0 - 1.0) * channel.tempo_range;
+                    self.update_speed(side);
+                }
                 return;
             }
         }
@@ -291,9 +317,13 @@ impl PreviewDeck {
             return;
         }
         let side = self.performance.target;
+        if self.performance.following(side) {
+            return;
+        }
         let channel = &mut self.performance.channels[side as usize];
         if channel.loaded.is_some() {
-            channel.tempo = (channel.tempo + delta).clamp(-TEMPO_RANGE, TEMPO_RANGE);
+            channel.tempo =
+                (channel.tempo + delta).clamp(-channel.tempo_range, channel.tempo_range);
             self.performance.update_speed(side);
             cx.notify();
         }
@@ -400,6 +430,7 @@ impl PreviewDeck {
         preparation: Option<Arc<TrackPreparation>>,
     ) {
         self.clear_wave(WaveDeck::Performance(side));
+        self.performance.update_sync_preparation(side);
         if self
             .performance
             .bending
@@ -420,6 +451,7 @@ impl PreviewDeck {
             preparation,
         });
         channel.error = None;
+        self.performance.update_sync_preparation(side);
     }
 
     pub(super) fn toggle_performance(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -441,6 +473,7 @@ impl PreviewDeck {
             channel.error = result
                 .err()
                 .map(|error| format!("Playback failed: {error}"));
+            self.performance.release_stopped_master();
         }
         cx.notify();
     }
@@ -458,6 +491,7 @@ impl PreviewDeck {
                 .seek(fraction, &loaded.audio, &mut self.output)
                 .err()
                 .map(|error| format!("Seek failed: {error}"));
+            self.performance.release_stopped_master();
         }
         cx.notify();
     }
@@ -756,6 +790,13 @@ impl PreviewDeck {
                 });
         };
         let playing = channel.transport.is_playing();
+        let following = self.performance.following(side);
+        let speed = self.performance.speed(side);
+        let tempo = if following {
+            speed - 1.0
+        } else {
+            channel.tempo
+        };
         let can_play = channel.load.is_none() || playing;
         let audio = &loaded.audio;
         let position = audio.duration_at(channel.transport.frame());
@@ -764,8 +805,8 @@ impl PreviewDeck {
             .as_ref()
             .and_then(|prep| bpm_at(&prep.grid, position.as_micros() as i64))
             .or(loaded.track.bpm)
-            .map(|bpm| bpm * f64::from(self.performance.speed(side)));
-        title = title.child(
+            .map(|bpm| bpm * f64::from(speed));
+        title = title.child(self.render_sync_controls(side, cx)).child(
             div()
                 .text_sm()
                 .font_family("Menlo")
@@ -831,22 +872,23 @@ impl PreviewDeck {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when(following, |row| row.opacity(0.6))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child(format!("Tempo {:+.2}%", channel.tempo * 100.0)),
+                            .child(format!("Tempo {:+.2}%", tempo * 100.0)),
                     )
                     .child(div().flex_1().min_w_0().child(self.mixer_slider(
                         Fader::Tempo(side),
-                        (channel.tempo / TEMPO_RANGE + 1.0) / 2.0,
+                        ((tempo / channel.tempo_range + 1.0) / 2.0).clamp(0.0, 1.0),
                         cx,
                     )))
                     .child(
                         icon_button("reset-tempo", Icon::Reset, "Reset tempo").on_click(
                             cx.listener(move |deck, _, _, cx| {
                                 if deck.performance.active {
-                                    deck.performance.set_fader(Fader::Tempo(side), 0.5);
+                                    deck.performance.reset_tempo(side);
                                     cx.notify();
                                 }
                             }),
@@ -991,7 +1033,9 @@ impl PreviewDeck {
                             && bounds.contains(&event.position)
                         {
                             let _ = on_press.update(cx, |deck, cx| {
-                                if deck.performance.active {
+                                if deck.performance.active
+                                    && !matches!(fader, Fader::Tempo(side) if deck.performance.following(side))
+                                {
                                     deck.performance.drag = Some(fader);
                                     deck.performance
                                         .set_fader(fader, position(event.position.x));

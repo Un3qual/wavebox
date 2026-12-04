@@ -65,6 +65,7 @@ fn jump_target(
     let grid = BeatGrid(grid(loaded));
     let frame = channel.transport.frame();
     let count = direction * channel.beat_count;
+    let quantize = channel.quantize && !channel.transport.is_synced();
     let project = |frame, snap| {
         frame_at(
             audio,
@@ -78,7 +79,7 @@ fn jump_target(
             audio.frames,
         )?;
         let frame = frame.clamp(range.start, range.end - 1);
-        let snapped = project(frame, channel.quantize).and_then(|target| {
+        let snapped = project(frame, quantize).and_then(|target| {
             if target < shifted.start {
                 frame_at(audio, grid.next(grid_time_at(audio, &grid, target))?)
             } else {
@@ -93,7 +94,7 @@ fn jump_target(
         return Some((target, Some(shifted)));
     }
 
-    let target = project(frame, channel.quantize)?;
+    let target = project(frame, quantize)?;
     (target < audio.frames).then_some((target, None))
 }
 
