@@ -1,3 +1,4 @@
+mod beats;
 mod marks;
 mod meter;
 
@@ -66,6 +67,8 @@ struct Channel {
     vinyl: bool,
     wave_scale: f64,
     selected_loop: usize,
+    beat_count: i32,
+    quantize: bool,
     error: Option<String>,
 }
 
@@ -87,6 +90,8 @@ impl Default for Channel {
             vinyl: false,
             wave_scale: 1.0,
             selected_loop: 0,
+            beat_count: 4,
+            quantize: true,
             error: None,
         }
     }
@@ -853,6 +858,7 @@ impl PreviewDeck {
             )
             .child(self.render_eq(side, channel, cx))
             .child(channel.level.render("Channel", false))
+            .child(self.render_beat_controls(side, loaded, cx))
             .child(self.render_performance_marks(side, loaded, cx))
             .when(channel.load.is_some(), |panel| {
                 panel.child(

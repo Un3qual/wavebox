@@ -220,15 +220,6 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn exit_performance_loop(&mut self, side: Side, cx: &mut Context<Self>) {
-        self.finish_wave_for(WaveDeck::Performance(side));
-        self.performance.target = side;
-        self.performance.channels[side as usize]
-            .transport
-            .exit_loop();
-        cx.notify();
-    }
-
     pub(in crate::desktop) fn toggle_performance_loop(&mut self, cx: &mut Context<Self>) {
         if self.performance.active {
             let side = self.performance.target;
@@ -369,25 +360,12 @@ impl PreviewDeck {
                             deck.table_focus.focus(window);
                             deck.engage_saved_loop(side, cx);
                         }),
-                    ))
-                    .child(
-                        loop_button(
-                            "perf-exit-loop",
-                            Icon::ExitLoop,
-                            "Exit loop",
-                            active.is_some(),
-                            cx.listener(move |deck, _, window, cx| {
-                                deck.table_focus.focus(window);
-                                deck.exit_performance_loop(side, cx);
-                            }),
-                        )
-                        .when(active.is_some(), |button| button.bg(rgb(SELECTED))),
-                    ),
+                    )),
             )
     }
 }
 
-fn loop_button(
+pub(super) fn loop_button(
     id: &'static str,
     glyph: Icon,
     label: &'static str,

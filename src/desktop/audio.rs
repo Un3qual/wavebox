@@ -160,6 +160,8 @@ const RESUME: usize = 3;
 const PARK: usize = 4;
 const STOP: usize = 5;
 const INITIAL_LOOP: u64 = u64::MAX;
+const NO_LOOP_EXIT: usize = usize::MAX;
+const LOOP_EXITED: usize = usize::MAX - 1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum WaveMotion {
@@ -172,6 +174,8 @@ struct PlaybackControl {
     speed: AtomicU32,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
+    loop_revision: AtomicUsize,
+    loop_exit: AtomicUsize,
 }
 
 impl PlaybackControl {
@@ -181,6 +185,8 @@ impl PlaybackControl {
             speed: AtomicU32::new(speed.to_bits()),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
+            loop_revision: AtomicUsize::new(0),
+            loop_exit: AtomicUsize::new(NO_LOOP_EXIT),
         }
     }
 
@@ -218,7 +224,32 @@ impl PlaybackControl {
             0
         };
         self.loop_bounds.store(bounds, Ordering::Release);
+        if range.is_some() {
+            self.loop_exit.store(NO_LOOP_EXIT, Ordering::Release);
+        } else {
+            self.cancel_loop_exit();
+        }
         true
+    }
+
+    fn move_loop(&self, range: Option<LoopFrames>, frame: usize) -> bool {
+        // Publish the bounds and destination together. The source keeps its
+        // previous motion if it reaches a frame while this write is in progress.
+        self.loop_revision.fetch_add(1, Ordering::AcqRel);
+        let applied = self.set_loop(range);
+        if applied {
+            self.resume_at(frame);
+        }
+        self.loop_revision.fetch_add(1, Ordering::Release);
+        applied
+    }
+
+    fn cancel_loop_exit(&self) -> bool {
+        self.loop_exit
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |frame| {
+                (frame < LOOP_EXITED).then_some(NO_LOOP_EXIT)
+            })
+            .is_ok()
     }
 
     fn stop(&self) {
@@ -298,8 +329,7 @@ impl PlaybackSource {
         self.phase = phase;
     }
 
-    fn apply_loop_change(&mut self) {
-        let bounds = self.control.loop_bounds.load(Ordering::Acquire);
+    fn apply_loop_change(&mut self, bounds: u64) {
         if bounds == self.applied_loop {
             return;
         }
@@ -319,6 +349,28 @@ impl PlaybackSource {
                 self.jump(start as f64);
             }
         }
+    }
+
+    fn loop_exit_reached(&self, target: usize) -> bool {
+        if target == LOOP_EXITED {
+            return true;
+        }
+        if target == NO_LOOP_EXIT {
+            return false;
+        }
+        // If the callback passed the requested beat before seeing the command,
+        // use this pass's Loop Out instead of waiting for another full pass.
+        let boundary = if self.phase > target as f64 {
+            self.end as f64
+        } else {
+            target as f64
+        };
+        self.phase + self.step >= boundary
+            && self
+                .control
+                .loop_exit
+                .compare_exchange(target, LOOP_EXITED, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
     }
 
     fn normal_motion(&mut self) {
@@ -391,11 +443,24 @@ impl Iterator for PlaybackSource {
     fn next(&mut self) -> Option<Self::Item> {
         // Latch the command at the start of each interleaved frame.
         if self.channel == 0 {
+            let revision = self.control.loop_revision.load(Ordering::Acquire);
             let command = self.control.command.load(Ordering::Acquire);
-            if !self.begin_frame(command) {
-                return None;
+            // A replacement publishes its range before resetting the exit.
+            let exit = self.control.loop_exit.load(Ordering::Acquire);
+            let bounds = self.control.loop_bounds.load(Ordering::Acquire);
+            if revision.is_multiple_of(2)
+                && revision == self.control.loop_revision.load(Ordering::Acquire)
+            {
+                if !self.begin_frame(command) {
+                    return None;
+                }
+                self.apply_loop_change(bounds);
+                // Latch the exit for the entire stereo frame, including
+                // interpolation across Loop Out at fractional speeds.
+                if self.linear && self.repeat.is_some() && self.loop_exit_reached(exit) {
+                    self.linear = false;
+                }
             }
-            self.apply_loop_change();
             if let Some(processor) = &mut self.processor {
                 processor.begin_frame();
             }
@@ -622,6 +687,8 @@ impl Transport {
         frame: usize,
         paused_mixer: Option<&Mixer>,
     ) {
+        self.cancel_loop_exit();
+        self.loop_frames = self.loop_frames();
         if let Some(mixer) = paused_mixer {
             self.stop_at(self.frame());
             let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
@@ -697,6 +764,22 @@ impl Transport {
         Ok(())
     }
 
+    pub fn beat_jump(
+        &mut self,
+        frame: usize,
+        range: Option<LoopFrames>,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        if self.is_playing() {
+            self.play_from(Some(frame), range, audio, output)
+        } else {
+            self.stop_at(frame);
+            self.loop_frames = range;
+            Ok(())
+        }
+    }
+
     pub fn launch(
         &mut self,
         frame: usize,
@@ -736,6 +819,32 @@ impl Transport {
         }
     }
 
+    pub fn queue_loop_exit(&self, frame: usize) -> bool {
+        if self.is_playing()
+            && let Some(range) = self.loop_frames()
+            && (range.start..=range.end).contains(&frame)
+            && let Some((_, control)) = &self.playback
+        {
+            return control
+                .loop_exit
+                .compare_exchange(NO_LOOP_EXIT, frame, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok();
+        }
+        false
+    }
+
+    pub fn loop_exit_pending(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|(_, control)| control.loop_exit.load(Ordering::Acquire) < LOOP_EXITED)
+    }
+
+    pub fn cancel_loop_exit(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|(_, control)| control.cancel_loop_exit())
+    }
+
     fn play_from(
         &mut self,
         frame: Option<usize>,
@@ -745,13 +854,13 @@ impl Transport {
     ) -> AudioResult<()> {
         if self.is_playing()
             && let Some((_, control)) = &self.playback
-            && control.set_loop(range)
+            && match frame {
+                Some(frame) => control.move_loop(range, frame),
+                None => control.set_loop(range),
+            }
         {
             self.wave = None;
             self.loop_frames = range;
-            if let Some(frame) = frame {
-                control.resume_at(frame);
-            }
             return Ok(());
         }
         let mixer = output.mixer()?;
@@ -762,7 +871,11 @@ impl Transport {
     }
 
     pub fn loop_frames(&self) -> Option<LoopFrames> {
-        self.loop_frames
+        self.loop_frames.filter(|_| {
+            !self.playback.as_ref().is_some_and(|(_, control)| {
+                control.loop_exit.load(Ordering::Acquire) == LOOP_EXITED
+            })
+        })
     }
 
     pub fn park(&mut self) {
@@ -779,6 +892,9 @@ impl Transport {
         self.wave = None;
         if let Some((player, control)) = self.playback.take() {
             control.stop();
+            if control.loop_exit.swap(NO_LOOP_EXIT, Ordering::AcqRel) == LOOP_EXITED {
+                self.loop_frames = None;
+            }
             player.stop();
         }
         self.anchor = frame;
@@ -798,7 +914,7 @@ impl Transport {
             return false;
         }
         if player.empty() || control.finished(frames) {
-            self.stop_at(self.loop_frames.map_or(frames, |range| range.start));
+            self.stop_at(self.loop_frames().map_or(frames, |range| range.start));
         }
         true
     }
@@ -1032,6 +1148,61 @@ mod tests {
         assert_eq!(samples.by_ref().take(430).count(), 430);
         assert_eq!(b_deck.frame(), range.start + 30);
         assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().1));
+    }
+
+    #[test]
+    fn jumping_a_live_loop_and_releasing_it_keeps_both_decks_running() {
+        let rate = nz!(8_000);
+        let beat = 4_000;
+        let frames = 48 * beat;
+        let a = PreviewAudio::new(vec![0.2; frames], nz!(1), rate);
+        let b = PreviewAudio::new(
+            (0..frames)
+                .map(|frame| frame as f32 / frames as f32)
+                .collect(),
+            nz!(1),
+            rate,
+        );
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), rate);
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut a_deck = Transport::default();
+        let mut b_deck = Transport::default();
+        a_deck.toggle(&a, &mut output).unwrap();
+
+        let initial = LoopFrames::new(36 * beat, 40 * beat, frames).unwrap();
+        b_deck.audition(initial, &b, &mut output).unwrap();
+        assert_eq!(samples.by_ref().take(beat + 500).count(), beat + 500);
+        let source = b_deck.playback.as_ref().unwrap().1.clone();
+
+        let shifted = LoopFrames::new(4 * beat, 8 * beat, frames).unwrap();
+        b_deck
+            .beat_jump(5 * beat + 500, Some(shifted), &b, &mut output)
+            .unwrap();
+        assert!(Arc::ptr_eq(&source, &b_deck.playback.as_ref().unwrap().1));
+        assert_eq!(b_deck.loop_frames(), Some(shifted));
+        assert!(b_deck.queue_loop_exit(6 * beat));
+        assert!(b_deck.cancel_loop_exit());
+        assert_eq!(samples.by_ref().take(beat).count(), beat);
+        assert_eq!(b_deck.loop_frames(), Some(shifted));
+
+        assert!(b_deck.queue_loop_exit(7 * beat));
+        assert!(b_deck.loop_exit_pending());
+        let until_exit = 7 * beat - b_deck.frame();
+        assert_eq!(samples.by_ref().take(until_exit).count(), until_exit);
+        assert_eq!(b_deck.frame(), 7 * beat);
+        assert_eq!(b_deck.loop_frames(), None);
+        let released = samples.by_ref().nth(2 * beat - until_exit).unwrap();
+        assert!((released - (0.2 + (8 * beat + 500) as f32 / frames as f32)).abs() < 0.0001);
+        assert_eq!(a_deck.frame(), 4 * beat + 501);
+        assert_eq!(b_deck.frame(), 8 * beat + 501);
+        assert_eq!(b_deck.loop_frames(), None);
+        b_deck.tick(frames);
+        assert!(a_deck.is_playing() && b_deck.is_playing());
+
+        b_deck.park();
+        b_deck.beat_jump(4 * beat, None, &b, &mut output).unwrap();
+        assert_eq!(b_deck.frame(), 4 * beat);
+        assert!(!b_deck.is_playing());
     }
 
     #[test]
@@ -1320,6 +1491,42 @@ mod tests {
         left.reset();
         assert!((sample_after_update() - 0.6).abs() < 0.0001);
         assert!(right.is_playing());
+    }
+
+    #[test]
+    fn a_callback_during_a_loop_move_keeps_the_old_motion_until_the_jump_is_ready() {
+        let audio = PreviewAudio::new(vec![0.1; 100], nz!(1), nz!(48_000));
+        let control = Arc::new(PlaybackControl::new(13, 1.0));
+        let mut source = audio.source(13, LoopFrames::new(10, 20, audio.frames), control.clone());
+        assert!(source.next().is_some());
+        assert_eq!(control.frame(), 14);
+
+        control.loop_revision.fetch_add(1, Ordering::AcqRel);
+        assert!(control.set_loop(LoopFrames::new(30, 40, audio.frames)));
+        assert!(source.next().is_some());
+        assert_eq!(control.frame(), 15);
+        control.resume_at(35);
+        control.loop_revision.fetch_add(1, Ordering::Release);
+
+        assert!(source.next().is_some());
+        assert_eq!(control.frame(), 36);
+    }
+
+    #[test]
+    fn queued_exit_crosses_the_loop_out_at_fractional_speed_without_wrapping() {
+        let samples = (0..8).flat_map(|i| [i as f32, -i as f32]).collect();
+        let audio = PreviewAudio::new(samples, nz!(2), nz!(48_000));
+        for target in [4, 2] {
+            let control = Arc::new(PlaybackControl::new(3, 0.75));
+            let mut source = audio.source(3, LoopFrames::new(1, 4, audio.frames), control.clone());
+
+            control.loop_exit.store(target, Ordering::Release);
+            assert_eq!(
+                source.by_ref().take(8).collect::<Vec<_>>(),
+                [3.0, -3.0, 3.75, -3.75, 4.5, -4.5, 5.25, -5.25]
+            );
+            assert_eq!(control.loop_exit.load(Ordering::Acquire), LOOP_EXITED);
+        }
     }
 
     #[test]

@@ -45,6 +45,73 @@ pub(super) fn bpm_at(grid: &[GridAnchor], time: i64) -> Option<f64> {
     grid.get(position).map(|anchor| anchor.bpm)
 }
 
+const BEAT_EPSILON: f64 = 1.0e-9;
+
+fn beat_period(anchor: &GridAnchor) -> f64 {
+    60_000_000.0 / anchor.bpm
+}
+
+/// Uses the same tempo segments as the waveform. Each new anchor starts a beat,
+/// including when it cuts the previous segment short.
+pub(super) struct BeatGrid<'a>(pub &'a [GridAnchor]);
+
+impl BeatGrid<'_> {
+    fn segment(&self, time: f64) -> usize {
+        self.0
+            .partition_point(|anchor| anchor.start_us as f64 <= time)
+            .saturating_sub(1)
+    }
+
+    pub fn at_or_before(&self, time: f64) -> Option<f64> {
+        self.beat(self.segment(time), time, |beat| {
+            (beat + BEAT_EPSILON).floor()
+        })
+    }
+
+    pub fn next(&self, time: f64) -> Option<f64> {
+        let segment = self.segment(time);
+        let next = self.beat(segment, time, |beat| (beat + BEAT_EPSILON).floor() + 1.0)?;
+        Some(
+            self.0
+                .get(segment + 1)
+                .map_or(next, |anchor| next.min(anchor.start_us as f64)),
+        )
+    }
+
+    fn previous(&self, time: f64) -> Option<f64> {
+        let segment = self
+            .0
+            .partition_point(|anchor| (anchor.start_us as f64) < time)
+            .saturating_sub(1);
+        self.beat(segment, time, |beat| (beat - BEAT_EPSILON).ceil() - 1.0)
+    }
+
+    fn beat(&self, segment: usize, time: f64, round: impl FnOnce(f64) -> f64) -> Option<f64> {
+        let anchor = self.0.get(segment)?;
+        let origin = anchor.start_us as f64;
+        let period = beat_period(anchor);
+        (period.is_finite() && period > 0.0)
+            .then(|| origin + round((time - origin) / period) * period)
+    }
+
+    pub fn offset(&self, time: f64, count: i32, snap: bool) -> Option<f64> {
+        let beat = self.at_or_before(time)?;
+        let mut destination = beat;
+        for _ in 0..count.unsigned_abs() {
+            destination = if count > 0 {
+                self.next(destination)?
+            } else {
+                self.previous(destination)?
+            };
+        }
+        if snap {
+            return Some(destination);
+        }
+        let phase = (time - beat) / (self.next(beat)? - beat);
+        Some(destination + phase * (self.next(destination)? - destination))
+    }
+}
+
 #[derive(Debug, PartialEq)]
 struct Beat {
     time: f64,
@@ -68,7 +135,7 @@ fn beats_in(grid: &[GridAnchor], start: f64, end: f64, minimum_step: f64) -> Vec
         let upper = grid
             .get(index + 1)
             .map_or(end, |next| end.min(next.start_us as f64));
-        let step = 60_000_000.0 / anchor.bpm;
+        let step = beat_period(anchor);
         if !step.is_finite() || step < minimum_step || lower >= upper {
             continue;
         }
@@ -78,8 +145,8 @@ fn beats_in(grid: &[GridAnchor], start: f64, end: f64, minimum_step: f64) -> Vec
             .and_then(|(beats, _)| beats.trim().parse::<u32>().ok())
             .filter(|&beats| beats > 0)
             .map_or(4, i64::from);
-        let first = ((lower - origin) / step - 1.0e-9).ceil() as i64;
-        let limit = ((upper - origin) / step - 1.0e-9).ceil() as i64;
+        let first = ((lower - origin) / step - BEAT_EPSILON).ceil() as i64;
+        let limit = ((upper - origin) / step - BEAT_EPSILON).ceil() as i64;
         for index in first..limit {
             let number = (index.rem_euclid(bar) + (anchor.beat - 1).rem_euclid(bar)) % bar;
             beats.push(Beat {
@@ -191,6 +258,31 @@ mod tests {
         );
         assert_eq!(bpm_at(&grid, 999_999), Some(120.0));
         assert_eq!(bpm_at(&grid, 1_000_000), Some(150.0));
+    }
+
+    #[test]
+    fn beat_offsets_follow_tempo_anchors_and_carry_sub_beat_position() {
+        let grid = [
+            GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            },
+            GridAnchor {
+                start_us: 1_250_000,
+                bpm: 80.0,
+                meter: "4/4".into(),
+                beat: 1,
+            },
+        ];
+        let grid = BeatGrid(&grid);
+        assert_eq!(grid.offset(1_125_000.0, 2, true), Some(2_000_000.0));
+        assert_eq!(grid.offset(1_125_000.0, 2, false), Some(2_375_000.0));
+        assert_eq!(grid.offset(2_375_000.0, -2, false), Some(1_125_000.0));
+        assert_eq!(grid.offset(1_250_000.0, -1, true), Some(1_000_000.0));
+        assert_eq!(grid.next(1_250_000.0), Some(2_000_000.0));
+        assert_eq!(BeatGrid(&[]).offset(0.0, 4, true), None);
     }
 
     #[test]
