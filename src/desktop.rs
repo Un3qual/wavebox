@@ -1041,7 +1041,7 @@ fn paint_waveform(bounds: Bounds<Pixels>, waveform: &Waveform, played: f32, wind
         rgb(LINE),
     ));
 
-    paint_columns(window, bounds, waveform, (0.0, 1.0), |fraction| {
+    paint_columns(window, bounds, waveform, None, |fraction| {
         if fraction < played { ACCENT } else { 0x819398 }
     });
 

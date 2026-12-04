@@ -3,6 +3,7 @@ use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, size};
 /// Peak envelopes at successively coarser resolutions, computed once at load.
 pub(super) struct Waveform {
     levels: Vec<Vec<f32>>,
+    overview: Vec<f32>,
     frames: usize,
     frames_per_peak: usize,
 }
@@ -31,11 +32,32 @@ impl Waveform {
                     .collect(),
             );
         }
-        Self {
+        let mut waveform = Self {
             levels,
+            overview: Vec::new(),
             frames,
             frames_per_peak,
-        }
+        };
+        let columns = frames.min(480);
+        waveform.overview = (0..columns)
+            .map(|column| {
+                waveform.peak(
+                    column as f64 / columns as f64,
+                    (column + 1) as f64 / columns as f64,
+                )
+            })
+            .collect();
+        waveform
+    }
+
+    fn overview_peak(&self, column: usize, columns: usize) -> f32 {
+        let count = self.overview.len();
+        let left = column * count / columns;
+        let right = ((column + 1) * count).div_ceil(columns);
+        self.overview[left..right]
+            .iter()
+            .copied()
+            .fold(0.0, f32::max)
     }
 
     fn peak(&self, left: f64, right: f64) -> f32 {
@@ -74,33 +96,38 @@ pub(super) fn paint_columns(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     waveform: &Waveform,
-    range: (f64, f64),
+    timeline: Option<(f64, f64)>,
     color: impl Fn(f32) -> u32,
 ) {
     let columns = (f32::from(bounds.size.width) / 3.0).ceil() as usize;
+    let columns = if timeline.is_none() {
+        columns.min(waveform.overview.len())
+    } else {
+        columns
+    };
     if columns == 0 {
         return;
     }
     let step = bounds.size.width / columns as f32;
     let mid = bounds.top() + bounds.size.height / 2.0;
-    let from = range.0;
-    let span = range.1 - from;
-    let mut left = from;
     for column in 0..columns {
-        let right = from + span * (column + 1) as f64 / columns as f64;
-        if right > 0.0 && left < 1.0 {
-            let height = bounds.size.height * (waveform.peak(left, right) * 0.84);
-            if height >= px(1.0) {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        point(bounds.left() + step * column as f32, mid - height / 2.0),
-                        size((step * 0.7).max(px(1.0)), height),
-                    ),
-                    rgb(color(column as f32 / columns as f32)),
-                ));
-            }
+        let amplitude = if let Some((start, end)) = timeline {
+            let bin = (end - start) / columns as f64;
+            let left = start + bin * column as f64;
+            waveform.peak(left, left + bin)
+        } else {
+            waveform.overview_peak(column, columns)
+        };
+        let height = bounds.size.height * (amplitude * 0.84);
+        if height >= px(1.0) {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(bounds.left() + step * column as f32, mid - height / 2.0),
+                    size((step * 0.7).max(px(1.0)), height),
+                ),
+                rgb(color(column as f32 / columns as f32)),
+            ));
         }
-        left = right;
     }
 }
 
@@ -136,5 +163,7 @@ mod tests {
         let waveform = Waveform::new(&samples, 2, 48_000);
         assert_eq!(waveform.peak(0.0, 1_026.0 / 1_027.0), 0.0);
         assert_eq!(waveform.peak(1_026.0 / 1_027.0, 1.0), 1.0);
+        assert_eq!(waveform.overview_peak(0, 10), 0.0);
+        assert_eq!(waveform.overview_peak(9, 10), 1.0);
     }
 }

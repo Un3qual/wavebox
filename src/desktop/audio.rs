@@ -229,13 +229,17 @@ impl PlaybackSource {
         }
         let channels = usize::from(self.channels.get());
         let first = self.samples[frame * channels + self.channel];
+        let fraction = phase.fract() as f32;
+        if fraction == 0.0 {
+            return first;
+        }
         let next = if frame + 1 < end {
             frame + 1
         } else {
             repeat.unwrap_or(frame)
         };
         let second = self.samples[next * channels + self.channel];
-        first + (second - first) * phase.fract() as f32
+        first + (second - first) * fraction
     }
 
     fn jump(&mut self, phase: f64) {

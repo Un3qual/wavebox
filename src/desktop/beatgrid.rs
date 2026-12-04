@@ -126,7 +126,13 @@ pub(super) fn paint_timeline(
             },
         ));
     }
-    paint_columns(window, bounds, waveform, timeline.track_range(), |_| color);
+    paint_columns(
+        window,
+        bounds,
+        waveform,
+        Some(timeline.track_range()),
+        |_| color,
+    );
     window.paint_quad(fill(
         Bounds::new(
             point(bounds.left() + width / 2.0, bounds.top()),
