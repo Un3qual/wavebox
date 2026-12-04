@@ -1,4 +1,5 @@
 mod audio;
+mod beatgrid;
 mod browser;
 mod library;
 mod loops;
@@ -44,6 +45,8 @@ actions!(
         ApplyTempo,
         PreviousTrack,
         NextTrack,
+        DecreaseTempo,
+        IncreaseTempo,
         Quit
     ]
 );
@@ -68,6 +71,16 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
             KeyBinding::new("down", NextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
+            KeyBinding::new(
+                "alt-left",
+                DecreaseTempo,
+                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+            ),
+            KeyBinding::new(
+                "alt-right",
+                IncreaseTempo,
+                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+            ),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
@@ -89,7 +102,16 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 ..Default::default()
             },
             |window, cx| {
-                let deck = cx.new(|cx| PreviewDeck::new(catalog, cx));
+                let deck = cx.new(|cx| {
+                    let deck = PreviewDeck::new(catalog, cx);
+                    cx.observe_window_activation(window, |deck, window, cx| {
+                        if !window.is_window_active() && deck.performance.cancel_interaction() {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    deck
+                });
                 window.focus(&deck.read(cx).table_focus);
                 deck
             },
@@ -284,8 +306,8 @@ impl PreviewDeck {
         };
         if self.performance.active {
             self.performance.output_failed(&error);
-        } else if let Some(LoadedTrack { audio, .. }) = &self.loaded {
-            self.transport.park(audio);
+        } else if self.loaded.is_some() {
+            self.transport.park();
             self.error = Some(format!("Audio output unavailable: {error}"));
         }
         true
@@ -544,7 +566,7 @@ impl PreviewDeck {
             );
         if let Some(loaded) = loaded {
             let audio = &loaded.audio;
-            let frame = self.transport.frame(audio.frames, audio.sample_rate);
+            let frame = self.transport.frame();
             let playing = self.transport.is_playing();
             deck = deck
                 .child(self.waveform(loaded, frame as f32 / audio.frames as f32, cx))
@@ -908,6 +930,11 @@ impl Render for PreviewDeck {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(FOREGROUND))
             .key_context("PreviewDeck")
+            .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left && deck.performance.release_bend() {
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck.search.read(cx).focus.is_focused(window)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
@@ -933,6 +960,12 @@ impl Render for PreviewDeck {
                 } else {
                     deck.apply_tempo(cx);
                 }
+            }))
+            .on_action(cx.listener(|deck, _: &DecreaseTempo, _, cx| {
+                deck.adjust_performance_tempo(-0.0001, cx)
+            }))
+            .on_action(cx.listener(|deck, _: &IncreaseTempo, _, cx| {
+                deck.adjust_performance_tempo(0.0001, cx)
             }))
             .child(self.render_mode_bar(cx))
             .when(self.performance.active, |view| {

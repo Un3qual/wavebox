@@ -242,7 +242,7 @@ impl PreviewDeck {
 
     pub(super) fn playhead_us(&self) -> Option<i64> {
         let audio = &self.loaded.as_ref()?.audio;
-        let frame = self.transport.frame(audio.frames, audio.sample_rate);
+        let frame = self.transport.frame();
         i64::try_from(audio.duration_at(frame).as_micros()).ok()
     }
 
@@ -548,6 +548,8 @@ impl PreviewDeck {
 
     fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
         let bpm = saved.grid.first().map(|anchor| anchor.bpm);
+        self.performance
+            .refresh_preparation(TrackId::Catalog(id), &saved);
         if let Some(loaded) = &mut self.loaded {
             loaded.track.bpm = bpm;
             loaded.preparation = Some(Arc::new(saved));

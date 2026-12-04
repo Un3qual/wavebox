@@ -1,13 +1,21 @@
+use std::sync::Arc;
+
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
+use crate::{TrackPreparation, catalog_track_preparation};
+
 use super::{
     ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SURFACE, TrackId, TrackRow, WARNING,
     audio::{PreviewAudio, Transport},
-    clock, header_button, paint_waveform,
+    beatgrid::{Timeline, bpm_at, paint_timeline},
+    clock, header_button,
 };
+
+const TEMPO_RANGE: f32 = 0.08;
+const BEND_RANGE: f32 = 0.02;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Side {
@@ -30,15 +38,29 @@ impl Side {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Fader {
     Gain(Side),
+    Tempo(Side),
     Crossfader,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Bend {
+    Slower,
+    Faster,
 }
 
 struct Channel {
     loaded: Option<LoadedTrack>,
-    load: Option<Task<()>>,
+    load: Option<PendingLoad>,
     transport: Transport,
     gain: f32,
+    tempo: f32,
     error: Option<String>,
+}
+
+struct PendingLoad {
+    _task: Task<()>,
+    id: TrackId,
+    preparation: Option<Arc<TrackPreparation>>,
 }
 
 impl Default for Channel {
@@ -48,6 +70,7 @@ impl Default for Channel {
             load: None,
             transport: Transport::default(),
             gain: 1.0,
+            tempo: 0.0,
             error: None,
         }
     }
@@ -59,6 +82,7 @@ pub(super) struct Performance {
     channels: [Channel; 2],
     crossfader: f32,
     drag: Option<Fader>,
+    bending: Option<(Side, Bend)>,
     output_error: Option<String>,
 }
 
@@ -70,6 +94,7 @@ impl Default for Performance {
             channels: std::array::from_fn(|_| Channel::default()),
             crossfader: 0.5,
             drag: None,
+            bending: None,
             output_error: None,
         };
         performance.update_volumes();
@@ -82,7 +107,46 @@ fn mix_gains(channel: [f32; 2], crossfader: f32) -> [f32; 2] {
     [channel[0] * (1.0 - position), channel[1] * position]
 }
 
+fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation> {
+    preparation.grid.sort_by_key(|anchor| anchor.start_us);
+    Arc::new(preparation)
+}
+
 impl Performance {
+    fn speed(&self, side: Side) -> f32 {
+        let bend = match self.bending {
+            Some((deck, Bend::Slower)) if deck == side => -BEND_RANGE,
+            Some((deck, Bend::Faster)) if deck == side => BEND_RANGE,
+            _ => 0.0,
+        };
+        (1.0 + self.channels[side as usize].tempo) * (1.0 + bend)
+    }
+
+    fn update_speed(&mut self, side: Side) {
+        let speed = self.speed(side);
+        self.channels[side as usize].transport.set_speed(speed);
+    }
+
+    fn bend(&mut self, side: Side, direction: Bend) {
+        if self.channels[side as usize].transport.is_playing() {
+            self.release_bend();
+            self.bending = Some((side, direction));
+            self.update_speed(side);
+        }
+    }
+
+    pub fn release_bend(&mut self) -> bool {
+        if let Some((side, _)) = self.bending.take() {
+            self.update_speed(side);
+            return true;
+        }
+        false
+    }
+
+    pub fn cancel_interaction(&mut self) -> bool {
+        self.drag.take().is_some() | self.release_bend()
+    }
+
     fn update_volumes(&mut self) {
         let channels = [self.channels[0].gain, self.channels[1].gain];
         for (channel, volume) in self
@@ -95,10 +159,9 @@ impl Performance {
     }
 
     pub fn park(&mut self) {
+        self.cancel_interaction();
         for channel in &mut self.channels {
-            if let Some(loaded) = &channel.loaded {
-                channel.transport.park(&loaded.audio);
-            }
+            channel.transport.park();
         }
     }
 
@@ -132,17 +195,56 @@ impl Performance {
         }
     }
 
+    pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
+        let mut sorted = None;
+        for channel in &mut self.channels {
+            if let Some(track) = channel
+                .loaded
+                .as_mut()
+                .filter(|loaded| loaded.track.id == id)
+            {
+                let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
+                track.track.bpm = current.grid.first().map(|anchor| anchor.bpm);
+                track.preparation = Some(current.clone());
+            }
+            if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
+                let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
+                pending.preparation = Some(current.clone());
+            }
+        }
+    }
+
     fn set_fader(&mut self, fader: Fader, value: f32) {
         let value = value.clamp(0.0, 1.0);
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
             Fader::Crossfader => self.crossfader = value,
+            Fader::Tempo(side) => {
+                self.target = side;
+                self.channels[side as usize].tempo = (value * 2.0 - 1.0) * TEMPO_RANGE;
+                self.update_speed(side);
+                return;
+            }
         }
         self.update_volumes();
     }
 }
 
 impl PreviewDeck {
+    pub(super) fn adjust_performance_tempo(&mut self, delta: f32, cx: &mut Context<Self>) {
+        if !self.performance.active {
+            cx.propagate();
+            return;
+        }
+        let side = self.performance.target;
+        let channel = &mut self.performance.channels[side as usize];
+        if channel.loaded.is_some() {
+            channel.tempo = (channel.tempo + delta).clamp(-TEMPO_RANGE, TEMPO_RANGE);
+            self.performance.update_speed(side);
+            cx.notify();
+        }
+    }
+
     pub(super) fn switch_performance(
         &mut self,
         enabled: bool,
@@ -152,10 +254,10 @@ impl PreviewDeck {
         if self.performance.active != enabled {
             if self.performance.active {
                 self.performance.park();
-            } else if let Some(loaded) = &self.loaded {
-                self.transport.park(&loaded.audio);
+            } else {
+                self.transport.park();
             }
-            self.performance.drag = None;
+            self.performance.cancel_interaction();
             self.performance.active = enabled;
             self.table_focus.focus(window);
             cx.notify();
@@ -177,22 +279,46 @@ impl PreviewDeck {
         match &track.media {
             Media::Fixture(tone) => {
                 let audio = PreviewAudio::fixture(*tone);
-                self.accept_performance(side, track, audio);
+                self.accept_performance(side, track, audio, None);
             }
             Media::Unavailable { reason, location } => {
                 channel.error = Some(format!("{reason} · {location}"));
             }
             Media::Local(path) => {
                 let path = path.clone();
-                channel.load = Some(cx.spawn(async move |view, cx| {
+                let catalog = self.library.path.clone();
+                let track_id = track.id;
+                let task = cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { PreviewAudio::from_file(&path) })
+                        .spawn(async move {
+                            let audio = PreviewAudio::from_file(&path)?;
+                            let prep = match track_id {
+                                TrackId::Catalog(id) => {
+                                    catalog_track_preparation(&catalog, id).map(Some)
+                                }
+                                TrackId::Fixture(_) => Ok(None),
+                            };
+                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, prep))
+                        })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
-                        deck.performance.channels[side as usize].load = None;
+                        let updated = deck.performance.channels[side as usize]
+                            .load
+                            .take()
+                            .and_then(|pending| pending.preparation);
                         match result {
-                            Ok(audio) => deck.accept_performance(side, track, audio),
+                            Ok((audio, prep)) => match updated.map_or_else(
+                                || prep.map(|preparation| preparation.map(sorted_preparation)),
+                                |current| Ok(Some(current)),
+                            ) {
+                                Ok(prep) => deck.accept_performance(side, track, audio, prep),
+                                Err(error) => {
+                                    deck.accept_performance(side, track, audio, None);
+                                    deck.performance.channels[side as usize].error =
+                                        Some(format!("Could not read beatgrid: {error}"));
+                                }
+                            },
                             Err(error) => {
                                 deck.performance.channels[side as usize].error =
                                     Some(format!("Could not decode {}: {error}", track.title));
@@ -200,19 +326,40 @@ impl PreviewDeck {
                         }
                         cx.notify();
                     });
-                }));
+                });
+                channel.load = Some(PendingLoad {
+                    _task: task,
+                    id: track_id,
+                    preparation: None,
+                });
             }
         }
         cx.notify();
     }
 
-    fn accept_performance(&mut self, side: Side, track: TrackRow, audio: PreviewAudio) {
+    fn accept_performance(
+        &mut self,
+        side: Side,
+        mut track: TrackRow,
+        audio: PreviewAudio,
+        preparation: Option<Arc<TrackPreparation>>,
+    ) {
+        if self
+            .performance
+            .bending
+            .is_some_and(|(deck, _)| deck == side)
+        {
+            self.performance.release_bend();
+        }
         let channel = &mut self.performance.channels[side as usize];
         channel.transport.reset();
+        if let Some(prep) = &preparation {
+            track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
+        }
         channel.loaded = Some(LoadedTrack {
             track,
             audio,
-            preparation: None,
+            preparation,
         });
         channel.error = None;
     }
@@ -298,20 +445,32 @@ impl PreviewDeck {
             .child(
                 div()
                     .flex()
-                    .h(px(190.0))
+                    .flex_col()
+                    .px_4()
+                    .py_2()
+                    .gap_1()
+                    .child(self.render_wave_lane(Side::A, cx))
+                    .child(self.render_wave_lane(Side::B, cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
                     .child(self.render_channel(Side::A, cx))
                     .child(div().w(px(1.0)).bg(rgb(LINE)))
                     .child(self.render_channel(Side::B, cx)),
             )
             .child(
                 div()
-                    .h_12()
+                    .h_10()
                     .flex()
                     .items_center()
                     .justify_center()
                     .gap_3()
                     .border_t_1()
                     .border_color(rgb(LINE))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Crossfader"))
                     .child(div().text_xs().text_color(rgb(MUTED)).child("A"))
                     .child(div().w(px(210.0)).child(self.mixer_slider(
                         Fader::Crossfader,
@@ -332,127 +491,70 @@ impl PreviewDeck {
             })
     }
 
-    fn render_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_wave_lane(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let target = self.performance.target == side;
-        let mut panel = div()
-            .id(side.deck())
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .px_4()
-            .py_2()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        header_button("choose-deck", side.deck())
-                            .px_0()
-                            .text_color(rgb(if target { ACCENT } else { MUTED }))
-                            .on_click(cx.listener(move |deck, _, window, cx| {
-                                deck.performance.target = side;
-                                deck.table_focus.focus(window);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div().min_w_0().flex_1().truncate().child(
-                            channel
-                                .loaded
-                                .as_ref()
-                                .map_or("".into(), |loaded| loaded.track.title.clone()),
-                        ),
-                    ),
-            );
+        let mut lane = div().flex().items_center().h(px(48.0)).gap_2().child(
+            div()
+                .w_5()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(match side {
+                    Side::A => "A",
+                    Side::B => "B",
+                }),
+        );
+        let surface = div().h_full().flex_1().min_w_0().bg(rgb(SURFACE));
         if let Some(loaded) = &channel.loaded {
             let audio = &loaded.audio;
-            let frame = channel.transport.frame(audio.frames, audio.sample_rate);
-            let played = frame as f32 / audio.frames as f32;
-            let waveform = audio.waveform.clone();
-            let playing = channel.transport.is_playing();
-            let can_play = channel.load.is_none() || playing;
-            let play_label = if playing { "Pause" } else { "Play" };
+            let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
+            let duration = audio.duration_at(audio.frames).as_secs_f64() * 1_000_000.0;
+            let timeline = Timeline::new(center, duration, self.performance.speed(side));
+            let peaks = audio.detail.clone();
+            let preparation = loaded.preparation.clone();
             let entity = cx.weak_entity();
-            panel = panel
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .bg(rgb(SURFACE))
-                        .cursor_pointer()
-                        .child(
-                            canvas(
-                                |_, _, _| (),
-                                move |bounds, _, window, _| {
-                                    paint_waveform(bounds, &waveform, played, window);
-                                    window.on_mouse_event(
-                                        move |event: &MouseDownEvent, phase, _, cx| {
-                                            if phase == DispatchPhase::Bubble
-                                                && event.button == MouseButton::Left
-                                                && bounds.contains(&event.position)
-                                                && bounds.size.width > px(0.0)
-                                            {
-                                                let fraction = (event.position.x - bounds.left())
-                                                    / bounds.size.width;
-                                                let _ = entity.update(cx, |deck, cx| {
-                                                    deck.seek_performance(side, fraction, cx)
-                                                });
-                                            }
-                                        },
-                                    );
-                                },
-                            )
-                            .size_full(),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(
-                            header_button("play-deck", play_label)
-                                .text_color(rgb(if can_play { ACCENT } else { MUTED }))
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    deck.toggle_performance(side, cx)
-                                })),
-                        )
-                        .child(header_button("start-deck", "To start").on_click(
-                            cx.listener(move |deck, _, _, cx| deck.seek_performance(side, 0.0, cx)),
-                        ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_family("Menlo")
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "{} / {}",
-                                    clock(audio.duration_at(frame), true),
-                                    clock(audio.duration_at(audio.frames), false)
-                                )),
-                        )
-                        .child(div().flex_1())
-                        .child(div().text_xs().text_color(rgb(MUTED)).child("Gain"))
-                        .child(div().w(px(80.0)).child(self.mixer_slider(
-                            Fader::Gain(side),
-                            channel.gain,
-                            cx,
-                        ))),
-                );
+            let color = match side {
+                Side::A => 0xacca97,
+                Side::B => 0x8bbfc4,
+            };
+
+            lane = lane.child(
+                surface.cursor_pointer().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, _| {
+                            let grid = preparation
+                                .as_ref()
+                                .map_or(&[][..], |prep| prep.grid.as_slice());
+                            paint_timeline(window, bounds, timeline, &peaks, grid, color);
+                            window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble
+                                    && event.button == MouseButton::Left
+                                    && bounds.contains(&event.position)
+                                    && bounds.size.width > px(0.0)
+                                {
+                                    let fraction =
+                                        (event.position.x - bounds.left()) / bounds.size.width;
+                                    let _ = entity.update(cx, |deck, cx| {
+                                        deck.seek_performance(
+                                            side,
+                                            timeline.seek_fraction(fraction),
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        },
+                    )
+                    .size_full(),
+                ),
+            );
         } else {
-            panel = panel.child(
-                div()
-                    .flex_1()
-                    .min_h_0()
+            lane = lane.child(
+                surface
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(SURFACE))
-                    .text_sm()
+                    .text_xs()
                     .text_color(rgb(MUTED))
                     .child(if channel.load.is_some() {
                         "Loading track…"
@@ -461,18 +563,151 @@ impl PreviewDeck {
                     }),
             );
         }
-        panel
-            .when(
-                channel.load.is_some() && channel.loaded.is_some(),
-                |panel| {
+        lane
+    }
+
+    fn render_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = &self.performance.channels[side as usize];
+        let target = self.performance.target == side;
+        let mut title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                header_button("choose-deck", side.deck())
+                    .px_0()
+                    .text_color(rgb(if target { ACCENT } else { MUTED }))
+                    .on_click(cx.listener(move |deck, _, window, cx| {
+                        deck.performance.target = side;
+                        deck.table_focus.focus(window);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div().min_w_0().flex_1().truncate().text_sm().child(
+                    channel
+                        .loaded
+                        .as_ref()
+                        .map_or("".into(), |loaded| loaded.track.title.clone()),
+                ),
+            );
+        let panel = div()
+            .id(side.deck())
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .px_4()
+            .py_1();
+        let Some(loaded) = &channel.loaded else {
+            return panel
+                .child(title)
+                .when_some(channel.error.clone(), |panel, error| {
                     panel.child(
                         div()
                             .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Loading new track…"),
+                            .text_color(rgb(WARNING))
+                            .truncate()
+                            .child(error),
                     )
-                },
+                });
+        };
+        let playing = channel.transport.is_playing();
+        let can_play = channel.load.is_none() || playing;
+        let audio = &loaded.audio;
+        let position = audio.duration_at(channel.transport.frame());
+        let bpm = loaded
+            .preparation
+            .as_ref()
+            .and_then(|prep| bpm_at(&prep.grid, position.as_micros() as i64))
+            .or(loaded.track.bpm)
+            .map(|bpm| bpm * f64::from(self.performance.speed(side)));
+        title = title.child(
+            div()
+                .text_sm()
+                .font_family("Menlo")
+                .text_color(rgb(ACCENT))
+                .child(bpm.map_or_else(|| "— BPM".to_owned(), |bpm| format!("{bpm:.2} BPM"))),
+        );
+        panel
+            .child(title)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        header_button("play-deck", if playing { "Pause" } else { "Play" })
+                            .px_2()
+                            .text_color(rgb(if can_play { ACCENT } else { MUTED }))
+                            .on_click(
+                                cx.listener(move |deck, _, _, cx| {
+                                    deck.toggle_performance(side, cx)
+                                }),
+                            ),
+                    )
+                    .child(header_button("start-deck", "To start").px_2().on_click(
+                        cx.listener(move |deck, _, _, cx| deck.seek_performance(side, 0.0, cx)),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .text_color(rgb(MUTED))
+                            .child(format!(
+                                "{} / {}",
+                                clock(position, true),
+                                clock(audio.duration_at(audio.frames), false)
+                            )),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Gain"))
+                    .child(div().w(px(64.0)).child(self.mixer_slider(
+                        Fader::Gain(side),
+                        channel.gain,
+                        cx,
+                    ))),
             )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Tempo {:+.2}%", channel.tempo * 100.0)),
+                    )
+                    .child(div().flex_1().min_w_0().child(self.mixer_slider(
+                        Fader::Tempo(side),
+                        (channel.tempo / TEMPO_RANGE + 1.0) / 2.0,
+                        cx,
+                    )))
+                    .child(
+                        header_button("reset-tempo", "Reset")
+                            .px_2()
+                            .on_click(cx.listener(move |deck, _, _, cx| {
+                                if deck.performance.active {
+                                    deck.performance.set_fader(Fader::Tempo(side), 0.5);
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                    .child(self.bend_button(side, Bend::Slower, cx))
+                    .child(self.bend_button(side, Bend::Faster, cx)),
+            )
+            .when(channel.load.is_some(), |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Loading new track…"),
+                )
+            })
             .when_some(channel.error.clone(), |panel, error| {
                 panel.child(
                     div()
@@ -482,6 +717,29 @@ impl PreviewDeck {
                         .child(error),
                 )
             })
+    }
+
+    fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
+        let (id, label) = match direction {
+            Bend::Slower => ("bend-slower", "Bend −"),
+            Bend::Faster => ("bend-faster", "Bend +"),
+        };
+        header_button(id, label)
+            .px_2()
+            .when(
+                self.performance.bending == Some((side, direction)),
+                |button| button.text_color(rgb(ACCENT)),
+            )
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |deck, _, _, cx| {
+                    if deck.performance.active {
+                        deck.performance.target = side;
+                        deck.performance.bend(side, direction);
+                        cx.notify();
+                    }
+                }),
+            )
     }
 
     fn mixer_slider(&self, fader: Fader, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
@@ -555,6 +813,46 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preparation_updates_the_loaded_and_pending_deck_for_the_same_track() {
+        let mut performance = Performance::default();
+        let id = TrackId::Catalog(7);
+        let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
+        track.id = id;
+        performance.channels[0].loaded = Some(LoadedTrack {
+            track,
+            audio: PreviewAudio::fixture(110),
+            preparation: None,
+        });
+        performance.channels[1].load = Some(PendingLoad {
+            _task: Task::ready(()),
+            id,
+            preparation: None,
+        });
+        let saved = TrackPreparation {
+            grid: vec![
+                crate::GridAnchor {
+                    start_us: 500_000,
+                    bpm: 124.0,
+                    meter: "4/4".into(),
+                    beat: 2,
+                },
+                crate::GridAnchor {
+                    start_us: 0,
+                    bpm: 120.0,
+                    meter: "4/4".into(),
+                    beat: 1,
+                },
+            ],
+            ..TrackPreparation::default()
+        };
+        performance.refresh_preparation(id, &saved);
+        let loaded = performance.channels[0].loaded.as_ref().unwrap();
+        let pending = performance.channels[1].load.as_ref().unwrap();
+        assert_eq!(loaded.track.bpm, Some(120.0));
+        assert_eq!(loaded.preparation, pending.preparation);
+    }
 
     #[test]
     fn crossfader_applies_each_channel_gain_at_both_ends_and_center() {

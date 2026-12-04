@@ -3,7 +3,11 @@ use std::{
     fs::File,
     num::NonZeroU32,
     path::Path,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -24,6 +28,7 @@ pub(super) struct PreviewAudio {
     pub frames: usize,
     pub sample_rate: NonZeroU32,
     pub waveform: Arc<[f32]>,
+    pub detail: Arc<[f32]>,
 }
 
 impl PreviewAudio {
@@ -49,13 +54,16 @@ impl PreviewAudio {
 
     fn new(samples: Vec<f32>, channels: rodio::ChannelCount, sample_rate: NonZeroU32) -> Self {
         let frames = samples.len() / usize::from(channels.get());
-        let waveform = peaks(&samples, 480).into();
+        let columns = (frames.saturating_mul(160) / sample_rate.get() as usize).max(480);
+        let detail = peaks(&samples, columns);
+        let waveform = peaks(&detail, 480).into();
         Self {
             samples: samples.into(),
             channels,
             frames,
             sample_rate,
             waveform,
+            detail: detail.into(),
         }
     }
 
@@ -71,18 +79,22 @@ impl PreviewAudio {
             .min(self.frames)
     }
 
-    fn source(&self, start: usize, looping: Option<LoopFrames>) -> PlaybackSource {
-        let channels = usize::from(self.channels.get());
+    fn source(
+        &self,
+        start: usize,
+        looping: Option<LoopFrames>,
+        control: Arc<PlaybackControl>,
+    ) -> PlaybackSource {
         let end = looping.map_or(self.frames, |range| range.end);
-        let start = start.min(end);
         PlaybackSource {
             samples: self.samples.clone(),
             channels: self.channels,
             rate: self.sample_rate,
-            cursor: start * channels,
-            end: end * channels,
-            repeat: looping.map(|range| range.start * channels),
-            duration: looping.is_none().then(|| self.duration_at(end - start)),
+            phase: start.min(end) as f64,
+            channel: 0,
+            end,
+            repeat: looping.map(|range| range.start),
+            control,
         }
     }
 }
@@ -101,10 +113,31 @@ impl LoopFrames {
     fn contains(self, frame: usize) -> bool {
         (self.start..self.end).contains(&frame)
     }
+}
 
-    fn position(self, anchor: usize, elapsed: usize) -> usize {
-        let length = self.end - self.start;
-        self.start + ((anchor - self.start) + elapsed % length) % length
+struct PlaybackControl {
+    frame: AtomicUsize,
+    speed: AtomicU32,
+}
+
+impl PlaybackControl {
+    fn new(frame: usize, speed: f32) -> Self {
+        Self {
+            frame: AtomicUsize::new(frame),
+            speed: AtomicU32::new(speed.to_bits()),
+        }
+    }
+
+    fn frame(&self) -> usize {
+        self.frame.load(Ordering::Relaxed)
+    }
+
+    fn set_speed(&self, speed: f32) {
+        self.speed.store(speed.to_bits(), Ordering::Relaxed);
+    }
+
+    fn speed(&self) -> f64 {
+        f64::from(f32::from_bits(self.speed.load(Ordering::Relaxed)))
     }
 }
 
@@ -112,21 +145,48 @@ struct PlaybackSource {
     samples: Arc<[f32]>,
     channels: rodio::ChannelCount,
     rate: NonZeroU32,
-    cursor: usize,
+    phase: f64,
+    channel: usize,
     end: usize,
     repeat: Option<usize>,
-    duration: Option<Duration>,
+    control: Arc<PlaybackControl>,
 }
 
 impl Iterator for PlaybackSource {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.cursor == self.end {
-            self.cursor = self.repeat?;
+        let frame = self.phase as usize;
+        if frame >= self.end {
+            return None;
         }
-        let sample = self.samples.get(self.cursor).copied()?;
-        self.cursor += 1;
+        let channels = usize::from(self.channels.get());
+        let first = self.samples[frame * channels + self.channel];
+        let fraction = self.phase.fract() as f32;
+        let sample = if fraction == 0.0 {
+            first
+        } else {
+            let next = if frame + 1 < self.end {
+                frame + 1
+            } else {
+                self.repeat.unwrap_or(frame)
+            };
+            let second = self.samples[next * channels + self.channel];
+            first + (second - first) * fraction
+        };
+        self.channel += 1;
+        if self.channel == channels {
+            self.channel = 0;
+            self.phase += self.control.speed();
+            if self.phase >= self.end as f64 {
+                self.phase = self.repeat.map_or(self.end as f64, |start| {
+                    start as f64 + (self.phase - self.end as f64) % (self.end - start) as f64
+                });
+            }
+            self.control
+                .frame
+                .store(self.phase as usize, Ordering::Relaxed);
+        }
         Some(sample)
     }
 }
@@ -142,7 +202,7 @@ impl Source for PlaybackSource {
         self.rate
     }
     fn total_duration(&self) -> Option<Duration> {
-        self.duration
+        None
     }
 }
 
@@ -197,48 +257,44 @@ impl AudioOutput {
 }
 
 pub(super) struct Transport {
-    player: Option<Player>,
+    playback: Option<(Player, Arc<PlaybackControl>)>,
     anchor: usize,
     loop_frames: Option<LoopFrames>,
     volume: f32,
+    speed: f32,
 }
 
 impl Default for Transport {
     fn default() -> Self {
         Self {
-            player: None,
+            playback: None,
             anchor: 0,
             loop_frames: None,
             volume: 1.0,
+            speed: 1.0,
         }
     }
 }
 
 impl Transport {
     pub fn is_playing(&self) -> bool {
-        self.player.as_ref().is_some_and(|player| !player.empty())
+        self.playback
+            .as_ref()
+            .is_some_and(|(player, _)| !player.empty())
     }
 
-    pub fn frame(&self, frames: usize, rate: NonZeroU32) -> usize {
-        match &self.player {
-            Some(player) if player.empty() => self.loop_frames.map_or(frames, |range| range.start),
-            Some(player) => {
-                let elapsed = (player.get_pos().as_secs_f64() * f64::from(rate.get())) as usize;
-                self.loop_frames.map_or_else(
-                    || self.anchor.saturating_add(elapsed).min(frames),
-                    |range| range.position(self.anchor, elapsed),
-                )
-            }
-            None => self.anchor,
-        }
+    pub fn frame(&self) -> usize {
+        self.playback
+            .as_ref()
+            .map_or(self.anchor, |(_, control)| control.frame())
     }
 
     pub fn toggle(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
         if self.is_playing() {
-            self.park(audio);
+            self.park();
             return Ok(());
         }
-        if self.frame(audio.frames, audio.sample_rate) == audio.frames {
+        if self.frame() == audio.frames {
             self.stop_at(0);
         }
         self.play(audio, output)
@@ -287,7 +343,7 @@ impl Transport {
     pub fn exit_loop(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
         if self.loop_frames.is_some() {
             let resume = self.is_playing();
-            self.park(audio);
+            self.park();
             self.loop_frames = None;
             if resume {
                 self.play(audio, output)?;
@@ -300,8 +356,8 @@ impl Transport {
         self.loop_frames
     }
 
-    pub fn park(&mut self, audio: &PreviewAudio) {
-        self.stop_at(self.frame(audio.frames, audio.sample_rate));
+    pub fn park(&mut self) {
+        self.stop_at(self.frame());
     }
 
     pub fn reset(&mut self) {
@@ -310,14 +366,14 @@ impl Transport {
     }
 
     fn stop_at(&mut self, frame: usize) {
-        if let Some(player) = self.player.take() {
+        if let Some((player, _)) = self.playback.take() {
             player.stop();
         }
         self.anchor = frame;
     }
 
     pub fn tick(&mut self, frames: usize) -> bool {
-        if let Some(player) = &self.player {
+        if let Some((player, _)) = &self.playback {
             if player.empty() {
                 self.stop_at(self.loop_frames.map_or(frames, |range| range.start));
             }
@@ -328,8 +384,15 @@ impl Transport {
 
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
-        if let Some(player) = &self.player {
+        if let Some((player, _)) = &self.playback {
             player.set_volume(self.volume);
+        }
+    }
+
+    pub fn set_speed(&mut self, speed: f32) {
+        self.speed = speed;
+        if let Some((_, control)) = &self.playback {
+            control.set_speed(speed);
         }
     }
 
@@ -340,17 +403,117 @@ impl Transport {
 
     fn start_player(&mut self, mixer: &Mixer, audio: &PreviewAudio) {
         let (player, source) = Player::new();
+        let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
         player.set_volume(self.volume);
-        player.append(audio.source(self.anchor, self.loop_frames));
+        player.append(audio.source(self.anchor, self.loop_frames, control.clone()));
         // Rodio reads the queue's channel count and rate as soon as the mixer receives it.
         mixer.add(source);
-        self.player = Some(player);
+        self.playback = Some((player, control));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_beatmatch_corrects_phase_and_crossfades_two_playing_tracks() {
+        let rate = nz!(48_000);
+        let click_track = |bpm, left| {
+            let period = f64::from(rate.get()) * 60.0 / bpm;
+            let samples = (0..144_000)
+                .flat_map(|frame| {
+                    let click = if f64::from(frame) % period < 90.0 {
+                        0.5
+                    } else {
+                        0.0
+                    };
+                    if left { [click, 0.0] } else { [0.0, click] }
+                })
+                .collect();
+            PreviewAudio::new(samples, nz!(2), rate)
+        };
+        let a = click_track(120.0, true);
+        let b = click_track(124.0, false);
+        let (mixer, mut output) = rodio::mixer::mixer(nz!(2), rate);
+        let mut left = Transport::default();
+        let mut right = Transport {
+            anchor: 465,
+            ..Transport::default()
+        };
+        let matched = 120.0 / 124.0;
+        left.set_volume(0.5);
+        right.set_volume(0.5);
+        right.set_speed(matched * 0.98);
+        left.start_player(&mixer, &a);
+        right.start_player(&mixer, &b);
+        assert_eq!(output.by_ref().take(48_000).count(), 48_000);
+        assert_eq!(left.frame(), 24_000);
+        assert!(right.frame().abs_diff(23_226) <= 1);
+
+        let before_release = right.frame();
+        right.set_speed(matched);
+        assert_eq!(right.frame(), before_release);
+        let mixed: Vec<_> = output.by_ref().take(96_400).collect();
+        let onsets = |channel: usize| {
+            mixed
+                .chunks_exact(2)
+                .enumerate()
+                .filter(|(index, frame)| {
+                    frame[channel] > 0.15
+                        && (*index == 0 || mixed[(index - 1) * 2 + channel] <= 0.15)
+                })
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>()
+        };
+        let left_onsets = onsets(0);
+        let right_onsets = onsets(1);
+        assert_eq!(left_onsets.len(), 3);
+        assert_eq!(right_onsets.len(), 3);
+        assert!(
+            left_onsets
+                .into_iter()
+                .zip(right_onsets)
+                .all(|(a, b)| a.abs_diff(b) <= 2)
+        );
+
+        let played = (left.frame(), right.frame());
+        left.set_volume(0.0);
+        right.set_volume(1.0);
+        let after: Vec<_> = output.by_ref().take(49_000).collect();
+        assert!(after.chunks_exact(2).skip(500).all(|frame| frame[0] == 0.0));
+        assert!(after.chunks_exact(2).any(|frame| frame[1] > 0.4));
+        assert!(left.frame() > played.0 && right.frame() > played.1);
+        assert!(left.is_playing() && right.is_playing());
+    }
+
+    #[test]
+    fn changing_playback_speed_keeps_the_current_stereo_frame_and_phase() {
+        let audio = PreviewAudio::new(
+            (0..32)
+                .flat_map(|frame| [frame as f32, -(frame as f32)])
+                .collect(),
+            nz!(2),
+            nz!(48_000),
+        );
+        let control = Arc::new(PlaybackControl::new(4, 1.0));
+        let mut source = audio.source(4, None, control.clone());
+        assert_eq!(
+            source.by_ref().take(4).collect::<Vec<_>>(),
+            [4.0, -4.0, 5.0, -5.0]
+        );
+        control.set_speed(0.5);
+        assert_eq!(
+            source.by_ref().take(6).collect::<Vec<_>>(),
+            [6.0, -6.0, 6.5, -6.5, 7.0, -7.0]
+        );
+        control.set_speed(1.0);
+        assert_eq!(
+            source.by_ref().take(4).collect::<Vec<_>>(),
+            [7.5, -7.5, 8.5, -8.5]
+        );
+        assert_eq!(control.frame(), 9);
+    }
 
     #[test]
     fn mixer_receives_the_first_stereo_frame_in_order() {
@@ -378,16 +541,16 @@ mod tests {
 
         let mut sample_after_update = || output.by_ref().nth(1_999).unwrap();
         assert!((sample_after_update() - 0.2).abs() < 0.0001);
-        let first_left = left.frame(a.frames, a.sample_rate);
-        let first_right = right.frame(b.frames, b.sample_rate);
+        let first_left = left.frame();
+        let first_right = right.frame();
         left.set_volume(0.5);
         right.set_volume(0.5);
         assert!((sample_after_update() - 0.4).abs() < 0.0001);
         left.set_volume(0.0);
         right.set_volume(1.0);
         assert!((sample_after_update() - 0.6).abs() < 0.0001);
-        assert!(left.frame(a.frames, a.sample_rate) > first_left);
-        assert!(right.frame(b.frames, b.sample_rate) > first_right);
+        assert!(left.frame() > first_left);
+        assert!(right.frame() > first_right);
         left.reset();
         assert!((sample_after_update() - 0.6).abs() < 0.0001);
         assert!(right.is_playing());
@@ -402,7 +565,7 @@ mod tests {
         );
         let loop_frames = LoopFrames::new(1, 3, audio.frames).unwrap();
         let captured = audio
-            .source(2, Some(loop_frames))
+            .source(2, Some(loop_frames), Arc::new(PlaybackControl::new(2, 1.0)))
             .take(10)
             .collect::<Vec<_>>();
         assert_eq!(captured, [0.4, 0.5, 0.2, 0.3, 0.4, 0.5, 0.2, 0.3, 0.4, 0.5]);
@@ -414,9 +577,6 @@ mod tests {
         };
         transport.start_player(&mixer, &audio);
         assert_eq!(output.take(captured.len()).collect::<Vec<_>>(), captured);
-        assert_eq!(loop_frames.position(2, 0), 2);
-        assert_eq!(loop_frames.position(2, 1), 1);
-        assert_eq!(loop_frames.position(2, 4), 2);
         assert!(LoopFrames::new(3, 3, audio.frames).is_none());
         assert!(LoopFrames::new(3, 5, audio.frames).is_none());
     }
@@ -473,15 +633,14 @@ mod tests {
             sink: None,
             errors: Some(receiver),
         };
-        let audio = PreviewAudio::fixture(110);
         let mut transport = Transport {
             anchor: 441,
             ..Transport::default()
         };
         sender.send("device disconnected".to_owned()).unwrap();
         assert_eq!(output.take_error().as_deref(), Some("device disconnected"));
-        transport.park(&audio);
-        assert_eq!(transport.frame(audio.frames, audio.sample_rate), 441);
+        transport.park();
+        assert_eq!(transport.frame(), 441);
         assert!(!transport.is_playing());
         assert!(output.take_error().is_none());
     }
