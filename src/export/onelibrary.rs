@@ -36,6 +36,8 @@ pub(super) fn create_for_export(
         connection.batch_execute("DROP TABLE content; DROP TABLE album;")?;
         connection.batch_execute(&album)?;
         connection.batch_execute(&content)?;
+        // The native export exposes play count as a browse/sort field.
+        connection.batch_execute("ALTER TABLE content ADD COLUMN djPlayCount INTEGER DEFAULT 0")?;
         if foreign_key_violations(connection)? != 0 {
             return Err("the new OneLibrary has invalid references".into());
         }
@@ -85,6 +87,24 @@ mod tests {
             .get_result::<Count>(&mut connection)?;
         assert_eq!(enforcement.count, 1);
         assert_eq!(foreign_key_violations(&mut connection)?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn new_tracks_have_a_device_play_count() -> Result<(), Box<dyn Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("exportLibrary.db");
+        let library = create_for_export(&path, 1)?;
+        let mut track = rbox::onelib::models::NewContent::new("/Contents/Intro.wav");
+        track.file_type = Some(rbox::core::enums::FileType::WAV.into());
+        library.insert_content(track)?;
+        drop(library);
+
+        let mut connection =
+            rbox::onelib::establish_connection(&path, &ConnectionOptions::for_export())?;
+        let count = sql_query("SELECT djPlayCount AS count FROM content")
+            .get_result::<Count>(&mut connection)?;
+        assert_eq!(count.count, 0);
         Ok(())
     }
 }
