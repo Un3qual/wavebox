@@ -7,6 +7,9 @@ use rbox::core::enums::FileType;
 use rbox::devlib::{LibraryCreateOptions, models::NewDevContent};
 use rbox::onelib::models::NewContent;
 
+mod analysis;
+pub(crate) use analysis::Preparation;
+use analysis::write_analysis;
 mod onelibrary;
 
 const LIBRARY_ID: i64 = 4_262_010;
@@ -21,6 +24,18 @@ pub(crate) struct PreparedTrack {
     pub sample_rate: i64,
     pub bit_depth: i32,
     pub bitrate: i64,
+    pub tone_hz: u16,
+    pub preparation: Preparation,
+}
+
+impl PreparedTrack {
+    fn audio_path(&self) -> String {
+        format!("/Contents/{}", self.file_name)
+    }
+
+    fn analysis_path(&self) -> String {
+        format!("/PIONEER/USBANLZ/P000/{:08X}/ANLZ0000.DAT", self.id)
+    }
 }
 
 pub(crate) fn write_fresh_export(
@@ -50,7 +65,10 @@ pub(crate) fn write_libraries(
     let modern_playlist = modern.create_playlist(playlist_name, None, None)?;
 
     for track in tracks {
-        let path = format!("/Contents/{}", track.file_name);
+        write_analysis(root, track)?;
+        let path = track.audio_path();
+        let analysis_path = track.analysis_path();
+        let bpmx100 = i64::from(track.preparation.bpm) * 100;
         let mut device_track = NewDevContent::new(&path);
         device_track.title = track.title.into();
         device_track.master_db_id = LIBRARY_ID;
@@ -61,6 +79,9 @@ pub(crate) fn write_libraries(
         device_track.sample_rate = track.sample_rate;
         device_track.bit_depth = track.bit_depth;
         device_track.bitrate = track.bitrate;
+        device_track.bpmx100 = bpmx100;
+        device_track.analysis_path = analysis_path.clone();
+        device_track.hot_cue_auto_load = "on".into();
         let device_track = legacy.insert_content(device_track)?;
         legacy.create_playlist_content(legacy_playlist.id, device_track.id, None)?;
 
@@ -75,6 +96,11 @@ pub(crate) fn write_libraries(
         one_track.sampling_rate = Some(track.sample_rate);
         one_track.bit_depth = Some(track.bit_depth);
         one_track.bitrate = Some(track.bitrate);
+        one_track.bpmx100 = Some(bpmx100);
+        one_track.analysis_data_file_path = Some(analysis_path);
+        one_track.is_hot_cue_auto_load_on = Some(1);
+        one_track.analysed_bits = Some(105);
+        one_track.content_link = Some(788_224);
         let one_track = modern.insert_content(one_track)?;
         modern.create_playlist_content(modern_playlist.id, one_track.id, None)?;
     }

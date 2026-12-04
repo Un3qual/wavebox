@@ -1,11 +1,13 @@
 use std::error::Error;
 use std::fs;
+use std::path::{Path, PathBuf};
 
+use rbox::anlz::{Anlz, CueStatus, CueType};
 use rbox::{DeviceLibrary, OneLibrary};
 use wavebox::export_fixture;
 
 #[test]
-fn exports_a_playable_track_in_both_libraries() -> Result<(), Box<dyn Error>> {
+fn retains_order_and_shared_device_paths() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
     let root = export_fixture(parent.path())?;
     let db_dir = root.join("PIONEER/rekordbox");
@@ -20,13 +22,38 @@ fn exports_a_playable_track_in_both_libraries() -> Result<(), Box<dyn Error>> {
 
     let legacy_tracks = legacy.get_playlist_contents(legacy_playlists[0].id)?;
     let modern_tracks = modern.get_playlist_contents(modern_playlists[0].id)?;
-    assert_eq!(legacy_tracks.len(), 1);
-    assert_eq!(modern_tracks.len(), 1);
-    assert_eq!(legacy_tracks[0].title, "Intro");
-    assert_eq!(modern_tracks[0].title.as_deref(), Some("Intro"));
-    assert_eq!(legacy_tracks[0].path, "/Contents/01 Intro.wav");
-    assert_eq!(modern_tracks[0].path, "/Contents/01 Intro.wav");
-    assert_eq!(fs::read_dir(root.join("Contents"))?.count(), 1);
+    let paths = [
+        "/Contents/03 Finale.wav",
+        "/Contents/01 Intro.wav",
+        "/Contents/02 Élan.wav",
+    ];
+    assert_eq!(
+        legacy_tracks
+            .iter()
+            .map(|track| track.path.as_str())
+            .collect::<Vec<_>>(),
+        paths
+    );
+    assert_eq!(
+        modern_tracks
+            .iter()
+            .map(|track| track.path.as_str())
+            .collect::<Vec<_>>(),
+        paths
+    );
+    assert_eq!(fs::read_dir(root.join("Contents"))?.count(), 3);
+    for (legacy, modern) in legacy_tracks.iter().zip(&modern_tracks) {
+        assert_eq!(
+            Some(legacy.analysis_path.as_str()),
+            modern.analysis_data_file_path.as_deref()
+        );
+        assert!(device_path(&root, &legacy.path)?.is_file());
+        let dat = device_path(&root, &legacy.analysis_path)?;
+        for extension in ["DAT", "EXT", "2EX"] {
+            let mut analysis = Anlz::load(dat.with_extension(extension))?;
+            assert_eq!(analysis.get_path()?.as_deref(), Some(legacy.path.as_str()));
+        }
+    }
 
     let wav = hound::WavReader::open(root.join("Contents/01 Intro.wav"))?;
     assert_eq!(wav.spec().sample_rate, 44_100);
@@ -35,6 +62,72 @@ fn exports_a_playable_track_in_both_libraries() -> Result<(), Box<dyn Error>> {
     assert_eq!(wav.spec().sample_format, hound::SampleFormat::Int);
     assert_eq!(wav.duration(), 352_800);
     Ok(())
+}
+
+#[test]
+fn preserves_fixture_preparation() -> Result<(), Box<dyn Error>> {
+    let parent = tempfile::tempdir()?;
+    let root = export_fixture(parent.path())?;
+    let mut legacy = DeviceLibrary::new(root.join("PIONEER/rekordbox"))?;
+    let track = legacy
+        .get_contents()?
+        .into_iter()
+        .find(|track| track.path == "/Contents/01 Intro.wav")
+        .expect("intro track");
+    assert_eq!(track.bpmx100, 12_000);
+    let dat_path = device_path(&root, &track.analysis_path)?;
+    let mut dat = Anlz::load(&dat_path)?;
+    let grid = dat.get_beat_grid()?.expect("beatgrid");
+    assert_eq!(
+        (
+            grid.beats[0].time,
+            grid.beats[0].beat_number,
+            grid.beats[0].tempo
+        ),
+        (500, 1, 12_000)
+    );
+    assert_eq!(grid.beats[1].time, 1_000);
+    let hot = &dat.get_hot_cues()?.expect("hot cues").cues[0];
+    assert_eq!(
+        (hot.hot_cue, hot.time, &hot.cue_type),
+        (1, 1_000, &CueType::Point)
+    );
+    let memory = &dat.get_memory_cues()?.expect("memory cues").cues;
+    assert_eq!(
+        (memory[0].time, &memory[0].cue_type),
+        (1_500, &CueType::Point)
+    );
+    assert_eq!(
+        (
+            memory[1].time,
+            memory[1].loop_time,
+            &memory[1].cue_type,
+            &memory[1].status
+        ),
+        (2_000, 4_000, &CueType::Loop, &CueStatus::Active)
+    );
+    let preview = &dat.get_waveform_preview()?.expect("preview").data;
+    assert_eq!(preview.len(), 400);
+    assert!(preview.iter().any(|column| column.height() > 2));
+
+    let mut ext = Anlz::load(dat_path.with_extension("EXT"))?;
+    assert_eq!(
+        ext.get_waveform_detail()?.expect("detail").data.len(),
+        1_200
+    );
+    let extended = &ext
+        .get_extended_memory_cues()?
+        .expect("extended memory")
+        .cues[1];
+    assert_eq!(
+        (extended.time, extended.loop_time, extended.loop_numerator),
+        (2_000, 4_000, 4)
+    );
+    Ok(())
+}
+
+fn device_path(root: &Path, path: &str) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(root.join(path.strip_prefix('/').ok_or("missing device path root")?))
 }
 
 #[test]
