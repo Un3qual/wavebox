@@ -75,3 +75,6 @@ mod tests {
         assert!(detect_pulse(std::iter::repeat_n(0.0, 48_000), 1, 8_000).is_err());
     }
 }
+
+#[cfg(feature = "neural")]
+pub mod neural;

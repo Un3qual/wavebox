@@ -132,7 +132,7 @@ impl Default for Channel {
 impl Channel {
     fn allow_load(&mut self) -> bool {
         if self.transport.is_playing() {
-            self.error = Some("Pause this deck before loading another track".into());
+            self.error = Some("Pause deck before loading".into());
             false
         } else {
             true

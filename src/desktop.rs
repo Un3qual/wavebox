@@ -7,6 +7,7 @@ mod performance;
 mod preparation;
 mod style;
 mod text_field;
+mod track_analysis;
 mod wave_pointer;
 mod waveform;
 
@@ -734,7 +735,10 @@ impl PreviewDeck {
                         |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
                     )
                     .when(
-                        self.library.active.is_some() && tracks > 0 && !self.performance.active,
+                        self.library.playlists.iter().any(|playlist| {
+                            self.library.active == Some(playlist.id) && !playlist.is_collection()
+                        }) && tracks > 0
+                            && !self.performance.active,
                         |toolbar| {
                             toolbar.child(
                                 icon_button("export-usb", Icon::Export, "Export playlist to USB")
@@ -742,6 +746,29 @@ impl PreviewDeck {
                                         cx.listener(|deck, _, _, cx| deck.toggle_usb_options(cx)),
                                     ),
                             )
+                        },
+                    )
+                    .when(
+                        !self.performance.active && self.library.active.is_some() && tracks > 0,
+                        |toolbar| {
+                            toolbar.child(
+                                icon_button("batch-analysis", Icon::Wave, "Analyze playlist")
+                                    .on_click(
+                                        cx.listener(|deck, _, _, cx| {
+                                            deck.toggle_analysis_panel(cx)
+                                        }),
+                                    ),
+                            )
+                        },
+                    )
+                    .when(
+                        !self.performance.active
+                            && self.library.active.is_some()
+                            && !self.has_native_playlist(),
+                        |toolbar| {
+                            toolbar.child(header_button("missing-media", "Missing").on_click(
+                                cx.listener(|deck, _, _, cx| deck.show_missing_media(cx)),
+                            ))
                         },
                     )
                     .when(!self.performance.active, |toolbar| {
@@ -1082,6 +1109,17 @@ impl Render for PreviewDeck {
                         }),
                 )
             })
+            .when(
+                !self.performance.active && self.library.analysis.open,
+                |workspace| workspace.child(self.analysis_panel(cx)),
+            )
+            .when_some(
+                self.library
+                    .sync_plan
+                    .as_ref()
+                    .filter(|_| !self.performance.active),
+                |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
+            )
             .when_some(self.library.message.clone(), |view, message| {
                 view.child(
                     div()
@@ -1111,7 +1149,17 @@ impl Render for PreviewDeck {
                     .border_color(rgb(LINE))
                     .flex()
                     .child(self.library_panel(cx))
-                    .child(self.render_tracks(cx)),
+                    .when_some(
+                        self.library
+                            .missing
+                            .as_deref()
+                            .filter(|_| !self.performance.active),
+                        |library, tracks| library.child(self.missing_media_panel(tracks, cx)),
+                    )
+                    .when(
+                        self.library.missing.is_none() || self.performance.active,
+                        |library| library.child(self.render_tracks(cx)),
+                    ),
             )
     }
 }

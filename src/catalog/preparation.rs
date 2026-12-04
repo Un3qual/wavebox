@@ -64,6 +64,11 @@ pub enum PreparationEdit<'a> {
         before: &'a [GridAnchor],
         after: &'a [GridAnchor],
     },
+    /// Add a detected grid only while the file and empty grid still match.
+    DetectedGrid {
+        media: &'a Path,
+        anchor: &'a GridAnchor,
+    },
 }
 
 /// Read the effective cues, saved loops, and beatgrid for a Wavebox track.
@@ -158,6 +163,23 @@ pub fn save_track_preparation(
                 }
                 current.marks.push(PositionMark::hot_cue(slot, position_us));
                 (Some(serde_json::to_string(&current.marks)?), None)
+            }
+            PreparationEdit::DetectedGrid { media, anchor } => {
+                #[derive(QueryableByName)]
+                struct Location {
+                    #[diesel(sql_type = Nullable<Text>)]
+                    local_path: Option<String>,
+                }
+                let stored = sql_query("SELECT local_path FROM tracks WHERE id = ?")
+                    .bind::<BigInt, _>(id).get_result::<Location>(connection)?;
+                if !current.grid.is_empty() || stored.local_path.as_deref() != media.to_str() {
+                    return Err(stale().into());
+                }
+                if anchor.start_us < 0 || !anchor.bpm.is_finite() || anchor.bpm <= 0.0 || anchor.beat <= 0 {
+                    return Err(invalid("Invalid detected beatgrid anchor").into());
+                }
+                current.grid.push(anchor.clone());
+                (None, Some(serde_json::to_string(&current.grid)?))
             }
             PreparationEdit::Grid {before, after} => {
                 if current.grid != before { return Err(stale().into()); }

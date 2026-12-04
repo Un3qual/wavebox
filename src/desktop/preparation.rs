@@ -1,6 +1,7 @@
-use std::{fs::File, path::Path, sync::Arc, time::Duration};
-
-use rodio::{Decoder, Source};
+use std::{
+    sync::{Arc, atomic::AtomicBool},
+    time::Duration,
+};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, point,
@@ -262,7 +263,7 @@ impl PreviewDeck {
         self.reset_anchor(cx);
     }
 
-    fn reset_anchor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn reset_anchor(&mut self, cx: &mut Context<Self>) {
         let anchor = self.preparation().and_then(|prep| {
             prep.grid
                 .iter()
@@ -502,7 +503,15 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { analyze_and_save_grid(&catalog, id, &media) })
+                .spawn(async move {
+                    super::track_analysis::analyze_track(
+                        &catalog,
+                        id,
+                        &media,
+                        None,
+                        &AtomicBool::new(false),
+                    )
+                })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.editor.analyzing = false;
@@ -511,7 +520,7 @@ impl PreviewDeck {
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));
                 match result {
-                    Ok(preparation) => {
+                    Ok((preparation, _)) => {
                         deck.show_saved_preparation(id, preparation);
                         if is_loaded {
                             deck.reset_anchor(cx);
@@ -956,34 +965,6 @@ impl PreviewDeck {
                     }),
             )
     }
-}
-
-fn analyze_and_save_grid(
-    catalog: &Path,
-    id: i64,
-    media: &Path,
-) -> Result<TrackPreparation, Box<dyn std::error::Error + Send + Sync>> {
-    if !catalog_track_preparation(catalog, id)?.grid.is_empty() {
-        return Err("This track already has a beatgrid.".into());
-    }
-    let decoder = Decoder::try_from(File::open(media)?)?;
-    let channels = usize::from(decoder.channels().get());
-    let rate = decoder.sample_rate().get();
-    let estimate = beat_grid::detect_pulse(decoder, channels, rate)?;
-    let anchors = [GridAnchor {
-        start_us: (estimate.grid.first_beat * 1_000_000.0).round() as i64,
-        bpm: estimate.grid.bpm,
-        meter: "4/4".into(),
-        beat: 1,
-    }];
-    save_track_preparation(
-        catalog,
-        id,
-        PreparationEdit::Grid {
-            before: &[],
-            after: &anchors,
-        },
-    )
 }
 
 #[cfg(test)]

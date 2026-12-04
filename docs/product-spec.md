@@ -44,6 +44,7 @@ The priority is local library management, set preparation, USB and SD export, an
 
 ### 2. Library migration and set preparation
 
+- Wavebox imports a complete Rekordbox XML collection and its nested playlists. Missing-media search and folder relink preserve local preparation. An opt-in Beat This model adds cancellable batch BPM and downbeat analysis. [Workflow verification](superpowers/plans/2026-12-04-wavebox-collection-and-performance.md#verification)
 - Wavebox creates native playlists, adds audio from files or folders, and reorders entries. Preparation estimates a constant BPM and beatgrid for ungridded local tracks using the reusable fitter extracted from AutoLight. [Local workflow spec](superpowers/specs/2026-12-04-wavebox-local-dj-workflows.md)
 
 - Import local tracks and folder trees, local Apple Music or iTunes libraries, Rekordbox XML, and M3U, M3U8, and PLS playlists. Expand to supported Rekordbox desktop databases, backups, and device libraries without writing back to the import source. Handle earlier Rekordbox collections and external collections where formats can be verified. Export Rekordbox-compatible XML, playlist text, and M3U8. Include a migration report and a comparison of sensitive preparation data and playlist order.
@@ -53,6 +54,8 @@ The priority is local library management, set preparation, USB and SD export, an
 - Prepare tracks using overview and zoomed waveforms with blue, multicolor, and three-band views. Edit cue labels, colors, and hot-cue slots, memory cues, saved and active loops, cue banks, and beatgrids, with quantized controls where appropriate. Audition mix points with linked two-track transport, beat jump, EQ, and key and tempo adjustment, and save pairs that mix well. [Collection and Export mode manual](https://cdn.rekordbox.com/files/20261125175011/rekordbox7.3.0_manual_EN.pdf#page=6)
 
 ### 3. USB and SD sync and recovery
+
+- Wavebox previews and applies incremental dual-format updates for one playlist on Wavebox-managed media. Disposable FAT32 and journaled HFS+ images passed publication and independent readback. [Workflow verification](superpowers/plans/2026-12-04-wavebox-collection-and-performance.md#verification)
 
 - Publish and update Device Library and OneLibrary on the same removable medium by default. Cover playlist and folder selection, incremental sync, track and analysis updates, storage and filesystem checks, duplicate playlist cleanup, and reconciling mismatched libraries with a preview of changes. Cover FAT16, FAT32, exFAT, and HFS+ where the host, medium, and player support them. Check path and codec limits per device and preserve audio, artwork, waveform, beatgrid, cue, loop, and other compatible metadata.
 - Adopt and update a drive prepared by Rekordbox, including drives whose two libraries have different playlists or histories. Preview reconciliation and preserve the supported booth edits and history in the adopted library. Browse and import existing device tracks, playlists, and cue banks. Bring back histories, cues, loops, grids, ratings, and other supported booth edits from Wavebox-managed drives too. Export and import device profiles and My Settings where the target supports them. Back up a device library and restore it onto a replacement drive. Preserve unrelated content and report changes that cannot round-trip.
@@ -71,6 +74,8 @@ The priority is local library management, set preparation, USB and SD export, an
 - Performance places the two decks around a central mixer beneath stacked waveforms, with the shared library below. [DJ layout design](superpowers/specs/2026-12-04-wavebox-dj-layout-design.md) · [Implementation and verification](superpowers/plans/2026-12-04-wavebox-dj-layout.md)
 
 - The mixer has beat-synced Echo with per-deck enables, four beat divisions, and a shared wet/dry control. [Local workflow verification](superpowers/plans/2026-12-04-wavebox-local-dj-workflows.md#verification)
+
+- Performance has manual loop In/Out, Reloop, memory cue navigation, and playing-deck load protection. [Workflow verification](superpowers/plans/2026-12-04-wavebox-collection-and-performance.md#verification)
 
 - Build two- and four-deck performance with keyboard, pointer, and supported touch controls. Cover transport, load protection, cue and gate behavior, search and needle seek, tempo range and reset, pitch bend, jog and vinyl scratch, reverse and slip, hot and memory cues, manual and beat loops, reloop, beat jump, quantize, tempo and beat sync, master deck, key lock, key shift, and key sync. Include elapsed and remaining time, beat position, and configurable stacked and deck views.
 - Provide internal and external mixer routing, multichannel device selection, channel gain and auto gain, level meters, EQ and isolator, filter, faders and curves, crossfader assignment, headphone monitoring and cue mix, master and booth output where available, and computer speaker output. Support line and microphone input, talkover and mic controls where applicable, and recording from the mix or an external input including vinyl capture.

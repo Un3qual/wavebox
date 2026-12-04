@@ -1,0 +1,211 @@
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+
+use beat_grid::neural::BeatModel;
+use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
+
+use crate::catalog_playlist_tracks;
+
+use super::PreviewDeck;
+use crate::desktop::{LINE, MUTED, TrackId, header_button, track_analysis::analyze_track};
+
+#[derive(Default)]
+pub(in crate::desktop) struct BatchAnalysis {
+    pub open: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    status: Option<String>,
+}
+
+impl PreviewDeck {
+    pub(in crate::desktop) fn toggle_analysis_panel(&mut self, cx: &mut Context<Self>) {
+        self.library.analysis.open = !self.library.analysis.open;
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn analysis_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let running = self.library.analysis.cancel.is_some();
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .px_3()
+            .gap_2()
+            .h_9()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(
+                        self.library
+                            .analysis
+                            .status
+                            .clone()
+                            .unwrap_or_else(|| "Analyze ungridded tracks in this playlist".into()),
+                    ),
+            )
+            .when(!running, |row| {
+                row.child(
+                    header_button("batch-fast-analysis", "Fast BPM")
+                        .on_click(cx.listener(|deck, _, _, cx| deck.analyze_playlist(None, cx))),
+                )
+                .child(
+                    header_button("batch-model-analysis", "BPM + downbeats…")
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_beat_model(cx))),
+                )
+            })
+            .when(running, |row| {
+                row.child(
+                    header_button("cancel-batch-analysis", "Cancel").on_click(cx.listener(
+                        |deck, _, _, cx| {
+                            if let Some(cancel) = &deck.library.analysis.cancel {
+                                cancel.store(true, Ordering::Relaxed);
+                                deck.library.analysis.status = Some("Stopping analysis…".into());
+                                cx.notify();
+                            }
+                        },
+                    )),
+                )
+            })
+            .child(
+                header_button("close-analysis-panel", "Close")
+                    .on_click(cx.listener(|deck, _, _, cx| deck.toggle_analysis_panel(cx))),
+            )
+    }
+
+    fn choose_beat_model(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy || self.library.analysis.cancel.is_some() {
+            return;
+        }
+        self.library.busy = true;
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the Beat This model folder".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let selected = chooser.await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match selected {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.into_iter().next() {
+                            deck.analyze_playlist(Some(path), cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        deck.library.analysis.status =
+                            Some(format!("Could not choose models: {error}"))
+                    }
+                    Err(error) => {
+                        deck.library.analysis.status =
+                            Some(format!("Could not choose models: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn analyze_playlist(&mut self, model_path: Option<PathBuf>, cx: &mut Context<Self>) {
+        let Some(playlist) = self
+            .library
+            .active
+            .filter(|_| !self.library.busy && self.library.analysis.cancel.is_none())
+        else {
+            return;
+        };
+        let catalog = Arc::new(self.library.path.clone());
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.library.analysis.cancel = Some(cancel.clone());
+        let title = self.playlist.clone();
+        self.library.analysis.status = Some(format!("{title} · Preparing analysis…"));
+        cx.spawn(async move |view, cx| {
+            let prepare_catalog = catalog.clone();
+            let prepare_cancel = cancel.clone();
+            let prepared = cx.background_executor().spawn(async move {
+                let mut seen = HashSet::new();
+                let mut skipped_grids = 0;
+                let mut unavailable = 0;
+                let mut work = Vec::new();
+                for track in catalog_playlist_tracks(&prepare_catalog, playlist)? {
+                    if !seen.insert(track.id) { continue; }
+                    if track.bpm.is_some() { skipped_grids += 1; continue; }
+                    match track.local_path.map(PathBuf::from).filter(|path| path.is_file()) {
+                        Some(path) => work.push((track.id, path)),
+                        None => unavailable += 1,
+                    }
+                }
+                let model = match model_path.filter(|_| !work.is_empty()) {
+                    Some(path) => Some(Box::new(BeatModel::load(&path, prepare_cancel).map_err(|e| format!("{e:#}"))?)),
+                    None => None,
+                };
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, skipped_grids, unavailable, model))
+            }).await;
+            let status = match prepared {
+                Ok((work, skipped_grids, unavailable, mut model)) => {
+                    let total = work.len();
+                    let mut saved = 0;
+                    let mut failed = 0;
+                    let mut review = 0;
+                    let mut first_error = None;
+                    for (i, (id, path)) in work.into_iter().enumerate() {
+                        if cancel.load(Ordering::Relaxed) { break; }
+                        if view.update(cx, |deck, cx| {
+                            deck.library.analysis.status = Some(format!("{title} · Analyzing {} of {total}…", i + 1));
+                            cx.notify();
+                        }).is_err() { return; }
+                        let catalog = catalog.clone();
+                        let worker_cancel = cancel.clone();
+                        let (next_model, result) = cx.background_executor().spawn(async move {
+                            let result = analyze_track(&catalog, id, &path, model.as_deref_mut(), &worker_cancel);
+                            (model, result)
+                        }).await;
+                        model = next_model;
+                        match result {
+                            Ok((preparation, bar_aligned)) => {
+                                saved += 1;
+                                review += usize::from(!bar_aligned);
+                                if view.update(cx, |deck, cx| {
+                                    deck.show_saved_preparation(id, preparation);
+                                    if deck.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
+                                        deck.reset_anchor(cx);
+                                    }
+                                    cx.notify();
+                                }).is_err() { return; }
+                            }
+                            Err(_) if cancel.load(Ordering::Relaxed) => break,
+                            Err(error) => { failed += 1; first_error.get_or_insert_with(|| error.to_string()); }
+                        }
+                    }
+                    let prefix = if cancel.load(Ordering::Relaxed) { "Stopped · " } else { "" };
+                    let mut status = format!("{prefix}{saved} saved · {skipped_grids} existing · {unavailable} unavailable · {failed} failed · {review} review beat 1");
+                    if saved == 0 && let Some(error) = first_error { status.push_str(&format!(" · {error}")); }
+                    status
+                }
+                Err(_) if cancel.load(Ordering::Relaxed) => "Analysis cancelled".into(),
+                Err(error) => format!("Could not start analysis: {error}"),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.analysis.cancel = None;
+                deck.library.analysis.status = Some(format!("{status} · {title}"));
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+}

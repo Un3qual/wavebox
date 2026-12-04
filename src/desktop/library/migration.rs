@@ -1,0 +1,263 @@
+use std::path::PathBuf;
+
+use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
+
+use crate::{
+    MissingMediaTrack, catalog_missing_media, catalog_playlists, import_rekordbox_collection,
+    relink_missing_media,
+};
+
+use super::{PreviewDeck, prepare_catalog};
+use crate::desktop::{LINE, MUTED, header_button};
+
+impl PreviewDeck {
+    pub(super) fn import_collection(&mut self, source: PathBuf, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = Some("Importing collection…".into());
+        let catalog = self.library.path.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    prepare_catalog(&catalog)?;
+                    let report = import_rekordbox_collection(&source, &catalog)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                        report,
+                        catalog_playlists(&catalog)?,
+                    ))
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok((report, playlists)) => {
+                        deck.library.playlists = playlists;
+                        deck.open_playlist(report.collection_id, cx);
+                        let warnings = report
+                            .warnings
+                            .iter()
+                            .filter(|warning| {
+                                !matches!(warning.kind, "missing_media" | "unavailable_media")
+                            })
+                            .count();
+                        let mut message = format!(
+                            "Imported {} tracks · {} playlists · {} unavailable",
+                            report.tracks, report.playlists, report.missing
+                        );
+                        if warnings != 0 || report.omitted_warnings != 0 {
+                            message.push_str(&format!(
+                                " · {warnings} other warnings · {} omitted",
+                                report.omitted_warnings
+                            ));
+                        }
+                        deck.library.message = Some(message);
+                    }
+                    Err(error) => {
+                        deck.library.message = Some(format!("Collection import failed: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn show_missing_media(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.library.active.filter(|_| !self.library.busy) else {
+            return;
+        };
+        let catalog = self.library.path.clone();
+        self.library.busy = true;
+        self.library.message = Some("Checking media locations…".into());
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { catalog_missing_media(&catalog, playlist) })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = None;
+                match result {
+                    Ok(tracks) => deck.library.missing = Some(tracks),
+                    Err(error) => {
+                        deck.library.message = Some(format!("Could not check media: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose_relink_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(playlist) = self.library.active.filter(|_| !self.library.busy) else {
+            return;
+        };
+        self.library.busy = true;
+        let catalog = self.library.path.clone();
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose the root folder containing your moved audio".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = match chooser.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(directory) => {
+                        let _ = view.update(cx, |deck, cx| {
+                            deck.library.message = Some("Finding missing audio…".into());
+                            cx.notify();
+                        });
+                        cx.background_executor()
+                            .spawn(async move {
+                                let report = relink_missing_media(&catalog, playlist, &directory)?;
+                                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
+                                    report,
+                                    catalog_missing_media(&catalog, playlist)?,
+                                )))
+                            })
+                            .await
+                    }
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string().into()),
+                Err(error) => Err(error.to_string().into()),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(Some((report, remaining))) => {
+                        deck.open_playlist(playlist, cx);
+                        deck.library.missing = Some(remaining);
+                        deck.library.message = Some(format!(
+                            "Relinked {} · {} ambiguous · {} unmatched",
+                            report.relinked, report.ambiguous, report.unmatched
+                        ));
+                    }
+                    Ok(None) => {}
+                    Err(error) => deck.library.message = Some(format!("Relink failed: {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn missing_media_panel(
+        &self,
+        tracks: &[MissingMediaTrack],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .h(px(41.0))
+                    .flex_none()
+                    .border_b_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(format!("Missing audio · {}", tracks.len())),
+                    )
+                    .when(!tracks.is_empty(), |row| {
+                        row.child(
+                            header_button("relink-folder", "Relink folder").on_click(
+                                cx.listener(|deck, _, _, cx| deck.choose_relink_folder(cx)),
+                            ),
+                        )
+                    })
+                    .child(
+                        header_button("close-missing", "Close").on_click(cx.listener(
+                            |deck, _, _, cx| {
+                                if !deck.library.busy {
+                                    deck.library.missing = None;
+                                    cx.notify();
+                                }
+                            },
+                        )),
+                    ),
+            )
+            .when(tracks.is_empty(), |panel| {
+                panel.child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .justify_center()
+                        .items_center()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("No missing audio"),
+                )
+            })
+            .when(!tracks.is_empty(), |panel| {
+                panel.child(
+                    uniform_list(
+                        "missing-media-list",
+                        tracks.len(),
+                        cx.processor(|deck, range: std::ops::Range<usize>, _, _| {
+                            let Some(tracks) = &deck.library.missing else {
+                                return Vec::new();
+                            };
+                            range
+                                .filter_map(|index| tracks.get(index))
+                                .map(|track| {
+                                    div()
+                                        .h_11()
+                                        .px_3()
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .text_sm()
+                                        .border_b_1()
+                                        .border_color(rgb(LINE))
+                                        .child(
+                                            div().truncate().child(
+                                                track
+                                                    .title
+                                                    .as_deref()
+                                                    .unwrap_or("Untitled track")
+                                                    .to_owned(),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(rgb(MUTED))
+                                                .child(
+                                                    track
+                                                        .local_path
+                                                        .as_deref()
+                                                        .unwrap_or(&track.location)
+                                                        .to_owned(),
+                                                ),
+                                        )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h_0()
+                    .w_full(),
+                )
+            })
+    }
+}

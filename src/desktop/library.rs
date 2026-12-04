@@ -1,8 +1,10 @@
+mod analysis;
 mod local;
+mod migration;
 mod usb;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -25,7 +27,12 @@ pub(super) struct Library {
     pub(super) name: Entity<TextField>,
     naming: bool,
     usb_options: bool,
+    usb_sync_mode: bool,
+    pub sync_plan: Option<crate::CatalogSyncPlan>,
     pub exported: Option<PathBuf>,
+    pub missing: Option<Vec<crate::MissingMediaTrack>>,
+    pub analysis: analysis::BatchAnalysis,
+    collapsed_folders: HashSet<(String, Vec<String>)>,
 }
 
 struct ImportPicker {
@@ -45,7 +52,12 @@ impl Library {
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Playlist name", cx)),
             naming: false,
             usb_options: false,
+            usb_sync_mode: false,
+            sync_plan: None,
             exported: None,
+            missing: None,
+            analysis: analysis::BatchAnalysis::default(),
+            collapsed_folders: HashSet::new(),
         }
     }
 }
@@ -66,7 +78,11 @@ pub(super) fn default_catalog_path() -> PathBuf {
 }
 
 fn playlist_label(path: &[String]) -> String {
-    path.join(" › ")
+    if path.is_empty() {
+        "Collection".to_owned()
+    } else {
+        path.join(" › ")
+    }
 }
 
 fn prepare_catalog(path: &Path) -> std::io::Result<()> {
@@ -111,11 +127,8 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok(Some((source, paths))) if !paths.is_empty() => {
+                    Ok(Some((source, paths))) => {
                         deck.library.import = Some(ImportPicker { source, paths });
-                    }
-                    Ok(Some(_)) => {
-                        deck.library.message = Some("The XML contains no playlists".into())
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -195,7 +208,9 @@ impl PreviewDeck {
         match catalog_playlist_tracks(&self.library.path, id) {
             Ok(tracks) => {
                 self.library.import = None;
+                self.library.missing = None;
                 self.library.usb_options = false;
+                self.library.sync_plan = None;
                 self.library.exported = None;
                 self.library.active = Some(id);
                 self.library.message = None;
@@ -214,6 +229,14 @@ impl PreviewDeck {
             .min_h_0()
             .px_2();
         let label = if let Some(ImportPicker { source, paths }) = &self.library.import {
+            let collection = source.clone();
+            content = content.child(
+                library_row(("xml-collection", 0), "Import whole collection".into()).on_click(
+                    cx.listener(move |deck, _, _, cx| {
+                        deck.import_collection(collection.clone(), cx)
+                    }),
+                ),
+            );
             content = content.children(paths.iter().enumerate().map(|(index, path)| {
                 let source = source.clone();
                 let path = path.clone();
@@ -223,55 +246,79 @@ impl PreviewDeck {
                     }),
                 )
             }));
-            "Choose a playlist"
+            "Import Rekordbox"
         } else {
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
             }
-            content = content.children(self.library.playlists.iter().map(|playlist| {
+            let mut shown_folders = HashSet::new();
+            for playlist in &self.library.playlists {
+                let mut hidden = false;
+                for depth in 1..playlist.path.len() {
+                    let key = (playlist.source.clone(), playlist.path[..depth].to_vec());
+                    let collapsed = self.library.collapsed_folders.contains(&key);
+                    if shown_folders.insert(key.clone()) {
+                        let marker = if collapsed { "▸" } else { "▾" };
+                        let title = format!("{marker} {}", playlist.path[depth - 1]);
+                        content = content.child(
+                            library_row(("playlist-folder", shown_folders.len()), title.into())
+                                .pl(px(8.0 + (depth - 1).min(5) as f32 * 9.0))
+                                .text_color(rgb(MUTED))
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    if !deck.library.collapsed_folders.remove(&key) {
+                                        deck.library.collapsed_folders.insert(key.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    if collapsed {
+                        hidden = true;
+                        break;
+                    }
+                }
+                if hidden {
+                    continue;
+                }
                 let id = playlist.id;
                 let active = self.library.active == Some(id);
                 let source = (path_counts[playlist.path.as_slice()] > 1).then(|| {
-                    let source = Path::new(&playlist.source);
-                    source.parent().and_then(Path::file_name).map_or_else(
-                        || source.to_string_lossy().into_owned(),
-                        |parent| {
-                            format!(
-                                "{}/{}",
-                                parent.to_string_lossy(),
-                                source.file_name().unwrap_or_default().to_string_lossy()
-                            )
-                        },
-                    )
+                    Path::new(&playlist.source)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
                 });
-                let row = library_row(
-                    ("saved-playlist", id as usize),
-                    playlist_label(&playlist.path).into(),
+                let title = playlist.path.last().map_or("Collection", String::as_str);
+                let row = library_row(("saved-playlist", id as usize), title.to_owned().into()).pl(
+                    px(8.0 + playlist.path.len().saturating_sub(1).min(5) as f32 * 9.0),
                 );
-                row.when_some(source, |row, source| {
-                    row.h_11()
-                        .flex_col()
-                        .items_start()
-                        .justify_center()
-                        .gap_0()
-                        .child(
-                            div()
-                                .w_full()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(source),
-                        )
-                })
-                .when(active, |row| {
-                    row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                })
-                .on_click(cx.listener(move |deck, _, window, cx| {
-                    deck.open_playlist(id, cx);
-                    deck.table_focus.focus(window);
-                }))
-            }));
+                content = content.child(
+                    row.when_some(source, |row, source| {
+                        row.h_11()
+                            .flex_col()
+                            .items_start()
+                            .justify_center()
+                            .gap_0()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(source),
+                            )
+                    })
+                    .when(active, |row| {
+                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(move |deck, _, window, cx| {
+                        deck.open_playlist(id, cx);
+                        deck.table_focus.focus(window);
+                    })),
+                );
+            }
             if self.library.playlists.is_empty() {
                 content = content.child(
                     div()

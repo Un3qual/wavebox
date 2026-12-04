@@ -448,3 +448,80 @@ fn rejects_unrelated_databases_and_rolls_back_failed_refreshes() {
         ["Night Set"]
     );
 }
+
+#[test]
+fn a_detected_grid_cannot_replace_a_grid_or_use_a_stale_audio_path() {
+    use wavebox::{
+        GridAnchor, PreparationEdit, add_local_audio, catalog_playlist_tracks,
+        catalog_track_preparation, create_native_playlist, save_track_preparation,
+    };
+
+    let fixture = Fixture::new();
+    let playlist = create_native_playlist(&fixture.catalog, "Local tracks").unwrap();
+    assert_eq!(
+        add_local_audio(
+            &fixture.catalog,
+            playlist,
+            std::slice::from_ref(&fixture.audio)
+        )
+        .unwrap()
+        .added,
+        1
+    );
+    let track = &catalog_playlist_tracks(&fixture.catalog, playlist).unwrap()[0];
+    let path = Path::new(track.local_path.as_deref().unwrap());
+    let anchor = GridAnchor {
+        start_us: 100_000,
+        bpm: 124.0,
+        meter: "4/4".to_owned(),
+        beat: 1,
+    };
+    let incorrect = fixture.directory.path().join("moved.wav");
+    assert!(
+        save_track_preparation(
+            &fixture.catalog,
+            track.id,
+            PreparationEdit::DetectedGrid {
+                media: &incorrect,
+                anchor: &anchor
+            }
+        )
+        .is_err()
+    );
+    assert!(
+        catalog_track_preparation(&fixture.catalog, track.id)
+            .unwrap()
+            .grid
+            .is_empty()
+    );
+    let manual = GridAnchor {
+        bpm: 128.0,
+        ..anchor.clone()
+    };
+    save_track_preparation(
+        &fixture.catalog,
+        track.id,
+        PreparationEdit::Grid {
+            before: &[],
+            after: std::slice::from_ref(&manual),
+        },
+    )
+    .unwrap();
+    assert!(
+        save_track_preparation(
+            &fixture.catalog,
+            track.id,
+            PreparationEdit::DetectedGrid {
+                media: path,
+                anchor: &anchor
+            }
+        )
+        .is_err()
+    );
+    assert_eq!(
+        catalog_track_preparation(&fixture.catalog, track.id)
+            .unwrap()
+            .grid,
+        [manual]
+    );
+}
