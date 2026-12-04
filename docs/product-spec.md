@@ -33,7 +33,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - Follow the approved brief for export safety, fixture inputs, tests, and sequencing. RX3 hardware playback and independent OneLibrary software verification are sufficient for this milestone. A modern player's hardware support is claimed after its physical playback check. [Approved detailed design](superpowers/specs/2026-12-03-wavebox-dual-format-export-design.md)
 - The headless fixture loads on the XDJ-RX3 with a waveform, hot cues, and memory cues. Both packaged revisions passed the **Playlist** order and Intro hot cue checks. [Fixture implementation plan](superpowers/plans/2026-12-03-dual-format-export-fixture.md) · [Verification record](testing/usb-export-fixture.md)
 - Managed re-export and interruption recovery have passed software checks on journaled HFS+ and FAT32. Managed re-export after the RX3 writes to the stick remains open. [Managed re-export spec](superpowers/specs/2026-12-03-wavebox-managed-export.md) · [Verification record](testing/usb-export-fixture.md#check-a-managed-re-export)
-- Start the desktop workflow with a single GPUI deck for previewing the fixture tracks. [Preview deck spec](superpowers/specs/2026-12-03-wavebox-gpui-preview-deck.md) · [Implementation plan](superpowers/plans/2026-12-03-gpui-preview-deck.md)
+- The GPUI preview deck plays the fixture tracks on macOS and supports waveform seeking. [Preview deck spec](superpowers/specs/2026-12-03-wavebox-gpui-preview-deck.md) · [Launch and verification](superpowers/plans/2026-12-03-gpui-preview-deck.md#launch-and-verification)
 
 ### 2. Library migration and set preparation
 

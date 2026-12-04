@@ -4,13 +4,24 @@ version = "0.1.0"
 edition = "2024"
 license = "GPL-3.0-only"
 publish = false
+default-run = "wavebox-export-fixture"
+
+[features]
+desktop = ["dep:gpui", "dep:rodio"]
+
+[[bin]]
+name = "wavebox"
+path = "src/bin/wavebox.rs"
+required-features = ["desktop"]
 
 [dependencies]
 # This release has a hardware-tested DeviceSQL writer and no SQLite dependency.
 baken-export = "=4.3.0"
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 hound = "3.5"
 rbox = { version = "=0.3.2", default-features = false, features = ["device-library", "one-library", "anlz", "bundled-vendored-openssl"] }
+rodio = { version = "=0.22.2", default-features = false, features = ["playback"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

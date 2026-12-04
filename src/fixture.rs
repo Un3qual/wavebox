@@ -10,10 +10,39 @@ use crate::export::{
     write_libraries,
 };
 
-const SAMPLE_RATE: u32 = 44_100;
+pub(crate) const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
 const BIT_DEPTH: u16 = 16;
 const DURATION_SECS: u32 = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) struct FixtureTrack {
+    pub id: i64,
+    pub title: &'static str,
+    pub file_name: &'static str,
+    pub tone_hz: u16,
+}
+
+pub(crate) const FIXTURE_TRACKS: [FixtureTrack; 3] = [
+    FixtureTrack {
+        id: 103,
+        title: "Finale",
+        file_name: "03 Finale.wav",
+        tone_hz: 330,
+    },
+    FixtureTrack {
+        id: 101,
+        title: "Intro",
+        file_name: "01 Intro.wav",
+        tone_hz: 220,
+    },
+    FixtureTrack {
+        id: 102,
+        title: "Élan",
+        file_name: "02 Élan.wav",
+        tone_hz: 110,
+    },
+];
 
 /// Which playlist order and cue position to export for the USB fixture.
 #[derive(Clone, Copy)]
@@ -60,17 +89,19 @@ fn write_fixture(
 ) -> Result<(), Box<dyn Error>> {
     let contents = root.join("Contents");
     fs::create_dir(&contents)?;
-    let mut sources = [
-        (103, "Finale", "03 Finale.wav", 330, 1_000),
-        (101, "Intro", "01 Intro.wav", 220, 1_000),
-        (102, "Élan", "02 Élan.wav", 110, 1_000),
-    ];
-    if let FixtureRevision::Edited = revision {
-        sources[1].4 = 1_250;
+    let mut sources = FIXTURE_TRACKS;
+    let edited = matches!(revision, FixtureRevision::Edited);
+    if edited {
         sources.rotate_left(1);
     }
-    let mut tracks = Vec::new();
-    for (id, title, file_name, tone_hz, hot_cue_ms) in sources {
+    let mut tracks = Vec::with_capacity(sources.len());
+    for FixtureTrack {
+        id,
+        title,
+        file_name,
+        tone_hz,
+    } in sources
+    {
         let path = contents.join(file_name);
         write_wav(&path, tone_hz)?;
         tracks.push(PreparedTrack {
@@ -86,7 +117,7 @@ fn write_fixture(
             preparation: Preparation {
                 bpm: 120,
                 downbeat_ms: 500,
-                hot_cue_ms,
+                hot_cue_ms: if edited && id == 101 { 1_250 } else { 1_000 },
                 memory_cue_ms: 1_500,
                 saved_loop_ms: 2_000..4_000,
             },
@@ -103,14 +134,19 @@ fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
         sample_format: SampleFormat::Int,
     };
     let mut wav = WavWriter::create(path, spec)?;
-    for frame in 0..SAMPLE_RATE * DURATION_SECS {
-        let pulse_time = (frame % (SAMPLE_RATE / 2)) as f32 / SAMPLE_RATE as f32;
-        let envelope = (-25.0 * pulse_time).exp();
-        let sample = ((TAU * f32::from(tone_hz) * pulse_time).sin() * envelope * 16_000.0) as i16;
+    for sample in fixture_samples(tone_hz) {
         wav.write_sample(sample)?;
         wav.write_sample(sample)?;
     }
     wav.finalize()
+}
+
+pub(crate) fn fixture_samples(tone_hz: u16) -> impl Iterator<Item = i16> {
+    (0..SAMPLE_RATE * DURATION_SECS).map(move |frame| {
+        let pulse_time = (frame % (SAMPLE_RATE / 2)) as f32 / SAMPLE_RATE as f32;
+        let envelope = (-25.0 * pulse_time).exp();
+        ((TAU * f32::from(tone_hz) * pulse_time).sin() * envelope * 16_000.0) as i16
+    })
 }
 
 #[cfg(test)]
