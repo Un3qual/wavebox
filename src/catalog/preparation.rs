@@ -4,12 +4,11 @@ use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Nullable, Text},
+    sql_types::{BigInt, Double, Nullable, Text},
 };
-use serde::de::DeserializeOwned;
 
 use super::{
-    MarkKind, Result, TrackPreparation, invalid,
+    GridAnchor, MarkKind, PositionMark, Result, TrackPreparation, invalid,
     sqlite::{PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
 };
 
@@ -22,9 +21,47 @@ struct Overrides {
 }
 
 #[derive(QueryableByName)]
-struct JsonList {
+struct ExistingTrack {
+    #[diesel(sql_type = BigInt)]
+    id: i64,
+}
+
+#[derive(QueryableByName)]
+struct ImportedMark {
     #[diesel(sql_type = Text)]
-    data: String,
+    name: String,
+    #[diesel(sql_type = Text)]
+    kind: String,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    slot: Option<i64>,
+    #[diesel(sql_type = BigInt)]
+    start_us: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    end_us: Option<i64>,
+}
+
+#[derive(QueryableByName)]
+struct ImportedAnchor {
+    #[diesel(sql_type = BigInt)]
+    start_us: i64,
+    #[diesel(sql_type = Double)]
+    bpm: f64,
+    #[diesel(sql_type = Text)]
+    meter: String,
+    #[diesel(sql_type = BigInt)]
+    beat: i64,
+}
+
+/// One preparation data set and the values the editor originally read.
+pub enum PreparationEdit<'a> {
+    Marks {
+        before: &'a [PositionMark],
+        after: &'a [PositionMark],
+    },
+    Grid {
+        before: &'a [GridAnchor],
+        after: &'a [GridAnchor],
+    },
 }
 
 /// Read the effective cues, saved loops, and beatgrid for a Wavebox track.
@@ -41,62 +78,64 @@ fn read_preparation(
     id: i64,
     version: i64,
 ) -> Result<TrackPreparation> {
-    let source = sql_query(
-        "SELECT json_object(
-           'marks', json((SELECT json_group_array(json_object('name', name, 'kind', kind, 'slot', slot,
-               'start_us', start_us, 'end_us', end_us)) FROM
-               (SELECT * FROM position_marks WHERE track_id = t.id ORDER BY ordinal))),
-           'grid', json((SELECT json_group_array(json_object('start_us', start_us,
-               'bpm', bpm, 'meter', meter, 'beat', beat)) FROM
-               (SELECT * FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal)))
-         ) AS data FROM tracks t WHERE t.id = ?",
-    )
-    .bind::<BigInt, _>(id)
-    .get_result::<JsonList>(connection)
-    .optional()?
-    .ok_or_else(|| invalid(format!("Track {id} is no longer in the catalog")))?;
-    let mut preparation: TrackPreparation = serde_json::from_str(&source.data)?;
-    if version == PREPARATION_VERSION {
-        let edits =
-            sql_query("SELECT marks_json, grid_json FROM preparation_edits WHERE track_id = ?")
-                .bind::<BigInt, _>(id)
-                .get_result::<Overrides>(connection)
-                .optional()?
-                .unwrap_or_default();
-        apply_override(&mut preparation.marks, edits.marks_json.as_deref())?;
-        apply_override(&mut preparation.grid, edits.grid_json.as_deref())?;
-    }
-    Ok(preparation)
-}
+    let ExistingTrack { id } = sql_query("SELECT id FROM tracks WHERE id = ?")
+        .bind::<BigInt, _>(id)
+        .get_result::<ExistingTrack>(connection)
+        .optional()?
+        .ok_or_else(|| invalid(format!("Track {id} is no longer in the catalog")))?;
+    let edits = if version == PREPARATION_VERSION {
+        sql_query("SELECT marks_json, grid_json FROM preparation_edits WHERE track_id = ?")
+            .bind::<BigInt, _>(id)
+            .get_result::<Overrides>(connection)
+            .optional()?
+            .unwrap_or_default()
+    } else {
+        Overrides::default()
+    };
 
-fn apply_override<T: DeserializeOwned>(data: &mut Vec<T>, edited: Option<&str>) -> Result<()> {
-    if let Some(edited) = edited {
-        *data = serde_json::from_str(edited)?;
-    }
-    Ok(())
+    let marks = if let Some(edited) = edits.marks_json {
+        serde_json::from_str(&edited)?
+    } else {
+        sql_query("SELECT name, kind, slot, start_us, end_us FROM position_marks WHERE track_id = ? ORDER BY ordinal")
+            .bind::<BigInt, _>(id).load::<ImportedMark>(connection)?
+            .into_iter().map(|mark| {
+                let kind = match mark.kind.as_str() {
+                    "cue" => MarkKind::Cue,
+                    "loop" => MarkKind::Loop,
+                    _ => return Err(invalid("Unknown preparation mark kind")),
+                };
+                Ok(PositionMark { name: mark.name, kind, slot: mark.slot,
+                    start_us: mark.start_us, end_us: mark.end_us })
+            }).collect::<std::result::Result<_, _>>()?
+    };
+    let grid = if let Some(edited) = edits.grid_json {
+        serde_json::from_str(&edited)?
+    } else {
+        sql_query("SELECT start_us, bpm, meter, beat FROM grid_anchors WHERE track_id = ? ORDER BY ordinal")
+            .bind::<BigInt, _>(id).load::<ImportedAnchor>(connection)?
+            .into_iter().map(|anchor| GridAnchor {
+                start_us: anchor.start_us, bpm: anchor.bpm, meter: anchor.meter, beat: anchor.beat,
+            }).collect()
+    };
+    Ok(TrackPreparation { marks, grid })
 }
 
 /// Save changed preparation data sets after checking that their previous values still match.
 pub fn save_track_preparation(
     path: &Path,
     id: i64,
-    before: &TrackPreparation,
-    after: &TrackPreparation,
+    edit: PreparationEdit<'_>,
 ) -> Result<TrackPreparation> {
     let mut connection = open_for_write(path)?;
     connection.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|connection| {
         let version = check_catalog(connection)?;
         let mut current = read_preparation(connection, id, version)?;
-        let edit_marks = before.marks != after.marks;
-        let edit_grid = before.grid != after.grid;
-        if (edit_marks && current.marks != before.marks) || (edit_grid && current.grid != before.grid) {
-            return Err(invalid("This track's preparation changed. Review the current values before editing again.").into());
-        }
-        if !edit_marks && !edit_grid {
-            return Ok(current);
-        }
-        let marks_json = if edit_marks {
-            if after.marks.iter().any(|mark| {
+        let stale = || invalid("This track's preparation changed. Review the current values before editing again.");
+        let (marks_json, grid_json) = match edit {
+            PreparationEdit::Marks {before, after} => {
+                if current.marks != before { return Err(stale().into()); }
+                if before == after { return Ok(current); }
+                if after.iter().any(|mark| {
                 mark.start_us < 0 || mark.slot.is_some_and(|slot| slot < 0)
                     || match mark.kind {
                         MarkKind::Cue => mark.end_us.is_some(),
@@ -104,17 +143,20 @@ pub fn save_track_preparation(
                     }
             }) {
                 return Err(invalid("Invalid cue or loop position").into());
+                }
+                current.marks = after.to_vec();
+                (Some(serde_json::to_string(after)?), None)
             }
-            current.marks.clone_from(&after.marks);
-            Some(serde_json::to_string(&after.marks)?)
-        } else { None };
-        let grid_json = if edit_grid {
-            if after.grid.iter().any(|grid| !grid.bpm.is_finite() || grid.bpm <= 0.0 || grid.beat <= 0) {
-                return Err(invalid("Invalid beatgrid anchor").into());
+            PreparationEdit::Grid {before, after} => {
+                if current.grid != before { return Err(stale().into()); }
+                if before == after { return Ok(current); }
+                if after.iter().any(|grid| !grid.bpm.is_finite() || grid.bpm <= 0.0 || grid.beat <= 0) {
+                    return Err(invalid("Invalid beatgrid anchor").into());
+                }
+                current.grid = after.to_vec();
+                (None, Some(serde_json::to_string(after)?))
             }
-            current.grid.clone_from(&after.grid);
-            Some(serde_json::to_string(&after.grid)?)
-        } else { None };
+        };
 
         if version < PREPARATION_VERSION {
             connection.batch_execute(&format!(

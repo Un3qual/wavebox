@@ -115,7 +115,9 @@ fn succeeded(output: Output) -> Value {
 
 #[test]
 fn preparation_edits_reopen_and_survive_a_source_refresh() {
-    use wavebox::{catalog_playlist_tracks, catalog_track_preparation, save_track_preparation};
+    use wavebox::{
+        PreparationEdit, catalog_playlist_tracks, catalog_track_preparation, save_track_preparation,
+    };
 
     let fixture = Fixture::new();
     let report = succeeded(fixture.import());
@@ -127,7 +129,15 @@ fn preparation_edits_reopen_and_survive_a_source_refresh() {
 
     let mut edited = before.clone();
     edited.marks[0].start_us = 2_125_000;
-    let saved = save_track_preparation(&fixture.catalog, id, &before, &edited).unwrap();
+    let saved = save_track_preparation(
+        &fixture.catalog,
+        id,
+        PreparationEdit::Marks {
+            before: &before.marks,
+            after: &edited.marks,
+        },
+    )
+    .unwrap();
     assert_eq!(saved, edited);
     assert_eq!(
         catalog_track_preparation(&fixture.catalog, id).unwrap(),
@@ -137,30 +147,57 @@ fn preparation_edits_reopen_and_survive_a_source_refresh() {
     let source_update = fixture
         .original
         .replace("Start=\"1.250\"", "Start=\"1.500\"")
-        .replace("Bpm=\"120\"", "Bpm=\"122\"");
+        .replace("Bpm=\"120\"", "Bpm=\"122.12345678901234\"");
     fs::write(&fixture.xml, source_update).unwrap();
     succeeded(fixture.import());
     let refreshed = catalog_track_preparation(&fixture.catalog, id).unwrap();
     assert_eq!(refreshed.marks, edited.marks);
-    assert_eq!(refreshed.grid[0].bpm, 122.0);
+    assert_eq!(refreshed.grid[0].bpm, 122.12345678901234);
     assert!(marks(&fixture).contains(&"cue:0:1500000:-:First".to_owned()));
 
     let mut grid_edit = refreshed.clone();
-    grid_edit.grid[0].bpm = 123.25;
-    let saved = save_track_preparation(&fixture.catalog, id, &refreshed, &grid_edit).unwrap();
+    grid_edit.grid[0].bpm = 127.32824752839609;
+    let saved = save_track_preparation(
+        &fixture.catalog,
+        id,
+        PreparationEdit::Grid {
+            before: &refreshed.grid,
+            after: &grid_edit.grid,
+        },
+    )
+    .unwrap();
     assert_eq!(saved.grid[1], before.grid[1]);
     assert_eq!(
         catalog_track_preparation(&fixture.catalog, id).unwrap(),
         saved
     );
+    let mut next_edit = saved.clone();
+    next_edit.grid[0].bpm = 123.25;
+    let saved = save_track_preparation(
+        &fixture.catalog,
+        id,
+        PreparationEdit::Grid {
+            before: &saved.grid,
+            after: &next_edit.grid,
+        },
+    )
+    .unwrap();
     assert_eq!(
         catalog_playlist_tracks(&fixture.catalog, playlist_id).unwrap()[0].bpm,
         Some(123.25)
     );
 
-    let mut stale = refreshed.clone();
-    stale.grid[0].bpm = 119.0;
-    assert!(save_track_preparation(&fixture.catalog, id, &refreshed, &stale).is_err());
+    assert!(
+        save_track_preparation(
+            &fixture.catalog,
+            id,
+            PreparationEdit::Grid {
+                before: &refreshed.grid,
+                after: &refreshed.grid,
+            }
+        )
+        .is_err()
+    );
     assert_eq!(
         catalog_track_preparation(&fixture.catalog, id).unwrap(),
         saved

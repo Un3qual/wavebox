@@ -1,0 +1,865 @@
+use std::{sync::Arc, time::Duration};
+
+use gpui::{
+    App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, point,
+    prelude::*, px, rgb, rgba, size,
+};
+
+use crate::{
+    GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackPreparation,
+    catalog_track_preparation, save_track_preparation,
+};
+
+use super::{
+    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, TextField, TrackId, WARNING, clock,
+    header_button,
+};
+
+const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Cues,
+    Beatgrid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CueTarget {
+    Hot(usize),
+    Memory(usize),
+}
+
+#[derive(Clone, Copy)]
+enum SelectAfterSave {
+    Cue(CueTarget),
+    Grid(usize),
+}
+
+pub(super) struct Editor {
+    pub open: bool,
+    pub tempo: Entity<TextField>,
+    tab: Tab,
+    cue: CueTarget,
+    anchor: usize,
+    pub(super) saving: bool,
+    generation: u64,
+    notice: Option<String>,
+}
+
+impl Editor {
+    pub fn new(cx: &mut Context<PreviewDeck>) -> Self {
+        Self {
+            open: false,
+            tempo: cx.new(|cx| TextField::new("grid-tempo", "GridTempo", "BPM", cx)),
+            tab: Tab::Cues,
+            cue: CueTarget::Hot(0),
+            anchor: 0,
+            saving: false,
+            generation: 0,
+            notice: None,
+        }
+    }
+}
+
+fn cue_index(marks: &[PositionMark], target: CueTarget) -> Option<usize> {
+    match target {
+        CueTarget::Hot(slot) => marks.iter().position(|mark| mark.slot == Some(slot as i64)),
+        CueTarget::Memory(index) => marks
+            .get(index)
+            .filter(|mark| mark.kind == MarkKind::Cue && mark.slot.is_none())
+            .map(|_| index),
+    }
+}
+
+fn editable_cue(marks: &[PositionMark], target: CueTarget) -> Result<Option<usize>, &'static str> {
+    if let CueTarget::Hot(slot) = target {
+        let mut assigned = marks.iter().filter(|mark| mark.slot == Some(slot as i64));
+        if assigned
+            .next()
+            .is_some_and(|mark| mark.kind == MarkKind::Loop)
+        {
+            return Err("This slot contains a saved loop");
+        }
+        if assigned.next().is_some() {
+            return Err("This slot has multiple imported marks");
+        }
+    }
+    Ok(cue_index(marks, target))
+}
+
+fn set_cue(
+    marks: &mut Vec<PositionMark>,
+    target: CueTarget,
+    position: i64,
+) -> Result<(), &'static str> {
+    match (target, editable_cue(marks, target)?) {
+        (_, Some(index)) => marks[index].start_us = position,
+        (CueTarget::Hot(slot), None) => marks.push(PositionMark {
+            name: String::new(),
+            kind: MarkKind::Cue,
+            slot: Some(slot as i64),
+            start_us: position,
+            end_us: None,
+        }),
+        (CueTarget::Memory(_), None) => return Err("Select a memory cue to move it"),
+    }
+    Ok(())
+}
+
+fn place_anchor(
+    grid: &mut Vec<GridAnchor>,
+    selected: Option<usize>,
+    position: i64,
+    bpm: f64,
+) -> Result<usize, &'static str> {
+    if let Some(existing) = grid.iter().position(|anchor| anchor.start_us == position) {
+        if selected.is_none() || selected == Some(existing) {
+            // A downbeat may be placed at an existing anchor without duplicating the timestamp.
+            grid[existing].beat = 1;
+            return Ok(existing);
+        }
+        return Err("Another grid anchor already exists at the playhead");
+    }
+    if let Some(index) = selected {
+        let anchor = grid
+            .get_mut(index)
+            .ok_or("Select a grid anchor to move it")?;
+        anchor.start_us = position;
+        anchor.beat = 1;
+    } else {
+        let reference = grid
+            .iter()
+            .filter(|anchor| anchor.start_us <= position)
+            .max_by_key(|anchor| anchor.start_us)
+            .or_else(|| grid.iter().min_by_key(|anchor| anchor.start_us));
+        grid.push(GridAnchor {
+            start_us: position,
+            bpm: reference.map_or(bpm, |anchor| anchor.bpm),
+            meter: reference.map_or_else(|| "4/4".to_owned(), |anchor| anchor.meter.clone()),
+            beat: 1,
+        });
+    }
+    grid.sort_by_key(|anchor| anchor.start_us);
+    Ok(grid.partition_point(|anchor| anchor.start_us < position))
+}
+
+fn position_label(micros: i64) -> String {
+    let time = clock(Duration::from_micros(micros.unsigned_abs()), true);
+    if micros < 0 {
+        format!("−{time}")
+    } else {
+        time
+    }
+}
+
+pub(super) fn paint_preparation(
+    bounds: Bounds<Pixels>,
+    preparation: &TrackPreparation,
+    duration_us: u128,
+    window: &mut Window,
+) {
+    if duration_us == 0 || bounds.size.width <= px(2.0) {
+        return;
+    }
+    let x_at = |time: i64| {
+        let fraction = (time.max(0) as f64 / duration_us as f64).min(1.0) as f32;
+        bounds.left() + (bounds.size.width * fraction).min(bounds.size.width - px(2.0))
+    };
+    for anchor in &preparation.grid {
+        if anchor.start_us < 0 || anchor.start_us as u128 > duration_us {
+            continue;
+        }
+        window.paint_quad(fill(
+            Bounds::new(
+                point(x_at(anchor.start_us), bounds.top()),
+                size(px(1.0), bounds.size.height),
+            ),
+            rgba(0x83bbc05e),
+        ));
+    }
+    for mark in &preparation.marks {
+        if mark.start_us as u128 > duration_us {
+            continue;
+        }
+        let x = x_at(mark.start_us);
+        let color = if mark.slot.is_some() { ACCENT } else { MUTED };
+        if let Some(end) = mark.end_us {
+            window.paint_quad(fill(
+                Bounds::new(
+                    point(x, bounds.bottom() - px(6.0)),
+                    size((x_at(end) - x).max(px(1.0)), px(4.0)),
+                ),
+                rgb(0xdac188),
+            ));
+        } else {
+            window.paint_quad(fill(
+                Bounds::new(point(x, bounds.top()), size(px(2.0), px(16.0))),
+                rgb(color),
+            ));
+        }
+    }
+}
+
+impl PreviewDeck {
+    fn preparation(&self) -> Option<&TrackPreparation> {
+        self.loaded.as_ref()?.preparation.as_deref()
+    }
+
+    pub(super) fn reset_editor(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.editor.generation = self.editor.generation.wrapping_add(1);
+        self.editor.cue = CueTarget::Hot(0);
+        self.editor.notice = notice;
+        self.reset_anchor(cx);
+    }
+
+    fn reset_anchor(&mut self, cx: &mut Context<Self>) {
+        let anchor = self.preparation().and_then(|prep| {
+            prep.grid
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, anchor)| anchor.start_us)
+                .map(|(index, _)| index)
+        });
+        self.editor.anchor = anchor.unwrap_or(0);
+        self.sync_tempo(cx);
+    }
+
+    fn sync_tempo(&self, cx: &mut Context<Self>) {
+        let value = self
+            .preparation()
+            .and_then(|prep| prep.grid.get(self.editor.anchor))
+            .map(|anchor| anchor.bpm)
+            .unwrap_or(120.0);
+        self.editor
+            .tempo
+            .update(cx, |field, cx| field.set_text(value.to_string(), cx));
+    }
+
+    fn playhead_us(&self) -> Option<i64> {
+        let audio = &self.loaded.as_ref()?.audio;
+        let frame = self.transport.frame(audio.frames, audio.sample_rate);
+        i64::try_from(audio.duration_at(frame).as_micros()).ok()
+    }
+
+    fn jump_to(&mut self, position: i64, cx: &mut Context<Self>) {
+        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
+            let frame = audio.frame_at_us(position);
+            self.error = self
+                .transport
+                .seek_frame(frame, audio)
+                .err()
+                .map(|error| format!("Seek failed: {error}"));
+        }
+        cx.notify();
+    }
+
+    fn select_cue(&mut self, target: CueTarget, cx: &mut Context<Self>) {
+        if !self.editor.saving {
+            self.editor.cue = target;
+            self.editor.notice = None;
+            let position = self.preparation().and_then(|prep| {
+                cue_index(&prep.marks, target).map(|index| prep.marks[index].start_us)
+            });
+            if let Some(position) = position {
+                self.jump_to(position, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn step_memory(&mut self, step: isize, cx: &mut Context<Self>) {
+        let Some(prep) = self.preparation() else {
+            return;
+        };
+        let mut memory: Vec<_> = prep
+            .marks
+            .iter()
+            .enumerate()
+            .filter(|(_, mark)| mark.kind == MarkKind::Cue && mark.slot.is_none())
+            .map(|(index, mark)| (index, mark.start_us))
+            .collect();
+        memory.sort_by_key(|&(_, time)| time);
+        if let Some(last) = memory.len().checked_sub(1) {
+            let current = memory
+                .iter()
+                .position(|&(index, _)| self.editor.cue == CueTarget::Memory(index));
+            let next = current.map_or(if step < 0 { last } else { 0 }, |index| {
+                index.saturating_add_signed(step).min(last)
+            });
+            self.select_cue(CueTarget::Memory(memory[next].0), cx);
+        }
+    }
+
+    fn write_cue_at_playhead(&mut self, cx: &mut Context<Self>) {
+        let (Some(position), Some(preparation)) = (self.playhead_us(), self.preparation()) else {
+            return;
+        };
+        let mut edited = preparation.clone();
+        let target = self.editor.cue;
+        match set_cue(&mut edited.marks, target, position) {
+            Ok(()) => self.save_preparation(edited, SelectAfterSave::Cue(target), cx),
+            Err(error) => self.preparation_notice(error, cx),
+        }
+    }
+
+    fn add_memory_cue(&mut self, cx: &mut Context<Self>) {
+        let (Some(position), Some(preparation)) = (self.playhead_us(), self.preparation()) else {
+            return;
+        };
+        let mut edited = preparation.clone();
+        let index = edited
+            .marks
+            .iter()
+            .position(|mark| {
+                mark.kind == MarkKind::Cue && mark.slot.is_none() && mark.start_us == position
+            })
+            .unwrap_or_else(|| {
+                let index = edited.marks.len();
+                edited.marks.push(PositionMark {
+                    name: String::new(),
+                    kind: MarkKind::Cue,
+                    slot: None,
+                    start_us: position,
+                    end_us: None,
+                });
+                index
+            });
+        self.save_preparation(edited, SelectAfterSave::Cue(CueTarget::Memory(index)), cx);
+    }
+
+    fn remove_cue(&mut self, cx: &mut Context<Self>) {
+        let Some(preparation) = self.preparation() else {
+            return;
+        };
+        match editable_cue(&preparation.marks, self.editor.cue) {
+            Ok(Some(index)) => {
+                let mut edited = preparation.clone();
+                edited.marks.remove(index);
+                let target = match self.editor.cue {
+                    CueTarget::Memory(_) => CueTarget::Hot(0),
+                    hot => hot,
+                };
+                self.save_preparation(edited, SelectAfterSave::Cue(target), cx);
+            }
+            Ok(None) => {}
+            Err(error) => self.preparation_notice(error, cx),
+        }
+    }
+
+    fn step_grid(&mut self, step: isize, cx: &mut Context<Self>) {
+        if self.editor.saving {
+            return;
+        }
+        if let Some(preparation) = self.preparation() {
+            let mut anchors: Vec<_> = preparation
+                .grid
+                .iter()
+                .enumerate()
+                .map(|(index, anchor)| (index, anchor.start_us))
+                .collect();
+            anchors.sort_by_key(|&(_, time)| time);
+            if let Some(index) = anchors
+                .iter()
+                .position(|&(index, _)| index == self.editor.anchor)
+            {
+                let next = index.saturating_add_signed(step).min(anchors.len() - 1);
+                let (index, position) = anchors[next];
+                self.editor.anchor = index;
+                self.editor.notice = None;
+                self.sync_tempo(cx);
+                self.jump_to(position, cx);
+            }
+        }
+    }
+
+    fn change_downbeat(&mut self, move_selected: bool, cx: &mut Context<Self>) {
+        let (Some(position), Some(preparation)) = (self.playhead_us(), self.preparation()) else {
+            return;
+        };
+        let mut edited = preparation.clone();
+        let selected = move_selected.then_some(self.editor.anchor);
+        let bpm = if edited.grid.is_empty() {
+            let Some(bpm) = self.entered_bpm(cx) else {
+                return;
+            };
+            bpm
+        } else {
+            120.0
+        };
+        match place_anchor(&mut edited.grid, selected, position, bpm) {
+            Ok(index) => self.save_preparation(edited, SelectAfterSave::Grid(index), cx),
+            Err(error) => self.preparation_notice(error, cx),
+        }
+    }
+
+    fn entered_bpm(&mut self, cx: &mut Context<Self>) -> Option<f64> {
+        let bpm = self
+            .editor
+            .tempo
+            .read(cx)
+            .text
+            .trim()
+            .replace(',', ".")
+            .parse::<f64>()
+            .ok()
+            .filter(|bpm| bpm.is_finite() && *bpm > 0.0 && *bpm <= 1_000.0);
+        if bpm.is_none() {
+            self.preparation_notice("Enter a BPM greater than 0 and at most 1000", cx);
+        }
+        bpm
+    }
+
+    pub(super) fn apply_tempo(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.open
+            || self.editor.tab != Tab::Beatgrid
+            || self.editor.saving
+            || self.load.is_some()
+        {
+            return;
+        }
+        let Some(bpm) = self.entered_bpm(cx) else {
+            return;
+        };
+        let Some(preparation) = self.preparation() else {
+            return;
+        };
+        let mut edited = preparation.clone();
+        let Some(anchor) = edited.grid.get_mut(self.editor.anchor) else {
+            self.change_downbeat(false, cx);
+            return;
+        };
+        anchor.bpm = bpm;
+        self.save_preparation(edited, SelectAfterSave::Grid(self.editor.anchor), cx);
+    }
+
+    fn preparation_notice(&mut self, notice: &str, cx: &mut Context<Self>) {
+        self.editor.notice = Some(notice.to_owned());
+        cx.notify();
+    }
+
+    fn save_preparation(
+        &mut self,
+        edited: TrackPreparation,
+        selection: SelectAfterSave,
+        cx: &mut Context<Self>,
+    ) {
+        if self.editor.saving || self.load.is_some() {
+            return;
+        }
+        let Some(loaded) = &self.loaded else {
+            return;
+        };
+        let (TrackId::Catalog(id), Some(before)) = (loaded.track.id, loaded.preparation.clone())
+        else {
+            return;
+        };
+        self.editor.saving = true;
+        self.editor.notice = None;
+        let path = self.library.path.clone();
+        cx.spawn(async move |view, cx| {
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let edit = match selection {
+                        SelectAfterSave::Cue(_) => PreparationEdit::Marks {
+                            before: &before.marks,
+                            after: &edited.marks,
+                        },
+                        SelectAfterSave::Grid(_) => PreparationEdit::Grid {
+                            before: &before.grid,
+                            after: &edited.grid,
+                        },
+                    };
+                    let result = save_track_preparation(&path, id, edit);
+                    let refreshed = if result.is_err() {
+                        catalog_track_preparation(&path, id).ok()
+                    } else {
+                        None
+                    };
+                    (result, refreshed)
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.editor.saving = false;
+                if deck
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id))
+                {
+                    match result {
+                        Ok(saved) => {
+                            let marks_changed = deck
+                                .preparation()
+                                .is_none_or(|prep| prep.marks != saved.marks);
+                            let grid_changed = deck
+                                .preparation()
+                                .is_none_or(|prep| prep.grid != saved.grid);
+                            deck.show_saved_preparation(id, saved);
+                            match selection {
+                                SelectAfterSave::Cue(target) => {
+                                    deck.editor.cue = target;
+                                    if grid_changed {
+                                        deck.reset_anchor(cx);
+                                    }
+                                }
+                                SelectAfterSave::Grid(index) => {
+                                    if marks_changed {
+                                        deck.editor.cue = CueTarget::Hot(0);
+                                    }
+                                    deck.editor.anchor = index;
+                                    deck.sync_tempo(cx);
+                                }
+                            }
+                            deck.editor.notice = Some("Saved".into());
+                        }
+                        Err(error) => {
+                            if let Some(refreshed) = refreshed {
+                                deck.show_saved_preparation(id, refreshed);
+                                deck.reset_editor(None, cx);
+                            }
+                            deck.editor.notice = Some(format!("Could not save: {error}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
+        let bpm = saved.grid.first().map(|anchor| anchor.bpm);
+        if let Some(loaded) = &mut self.loaded {
+            loaded.track.bpm = bpm;
+            loaded.preparation = Some(Arc::new(saved));
+        }
+        for track in &mut self.browser.tracks {
+            if track.id == TrackId::Catalog(id) {
+                track.bpm = bpm;
+            }
+        }
+    }
+
+    fn edit_click<F>(
+        &self,
+        cx: &Context<Self>,
+        edit: F,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static
+    where
+        F: Fn(&mut Self, &mut Context<Self>) + 'static,
+    {
+        let generation = self.editor.generation;
+        cx.listener(move |deck, _, _, cx| {
+            if deck.editor.generation == generation && deck.load.is_none() && !deck.editor.saving {
+                edit(deck, cx);
+            }
+        })
+    }
+
+    pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = div()
+            .flex_none()
+            .px_6()
+            .py_2()
+            .gap_1()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(0x171c1e));
+        let Some(prep) = self.preparation() else {
+            return panel.child(
+                div().h_8().text_sm().text_color(rgb(MUTED)).child(
+                    self.editor
+                        .notice
+                        .clone()
+                        .unwrap_or_else(|| "Load a catalog track to edit its preparation".into()),
+                ),
+            );
+        };
+
+        let tabs = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                header_button("prepare-cues", "Cues")
+                    .when(self.editor.tab == Tab::Cues, |tab| {
+                        tab.text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.editor.tab = Tab::Cues;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                header_button("prepare-grid", "Beatgrid")
+                    .when(self.editor.tab == Tab::Beatgrid, |tab| {
+                        tab.text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.editor.tab = Tab::Beatgrid;
+                        cx.notify();
+                    })),
+            )
+            .when(self.editor.saving, |row| {
+                row.child(
+                    div()
+                        .ml_auto()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Saving…"),
+                )
+            })
+            .when_some(self.editor.notice.clone(), |row, notice| {
+                let color = if notice == "Saved" { MUTED } else { WARNING };
+                row.child(
+                    div()
+                        .ml_auto()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(notice),
+                )
+            });
+        let panel = panel.child(tabs);
+        if self.editor.tab == Tab::Cues {
+            panel.child(self.render_cues(prep, cx))
+        } else {
+            panel.child(self.render_grid(prep, cx))
+        }
+    }
+
+    fn render_cues(&self, prep: &TrackPreparation, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = cue_index(&prep.marks, self.editor.cue).map(|index| &prep.marks[index]);
+        let name = match self.editor.cue {
+            CueTarget::Hot(slot) => format!("Hot cue {}", HOT_SLOTS[slot]),
+            CueTarget::Memory(_) => "Memory cue".to_owned(),
+        };
+        let detail = selected.map_or_else(
+            || "Empty".to_owned(),
+            |mark| {
+                if let Some(end) = mark.end_us {
+                    format!(
+                        "Saved loop · {}–{}",
+                        position_label(mark.start_us),
+                        position_label(end)
+                    )
+                } else if mark.name.is_empty() {
+                    position_label(mark.start_us)
+                } else {
+                    format!("{} · {}", mark.name, position_label(mark.start_us))
+                }
+            },
+        );
+        let editable = editable_cue(&prep.marks, self.editor.cue).is_ok();
+        let has_memory = prep
+            .marks
+            .iter()
+            .any(|mark| mark.kind == MarkKind::Cue && mark.slot.is_none());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .children(HOT_SLOTS.iter().enumerate().map(|(slot, label)| {
+                        let target = CueTarget::Hot(slot);
+                        let assigned = cue_index(&prep.marks, target).is_some();
+                        let id = [
+                            "hot-a", "hot-b", "hot-c", "hot-d", "hot-e", "hot-f", "hot-g", "hot-h",
+                        ][slot];
+                        header_button(id, label)
+                            .w_8()
+                            .px_0()
+                            .text_color(rgb(if assigned { ACCENT } else { MUTED }))
+                            .when(self.editor.cue == target, |button| button.bg(rgb(0x25332c)))
+                            .on_click(
+                                self.edit_click(cx, move |deck, cx| deck.select_cue(target, cx)),
+                            )
+                    }))
+                    .child(div().flex_1())
+                    .when(has_memory, |row| {
+                        row.child(
+                            header_button("previous-memory", "‹ Memory")
+                                .on_click(self.edit_click(cx, |deck, cx| deck.step_memory(-1, cx))),
+                        )
+                        .child(
+                            header_button("next-memory", "Memory ›")
+                                .on_click(self.edit_click(cx, |deck, cx| deck.step_memory(1, cx))),
+                        )
+                    })
+                    .child(
+                        header_button("add-memory", "Add memory cue")
+                            .on_click(self.edit_click(cx, |deck, cx| deck.add_memory_cue(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).child(name))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(detail),
+                    )
+                    .when(editable, |row| {
+                        row.child(
+                            header_button(
+                                "write-cue",
+                                if selected.is_some() {
+                                    "Move to playhead"
+                                } else {
+                                    "Set at playhead"
+                                },
+                            )
+                            .on_click(
+                                self.edit_click(cx, |deck, cx| deck.write_cue_at_playhead(cx)),
+                            ),
+                        )
+                        .when(selected.is_some(), |row| {
+                            row.child(
+                                header_button("remove-cue", "Delete cue")
+                                    .on_click(self.edit_click(cx, |deck, cx| deck.remove_cue(cx))),
+                            )
+                        })
+                    }),
+            )
+    }
+
+    fn render_grid(&self, prep: &TrackPreparation, cx: &mut Context<Self>) -> impl IntoElement {
+        let anchor = prep.grid.get(self.editor.anchor);
+        let summary = anchor.map_or_else(
+            || "No grid anchors".to_owned(),
+            |anchor| {
+                format!(
+                    "{} · {} · Beat {}",
+                    position_label(anchor.start_us),
+                    anchor.meter,
+                    anchor.beat
+                )
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .when(prep.grid.len() > 1, |row| {
+                        row.child(
+                            header_button("previous-anchor", "‹")
+                                .on_click(self.edit_click(cx, |deck, cx| deck.step_grid(-1, cx))),
+                        )
+                        .child(
+                            header_button("next-anchor", "›")
+                                .on_click(self.edit_click(cx, |deck, cx| deck.step_grid(1, cx))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child(summary),
+                    )
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("BPM"))
+                    .child(div().w(px(86.0)).child(self.editor.tempo.clone()))
+                    .child(
+                        header_button("apply-tempo", "Apply BPM")
+                            .on_click(self.edit_click(cx, |deck, cx| deck.apply_tempo(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .when_some(anchor.map(|anchor| anchor.start_us), |row, position| {
+                        row.child(header_button("jump-anchor", "Jump to anchor").on_click(
+                            self.edit_click(cx, move |deck, cx| deck.jump_to(position, cx)),
+                        ))
+                    })
+                    .child(
+                        header_button("add-downbeat", "Add downbeat here").on_click(
+                            self.edit_click(cx, |deck, cx| deck.change_downbeat(false, cx)),
+                        ),
+                    )
+                    .when(anchor.is_some(), |row| {
+                        row.child(header_button("move-anchor", "Move anchor here").on_click(
+                            self.edit_click(cx, |deck, cx| deck.change_downbeat(true, cx)),
+                        ))
+                    }),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cue_edits_keep_other_marks_and_protect_hot_loops() {
+        let mut marks = vec![PositionMark {
+            name: "Saved loop".into(),
+            kind: MarkKind::Loop,
+            slot: Some(1),
+            start_us: 2_000_000,
+            end_us: Some(3_000_000),
+        }];
+        let loop_before = marks[0].clone();
+        assert!(set_cue(&mut marks, CueTarget::Hot(1), 3_250_000).is_err());
+        set_cue(&mut marks, CueTarget::Hot(0), 3_250_000).unwrap();
+        set_cue(&mut marks, CueTarget::Hot(0), 3_625_000).unwrap();
+        assert_eq!(marks[0], loop_before);
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[1].start_us, 3_625_000);
+    }
+
+    #[test]
+    fn placing_downbeats_keeps_unselected_anchors_and_sorts_by_time() {
+        let old = GridAnchor {
+            start_us: 1_000_000,
+            bpm: 122.0,
+            meter: "3/4".into(),
+            beat: 2,
+        };
+        let other = GridAnchor {
+            start_us: 4_000_000,
+            bpm: 127.25,
+            meter: "4/4".into(),
+            beat: 1,
+        };
+        let mut grid = vec![old.clone(), other.clone()];
+        assert_eq!(place_anchor(&mut grid, None, 2_500_000, 120.0).unwrap(), 1);
+        assert_eq!(grid[0], old);
+        assert_eq!(grid[1].meter, "3/4");
+        assert_eq!(grid[1].beat, 1);
+        assert_eq!(grid[2], other);
+        assert_eq!(
+            place_anchor(&mut grid, Some(0), 3_000_000, 125.0).unwrap(),
+            1
+        );
+        assert_eq!(grid[1].bpm, 122.0);
+        assert!(place_anchor(&mut grid, Some(1), 4_000_000, 125.0).is_err());
+        assert_eq!(grid[2], other);
+    }
+}

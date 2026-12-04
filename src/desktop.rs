@@ -1,7 +1,8 @@
 mod audio;
 mod browser;
 mod library;
-mod search;
+mod preparation;
+mod text_field;
 
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
@@ -13,13 +14,14 @@ use gpui::{
 };
 
 use crate::{
-    CatalogTrack, catalog_playlists,
+    CatalogTrack, TrackPreparation, catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{PreviewAudio, Transport};
 use browser::Browser;
 use library::Library;
-use search::SearchField;
+use preparation::{Editor, paint_preparation};
+use text_field::TextField;
 
 const BACKGROUND: u32 = 0x141719;
 const SURFACE: u32 = 0x191e21;
@@ -36,6 +38,7 @@ actions!(
         LoadTrack,
         FocusSearch,
         FocusTracks,
+        ApplyTempo,
         PreviousTrack,
         NextTrack,
         Quit
@@ -53,7 +56,11 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     let exit = result.clone();
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
-            KeyBinding::new("space", TogglePlayback, Some("PreviewDeck && !TrackSearch")),
+            KeyBinding::new(
+                "space",
+                TogglePlayback,
+                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+            ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
             KeyBinding::new("down", NextTrack, Some("TrackTable")),
@@ -61,9 +68,11 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
+            KeyBinding::new("enter", ApplyTempo, Some("GridTempo")),
+            KeyBinding::new("escape", FocusTracks, Some("GridTempo")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
-        search::bind(cx);
+        text_field::bind(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
         let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
         let window = cx.open_window(
@@ -170,6 +179,7 @@ impl TrackRow {
 struct LoadedTrack {
     track: TrackRow,
     audio: PreviewAudio,
+    preparation: Option<Arc<TrackPreparation>>,
 }
 
 struct PreviewDeck {
@@ -180,14 +190,16 @@ struct PreviewDeck {
     load: Option<Task<()>>,
     transport: Transport,
     table_focus: FocusHandle,
-    search: Entity<SearchField>,
+    search: Entity<TextField>,
+    editor: Editor,
     scroll: UniformListScrollHandle,
     error: Option<String>,
 }
 
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(SearchField::new);
+        let search =
+            cx.new(|cx| TextField::new("track-search", "TrackSearch", "Search this playlist", cx));
         cx.observe(&search, |deck, search, cx| {
             let text = &search.read(cx).text;
             if !deck.browser.filter(text) {
@@ -215,6 +227,7 @@ impl PreviewDeck {
             transport: Transport::default(),
             table_focus: cx.focus_handle(),
             search,
+            editor: Editor::new(cx),
             scroll: UniformListScrollHandle::new(),
             error: None,
         };
@@ -305,6 +318,9 @@ impl PreviewDeck {
     }
 
     fn load_selected(&mut self, cx: &mut Context<Self>) {
+        if self.editor.saving {
+            return;
+        }
         let Some(track) = self
             .browser
             .selected
@@ -317,7 +333,7 @@ impl PreviewDeck {
         match &track.media {
             Media::Fixture(tone) => {
                 let audio = PreviewAudio::fixture(*tone);
-                self.accept_loaded(track, audio);
+                self.accept_loaded(track, audio, None, None, cx);
             }
             Media::Unavailable { reason, location } => {
                 self.error = Some(if location.is_empty() {
@@ -328,15 +344,37 @@ impl PreviewDeck {
             }
             Media::Local(path) => {
                 let path = path.clone();
+                let catalog = self.library.path.clone();
                 self.error = None;
                 self.load = Some(cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move { PreviewAudio::from_file(&path) })
+                        .spawn(async move {
+                            let audio = PreviewAudio::from_file(&path)?;
+                            let preparation = match track.id {
+                                TrackId::Catalog(id) => {
+                                    catalog_track_preparation(&catalog, id).map(Some)
+                                }
+                                TrackId::Fixture(_) => Ok(None),
+                            };
+                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, preparation))
+                        })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
                         match result {
-                            Ok(audio) => deck.accept_loaded(track, audio),
+                            Ok((audio, preparation)) => {
+                                let notice = preparation
+                                    .as_ref()
+                                    .err()
+                                    .map(|error| format!("Could not read preparation: {error}"));
+                                deck.accept_loaded(
+                                    track,
+                                    audio,
+                                    preparation.ok().flatten(),
+                                    notice,
+                                    cx,
+                                );
+                            }
                             Err(error) => {
                                 deck.error =
                                     Some(format!("Could not decode {}: {error}", track.title))
@@ -351,14 +389,29 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn accept_loaded(&mut self, track: TrackRow, audio: PreviewAudio) {
+    fn accept_loaded(
+        &mut self,
+        track: TrackRow,
+        audio: PreviewAudio,
+        preparation: Option<TrackPreparation>,
+        notice: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         self.transport.stop_at(0);
-        self.loaded = Some(LoadedTrack { track, audio });
+        self.loaded = Some(LoadedTrack {
+            track,
+            audio,
+            preparation: preparation.map(Arc::new),
+        });
         self.error = None;
+        self.reset_editor(notice, cx);
     }
 
-    fn waveform(&self, waveform: Arc<[f32]>, played: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn waveform(&self, loaded: &LoadedTrack, played: f32, cx: &Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
+        let waveform = loaded.audio.waveform.clone();
+        let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
+        let preparation = loaded.preparation.clone();
         div()
             .flex_1()
             .min_h(px(98.0))
@@ -370,6 +423,9 @@ impl PreviewDeck {
                     |_, _, _| (),
                     move |bounds, _, window, _| {
                         paint_waveform(bounds, &waveform, played, window);
+                        if let Some(preparation) = preparation.as_deref() {
+                            paint_preparation(bounds, preparation, duration_us, window);
+                        }
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
@@ -423,6 +479,7 @@ impl PreviewDeck {
                         div()
                             .text_size(px(24.0))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .pr_3()
                             .min_w_0()
                             .truncate()
                             .child(title.to_owned()),
@@ -436,17 +493,32 @@ impl PreviewDeck {
                                 .text_color(rgb(MUTED))
                                 .child(details),
                         )
+                    })
+                    .when(loaded.is_some(), |bar| {
+                        bar.child(
+                            header_button(
+                                "toggle-preparation",
+                                if self.editor.open {
+                                    "Hide preparation"
+                                } else {
+                                    "Prepare"
+                                },
+                            )
+                            .ml_auto()
+                            .flex_none()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.editor.open = !deck.editor.open;
+                                cx.notify();
+                            })),
+                        )
                     }),
             );
-        if let Some(LoadedTrack { audio, .. }) = loaded {
+        if let Some(loaded) = loaded {
+            let audio = &loaded.audio;
             let frame = self.transport.frame(audio.frames, audio.sample_rate);
             let playing = self.transport.is_playing();
             deck = deck
-                .child(self.waveform(
-                    audio.waveform.clone(),
-                    frame as f32 / audio.frames as f32,
-                    cx,
-                ))
+                .child(self.waveform(loaded, frame as f32 / audio.frames as f32, cx))
                 .child(
                     div()
                         .flex()
@@ -768,7 +840,9 @@ impl Render for PreviewDeck {
             .text_color(rgb(FOREGROUND))
             .key_context("PreviewDeck")
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
-                if deck.search.read(cx).focus.is_focused(window) {
+                if deck.search.read(cx).focus.is_focused(window)
+                    || deck.editor.tempo.read(cx).focus.is_focused(window)
+                {
                     cx.propagate();
                 } else {
                     deck.toggle(cx);
@@ -778,13 +852,21 @@ impl Render for PreviewDeck {
                 deck.search.read(cx).focus.focus(window)
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
-                if deck.search.read(cx).composing() {
+                if deck.search.read(cx).composing() || deck.editor.tempo.read(cx).composing() {
                     cx.propagate();
                 } else {
                     deck.table_focus.focus(window);
                 }
             }))
+            .on_action(cx.listener(|deck, _: &ApplyTempo, _, cx| {
+                if deck.editor.tempo.read(cx).composing() {
+                    cx.propagate();
+                } else {
+                    deck.apply_tempo(cx);
+                }
+            }))
             .child(self.render_deck(cx))
+            .when(self.editor.open, |view| view.child(self.render_editor(cx)))
             .when_some(self.library.message.clone(), |view, message| {
                 view.child(
                     div()

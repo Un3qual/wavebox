@@ -60,6 +60,14 @@ impl PreviewAudio {
     pub fn duration_at(&self, frame: usize) -> Duration {
         Duration::from_secs_f64(frame as f64 / f64::from(self.sample_rate.get()))
     }
+
+    pub fn frame_at_us(&self, position: i64) -> usize {
+        let frames =
+            (position.max(0) as u128 * u128::from(self.sample_rate.get()) + 500_000) / 1_000_000;
+        usize::try_from(frames)
+            .unwrap_or(self.frames)
+            .min(self.frames)
+    }
 }
 
 fn peaks(samples: &[f32], columns: usize) -> Vec<f32> {
@@ -118,8 +126,12 @@ impl Transport {
     }
 
     pub fn seek(&mut self, fraction: f32, audio: &PreviewAudio) -> AudioResult<()> {
+        self.seek_frame(frame_at(fraction, audio.frames), audio)
+    }
+
+    pub fn seek_frame(&mut self, frame: usize, audio: &PreviewAudio) -> AudioResult<()> {
         let resume = self.is_playing();
-        let frame = frame_at(fraction, audio.frames);
+        let frame = frame.min(audio.frames);
         self.stop_at(frame);
         if resume && frame < audio.frames {
             self.play(audio)?;
@@ -202,6 +214,9 @@ mod tests {
         let audio = PreviewAudio::from_file(&path).unwrap();
         assert_eq!(audio.frames, 4_800);
         assert_eq!(audio.sample_rate.get(), 48_000);
+        assert_eq!(audio.frame_at_us(25_000), 1_200);
+        assert_eq!(audio.frame_at_us(-1), 0);
+        assert_eq!(audio.frame_at_us(200_000), 4_800);
         assert_eq!(audio.duration_at(audio.frames), Duration::from_millis(100));
         assert_eq!(audio.buffer.channels().get(), 2);
         assert!(audio.waveform.iter().all(|peak| *peak > 0.9));

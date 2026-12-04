@@ -67,7 +67,7 @@ pub struct GridAnchor {
     pub beat: i64,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackPreparation {
     pub marks: Vec<PositionMark>,
     pub grid: Vec<GridAnchor>,
@@ -111,5 +111,5 @@ pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
 }
 
-pub use preparation::{catalog_track_preparation, save_track_preparation};
+pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
 pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};

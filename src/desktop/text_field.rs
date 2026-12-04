@@ -9,14 +9,14 @@ use gpui::{
 use super::{ACCENT, LINE, MUTED, SURFACE};
 
 actions!(
-    search,
+    text_field,
     [
         Backspace, Delete, Left, Right, Start, End, SelectAll, Copy, Cut, Paste
     ]
 );
 
 pub(super) fn bind(cx: &mut App) {
-    let scope = Some("TrackSearch");
+    let scope = Some("TrackSearch || GridTempo");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, scope),
         KeyBinding::new("delete", Delete, scope),
@@ -33,19 +33,30 @@ pub(super) fn bind(cx: &mut App) {
     ]);
 }
 
-pub(super) struct SearchField {
+pub(super) struct TextField {
     pub text: String,
     pub focus: FocusHandle,
+    id: &'static str,
+    scope: &'static str,
+    placeholder: &'static str,
     selection: Range<usize>,
     marked: Option<Range<usize>>,
     line: Option<(ShapedLine, Point<Pixels>)>,
 }
 
-impl SearchField {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+impl TextField {
+    pub fn new(
+        id: &'static str,
+        scope: &'static str,
+        placeholder: &'static str,
+        cx: &mut Context<Self>,
+    ) -> Self {
         Self {
             text: String::new(),
             focus: cx.focus_handle(),
+            id,
+            scope,
+            placeholder,
             selection: 0..0,
             marked: None,
             line: None,
@@ -54,6 +65,13 @@ impl SearchField {
 
     pub fn composing(&self) -> bool {
         self.marked.is_some()
+    }
+
+    pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.text = text;
+        self.marked = None;
+        self.line = None;
+        self.collapse(self.text.len(), cx);
     }
 
     fn collapse(&mut self, offset: usize, cx: &mut Context<Self>) {
@@ -123,7 +141,7 @@ fn search_input_converts_ime_offsets_to_character_boundaries() {
     assert_eq!(utf16_offset(text, 5), 3);
 }
 
-impl EntityInputHandler for SearchField {
+impl EntityInputHandler for TextField {
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -222,13 +240,13 @@ impl EntityInputHandler for SearchField {
     }
 }
 
-impl Render for SearchField {
+impl Render for TextField {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
         div()
-            .id("track-search")
-            .key_context("TrackSearch")
+            .id(self.id)
+            .key_context(self.scope)
             .track_focus(&self.focus)
             .cursor_text()
             .flex_1()
@@ -310,7 +328,7 @@ impl Render for SearchField {
                         let style = window.text_style();
                         let empty = input.text.is_empty();
                         let text: gpui::SharedString = if empty {
-                            "Search this playlist".into()
+                            input.placeholder.into()
                         } else {
                             input.text.clone().into()
                         };
