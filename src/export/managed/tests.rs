@@ -67,6 +67,22 @@ fn managed_refuses_unowned_libraries_audio_and_control_paths() -> Result<(), Box
 }
 
 #[test]
+fn managed_accepts_appledouble_for_known_state_paths_only() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    publish(root.path(), "PIONEER", "original")?;
+    let state = root.path().join(STATE);
+    let header = [0, 5, 0x16, 7, 0, 2, 0, 0];
+    fs::write(state.join("._lock-v1"), header)?;
+    publish(root.path(), "PIONEER", "edited")?;
+    fs::write(state.join("._unowned"), header)?;
+    assert!(publish(root.path(), "PIONEER", "changed").is_err());
+    fs::remove_file(state.join("._unowned"))?;
+    fs::write(state.join("._lock-v1"), "unrecognized file")?;
+    assert!(publish(root.path(), "PIONEER", "changed").is_err());
+    Ok(())
+}
+
+#[test]
 fn managed_refuses_conflicts_and_preserves_the_completed_export() -> Result<(), Box<dyn Error>> {
     let root = tempfile::tempdir()?;
     publish(root.path(), "PIONEER", "original")?;

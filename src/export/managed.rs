@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, FileType, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -360,11 +360,30 @@ fn check_rollback_move(
 fn check_state_names(directory: &Path, allowed: &[&str]) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
-        if !allowed.iter().any(|allowed| entry.file_name() == *allowed) {
-            return Err(conflict(entry.path(), "unexpected file in Wavebox state"));
+        let name = entry.file_name();
+        if allowed.iter().any(|allowed| name == *allowed) {
+            continue;
         }
+        // macOS can store filesystem metadata beside our state files on FAT.
+        let sidecar_for = name.to_str().and_then(|name| name.strip_prefix("._"));
+        if sidecar_for.is_some_and(|name| allowed.contains(&name))
+            && entry.file_type()?.is_file()
+            && has_appledouble_header(&entry.path())?
+        {
+            continue;
+        }
+        return Err(conflict(entry.path(), "unexpected file in Wavebox state"));
     }
     Ok(())
+}
+
+fn has_appledouble_header(path: &Path) -> io::Result<bool> {
+    let mut header = [0; 8];
+    match File::open(path)?.read_exact(&mut header) {
+        Ok(()) => Ok(header == [0, 5, 0x16, 7, 0, 2, 0, 0]),
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {

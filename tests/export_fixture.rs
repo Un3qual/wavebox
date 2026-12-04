@@ -61,6 +61,51 @@ fn cli_writes_hfs_plus_library_and_analysis_under_hidden_root() -> Result<(), Bo
     Ok(())
 }
 
+#[test]
+fn cli_updates_and_recovers_managed_hfs_plus_fixture() -> Result<(), Box<dyn Error>> {
+    let parent = tempfile::tempdir()?;
+    let root = parent.path().canonicalize()?;
+    let binary = env!("CARGO_BIN_EXE_wavebox-export-fixture");
+    for revision in ["original", "edited"] {
+        let output = Command::new(binary)
+            .args(["--hfs-plus", "--managed", revision])
+            .arg(&root)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(Path::new(String::from_utf8(output.stdout)?.trim()), root);
+        if revision == "original" {
+            check_device_paths(&root, ".PIONEER")?;
+        }
+    }
+    let output = Command::new(binary).arg("--recover").arg(&root).output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(Path::new(String::from_utf8(output.stdout)?.trim()), root);
+
+    let db_dir = root.join(".PIONEER/rekordbox");
+    let mut legacy = DeviceLibrary::new(&db_dir)?;
+    let playlist_id = legacy.get_playlists()?[0].id;
+    let tracks = legacy.get_playlist_contents(playlist_id)?;
+    assert_eq!(
+        tracks
+            .iter()
+            .map(|track| track.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Intro", "Élan", "Finale"]
+    );
+    let mut dat = Anlz::load(device_path(&root, &tracks[0].analysis_path)?)?;
+    assert_eq!(dat.get_hot_cues()?.unwrap().cues[0].time, 1_250);
+    assert!(!root.join("PIONEER").exists());
+    Ok(())
+}
+
 fn check_device_paths(root: &Path, library_dir: &str) -> Result<(), Box<dyn Error>> {
     let db_dir = root.join(library_dir).join("rekordbox");
     let mut legacy = DeviceLibrary::new(&db_dir)?;

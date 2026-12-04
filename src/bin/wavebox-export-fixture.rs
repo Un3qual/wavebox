@@ -1,23 +1,39 @@
 use std::env;
-use std::ffi::OsStr;
 use std::path::Path;
 use std::process::ExitCode;
 
-fn main() -> ExitCode {
-    let mut args = env::args_os().skip(1);
-    let first = args.next();
-    let hfs_plus = first.as_deref() == Some(OsStr::new("--hfs-plus"));
-    let parent = if hfs_plus { args.next() } else { first };
-    let (Some(parent), None) = (parent, args.next()) else {
-        eprintln!("Usage: wavebox-export-fixture [--hfs-plus] <output-parent>");
-        return ExitCode::FAILURE;
-    };
+use wavebox::FixtureRevision;
 
-    let parent = Path::new(&parent);
-    let result = if hfs_plus {
-        wavebox::export_fixture_for_hfs_plus(parent)
-    } else {
-        wavebox::export_fixture(parent)
+fn main() -> ExitCode {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let hfs_plus = args.first().is_some_and(|arg| arg == "--hfs-plus");
+    let args = if hfs_plus { &args[1..] } else { &args[..] };
+    let (target, result) = match args {
+        [mode, revision, destination] if mode == "--managed" => {
+            let revision = match revision.to_str() {
+                Some("original") => FixtureRevision::Original,
+                Some("edited") => FixtureRevision::Edited,
+                _ => return usage(),
+            };
+            let target = Path::new(destination);
+            let result = wavebox::export_managed_fixture(target, hfs_plus, revision);
+            (target, result.map(|()| target.to_owned()))
+        }
+        [mode, destination] if mode == "--recover" && !hfs_plus => {
+            let target = Path::new(destination);
+            let result = wavebox::recover_managed_export(target);
+            (target, result.map(|()| target.to_owned()))
+        }
+        [parent] if parent != "--recover" && parent != "--managed" => {
+            let target = Path::new(parent);
+            let result = if hfs_plus {
+                wavebox::export_fixture_for_hfs_plus(target)
+            } else {
+                wavebox::export_fixture(target)
+            };
+            (target, result)
+        }
+        _ => return usage(),
     };
     match result {
         Ok(path) => {
@@ -25,8 +41,17 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            eprintln!("Export failed: {error}");
+            eprintln!("{}: {error}", target.display());
             ExitCode::FAILURE
         }
     }
+}
+
+fn usage() -> ExitCode {
+    eprintln!("Usage: wavebox-export-fixture [--hfs-plus] <output-parent>");
+    eprintln!(
+        "       wavebox-export-fixture [--hfs-plus] --managed <original|edited> <destination>"
+    );
+    eprintln!("       wavebox-export-fixture --recover <destination>");
+    ExitCode::FAILURE
 }

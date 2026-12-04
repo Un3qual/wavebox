@@ -58,3 +58,29 @@ ORDER BY pc.sequenceNo;
 2. Safely eject the drive, plug it into the RX3, and open `PLAYLIST`. Check that `Wavebox USB Test` appears, then load each track and check its title, BPM, and both waveforms.
 3. Check hot cue A, advance to the saved memory cue, verify the loop boundaries, and verify that the 120 BPM grid aligns with the pulses. Confirm that the active loop repeats and can be exited.
 4. Safely eject and reinsert the USB. Reopen the playlist and repeat the checks. Record missing or incorrect fields with the track and firmware version.
+
+## Check a managed re-export
+
+On mounted journaled HFS+ and FAT32 disk images, both revisions passed independent legacy, OneLibrary, and analysis reads. The audio stayed at the same paths with unchanged bytes and file identity. Recovery restored the last complete revision after an interruption between installing the replacement and recording its commit. The managed update still needs an RX3 check.
+
+Use a dedicated spare USB with free export paths. A stick with an existing Rekordbox or manually copied fixture library is refused. The commands write directly to the selected destination. Keep Rekordbox closed while testing so it does not sync to the stick.
+
+For a Mac OS Extended (HFS+) stick mounted at `/Volumes/WaveboxSpare`, run the original revision first.
+
+```sh
+cargo run --locked --bin wavebox-export-fixture -- --hfs-plus --managed original /Volumes/WaveboxSpare
+```
+
+Safely eject the stick and check **Wavebox USB Test** in the RX3’s **Playlist** browser. The order is Finale, Intro, Élan. Load Intro and confirm hot cue A at 1.000 s. Reconnect the stick to the Mac and write the edited revision.
+
+```sh
+cargo run --locked --bin wavebox-export-fixture -- --hfs-plus --managed edited /Volumes/WaveboxSpare
+```
+
+Safely eject, reinsert in the RX3, and check for Intro, Élan, Finale and hot cue A at 1.250 s on Intro. Use the same commands without `--hfs-plus` for FAT32. If either publish was interrupted, reconnect the same drive and run recovery before testing it again.
+
+```sh
+cargo run --locked --bin wavebox-export-fixture -- --recover /Volumes/WaveboxSpare
+```
+
+Wavebox recovers automatically before a new managed export. It checks files in the managed library and audio trees and reports outside edits or conflicting export paths. Its ownership and recovery records live in the hidden `.wavebox` directory. Keep that directory with the managed export.
