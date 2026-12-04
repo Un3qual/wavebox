@@ -139,7 +139,7 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn leave_loop(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn leave_loop(&mut self, cx: &mut Context<Self>) {
         if let Some(loaded) = &self.loaded {
             self.error = self
                 .transport

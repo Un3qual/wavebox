@@ -2,6 +2,7 @@ mod audio;
 mod browser;
 mod library;
 mod loops;
+mod performance;
 mod preparation;
 mod text_field;
 
@@ -21,6 +22,7 @@ use crate::{
 use audio::{AudioOutput, PreviewAudio, Transport};
 use browser::Browser;
 use library::Library;
+use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use text_field::TextField;
 
@@ -191,6 +193,7 @@ struct PreviewDeck {
     load: Option<Task<()>>,
     transport: Transport,
     output: AudioOutput,
+    performance: Performance,
     table_focus: FocusHandle,
     search: Entity<TextField>,
     editor: Editor,
@@ -228,6 +231,7 @@ impl PreviewDeck {
             load: None,
             transport: Transport::default(),
             output: AudioOutput::default(),
+            performance: Performance::default(),
             table_focus: cx.focus_handle(),
             search,
             editor: Editor::new(cx),
@@ -254,15 +258,8 @@ impl PreviewDeck {
                     .await;
                 if view
                     .update(cx, |deck, cx| {
-                        let output_error = deck.output.take_error();
-                        if let Some(LoadedTrack { audio, .. }) = &deck.loaded {
-                            if let Some(error) = output_error {
-                                deck.transport.park(audio);
-                                deck.error = Some(format!("Audio output unavailable: {error}"));
-                                cx.notify();
-                            } else if deck.transport.tick(audio.frames) {
-                                cx.notify();
-                            }
+                        if deck.tick_audio() {
+                            cx.notify();
                         }
                     })
                     .is_err()
@@ -275,7 +272,30 @@ impl PreviewDeck {
         deck
     }
 
+    fn tick_audio(&mut self) -> bool {
+        let Some(error) = self.output.take_error() else {
+            return if self.performance.active {
+                self.performance.tick()
+            } else {
+                self.loaded
+                    .as_ref()
+                    .is_some_and(|loaded| self.transport.tick(loaded.audio.frames))
+            };
+        };
+        if self.performance.active {
+            self.performance.output_failed(&error);
+        } else if let Some(LoadedTrack { audio, .. }) = &self.loaded {
+            self.transport.park(audio);
+            self.error = Some(format!("Audio output unavailable: {error}"));
+        }
+        true
+    }
+
     fn toggle(&mut self, cx: &mut Context<Self>) {
+        if self.performance.active {
+            self.toggle_performance(self.performance.target, cx);
+            return;
+        }
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
@@ -320,16 +340,22 @@ impl PreviewDeck {
         }
     }
 
-    fn load_selected(&mut self, cx: &mut Context<Self>) {
-        if self.editor.saving {
-            return;
-        }
-        let Some(track) = self
-            .browser
+    fn selected_track(&self) -> Option<TrackRow> {
+        self.browser
             .selected
             .and_then(|row| self.browser.tracks.get(row))
             .cloned()
-        else {
+    }
+
+    fn load_selected(&mut self, cx: &mut Context<Self>) {
+        if self.performance.active {
+            self.load_performance(self.performance.target, cx);
+            return;
+        }
+        if self.editor.saving {
+            return;
+        }
+        let Some(track) = self.selected_track() else {
             return;
         };
         self.load = None;
@@ -550,6 +576,13 @@ impl PreviewDeck {
                             header_button("to-start", "To start")
                                 .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
                         )
+                        .when(self.transport.loop_frames().is_some(), |bar| {
+                            bar.child(
+                                header_button("stop-preview-loop", "Exit loop")
+                                    .text_color(rgb(ACCENT))
+                                    .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
+                            )
+                        })
                         .child(
                             div()
                                 .font_family("Menlo")
@@ -631,16 +664,41 @@ impl PreviewDeck {
                             .child(self.playlist.clone()),
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
-                    .child(
-                        header_button("load-track", "Load track")
-                            .when(self.browser.selected.is_none(), |button| {
-                                button.text_color(rgb(MUTED))
-                            })
-                            .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.table_focus.focus(window);
-                                deck.load_selected(cx);
-                            })),
-                    ),
+                    .when(!self.performance.active, |toolbar| {
+                        toolbar.child(
+                            header_button("load-track", "Load track")
+                                .when(self.browser.selected.is_none(), |button| {
+                                    button.text_color(rgb(MUTED))
+                                })
+                                .on_click(cx.listener(|deck, _, window, cx| {
+                                    deck.table_focus.focus(window);
+                                    deck.load_selected(cx);
+                                })),
+                        )
+                    })
+                    .when(self.performance.active, |toolbar| {
+                        toolbar
+                            .child(
+                                header_button("load-deck-a", "Load A")
+                                    .when(self.performance.target == Side::A, |button| {
+                                        button.text_color(rgb(ACCENT))
+                                    })
+                                    .on_click(cx.listener(|deck, _, window, cx| {
+                                        deck.table_focus.focus(window);
+                                        deck.load_performance(Side::A, cx);
+                                    })),
+                            )
+                            .child(
+                                header_button("load-deck-b", "Load B")
+                                    .when(self.performance.target == Side::B, |button| {
+                                        button.text_color(rgb(ACCENT))
+                                    })
+                                    .on_click(cx.listener(|deck, _, window, cx| {
+                                        deck.table_focus.focus(window);
+                                        deck.load_performance(Side::B, cx);
+                                    })),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -729,12 +787,20 @@ impl PreviewDeck {
         let track = &self.browser.tracks[index];
         let selected = self.browser.selected == Some(index);
         let generation = self.browser.generation;
-        let loaded = self
+        let assignment = if self.performance.active {
+            self.performance.row_status(track.id)
+        } else if self
             .loaded
             .as_ref()
-            .is_some_and(|loaded| loaded.track.id == track.id);
+            .is_some_and(|loaded| loaded.track.id == track.id)
+        {
+            "Loaded"
+        } else {
+            ""
+        };
+        let loaded = !assignment.is_empty();
         let status = match (&track.media, loaded) {
-            (_, true) => "Loaded",
+            (_, true) => assignment,
             (
                 Media::Unavailable {
                     reason: "Missing file",
@@ -868,8 +934,14 @@ impl Render for PreviewDeck {
                     deck.apply_tempo(cx);
                 }
             }))
-            .child(self.render_deck(cx))
-            .when(self.editor.open, |view| view.child(self.render_editor(cx)))
+            .child(self.render_mode_bar(cx))
+            .when(self.performance.active, |view| {
+                view.child(self.render_performance(cx))
+            })
+            .when(!self.performance.active, |view| {
+                view.child(self.render_deck(cx))
+                    .when(self.editor.open, |view| view.child(self.render_editor(cx)))
+            })
             .when_some(self.library.message.clone(), |view, message| {
                 view.child(
                     div()

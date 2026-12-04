@@ -569,7 +569,11 @@ impl PreviewDeck {
     {
         let generation = self.editor.generation;
         cx.listener(move |deck, _, _, cx| {
-            if deck.editor.generation == generation && deck.load.is_none() && !deck.editor.saving {
+            if !deck.performance.active
+                && deck.editor.generation == generation
+                && deck.load.is_none()
+                && !deck.editor.saving
+            {
                 edit(deck, cx);
             }
         })

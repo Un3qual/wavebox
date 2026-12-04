@@ -8,7 +8,9 @@ use std::{
 };
 
 use rodio::{
-    Decoder, Player, Source, nz,
+    Decoder, Player, Source,
+    mixer::Mixer,
+    nz,
     stream::{DeviceSinkBuilder, MixerDeviceSink},
 };
 
@@ -169,7 +171,7 @@ pub(super) struct AudioOutput {
 }
 
 impl AudioOutput {
-    fn player(&mut self) -> AudioResult<Player> {
+    fn mixer(&mut self) -> AudioResult<&Mixer> {
         if self.sink.is_none() {
             let (sender, errors) = mpsc::sync_channel(1);
             let sink = DeviceSinkBuilder::from_default_device()?
@@ -182,7 +184,7 @@ impl AudioOutput {
         }
         self.sink
             .as_ref()
-            .map(|sink| Player::connect_new(sink.mixer()))
+            .map(MixerDeviceSink::mixer)
             .ok_or_else(|| "Audio output unavailable".into())
     }
 
@@ -198,6 +200,7 @@ pub(super) struct Transport {
     player: Option<Player>,
     anchor: usize,
     loop_frames: Option<LoopFrames>,
+    volume: f32,
 }
 
 impl Default for Transport {
@@ -206,6 +209,7 @@ impl Default for Transport {
             player: None,
             anchor: 0,
             loop_frames: None,
+            volume: 1.0,
         }
     }
 }
@@ -273,10 +277,10 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
-        let player = output.player()?;
+        let mixer = output.mixer()?;
         self.stop_at(range.start);
         self.loop_frames = Some(range);
-        self.start_player(player, audio);
+        self.start_player(mixer, audio);
         Ok(())
     }
 
@@ -322,13 +326,24 @@ impl Transport {
         false
     }
 
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if let Some(player) = &self.player {
+            player.set_volume(self.volume);
+        }
+    }
+
     fn play(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
-        self.start_player(output.player()?, audio);
+        self.start_player(output.mixer()?, audio);
         Ok(())
     }
 
-    fn start_player(&mut self, player: Player, audio: &PreviewAudio) {
+    fn start_player(&mut self, mixer: &Mixer, audio: &PreviewAudio) {
+        let (player, source) = Player::new();
+        player.set_volume(self.volume);
         player.append(audio.source(self.anchor, self.loop_frames));
+        // Rodio reads the queue's channel count and rate as soon as the mixer receives it.
+        mixer.add(source);
         self.player = Some(player);
     }
 }
@@ -336,6 +351,47 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixer_receives_the_first_stereo_frame_in_order() {
+        let (mixer, output) = rodio::mixer::mixer(nz!(2), nz!(48_000));
+        let audio = PreviewAudio::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], nz!(2), nz!(48_000));
+        let mut transport = Transport::default();
+        transport.start_player(&mixer, &audio);
+        assert_eq!(
+            output.take(6).collect::<Vec<_>>(),
+            [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+        );
+    }
+
+    #[test]
+    fn two_transports_mix_and_change_levels_without_resetting_their_positions() {
+        let (mixer, mut output) = rodio::mixer::mixer(nz!(2), nz!(48_000));
+        let a = PreviewAudio::new(vec![0.2; 24_000], nz!(2), nz!(48_000));
+        let b = PreviewAudio::new(vec![0.6; 24_000], nz!(2), nz!(48_000));
+        let mut left = Transport::default();
+        let mut right = Transport::default();
+        left.set_volume(1.0);
+        right.set_volume(0.0);
+        left.start_player(&mixer, &a);
+        right.start_player(&mixer, &b);
+
+        let mut sample_after_update = || output.by_ref().nth(1_999).unwrap();
+        assert!((sample_after_update() - 0.2).abs() < 0.0001);
+        let first_left = left.frame(a.frames, a.sample_rate);
+        let first_right = right.frame(b.frames, b.sample_rate);
+        left.set_volume(0.5);
+        right.set_volume(0.5);
+        assert!((sample_after_update() - 0.4).abs() < 0.0001);
+        left.set_volume(0.0);
+        right.set_volume(1.0);
+        assert!((sample_after_update() - 0.6).abs() < 0.0001);
+        assert!(left.frame(a.frames, a.sample_rate) > first_left);
+        assert!(right.frame(b.frames, b.sample_rate) > first_right);
+        left.reset();
+        assert!((sample_after_update() - 0.6).abs() < 0.0001);
+        assert!(right.is_playing());
+    }
 
     #[test]
     fn loop_source_repeats_whole_stereo_frames_at_the_exact_boundary() {
@@ -350,6 +406,14 @@ mod tests {
             .take(10)
             .collect::<Vec<_>>();
         assert_eq!(captured, [0.4, 0.5, 0.2, 0.3, 0.4, 0.5, 0.2, 0.3, 0.4, 0.5]);
+        let (mixer, output) = rodio::mixer::mixer(nz!(2), nz!(48_000));
+        let mut transport = Transport {
+            anchor: 2,
+            loop_frames: Some(loop_frames),
+            ..Transport::default()
+        };
+        transport.start_player(&mixer, &audio);
+        assert_eq!(output.take(captured.len()).collect::<Vec<_>>(), captured);
         assert_eq!(loop_frames.position(2, 0), 2);
         assert_eq!(loop_frames.position(2, 1), 1);
         assert_eq!(loop_frames.position(2, 4), 2);
