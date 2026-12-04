@@ -5,6 +5,7 @@ mod library;
 mod loops;
 mod performance;
 mod preparation;
+mod recording;
 mod style;
 mod text_field;
 mod track_analysis;
@@ -25,7 +26,7 @@ use crate::{
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
-use browser::{Browser, SelectGesture};
+use browser::{Browser, SelectGesture, SortColumn, parse_bpm_bound, parse_mix_key};
 use library::Library;
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
@@ -89,7 +90,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "space",
                 TogglePlayback,
-                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
@@ -100,23 +101,24 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "alt-left",
                 DecreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new(
                 "alt-right",
                 IncreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
+            KeyBinding::new("escape", FocusTracks, Some("TrackFilter")),
+            KeyBinding::new("enter", FocusTracks, Some("TrackFilter")),
             KeyBinding::new("enter", ApplyTempo, Some("GridTempo")),
             KeyBinding::new("enter", CreatePlaylist, Some("PlaylistName")),
             KeyBinding::new("escape", FocusTracks, Some("GridTempo")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         text_field::bind(cx);
-        cx.on_action(|_: &Quit, cx| cx.quit());
         let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
         let window = cx.open_window(
             WindowOptions {
@@ -150,15 +152,32 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                     deck
                 });
                 window.focus(&deck.read(cx).table_focus);
+                let deck_for_close = deck.downgrade();
+                window.on_window_should_close(cx, move |_, cx| {
+                    deck_for_close
+                        .update(cx, |deck, cx| deck.close_recording(cx))
+                        .unwrap_or(true)
+                });
                 deck
             },
         );
-        if let Err(error) = window {
-            eprintln!("Opening Wavebox failed: {error}");
-            exit.set(ExitCode::FAILURE);
-            cx.quit();
-            return;
-        }
+        let window = match window {
+            Ok(window) => window,
+            Err(error) => {
+                eprintln!("Opening Wavebox failed: {error}");
+                exit.set(ExitCode::FAILURE);
+                cx.quit();
+                return;
+            }
+        };
+        cx.on_action(move |_: &Quit, cx| {
+            if window
+                .update(cx, |deck, _, cx| deck.close_recording(cx))
+                .unwrap_or(true)
+            {
+                cx.quit();
+            }
+        });
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.activate(true);
     });
@@ -247,11 +266,55 @@ struct LoadedTrack {
     preparation: Option<Arc<TrackPreparation>>,
 }
 
+struct TrackFilters {
+    open: bool,
+    min_bpm: Entity<TextField>,
+    max_bpm: Entity<TextField>,
+    key: Entity<TextField>,
+}
+
+impl TrackFilters {
+    fn new(cx: &mut Context<PreviewDeck>) -> Self {
+        let filters = Self {
+            open: false,
+            min_bpm: cx.new(|cx| TextField::new("filter-min-bpm", "TrackFilter", "Min", cx)),
+            max_bpm: cx.new(|cx| TextField::new("filter-max-bpm", "TrackFilter", "Max", cx)),
+            key: cx.new(|cx| TextField::new("filter-mix-key", "TrackFilter", "8A", cx)),
+        };
+        for field in filters.fields() {
+            cx.observe(field, |deck, _, cx| deck.update_track_filters(cx))
+                .detach();
+        }
+        filters
+    }
+
+    fn fields(&self) -> [&Entity<TextField>; 3] {
+        [&self.min_bpm, &self.max_bpm, &self.key]
+    }
+
+    fn filled(&self, cx: &App) -> bool {
+        self.fields()
+            .iter()
+            .any(|field| !field.read(cx).text.trim().is_empty())
+    }
+
+    fn focused(&self, window: &Window, cx: &App) -> bool {
+        self.fields()
+            .iter()
+            .any(|field| field.read(cx).focus.is_focused(window))
+    }
+
+    fn composing(&self, cx: &App) -> bool {
+        self.fields().iter().any(|field| field.read(cx).composing())
+    }
+}
+
 struct PreviewDeck {
     library: Library,
     playlist: String,
     browser: Browser,
     harmonic_enabled: bool,
+    filters: TrackFilters,
     loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
@@ -259,6 +322,7 @@ struct PreviewDeck {
     preview_wave: WaveRange,
     output: AudioOutput,
     performance: Performance,
+    recording: recording::Recording,
     table_focus: FocusHandle,
     search: Entity<TextField>,
     editor: Editor,
@@ -271,17 +335,13 @@ const TRACK_NUMBER_WIDTH: f32 = 36.0;
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
         let search =
-            cx.new(|cx| TextField::new("track-search", "TrackSearch", "Search this playlist", cx));
+            cx.new(|cx| TextField::new("track-search", "TrackSearch", "Search tracks", cx));
         cx.observe(&search, |deck, search, cx| {
             let text = &search.read(cx).text;
             if !deck.browser.filter(text) {
                 return;
             }
-            if let Some(row) = deck
-                .browser
-                .selected
-                .and_then(|index| deck.browser.matches.binary_search(&index).ok())
-            {
+            if let Some(row) = deck.browser.selected_visible() {
                 deck.scroll.scroll_to_item(row, ScrollStrategy::Top);
             }
             cx.notify();
@@ -295,6 +355,7 @@ impl PreviewDeck {
             playlist: "Fixture tracks".into(),
             browser,
             harmonic_enabled: false,
+            filters: TrackFilters::new(cx),
             loaded: None,
             load: None,
             transport: Transport::default(),
@@ -302,6 +363,7 @@ impl PreviewDeck {
             preview_wave: WaveRange::default(),
             output: AudioOutput::default(),
             performance: Performance::default(),
+            recording: recording::Recording::default(),
             table_focus: cx.focus_handle(),
             search,
             editor: Editor::new(cx),
@@ -320,6 +382,8 @@ impl PreviewDeck {
                     deck.library.playlists = playlists;
                     if let Some(playlist) = deck.library.playlists.first() {
                         deck.open_playlist(playlist.id, cx);
+                    } else {
+                        deck.open_all_tracks(cx);
                     }
                 }
                 Err(error) => {
@@ -334,7 +398,8 @@ impl PreviewDeck {
                     .await;
                 if view
                     .update(cx, |deck, cx| {
-                        if deck.tick_audio() {
+                        let changed = deck.tick_audio();
+                        if deck.tick_recording(cx) || changed {
                             cx.notify();
                         }
                     })
@@ -361,6 +426,7 @@ impl PreviewDeck {
         };
         self.wave_pointer = None;
         if self.performance.active {
+            self.stop_recording();
             self.performance.output_failed(&error);
         } else if self.loaded.is_some() {
             self.transport.park();
@@ -739,6 +805,118 @@ impl PreviewDeck {
         }
     }
 
+    fn update_track_filters(&mut self, cx: &mut Context<Self>) {
+        let min = parse_bpm_bound(&self.filters.min_bpm.read(cx).text);
+        let max = parse_bpm_bound(&self.filters.max_bpm.read(cx).text);
+        let key = &self.filters.key.read(cx).text;
+        if !key.trim().is_empty() {
+            self.harmonic_enabled = false;
+        }
+        let key = self.harmonic_filter_key(cx);
+        let bpm_changed = self.browser.filter_bpm(min, max);
+        let key_changed = self.browser.filter_harmonic(key);
+        if (bpm_changed || key_changed)
+            && let Some(row) = self.browser.selected_visible()
+        {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+        }
+        cx.notify();
+    }
+
+    fn harmonic_filter_key(&self, cx: &App) -> Option<MusicalKey> {
+        if self.harmonic_enabled {
+            self.key_reference()
+        } else {
+            parse_mix_key(&self.filters.key.read(cx).text)
+        }
+    }
+
+    fn track_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let min = self.filters.min_bpm.read(cx).text.trim();
+        let max = self.filters.max_bpm.read(cx).text.trim();
+        let key = self.filters.key.read(cx).text.trim();
+        let min_bound = parse_bpm_bound(min);
+        let max_bound = parse_bpm_bound(max);
+        let message = if (!min.is_empty() && min_bound.is_none())
+            || (!max.is_empty() && max_bound.is_none())
+        {
+            Some("Enter a positive BPM")
+        } else if min_bound.zip(max_bound).is_some_and(|(min, max)| min > max) {
+            Some("Minimum BPM exceeds maximum")
+        } else if !key.is_empty() && parse_mix_key(key).is_none() {
+            Some("Enter a Camelot key such as 8A")
+        } else {
+            None
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap_2()
+            .h_10()
+            .px_3()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child("BPM")
+            .child(div().w(px(70.0)).child(self.filters.min_bpm.clone()))
+            .child("–")
+            .child(div().w(px(70.0)).child(self.filters.max_bpm.clone()))
+            .child("Mix key")
+            .child(div().w(px(53.0)).child(self.filters.key.clone()))
+            .when(self.filters.filled(cx), |row| {
+                row.child(
+                    header_button("clear-track-filters", "Clear")
+                        .px_2()
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            for field in deck.filters.fields() {
+                                field.update(cx, |input, cx| input.set_text(String::new(), cx));
+                            }
+                            deck.table_focus.focus(window);
+                        })),
+                )
+            })
+            .when_some(message, |row, message| {
+                row.child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgb(WARNING))
+                        .child(message),
+                )
+            })
+    }
+
+    fn sort_heading(
+        &self,
+        column: Option<SortColumn>,
+        label: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let direction = column.map_or("", |column| self.browser.sort_arrow(column));
+        div()
+            .id(gpui::SharedString::from(format!("sort-{label}")))
+            .h_6()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .truncate()
+            .when(!direction.is_empty(), |heading| {
+                heading.text_color(rgb(ACCENT))
+            })
+            .hover(|heading| heading.text_color(rgb(FOREGROUND)))
+            .child(format!("{label}{direction}"))
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                deck.browser.sort(column);
+                if let Some(row) = deck.browser.selected_visible() {
+                    deck.scroll.scroll_to_item(row, ScrollStrategy::Center);
+                }
+                deck.table_focus.focus(window);
+                cx.notify();
+            }))
+    }
+
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.tracks.len();
@@ -765,6 +943,21 @@ impl PreviewDeck {
                             .child(self.playlist.clone()),
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .child(
+                        header_button("track-filters", "Filters")
+                            .px_2()
+                            .text_xs()
+                            .when(self.filters.open || self.filters.filled(cx), |button| {
+                                button.bg(rgb(SELECTED))
+                            })
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.filters.open = !deck.filters.open;
+                                if !deck.filters.open && deck.filters.focused(window, cx) {
+                                    deck.table_focus.focus(window);
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .when_some(self.key_reference(), |toolbar, key| {
                         toolbar.child(
                             header_button("filter-harmonic", format!("Mix {key}"))
@@ -773,12 +966,17 @@ impl PreviewDeck {
                                 .when(self.harmonic_enabled, |button| button.bg(rgb(SELECTED)))
                                 .on_click(cx.listener(|deck, _, _, cx| {
                                     deck.harmonic_enabled = !deck.harmonic_enabled;
+                                    if deck.harmonic_enabled {
+                                        deck.filters.key.update(cx, |input, cx| {
+                                            input.set_text(String::new(), cx)
+                                        });
+                                    }
                                     cx.notify();
                                 })),
                         )
                     })
                     .when(
-                        self.library.active.is_some() && !self.performance.active,
+                        self.library.playlist_id().is_some() && !self.performance.active,
                         |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
                     )
                     .when(
@@ -798,7 +996,9 @@ impl PreviewDeck {
                         },
                     )
                     .when(
-                        !self.performance.active && self.library.active.is_some() && tracks > 0,
+                        !self.performance.active
+                            && self.library.playlist_id().is_some()
+                            && tracks > 0,
                         |toolbar| {
                             toolbar.child(
                                 icon_button("batch-analysis", Icon::Wave, "Analyze playlist")
@@ -812,7 +1012,7 @@ impl PreviewDeck {
                     )
                     .when(
                         !self.performance.active
-                            && self.library.active.is_some()
+                            && self.library.playlist_id().is_some()
                             && !self.has_native_playlist(),
                         |toolbar| {
                             toolbar.child(header_button("missing-media", "Missing").on_click(
@@ -856,9 +1056,12 @@ impl PreviewDeck {
                             )
                     }),
             )
+            .when(self.filters.open, |table| {
+                table.child(self.track_filters(cx))
+            })
             .when(
                 self.library.organizer.open
-                    && self.library.active.is_some()
+                    && self.library.playlist_id().is_some()
                     && !self.performance.active,
                 |table| table.child(self.playlist_organizer(cx)),
             )
@@ -873,14 +1076,26 @@ impl PreviewDeck {
                     .bg(rgb(SURFACE))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(div().w(px(TRACK_NUMBER_WIDTH)).flex_none().child("#"))
+                    .child(
+                        self.sort_heading(None, "#", cx)
+                            .w(px(TRACK_NUMBER_WIDTH))
+                            .flex_none(),
+                    )
                     .child(track_columns(
-                        "Title".into(),
-                        "Artist".into(),
-                        "Album".into(),
+                        self.sort_heading(Some(SortColumn::Title), "Title", cx),
+                        self.sort_heading(Some(SortColumn::Artist), "Artist", cx),
+                        self.sort_heading(Some(SortColumn::Album), "Album", cx),
                     ))
-                    .child(div().w(px(42.0)).flex_none().child("Key"))
-                    .child(div().w(px(48.0)).flex_none().child("BPM"))
+                    .child(
+                        self.sort_heading(Some(SortColumn::Key), "Key", cx)
+                            .w(px(42.0))
+                            .flex_none(),
+                    )
+                    .child(
+                        self.sort_heading(Some(SortColumn::Bpm), "BPM", cx)
+                            .w(px(48.0))
+                            .flex_none(),
+                    )
                     .child(div().w(px(78.0)).child("Status")),
             );
         let mut rows = div()
@@ -912,8 +1127,10 @@ impl PreviewDeck {
                     .justify_center()
                     .text_color(rgb(MUTED))
                     .text_sm()
-                    .child(if tracks == 0 {
+                    .child(if tracks == 0 && self.library.playlist_id().is_some() {
                         "This playlist is empty"
+                    } else if tracks == 0 {
+                        "No tracks in the library"
                     } else {
                         "No matching tracks"
                     }),
@@ -1009,9 +1226,9 @@ impl PreviewDeck {
                     .child((index + 1).to_string()),
             )
             .child(track_columns(
-                track.title.clone().into(),
-                track.artist.clone().unwrap_or_default().into(),
-                track.album.clone().unwrap_or_default().into(),
+                track.title.clone(),
+                track.artist.clone().unwrap_or_default(),
+                track.album.clone().unwrap_or_default(),
             ))
             .child(
                 div()
@@ -1066,9 +1283,9 @@ impl PreviewDeck {
 }
 
 fn track_columns(
-    title: gpui::SharedString,
-    artist: gpui::SharedString,
-    album: gpui::SharedString,
+    title: impl IntoElement,
+    artist: impl IntoElement,
+    album: impl IntoElement,
 ) -> impl IntoElement {
     div()
         .flex_1()
@@ -1105,13 +1322,13 @@ fn track_columns(
 
 impl Render for PreviewDeck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.browser.filter_harmonic(if self.harmonic_enabled {
-            self.key_reference()
-        } else {
-            None
-        });
+        if self.browser.filter_harmonic(self.harmonic_filter_key(cx))
+            && let Some(row) = self.browser.selected_visible()
+        {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+        }
         let waveform_height = if window.viewport_size().height < px(600.0) {
-            px(36.0)
+            px(24.0)
         } else {
             px(43.0)
         };
@@ -1133,6 +1350,7 @@ impl Render for PreviewDeck {
             }))
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck.search.read(cx).focus.is_focused(window)
+                    || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.library.name.read(cx).focus.is_focused(window)
                 {
@@ -1145,7 +1363,10 @@ impl Render for PreviewDeck {
                 deck.search.read(cx).focus.focus(window)
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
-                if deck.search.read(cx).composing() || deck.editor.tempo.read(cx).composing() {
+                if deck.search.read(cx).composing()
+                    || deck.filters.composing(cx)
+                    || deck.editor.tempo.read(cx).composing()
+                {
                     cx.propagate();
                 } else {
                     deck.table_focus.focus(window);
@@ -1168,6 +1389,7 @@ impl Render for PreviewDeck {
             .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
                 if !deck.performance.active
                     || deck.search.read(cx).focus.is_focused(window)
+                    || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.library.name.read(cx).focus.is_focused(window)
                 {
@@ -1186,6 +1408,9 @@ impl Render for PreviewDeck {
             .when(self.performance.active, |view| {
                 view.child(self.render_performance(waveform_height, cx))
             })
+            .when(self.recording_visible(), |view| {
+                view.child(self.recording_bar(cx))
+            })
             .when(!self.performance.active, |view| {
                 view.child(
                     div()
@@ -1200,7 +1425,11 @@ impl Render for PreviewDeck {
                 )
             })
             .when(
-                !self.performance.active && self.library.analysis.open,
+                !self.performance.active
+                    && self
+                        .library
+                        .analysis
+                        .visible(self.library.playlist_id().is_some()),
                 |workspace| workspace.child(self.analysis_panel(cx)),
             )
             .when_some(

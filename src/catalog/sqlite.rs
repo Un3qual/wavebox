@@ -133,6 +133,16 @@ pub struct CatalogTrack {
     pub key_code: Option<i32>,
 }
 
+/// Read each track in an existing catalog once, including tracks outside of playlists.
+pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
+    let mut connection = open_read_only(path)?;
+    connection.transaction(|connection| {
+        let version = check_catalog(connection)?;
+        let query = track_query(connection, version, "")?;
+        Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
+    })
+}
+
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
 pub fn catalog_playlist_tracks(path: &Path, id: i64) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
@@ -147,6 +157,23 @@ pub(super) fn playlist_tracks_in(
     id: i64,
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
+    let query = track_query(
+        connection,
+        version,
+        "JOIN playlist_entries e ON e.track_id = t.id",
+    )?;
+    Ok(sql_query(format!(
+        "{query} WHERE e.playlist_id = ? ORDER BY e.position"
+    ))
+    .bind::<BigInt, _>(id)
+    .load(connection)?)
+}
+
+fn track_query(
+    connection: &mut SqliteConnection,
+    version: i64,
+    entry_join: &str,
+) -> Result<String> {
     let source_bpm =
         "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
     let (bpm, edits) = if version == PREPARATION_VERSION {
@@ -170,14 +197,10 @@ pub(super) fn playlist_tracks_in(
     } else {
         "NULL"
     };
-    let tracks = sql_query(format!(
+    Ok(format!(
         "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code
-         FROM playlist_entries e JOIN tracks t ON t.id = e.track_id {edits}
-         WHERE e.playlist_id = ? ORDER BY e.position"
+         FROM tracks t {entry_join} {edits}"
     ))
-    .bind::<BigInt, _>(id)
-    .load(connection)?;
-    Ok(tracks)
 }
 
 fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {

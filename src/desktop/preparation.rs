@@ -658,10 +658,15 @@ impl PreviewDeck {
             loaded.track.bpm = bpm;
             loaded.preparation = Some(Arc::new(saved));
         }
+        let mut bpm_changed = false;
         for track in &mut self.browser.tracks {
-            if track.id == TrackId::Catalog(id) {
+            if track.id == TrackId::Catalog(id) && track.bpm != bpm {
                 track.bpm = bpm;
+                bpm_changed = true;
             }
+        }
+        if bpm_changed {
+            self.browser.refresh_metadata(super::SortColumn::Bpm);
         }
     }
 

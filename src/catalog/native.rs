@@ -150,6 +150,23 @@ pub fn create_native_playlist(path: &Path, name: &str) -> Result<i64> {
 
 /// Create an empty Wavebox playlist in an existing folder or the root.
 pub fn create_native_playlist_in(path: &Path, name: &str, folder: &[String]) -> Result<i64> {
+    create_playlist_with_entries(path, name, folder, &[])
+}
+
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn save_setlist_playlist(path: &Path, name: &str, track_ids: &[i64]) -> Result<i64> {
+    if track_ids.is_empty() {
+        return Err(invalid("This setlist contains no catalog tracks").into());
+    }
+    create_playlist_with_entries(path, name, &[], track_ids)
+}
+
+fn create_playlist_with_entries(
+    path: &Path,
+    name: &str,
+    folder: &[String],
+    track_ids: &[i64],
+) -> Result<i64> {
     let label = serde_json::to_string(&child_path(folder, name)?)?;
     write_catalog(path, |connection| {
         ensure_folder(connection, folder)?;
@@ -167,12 +184,35 @@ pub fn create_native_playlist_in(path: &Path, name: &str, folder: &[String]) -> 
         .bind::<BigInt, _>(source.id)
         .bind::<Text, _>(&label)
         .get_result::<Id>(connection)
-        .optional()?
-        .ok_or_else(|| {
-            invalid(format!(
+        .optional()?;
+        let Some(playlist) = playlist else {
+            if !track_ids.is_empty() {
+                let existing =
+                    sql_query("SELECT id FROM playlists WHERE source_id = ? AND path_json = ?")
+                        .bind::<BigInt, _>(source.id)
+                        .bind::<Text, _>(&label)
+                        .get_result::<Id>(connection)?;
+                let entries = sql_query(
+                    "SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? ORDER BY position",
+                )
+                .bind::<BigInt, _>(existing.id)
+                .load::<Id>(connection)?;
+                if entries
+                    .iter()
+                    .map(|entry| entry.id)
+                    .eq(track_ids.iter().copied())
+                {
+                    return Ok(existing.id);
+                }
+            }
+            return Err(invalid(format!(
                 "A Wavebox playlist named {name:?} already exists here"
             ))
-        })?;
+            .into());
+        };
+        for (position, id) in track_ids.iter().copied().enumerate() {
+            insert_playlist_entry(connection, playlist.id, position, id)?;
+        }
         Ok(playlist.id)
     })
 }
@@ -769,6 +809,33 @@ mod tests {
         let playlists = catalog_playlists(&catalog)?;
         assert_eq!(playlists[0].id, id);
         assert_eq!(playlists[0].path, ["Gigs", "Friday"]);
+        Ok(())
+    }
+
+    #[test]
+    fn setlist_preserves_repeat_plays_and_rolls_back_an_invalid_track() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let audio = directory.path().join("track.wav");
+        write_wav(&audio)?;
+        let source = create_native_playlist(&catalog, "Source")?;
+        add_local_audio(&catalog, source, &[audio])?;
+        let track = catalog_playlist_tracks(&catalog, source)?[0].id;
+
+        assert!(save_setlist_playlist(&catalog, "Set", &[track, i64::MAX]).is_err());
+        let playlist = save_setlist_playlist(&catalog, "Set", &[track, track])?;
+        assert_eq!(
+            save_setlist_playlist(&catalog, "Set", &[track, track])?,
+            playlist
+        );
+        assert!(save_setlist_playlist(&catalog, "Set", &[track]).is_err());
+        assert_eq!(
+            catalog_playlist_tracks(&catalog, playlist)?
+                .iter()
+                .map(|track| track.id)
+                .collect::<Vec<_>>(),
+            [track, track]
+        );
         Ok(())
     }
 

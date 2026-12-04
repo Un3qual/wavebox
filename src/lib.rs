@@ -8,9 +8,9 @@ mod harmonic;
 pub use catalog::{
     CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, LocalImportReport,
     MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation, add_local_audio,
-    catalog_playlist_tracks, catalog_playlists, catalog_track_preparation, create_native_playlist,
-    import_rekordbox_playlist, move_playlist_entry, rekordbox_playlist_paths,
-    save_track_preparation,
+    catalog_playlist_tracks, catalog_playlists, catalog_track_preparation, catalog_tracks,
+    create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
+    rekordbox_playlist_paths, save_track_preparation,
 };
 pub use catalog::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,

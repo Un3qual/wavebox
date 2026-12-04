@@ -2,9 +2,12 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
+        mpsc::SyncSender,
     },
     time::Duration,
 };
+
+use super::recording::{Capture, Recorder};
 
 use rodio::{
     ChannelCount, SampleRate, Source,
@@ -70,6 +73,15 @@ impl Drop for PeakCapture {
 pub(super) struct MeteredMix {
     source: MixerSource,
     capture: PeakCapture,
+    recorder: Option<Recorder>,
+}
+
+impl MeteredMix {
+    pub fn recording_port(&mut self) -> SyncSender<Capture> {
+        let (recorder, port) = Recorder::new(self.source.channels().get());
+        self.recorder = Some(recorder);
+        port
+    }
 }
 
 pub(super) fn metered_mixer(
@@ -79,7 +91,14 @@ pub(super) fn metered_mixer(
 ) -> (Mixer, MeteredMix) {
     let (mixer, source) = mixer(channels, rate);
     let capture = PeakCapture::new(peak, rate.get(), usize::from(channels.get()));
-    (mixer, MeteredMix { source, capture })
+    (
+        mixer,
+        MeteredMix {
+            source,
+            capture,
+            recorder: None,
+        },
+    )
 }
 
 impl Iterator for MeteredMix {
@@ -89,6 +108,9 @@ impl Iterator for MeteredMix {
         // Stay connected to the output even when there are no active decks.
         let sample = self.source.next().unwrap_or(0.0);
         self.capture.push(sample);
+        if let Some(recorder) = &mut self.recorder {
+            recorder.push(sample);
+        }
         Some(sample)
     }
 }

@@ -19,7 +19,7 @@ impl PreviewDeck {
         if self.library.usb_options {
             self.library.usb_selected = self
                 .library
-                .active
+                .playlist_id()
                 .into_iter()
                 .filter(|id| {
                     self.library

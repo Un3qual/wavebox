@@ -12,18 +12,25 @@ use std::{
 use gpui::{Context, Entity, PathPromptOptions, SharedString, div, prelude::*, px, rgb};
 
 use crate::{
-    CatalogPlaylist, catalog_playlist_tracks, catalog_playlists, import_rekordbox_playlist,
-    rekordbox_playlist_paths,
+    CatalogPlaylist, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
+    import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
 use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackRow};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackSource {
+    Fixture,
+    AllTracks,
+    Playlist(i64),
+}
 
 pub(super) struct Library {
     pub path: PathBuf,
     pub playlists: Vec<CatalogPlaylist>,
     pub message: Option<String>,
     pub busy: bool,
-    pub active: Option<i64>,
+    source: TrackSource,
     import: Option<ImportPicker>,
     pub(super) name: Entity<TextField>,
     pub(super) organizer: local::Organizer,
@@ -50,7 +57,7 @@ impl Library {
             playlists: Vec::new(),
             message: None,
             busy: false,
-            active: None,
+            source: TrackSource::Fixture,
             import: None,
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
             organizer: local::Organizer::default(),
@@ -64,6 +71,26 @@ impl Library {
             analysis: analysis::BatchAnalysis::default(),
             collapsed_folders: HashSet::new(),
         }
+    }
+
+    pub(super) fn playlist_id(&self) -> Option<i64> {
+        if let TrackSource::Playlist(id) = self.source {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    fn open(&mut self, source: TrackSource) {
+        self.source = source;
+        self.import = None;
+        self.organizer.cancel_edit();
+        self.missing = None;
+        self.device_review = None;
+        self.usb_options = false;
+        self.sync_plan = None;
+        self.exported = None;
+        self.message = None;
     }
 }
 
@@ -172,7 +199,7 @@ impl PreviewDeck {
                         deck.library.import = None;
                         deck.library.exported = None;
                         deck.library.usb_options = false;
-                        deck.library.active = Some(report.playlist_id);
+                        deck.library.source = TrackSource::Playlist(report.playlist_id);
                         deck.library.playlists = playlists;
                         let warnings = report.warnings.len();
                         deck.library.message = (warnings > 0).then(|| {
@@ -194,6 +221,46 @@ impl PreviewDeck {
                 cx.notify();
             });
         }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn open_all_tracks(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = Some("Reading library…".into());
+        let catalog = self.library.path.clone();
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    if !catalog.try_exists()? {
+                        return Ok(Vec::new());
+                    }
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                        catalog_tracks(&catalog)?
+                            .into_iter()
+                            .map(TrackRow::from)
+                            .collect(),
+                    )
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(tracks) => {
+                        deck.library.open(TrackSource::AllTracks);
+                        deck.replace_tracks("All Tracks".into(), tracks, cx);
+                    }
+                    Err(error) => {
+                        deck.library.message = Some(format!("Could not read tracks: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -219,18 +286,10 @@ impl PreviewDeck {
         });
         match catalog_playlist_tracks(&self.library.path, id) {
             Ok(tracks) => {
-                self.library.import = None;
-                self.library.organizer.cancel_edit();
+                self.library.open(TrackSource::Playlist(id));
                 if let Some(parent) = native_parent {
                     self.library.organizer.selected_folder = parent;
                 }
-                self.library.missing = None;
-                self.library.device_review = None;
-                self.library.usb_options = false;
-                self.library.sync_plan = None;
-                self.library.exported = None;
-                self.library.active = Some(id);
-                self.library.message = None;
                 self.replace_tracks(label, tracks.into_iter().map(TrackRow::from).collect(), cx);
             }
             Err(error) => self.library.message = Some(format!("Could not read playlist: {error}")),
@@ -271,6 +330,16 @@ impl PreviewDeck {
                 local::Destination::Copy { .. } => "Copy tracks to",
             }
         } else {
+            content = content.child(
+                library_row(("all-tracks", 0), "All Tracks".into())
+                    .when(self.library.source == TrackSource::AllTracks, |row| {
+                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, window, cx| {
+                        deck.open_all_tracks(cx);
+                        deck.table_focus.focus(window);
+                    })),
+            );
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
@@ -310,7 +379,7 @@ impl PreviewDeck {
                     continue;
                 }
                 let id = playlist.id;
-                let active = self.library.active == Some(id);
+                let active = self.library.playlist_id() == Some(id);
                 let source = (path_counts[playlist.path.as_slice()] > 1).then(|| {
                     Path::new(&playlist.source)
                         .file_name()

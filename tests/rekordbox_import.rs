@@ -114,6 +114,77 @@ fn succeeded(output: Output) -> Value {
 }
 
 #[test]
+fn catalog_tracks_reads_each_id_including_unlisted_native_audio() {
+    use wavebox::{
+        MusicalKey, PlaylistEntrySelection, PreparationEdit, add_local_audio,
+        catalog_playlist_tracks, catalog_track_preparation, catalog_tracks, create_native_playlist,
+        remove_playlist_entries, save_detected_key, save_track_preparation,
+    };
+
+    let fixture = Fixture::new();
+    let report = succeeded(fixture.import());
+    let imported = report["playlist_id"].as_i64().unwrap();
+    let rows = catalog_playlist_tracks(&fixture.catalog, imported).unwrap();
+    let [first, second, repeated] = rows.as_slice() else {
+        panic!("expected three playlist entries");
+    };
+    assert_eq!(first.id, repeated.id);
+    assert_eq!(
+        catalog_tracks(&fixture.catalog)
+            .unwrap()
+            .iter()
+            .map(|track| (track.id, track.bpm, track.key_code))
+            .collect::<Vec<_>>(),
+        [(first.id, Some(120.0), None), (second.id, None, None)],
+    );
+
+    let native = create_native_playlist(&fixture.catalog, "Native").unwrap();
+    add_local_audio(
+        &fixture.catalog,
+        native,
+        std::slice::from_ref(&fixture.audio),
+    )
+    .unwrap();
+    let local = catalog_playlist_tracks(&fixture.catalog, native).unwrap()[0].id;
+    remove_playlist_entries(
+        &fixture.catalog,
+        native,
+        &[PlaylistEntrySelection {
+            position: 0,
+            track_id: local,
+        }],
+    )
+    .unwrap();
+
+    let key = MusicalKey::from_code(7).unwrap();
+    save_detected_key(&fixture.catalog, first.id, &fixture.audio, key).unwrap();
+    let preparation = catalog_track_preparation(&fixture.catalog, first.id).unwrap();
+    let mut grid = preparation.grid.clone();
+    grid[0].bpm = 128.5;
+    save_track_preparation(
+        &fixture.catalog,
+        first.id,
+        PreparationEdit::Grid {
+            before: &preparation.grid,
+            after: &grid,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        catalog_tracks(&fixture.catalog)
+            .unwrap()
+            .iter()
+            .map(|track| (track.id, track.bpm, track.key_code))
+            .collect::<Vec<_>>(),
+        [
+            (first.id, Some(128.5), Some(key.code())),
+            (second.id, None, None),
+            (local, None, None)
+        ],
+    );
+}
+
+#[test]
 fn adding_a_hot_cue_keeps_existing_cues_and_never_replaces_an_occupied_pad() {
     use wavebox::{
         MarkKind, PositionMark, PreparationEdit, catalog_playlist_tracks,

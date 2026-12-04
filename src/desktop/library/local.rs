@@ -11,7 +11,7 @@ use crate::catalog::{
     remove_playlist_entries,
 };
 
-use super::{PreviewDeck, TrackRow, library_row, playlist_label, prepare_catalog};
+use super::{PreviewDeck, TrackRow, TrackSource, library_row, playlist_label, prepare_catalog};
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -70,7 +70,7 @@ impl Change {
 
 impl PreviewDeck {
     fn active_native_playlist(&self) -> Option<&crate::CatalogPlaylist> {
-        let id = self.library.active?;
+        let id = self.library.playlist_id()?;
         self.library
             .playlists
             .iter()
@@ -192,7 +192,7 @@ impl PreviewDeck {
             return;
         };
         let name = self.library.name.read(cx).text.clone();
-        let active = self.library.active;
+        let active = self.library.playlist_id();
         self.change_playlist(cx, move |catalog| {
             prepare_catalog(&catalog)?;
             match edit {
@@ -252,11 +252,10 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let selected = self.browser.selected_positions().count();
         let native = self.has_native_playlist();
-        let can_copy =
-            selected > 0
-                && self.library.playlists.iter().any(|playlist| {
-                    playlist.is_native() && Some(playlist.id) != self.library.active
-                });
+        let can_copy = selected > 0
+            && self.library.playlists.iter().any(|playlist| {
+                playlist.is_native() && Some(playlist.id) != self.library.playlist_id()
+            });
         let editing_tracks = selected > 0 && native;
         div()
             .flex()
@@ -343,7 +342,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(source) = self.library.active else {
+        let Some(source) = self.library.playlist_id() else {
             return;
         };
         let tracks: Vec<_> = self
@@ -513,7 +512,7 @@ impl PreviewDeck {
                     let id = playlist.id;
                     library_row(("native-playlist", id as usize), name.clone().into())
                         .pl(indent)
-                        .when(self.library.active == Some(id), |row| {
+                        .when(self.library.playlist_id() == Some(id), |row| {
                             row.bg(rgb(SELECTED)).text_color(rgb(super::ACCENT))
                         })
                         .on_click(cx.listener(move |deck, _, window, cx| {
@@ -674,7 +673,9 @@ impl PreviewDeck {
                             }
                             deck.library.organizer.selected_folder = folder;
                         }
-                        deck.library.active = change.active;
+                        if let Some(id) = change.active {
+                            deck.library.source = TrackSource::Playlist(id);
+                        }
                         deck.library.playlists = playlists;
                         deck.library.message = change.message;
                         deck.library.organizer.folders = folders;
@@ -687,9 +688,7 @@ impl PreviewDeck {
                             );
                             if !change.select.is_empty() {
                                 deck.browser.select_positions(&change.select);
-                                if let Some(index) = deck.browser.selected
-                                    && let Ok(visible) = deck.browser.matches.binary_search(&index)
-                                {
+                                if let Some(visible) = deck.browser.selected_visible() {
                                     deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
                                 }
                             }

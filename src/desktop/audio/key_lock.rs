@@ -38,6 +38,7 @@ pub(super) struct StretchInput<'a> {
     pub channels: usize,
     pub position: f64,
     pub speed: f64,
+    pub pitch: f64,
     pub bounds: Range<usize>,
 }
 
@@ -61,6 +62,8 @@ pub(super) struct KeyLock {
     search: usize,
     stride: usize,
     ramp: f32,
+    pitch_slew: f64,
+    pitch_step: f64,
     attack_margin: f64,
     attacks: Arc<[usize]>,
     next_attack: usize,
@@ -80,6 +83,8 @@ impl KeyLock {
             search,
             stride: (rate as usize / 8_000).max(1),
             ramp: (rate as f32 * 0.006).max(1.0).recip(),
+            pitch_slew: (f64::from(rate) * 0.020).max(1.0).recip(),
+            pitch_step: 1.0,
             attack_margin: f64::from(rate) * 0.0015,
             attacks,
             next_attack: 0,
@@ -95,17 +100,26 @@ impl KeyLock {
         self.previous_position = f64::INFINITY;
     }
 
-    pub fn advance(&mut self, enabled: bool, input: StretchInput<'_>) -> Option<StretchRead> {
+    pub fn advance(&mut self, enabled: bool, mut input: StretchInput<'_>) -> Option<StretchRead> {
         let position = input.position;
-        let speed_delta = (input.speed - 1.0).abs();
-        let requested = enabled && speed_delta > 0.0001 && speed_delta <= MAX_SPEED_DELTA;
+        let speed_delta = (input.speed - input.pitch).abs();
+        let requested = enabled
+            && (input.pitch.abs() != 1.0 || speed_delta <= MAX_SPEED_DELTA)
+            && (speed_delta > 0.0001
+                || (self.grains.is_some() && (input.speed - self.pitch_step).abs() > 0.0001));
         if !requested && self.mix == 0.0 {
             self.grains = None;
             return None;
         }
 
+        if self.grains.is_none() || self.pitch_step.signum() != input.pitch.signum() {
+            self.pitch_step = input.pitch;
+        } else {
+            self.pitch_step +=
+                (input.pitch - self.pitch_step).clamp(-self.pitch_slew, self.pitch_slew);
+        }
         let distance = if requested {
-            if position < self.previous_position {
+            if (position - self.previous_position) * input.pitch < 0.0 {
                 self.grains = None;
                 self.mix = 0.0;
             }
@@ -115,6 +129,7 @@ impl KeyLock {
         } else {
             0.0
         };
+        input.pitch = self.pitch_step;
         let grains = self.grains.get_or_insert(Grains {
             previous: position,
             current: position,
@@ -161,8 +176,8 @@ impl KeyLock {
             overlap: progress * progress * (3.0 - 2.0 * progress),
             mix: self.mix,
         };
-        grains.previous += 1.0;
-        grains.current += 1.0;
+        grains.previous += self.pitch_step;
+        grains.current += self.pitch_step;
         grains.age += 1;
         if !requested && self.mix < self.ramp * 0.01 {
             self.mix = 0.0;
@@ -173,11 +188,14 @@ impl KeyLock {
 
     fn distance_to_attack(&mut self, position: f64) -> f64 {
         // Walk the marker list for continuous playback and re-index after a seek.
-        if !(self.previous_position..self.previous_position + self.hop as f64).contains(&position) {
+        if (position - self.previous_position).abs() >= self.hop as f64 {
             self.next_attack = self
                 .attacks
                 .partition_point(|&attack| attack as f64 <= position);
         } else {
+            while self.next_attack > 0 && self.attacks[self.next_attack - 1] as f64 > position {
+                self.next_attack -= 1;
+            }
             while self
                 .attacks
                 .get(self.next_attack)
@@ -211,23 +229,29 @@ fn best_join(
     let fraction = reference.fract();
     let reference = reference as usize;
     let center = input.position as usize;
-    let Some(last) = input.bounds.end.checked_sub(overlap + 1) else {
+    let offset = |frame: usize| (fraction + frame as f64 * input.pitch).floor() as isize;
+    let span = offset(overlap);
+    let before = (-span.min(0)) as usize;
+    let after = span.max(0) as usize;
+    let first = input.bounds.start + before;
+    let Some(last) = input.bounds.end.checked_sub(after + 1) else {
         return input.position;
     };
-    let lower = center.saturating_sub(search).max(input.bounds.start);
+    let lower = center.saturating_sub(search).max(first);
     let upper = center.saturating_add(search).min(last);
-    if lower >= upper || reference < input.bounds.start || reference > last {
+    if lower >= upper || reference < first || reference > last {
         return input.position;
     }
 
     // Each overlap can touch at most one marked attack. Score the pitched
     // signal in the rest of the overlap so loud drum hits don't steer it.
     let attack_near = |start: usize| {
-        let first = attacks.partition_point(|&attack| attack < start.saturating_sub(margin));
+        let first =
+            attacks.partition_point(|&attack| attack < (start - before).saturating_sub(margin));
         attacks
             .get(first)
             .copied()
-            .filter(|&attack| attack <= start + overlap + margin)
+            .filter(|&attack| attack <= start + after + margin)
     };
     let reference_attack = attack_near(reference);
     let sample = |frame, channel| f64::from(input.samples[frame * input.channels + channel]);
@@ -238,10 +262,9 @@ fn best_join(
     for channel in 0..input.channels {
         let energy = (0..overlap)
             .step_by(stride)
-            .filter(|&offset| {
-                reference_attack.is_none_or(|attack| (reference + offset).abs_diff(attack) > margin)
-            })
-            .map(|offset| sample(reference + offset, channel).powi(2))
+            .map(|frame| reference.saturating_add_signed(offset(frame)))
+            .filter(|&frame| reference_attack.is_none_or(|attack| frame.abs_diff(attack) > margin))
+            .map(|frame| sample(frame, channel).powi(2))
             .sum();
         if energy > strongest[0].1 {
             strongest[1] = strongest[0];
@@ -262,16 +285,18 @@ fn best_join(
         let mut reference_energy = 0.0;
         let mut pairs = 0;
         for frame in (0..overlap).step_by(stride) {
-            if reference_attack.is_some_and(|attack| (reference + frame).abs_diff(attack) <= margin)
-                || candidate_attack
-                    .is_some_and(|attack| (candidate + frame).abs_diff(attack) <= margin)
+            let offset = offset(frame);
+            let original = reference.saturating_add_signed(offset);
+            let shifted = candidate.saturating_add_signed(offset);
+            if reference_attack.is_some_and(|attack| original.abs_diff(attack) <= margin)
+                || candidate_attack.is_some_and(|attack| shifted.abs_diff(attack) <= margin)
             {
                 continue;
             }
             pairs += 1;
             for &(channel, _) in active {
-                let value = sample(candidate + frame, channel);
-                let original = sample(reference + frame, channel);
+                let value = sample(shifted, channel);
+                let original = sample(original, channel);
                 product += original * value;
                 energy += value * value;
                 reference_energy += original * original;

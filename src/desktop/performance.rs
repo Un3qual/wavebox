@@ -3,6 +3,7 @@ mod filter;
 mod marks;
 mod meter;
 mod mixer;
+mod pitch;
 mod sync;
 
 use std::{sync::Arc, time::Instant};
@@ -88,6 +89,7 @@ struct Channel {
     load: Option<PendingLoad>,
     transport: Transport,
     level: Level,
+    recorded_peak: f32,
     gain: f32,
     tempo: f32,
     tempo_range: f32,
@@ -115,6 +117,7 @@ impl Default for Channel {
             load: None,
             transport: Transport::for_performance(),
             level: Level::default(),
+            recorded_peak: 0.0,
             gain: 1.0,
             tempo: 0.0,
             tempo_range: TEMPO_RANGE,
@@ -264,12 +267,30 @@ impl Performance {
         let now = Instant::now();
         let mut changed = self.master.tick(master_peak, now);
         for channel in &mut self.channels {
-            changed |= channel.level.tick(channel.transport.take_peak(), now);
+            channel.recorded_peak = channel.transport.take_peak();
+            changed |= channel.level.tick(channel.recorded_peak, now);
             if let Some(loaded) = &channel.loaded {
                 changed |= channel.transport.tick(loaded.audio.frames);
             }
         }
         changed | self.release_stopped_master()
+    }
+
+    pub(super) fn recording_tracks(&self) -> [Option<&TrackRow>; 2] {
+        let gains = mix_gains(
+            [self.channels[0].gain, self.channels[1].gain],
+            self.crossfader,
+        );
+        std::array::from_fn(|i| {
+            let channel = &self.channels[i];
+            channel
+                .loaded
+                .as_ref()
+                .filter(|_| {
+                    channel.transport.is_playing() && channel.recorded_peak * gains[i] > 0.0001
+                })
+                .map(|loaded| &loaded.track)
+        })
     }
 
     fn replace_track(
@@ -324,11 +345,7 @@ impl Performance {
     }
 
     pub(super) fn harmonic_reference(&self) -> Option<MusicalKey> {
-        self.channels[self.target as usize]
-            .loaded
-            .as_ref()?
-            .track
-            .key
+        self.sounding_key(self.target)
     }
 
     pub(super) fn refresh_key(&mut self, id: TrackId, key: MusicalKey) {
@@ -462,6 +479,7 @@ impl PreviewDeck {
         if self.performance.active != enabled {
             self.wave_pointer = None;
             if self.performance.active {
+                self.stop_recording();
                 self.performance.park();
             } else {
                 self.transport.park();
@@ -575,6 +593,7 @@ impl PreviewDeck {
             .performance
             .replace_track(side, track, audio, preparation)
         {
+            self.recording.track_loaded(side as usize);
             self.clear_wave(WaveDeck::Performance(side));
             true
         } else {
@@ -713,9 +732,9 @@ impl PreviewDeck {
                     .flex()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(self.render_channel(Side::A, cx))
+                    .child(self.render_channel(Side::A, waveform_height < px(30.0), cx))
                     .child(self.render_mixer(cx))
-                    .child(self.render_channel(Side::B, cx)),
+                    .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
             )
             .when_some(self.performance.output_error.clone(), |panel, error| {
                 panel.child(
@@ -828,7 +847,12 @@ impl PreviewDeck {
         lane
     }
 
-    fn render_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_channel(
+        &self,
+        side: Side,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let target = self.performance.target == side;
         let loaded = channel.loaded.as_ref();
@@ -836,7 +860,7 @@ impl PreviewDeck {
         let artist = loaded
             .and_then(|loaded| loaded.track.artist.as_deref())
             .filter(|artist| !artist.is_empty());
-        let key = loaded.and_then(|loaded| loaded.track.key);
+        let key = self.performance.sounding_key(side);
         let title = div()
             .flex()
             .items_center()
@@ -904,8 +928,9 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .gap_1()
+            .when(compact, |panel| panel.gap(px(2.0)).py_1())
             .px_3()
-            .py_2();
+            .when(!compact, |panel| panel.py_2());
         let Some(loaded) = loaded else {
             return panel.child(title.h(px(36.0))).when_some(
                 channel
@@ -1081,6 +1106,7 @@ impl PreviewDeck {
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
+            .child(self.render_key_controls(side, cx))
             .child(
                 div()
                     .flex()

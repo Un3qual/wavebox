@@ -4,6 +4,7 @@ mod eq;
 mod filter;
 mod key_lock;
 mod meter;
+pub(super) mod recording;
 
 use std::{
     error::Error,
@@ -42,6 +43,8 @@ use key_lock::{KeyLock, StretchInput, StretchRead};
 use meter::{Peak, metered_mixer};
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+pub(super) const MAX_KEY_SHIFT: i8 = 6;
 
 pub(super) struct PreviewAudio {
     samples: Arc<[f32]>,
@@ -201,6 +204,7 @@ struct PlaybackControl {
     speed: AtomicU32,
     follow_speed: AtomicU32,
     key_lock: AtomicBool,
+    pitch_ratio: AtomicU32,
     sync_inbox: SyncInbox,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
@@ -218,6 +222,7 @@ impl PlaybackControl {
             speed: AtomicU32::new(speed.to_bits()),
             follow_speed: AtomicU32::new(0),
             key_lock: AtomicBool::new(false),
+            pitch_ratio: AtomicU32::new(0),
             sync_inbox: SyncInbox::default(),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
@@ -334,6 +339,11 @@ impl PlaybackControl {
 
     fn set_key_lock(&self, enabled: bool) {
         self.key_lock.store(enabled, Ordering::Relaxed);
+    }
+
+    fn set_key_shift(&self, semitones: Option<i8>) {
+        let ratio = semitones.map_or(0.0, |shift| 2.0_f32.powf(f32::from(shift) / 12.0));
+        self.pitch_ratio.store(ratio.to_bits(), Ordering::Relaxed);
     }
 
     fn speed(&self) -> f64 {
@@ -683,13 +693,22 @@ impl Iterator for PlaybackSource {
             (self.frames, None)
         };
         if self.channel == 0 {
+            let shift = f64::from(f32::from_bits(
+                self.control.pitch_ratio.load(Ordering::Relaxed),
+            ));
+            // Zero ratio leaves pitch to Key Lock or varispeed. A zero-semitone
+            // match uses ratio one to hold the original pitch as tempo changes.
+            let pitch_control =
+                shift != 0.0 || (!self.reverse && self.control.key_lock.load(Ordering::Relaxed));
+            let pitch = if shift == 0.0 { 1.0 } else { shift };
             self.key_read = self.key_lock.advance(
-                self.linear && !self.reverse && self.control.key_lock.load(Ordering::Relaxed),
+                self.linear && pitch_control,
                 StretchInput {
                     samples: &self.samples,
                     channels: usize::from(self.channels.get()),
                     position: self.phase,
                     speed: self.step,
+                    pitch: if self.reverse { -pitch } else { pitch },
                     bounds: repeat.unwrap_or(0)..end,
                 },
             );
@@ -773,6 +792,7 @@ pub(super) struct AudioOutput {
     sink: Option<(MixerDeviceSink, Mixer)>,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
+    record_port: Option<mpsc::SyncSender<recording::Capture>>,
 }
 
 impl AudioOutput {
@@ -804,11 +824,12 @@ impl AudioOutput {
                 .open_stream()
                 .or_else(|_| builder()?.open_sink_or_fallback())?;
             let config = sink.config();
-            let (mixer, measured) = metered_mixer(
+            let (mixer, mut measured) = metered_mixer(
                 config.channel_count(),
                 config.sample_rate(),
                 self.peak.clone(),
             );
+            self.record_port = Some(measured.recording_port());
             sink.mixer().add(measured);
             self.sink = Some((sink, mixer));
             self.errors = Some(errors);
@@ -823,9 +844,26 @@ impl AudioOutput {
         self.peak.take()
     }
 
+    pub fn recording_rate(&mut self) -> AudioResult<u32> {
+        self.mixer()?;
+        self.sink
+            .as_ref()
+            .map(|(sink, _)| sink.config().sample_rate().get())
+            .ok_or_else(|| "Audio output unavailable".into())
+    }
+
+    pub fn start_recording(&self, capture: recording::Capture) -> AudioResult<()> {
+        self.record_port
+            .as_ref()
+            .ok_or("Audio output unavailable")?
+            .try_send(capture)
+            .map_err(|_| "The audio output is busy or disconnected".into())
+    }
+
     pub fn take_error(&mut self) -> Option<String> {
         let error = self.errors.as_ref()?.try_recv().ok()?;
         self.errors = None;
+        self.record_port = None;
         self.sink = None;
         self.peak = Arc::default();
         Some(error)
@@ -847,6 +885,7 @@ pub(super) struct Transport {
     speed: f32,
     beat_link: Option<BeatLink>,
     key_lock: bool,
+    key_shift: Option<i8>,
     slip: bool,
     reverse: bool,
     paused_slip: Option<f64>,
@@ -866,6 +905,7 @@ impl Default for Transport {
             speed: 1.0,
             beat_link: None,
             key_lock: false,
+            key_shift: None,
             slip: false,
             reverse: false,
             paused_slip: None,
@@ -1253,6 +1293,7 @@ impl Transport {
         self.last_loop = None;
         self.slip = false;
         self.reverse = false;
+        self.key_shift = None;
         self.reset_peak();
     }
 
@@ -1358,6 +1399,17 @@ impl Transport {
         }
     }
 
+    pub fn key_shift(&self) -> Option<i8> {
+        self.key_shift
+    }
+
+    pub fn set_key_shift(&mut self, semitones: Option<i8>) {
+        self.key_shift = semitones.map(|shift| shift.clamp(-MAX_KEY_SHIFT, MAX_KEY_SHIFT));
+        if let Some((_, control)) = &self.playback {
+            control.set_key_shift(self.key_shift);
+        }
+    }
+
     pub fn slip_enabled(&self) -> bool {
         self.slip
     }
@@ -1425,6 +1477,7 @@ impl Transport {
         let (player, source) = Player::new();
         player.set_volume(self.volume);
         control.set_key_lock(self.key_lock);
+        control.set_key_shift(self.key_shift);
         if control.command.load(Ordering::Relaxed) == 0 {
             control.set_motion_modes(self.slip, self.reverse);
             control.publish_slip_position(self.paused_slip.take());
@@ -1499,6 +1552,75 @@ mod tests {
             control.frame(),
             2_000 + (50_400.0 * f64::from(tempo)) as usize
         );
+    }
+
+    #[test]
+    fn key_shift_changes_pitch_without_changing_the_playhead_or_stereo_alignment() {
+        let rate = nz!(48_000);
+        let samples = (0..144_000)
+            .flat_map(|frame| {
+                let phase = std::f64::consts::TAU * 440.0 * frame as f64 / 48_000.0;
+                let value = 0.3 * phase.sin() as f32;
+                [value, -0.5 * value]
+            })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(2), rate);
+        for (speed, semitones) in [(1.0_f32, 4), (1.17, -5), (1.08, 0)] {
+            let control = Arc::new(PlaybackControl::new(4_800, speed));
+            control.set_key_shift(Some(semitones));
+            let output = audio
+                .source(4_800, None, control.clone())
+                .skip(9_600)
+                .take(96_000)
+                .collect::<Vec<_>>();
+            let left = || output.iter().step_by(2).copied();
+            let shifted = 440.0 * 2.0_f64.powf(f64::from(semitones) / 12.0);
+            let level = tone_level(left(), rate.get(), shifted);
+            assert!(level > 0.2, "{shifted} Hz after shift: {level}");
+            assert!(tone_level(left(), rate.get(), 440.0 * f64::from(speed)) < 0.09);
+            assert!(
+                output
+                    .chunks_exact(2)
+                    .all(|pair| (pair[0] * 0.5 + pair[1]).abs() < 0.000_01)
+            );
+            assert_eq!(
+                control.frame(),
+                4_800 + (52_800.0 * f64::from(speed)) as usize
+            );
+        }
+    }
+
+    #[test]
+    fn key_shift_uses_the_same_loop_clock_in_reverse_and_can_reset_live() {
+        let rate = nz!(48_000);
+        let samples = (0..96_000)
+            .map(|frame| {
+                let phase = std::f64::consts::TAU * 440.0 * frame as f64 / 48_000.0;
+                0.3 * phase.sin() as f32
+            })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(1), rate);
+        let looping = LoopFrames::new(4_800, 52_800, audio.frames);
+        let control = Arc::new(PlaybackControl::new(52_799, 1.0));
+        control.set_motion_modes(false, true);
+        let mut source = audio.source(52_799, looping, control.clone());
+        let mut previous = source.by_ref().nth(4_799).unwrap();
+        control.set_key_shift(Some(4));
+        for sample in source.by_ref().take(4_800) {
+            assert!(
+                (sample - previous).abs() < 0.07,
+                "{sample} after {previous}"
+            );
+            previous = sample;
+        }
+        let shifted = 440.0 * 2.0_f64.powf(4.0 / 12.0);
+        let level = tone_level(source.by_ref().take(48_000), rate.get(), shifted);
+        assert!(level > 0.12, "{shifted} Hz in reverse loop: {level}");
+        assert_eq!(control.frame(), 43_199);
+        control.set_key_shift(None);
+        let level = tone_level(source.skip(4_800).take(48_000), rate.get(), 440.0);
+        assert!(level > 0.28, "440 Hz after live reset: {level}");
+        assert_eq!(control.frame(), 38_399);
     }
 
     #[test]
@@ -1649,15 +1771,20 @@ mod tests {
 
     #[test]
     fn beat_sync_holds_phase_through_tempo_change_loop_and_jump() {
-        check_live_beat_sync(false);
+        check_live_beat_sync(None);
     }
 
     #[test]
     fn key_lock_preserves_pitch_through_beat_sync_loop_and_exit() {
-        check_live_beat_sync(true);
+        check_live_beat_sync(Some(0));
     }
 
-    fn check_live_beat_sync(key_locked: bool) {
+    #[test]
+    fn key_shift_transposes_through_beat_sync_loop_and_exit() {
+        check_live_beat_sync(Some(2));
+    }
+
+    fn check_live_beat_sync(key_shift: Option<i8>) {
         use crate::{GridAnchor, TrackPreparation};
 
         let rate = nz!(8_000);
@@ -1672,7 +1799,7 @@ mod tests {
                     };
                     if left {
                         [click, 0.0]
-                    } else if key_locked {
+                    } else if key_shift.is_some() {
                         let phase =
                             std::f32::consts::TAU * 440.0 * frame as f32 / rate.get() as f32;
                         [0.0, click + 0.13 * phase.sin()]
@@ -1706,7 +1833,8 @@ mod tests {
 
         let link = master.beat_link(&a, a_grid, b_grid).unwrap();
         follower.set_beat_sync(Some(link), 120.0 / 124.0);
-        follower.set_key_lock(key_locked);
+        follower.set_key_lock(key_shift == Some(0));
+        follower.set_key_shift(key_shift.filter(|&shift| shift != 0));
 
         let assert_aligned = |frames: usize, mixed: &mut dyn Iterator<Item = f32>| {
             let samples = mixed.take(frames * 2).collect::<Vec<_>>();
@@ -1731,9 +1859,10 @@ mod tests {
                 left.iter().zip(&right).all(|(a, b)| a.abs_diff(*b) <= 10),
                 "{left:?} vs {right:?}"
             );
-            if key_locked {
+            if let Some(semitones) = key_shift {
                 // A loop or jump restarts the tone at a new phase. Measure
                 // sustained pitch within each pair of drum hits.
+                let expected = 440.0 * 2.0_f64.powf(f64::from(semitones) / 12.0);
                 let mono = samples
                     .iter()
                     .skip(1)
@@ -1750,7 +1879,10 @@ mod tests {
                         .collect::<Vec<_>>();
                     let span = crossings.last().unwrap() - crossings[0];
                     let measured = (crossings.len() - 1) as f64 * f64::from(rate.get()) / span;
-                    assert!((measured - 440.0).abs() < 1.5, "measured {measured} Hz");
+                    assert!(
+                        (measured - expected).abs() < 1.5,
+                        "{measured} vs {expected} Hz"
+                    );
                 }
             }
         };

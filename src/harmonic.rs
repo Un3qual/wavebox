@@ -21,10 +21,23 @@ impl MusicalKey {
         i32::from(self.0)
     }
 
-    fn camelot(self) -> (u8, bool) {
-        let minor = self.0 >= 12;
-        let relative_major = (self.0 % 12 + if minor { 3 } else { 0 }) % 12;
-        ((7 + relative_major * 7) % 12 + 1, minor)
+    pub fn transposed(self, semitones: i8) -> Self {
+        let root = (i16::from(self.0 % 12) + i16::from(semitones)).rem_euclid(12) as u8;
+        Self(self.0 / 12 * 12 + root)
+    }
+
+    /// The shortest shift to the other key, using its relative key if the modes differ.
+    pub fn shift_to_match(self, other: Self) -> i8 {
+        let distance = other.relative_major() as i8 - self.relative_major() as i8;
+        (distance + 6).rem_euclid(12) - 6
+    }
+
+    fn relative_major(self) -> u8 {
+        (self.0 % 12 + if self.0 >= 12 { 3 } else { 0 }) % 12
+    }
+
+    pub(crate) fn camelot(self) -> (u8, bool) {
+        ((7 + self.relative_major() * 7) % 12 + 1, self.0 >= 12)
     }
 
     /// Same key, relative major/minor, or one step around the fifths wheel.
@@ -189,6 +202,18 @@ mod tests {
         assert!(c.compatible_with(MusicalKey(5)));
         assert!(!c.compatible_with(MusicalKey(6)));
         assert!(MusicalKey(4).compatible_with(MusicalKey(11)));
+    }
+
+    #[test]
+    fn transpose_and_match_use_semitones_within_the_original_mode() {
+        let key = |code| MusicalKey::from_code(code).unwrap();
+        assert_eq!(key(0).transposed(-1), key(11));
+        assert_eq!(key(23).transposed(2), key(13));
+        assert_eq!(key(11).shift_to_match(key(0)), 1);
+        assert_eq!(key(0).shift_to_match(key(11)), -1);
+        assert_eq!(key(0).shift_to_match(key(21)), 0);
+        assert_eq!(key(21).shift_to_match(key(2)), 2);
+        assert_eq!(key(21).transposed(2).to_string(), "10A");
     }
 
     #[test]

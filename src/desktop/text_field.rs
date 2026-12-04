@@ -16,7 +16,7 @@ actions!(
 );
 
 pub(super) fn bind(cx: &mut App) {
-    let scope = Some("TrackSearch || GridTempo || PlaylistName");
+    let scope = Some("TrackSearch || TrackFilter || GridTempo || PlaylistName");
     cx.bind_keys([
         KeyBinding::new("backspace", Backspace, scope),
         KeyBinding::new("delete", Delete, scope),

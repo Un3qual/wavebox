@@ -29,9 +29,15 @@ enum Analyzed {
 
 #[derive(Default)]
 pub(in crate::desktop) struct BatchAnalysis {
-    pub open: bool,
+    open: bool,
     cancel: Option<Arc<AtomicBool>>,
     status: Option<String>,
+}
+
+impl BatchAnalysis {
+    pub fn visible(&self, in_playlist: bool) -> bool {
+        self.open && (in_playlist || self.cancel.is_some())
+    }
 }
 
 impl PreviewDeck {
@@ -138,7 +144,7 @@ impl PreviewDeck {
     fn analyze_playlist(&mut self, analysis: Analysis, cx: &mut Context<Self>) {
         let Some(playlist) = self
             .library
-            .active
+            .playlist_id()
             .filter(|_| !self.library.busy && self.library.analysis.cancel.is_none())
         else {
             return;
@@ -253,17 +259,20 @@ impl PreviewDeck {
     }
 
     fn show_saved_key(&mut self, id: TrackId, key: MusicalKey) {
+        let mut key_changed = false;
         for track in &mut self.browser.tracks {
-            if track.id == id {
+            if track.id == id && track.key != Some(key) {
                 track.key = Some(key);
+                key_changed = true;
             }
         }
         if let Some(loaded) = self.loaded.as_mut().filter(|loaded| loaded.track.id == id) {
             loaded.track.key = Some(key);
         }
         self.performance.refresh_key(id, key);
-        if self.harmonic_enabled {
-            self.browser.refresh();
+        if key_changed {
+            self.browser
+                .refresh_metadata(crate::desktop::SortColumn::Key);
         }
     }
 }

@@ -141,9 +141,13 @@ pub use native::{
     organize_native_playlist, remove_playlist_entries,
 };
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
-pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};
+pub use sqlite::{
+    CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
+};
 
 pub(crate) use export_snapshot::export_snapshot;
+#[cfg(feature = "desktop")]
+pub(crate) use native::save_setlist_playlist;
 
 pub use harmonic::save_detected_key;
 

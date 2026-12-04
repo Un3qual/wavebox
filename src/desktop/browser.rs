@@ -1,6 +1,16 @@
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::BTreeSet};
 
 use super::TrackRow;
+use crate::MusicalKey;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SortColumn {
+    Title,
+    Artist,
+    Album,
+    Key,
+    Bpm,
+}
 
 #[derive(Clone, Copy)]
 pub(super) enum SelectGesture {
@@ -12,9 +22,12 @@ pub(super) enum SelectGesture {
 #[derive(Default)]
 pub(super) struct Browser {
     query: String,
-    harmonic: Option<crate::MusicalKey>,
+    harmonic: Option<MusicalKey>,
+    bpm: (Option<f64>, Option<f64>),
+    sort: Option<(SortColumn, bool)>,
     pub tracks: Vec<TrackRow>,
     pub matches: Vec<usize>,
+    visible_positions: Vec<Option<usize>>,
     pub selected: Option<usize>,
     selection: BTreeSet<usize>,
     anchor: Option<usize>,
@@ -40,18 +53,65 @@ impl Browser {
         true
     }
 
-    pub fn filter_harmonic(&mut self, key: Option<crate::MusicalKey>) {
-        if self.harmonic != key {
-            self.harmonic = key;
+    pub fn filter_harmonic(&mut self, key: Option<MusicalKey>) -> bool {
+        if self.harmonic == key {
+            return false;
+        }
+        self.harmonic = key;
+        self.refresh();
+        true
+    }
+
+    pub fn filter_bpm(&mut self, min: Option<f64>, max: Option<f64>) -> bool {
+        if self.bpm == (min, max) {
+            return false;
+        }
+        self.bpm = (min, max);
+        self.refresh();
+        true
+    }
+
+    pub fn sort(&mut self, column: Option<SortColumn>) {
+        let sort = column.map(|column| (column, self.sort == Some((column, false))));
+        if self.sort != sort {
+            self.sort = sort;
             self.refresh();
         }
     }
 
-    pub(super) fn refresh(&mut self) {
+    pub fn sort_arrow(&self, column: SortColumn) -> &'static str {
+        match self.sort {
+            Some((sorted, false)) if sorted == column => " ↑",
+            Some((sorted, true)) if sorted == column => " ↓",
+            _ => "",
+        }
+    }
+
+    fn visible_position(&self, index: usize) -> Option<usize> {
+        self.visible_positions.get(index).copied().flatten()
+    }
+
+    pub fn selected_visible(&self) -> Option<usize> {
+        self.selected.and_then(|row| self.visible_position(row))
+    }
+
+    pub fn refresh_metadata(&mut self, column: SortColumn) {
+        let filtered = match column {
+            SortColumn::Bpm => self.bpm != (None, None),
+            SortColumn::Key => self.harmonic.is_some(),
+            _ => false,
+        };
+        if filtered || self.sort.is_some_and(|(sorted, _)| sorted == column) {
+            self.refresh();
+        }
+    }
+
+    fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last_click = None;
         let query = self.query.to_lowercase();
         let words: Vec<_> = query.split_whitespace().collect();
+        let (min, max) = self.bpm;
         self.matches =
             self.tracks
                 .iter()
@@ -60,6 +120,13 @@ impl Browser {
                     if self.harmonic.is_some_and(|key| {
                         track.key.is_none_or(|other| !key.compatible_with(other))
                     }) {
+                        return None;
+                    }
+                    if (min.is_some() || max.is_some())
+                        && !track.bpm.is_some_and(|bpm| {
+                            min.is_none_or(|min| bpm >= min) && max.is_none_or(|max| bpm <= max)
+                        })
+                    {
                         return None;
                     }
                     if words.is_empty() {
@@ -77,8 +144,48 @@ impl Browser {
                 })
                 .collect();
 
+        if let Some((column, descending)) = self.sort {
+            let matches = &mut self.matches;
+            let tracks = &self.tracks;
+            match column {
+                SortColumn::Title => sort_matches(matches, descending, |index| {
+                    Some(tracks[index].title.to_lowercase())
+                }),
+                SortColumn::Artist => sort_matches(matches, descending, |index| {
+                    tracks[index]
+                        .artist
+                        .as_ref()
+                        .map(|artist| artist.to_lowercase())
+                }),
+                SortColumn::Album => sort_matches(matches, descending, |index| {
+                    tracks[index]
+                        .album
+                        .as_ref()
+                        .map(|album| album.to_lowercase())
+                }),
+                SortColumn::Key => sort_matches(matches, descending, |index| {
+                    tracks[index].key.map(|key| {
+                        let (number, minor) = key.camelot();
+                        (number, !minor)
+                    })
+                }),
+                SortColumn::Bpm => sort_matches(matches, descending, |index| {
+                    tracks[index]
+                        .bpm
+                        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+                        // Positive, finite floats have the same order as their bit patterns.
+                        .map(f64::to_bits)
+                }),
+            }
+        }
+
+        self.visible_positions.clear();
+        self.visible_positions.resize(self.tracks.len(), None);
+        for (visible, &index) in self.matches.iter().enumerate() {
+            self.visible_positions[index] = Some(visible);
+        }
         self.selection
-            .retain(|row| self.matches.binary_search(row).is_ok());
+            .retain(|&row| self.visible_positions[row].is_some());
         if self
             .selected
             .is_none_or(|row| !self.selection.contains(&row))
@@ -94,7 +201,7 @@ impl Browser {
         }
         if self
             .anchor
-            .is_none_or(|row| self.matches.binary_search(&row).is_err())
+            .is_none_or(|row| self.visible_position(row).is_none())
         {
             self.anchor = self.selected;
         }
@@ -112,7 +219,7 @@ impl Browser {
         self.selection = positions
             .iter()
             .copied()
-            .filter(|row| self.matches.binary_search(row).is_ok())
+            .filter(|&row| self.visible_position(row).is_some())
             .collect();
         self.selected = self.selection.first().copied();
         self.anchor = self.selected;
@@ -130,12 +237,9 @@ impl Browser {
     fn select_relative(&mut self, direction: isize, gesture: SelectGesture) -> Option<usize> {
         self.last_click = None;
         let last = self.matches.len().checked_sub(1)?;
-        let visible = self
-            .selected
-            .and_then(|row| self.matches.binary_search(&row).ok())
-            .map_or(0, |position| {
-                position.saturating_add_signed(direction).min(last)
-            });
+        let visible = self.selected_visible().map_or(0, |position| {
+            position.saturating_add_signed(direction).min(last)
+        });
         self.select(self.matches[visible], gesture);
         Some(visible)
     }
@@ -147,7 +251,7 @@ impl Browser {
         click_count: usize,
         gesture: SelectGesture,
     ) -> Option<bool> {
-        if self.generation != generation || self.matches.binary_search(&index).is_err() {
+        if self.generation != generation || self.visible_position(index).is_none() {
             return None;
         }
         let single = matches!(gesture, SelectGesture::Single);
@@ -170,17 +274,56 @@ impl Browser {
                 self.anchor = self.selected;
             }
             SelectGesture::Range => {
-                let anchor = self.anchor.unwrap_or(index);
-                let first = anchor.min(index);
-                let last = anchor.max(index);
-                let start = self.matches.partition_point(|&row| row < first);
-                let end = self.matches.partition_point(|&row| row <= last);
-                self.selection = self.matches[start..end].iter().copied().collect();
+                let position = self.visible_positions[index].unwrap_or_default();
+                let anchor = self
+                    .anchor
+                    .and_then(|row| self.visible_position(row))
+                    .unwrap_or(position);
+                self.selection = self.matches[anchor.min(position)..=anchor.max(position)]
+                    .iter()
+                    .copied()
+                    .collect();
                 self.selected = Some(index);
-                self.anchor = Some(anchor);
+                self.anchor = Some(self.matches[anchor]);
             }
         }
     }
+}
+
+fn sort_matches<T: Ord>(matches: &mut [usize], descending: bool, key: impl Fn(usize) -> Option<T>) {
+    if descending {
+        matches.sort_by_cached_key(|&index| {
+            let key = key(index);
+            (key.is_none(), key.map(Reverse))
+        });
+    } else {
+        matches.sort_by_cached_key(|&index| {
+            let key = key(index);
+            (key.is_none(), key)
+        });
+    }
+}
+
+pub(super) fn parse_mix_key(value: &str) -> Option<MusicalKey> {
+    let value = value.trim();
+    let (number, suffix) = value.split_at_checked(value.len().checked_sub(1)?)?;
+    let minor = match suffix {
+        "A" | "a" => true,
+        "B" | "b" => false,
+        _ => return None,
+    };
+    let number = number.parse().ok()?;
+    (0..24)
+        .filter_map(MusicalKey::from_code)
+        .find(|key| key.camelot() == (number, minor))
+}
+
+pub(super) fn parse_bpm_bound(value: &str) -> Option<f64> {
+    value
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
 }
 
 #[cfg(test)]
@@ -188,20 +331,101 @@ mod tests {
     use super::*;
 
     #[test]
-    fn harmonic_filter_combines_with_text_search() {
+    fn filter_inputs_read_camelot_keys_and_positive_bpm() {
+        for code in 0..24 {
+            let key = MusicalKey::from_code(code).unwrap();
+            assert_eq!(parse_mix_key(&key.to_string().to_lowercase()), Some(key));
+        }
+        assert_eq!(parse_mix_key("13A"), None);
+        assert_eq!(parse_mix_key("8é"), None);
+        assert_eq!(parse_bpm_bound(" 128.5 "), Some(128.5));
+        assert_eq!(parse_bpm_bound("-1"), None);
+        assert_eq!(parse_bpm_bound("inf"), None);
+        assert_eq!(parse_bpm_bound("NaN"), None);
+    }
+
+    #[test]
+    fn sorting_preserves_occurrences_and_uses_visible_order_for_selection() {
+        let [mut first, mut second, mut third] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.title = "Zebra".into();
+        second.title = "alpha".into();
+        third.title = "Beta".into();
+        let mut browser = Browser::default();
+        browser.replace(vec![first.clone(), second, first, third]);
+        browser.select_positions(&[2]);
+        let generation = browser.generation;
+        browser.sort(Some(SortColumn::Title));
+        assert_eq!(browser.matches, [1, 3, 0, 2]);
+        assert_eq!(browser.selected, Some(2));
+        assert_eq!(browser.click(2, generation, 2, SelectGesture::Single), None);
+        assert_eq!(browser.extend_selection(-2), Some(1));
+        assert_eq!(browser.selected_positions().collect::<Vec<_>>(), [0, 2, 3]);
+        browser.sort(Some(SortColumn::Title));
+        assert_eq!(browser.matches, [0, 2, 3, 1]);
+        let generation = browser.generation;
+        assert_eq!(
+            browser.click(2, generation, 1, SelectGesture::Single),
+            Some(false)
+        );
+        assert_eq!(
+            browser.click(2, generation, 2, SelectGesture::Single),
+            Some(true)
+        );
+        assert_eq!(browser.selected, Some(2));
+        browser.sort(None);
+        assert_eq!(browser.matches, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn bpm_and_key_sort_numerically_with_missing_values_last() {
+        let [mut first, mut second, mut third] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.bpm = None;
+        second.bpm = Some(105.0);
+        second.key = parse_mix_key("10A");
+        third.bpm = Some(99.0);
+        third.key = parse_mix_key("2B");
+        let mut browser = Browser::default();
+        browser.replace(vec![first, second, third]);
+        for column in [SortColumn::Bpm, SortColumn::Key] {
+            browser.sort(Some(column));
+            assert_eq!(browser.matches, [2, 1, 0]);
+            browser.sort(Some(column));
+            assert_eq!(browser.matches, [1, 2, 0]);
+        }
+        browser.sort(Some(SortColumn::Bpm));
+        browser.tracks[1].bpm = Some(90.0);
+        browser.refresh_metadata(SortColumn::Bpm);
+        assert_eq!(browser.matches, [1, 2, 0]);
+    }
+
+    #[test]
+    fn harmonic_filter_combines_with_text_and_tempo() {
         let [mut first, mut second, mut third] =
             crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
         first.key = crate::MusicalKey::from_code(0);
         second.key = crate::MusicalKey::from_code(7);
         third.key = crate::MusicalKey::from_code(6);
+        first.bpm = None;
+        second.bpm = Some(128.5);
         let mut browser = Browser::default();
         browser.replace(vec![first, second, third]);
         browser.filter_harmonic(crate::MusicalKey::from_code(0));
         assert_eq!(browser.matches, [0, 1]);
         browser.filter("intro");
         assert_eq!(browser.matches, [1]);
-        browser.filter_harmonic(crate::MusicalKey::from_code(6));
+        browser.filter_bpm(Some(128.5), Some(128.5));
+        assert_eq!(browser.matches, [1]);
+        browser.filter_bpm(None, Some(128.0));
         assert!(browser.matches.is_empty());
+        browser.filter_bpm(None, None);
+        assert_eq!(browser.matches, [1]);
+        browser.filter("");
+        browser.filter_bpm(Some(100.0), None);
+        assert_eq!(browser.matches, [1]);
+        browser.filter_harmonic(crate::MusicalKey::from_code(6));
+        assert_eq!(browser.matches, [2]);
     }
 
     #[test]
