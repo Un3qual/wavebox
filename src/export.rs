@@ -1,0 +1,107 @@
+use std::error::Error;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use rbox::DeviceLibrary;
+use rbox::core::enums::FileType;
+use rbox::devlib::{LibraryCreateOptions, models::NewDevContent};
+use rbox::onelib::models::NewContent;
+
+mod onelibrary;
+
+const LIBRARY_ID: i64 = 4_262_010;
+const MY_TAG_LIBRARY_ID: i64 = 4_262_011;
+
+pub(crate) struct PreparedTrack {
+    pub id: i64,
+    pub title: &'static str,
+    pub file_name: &'static str,
+    pub file_size: i64,
+    pub duration_secs: i32,
+    pub sample_rate: i64,
+    pub bit_depth: i32,
+    pub bitrate: i64,
+}
+
+pub(crate) fn write_fresh_export(
+    parent: &Path,
+    write: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+) -> Result<PathBuf, Box<dyn Error>> {
+    let parent = parent.canonicalize()?;
+    let output = tempfile::Builder::new()
+        .prefix("wavebox-export-")
+        .tempdir_in(parent)?;
+    write(output.path())?;
+    Ok(output.keep())
+}
+
+pub(crate) fn write_libraries(
+    root: &Path,
+    playlist_name: &str,
+    tracks: &[PreparedTrack],
+) -> Result<(), Box<dyn Error>> {
+    let database_dir = root.join("PIONEER/rekordbox");
+    fs::create_dir_all(&database_dir)?;
+    let options = LibraryCreateOptions::new("2026-12-03", "Wavebox", MY_TAG_LIBRARY_ID);
+    let mut legacy = DeviceLibrary::create(&database_dir, &options)?;
+    let modern =
+        onelibrary::create_for_export(&database_dir.join("exportLibrary.db"), MY_TAG_LIBRARY_ID)?;
+    let legacy_playlist = legacy.create_playlist(playlist_name, None, None)?;
+    let modern_playlist = modern.create_playlist(playlist_name, None, None)?;
+
+    for track in tracks {
+        let path = format!("/Contents/{}", track.file_name);
+        let mut device_track = NewDevContent::new(&path);
+        device_track.title = track.title.into();
+        device_track.master_db_id = LIBRARY_ID;
+        device_track.master_content_id = track.id;
+        device_track.file_type = FileType::WAV.into();
+        device_track.file_size = track.file_size;
+        device_track.length = track.duration_secs;
+        device_track.sample_rate = track.sample_rate;
+        device_track.bit_depth = track.bit_depth;
+        device_track.bitrate = track.bitrate;
+        let device_track = legacy.insert_content(device_track)?;
+        legacy.create_playlist_content(legacy_playlist.id, device_track.id, None)?;
+
+        let mut one_track = NewContent::new(path);
+        one_track.title = Some(track.title.into());
+        one_track.master_db_id = Some(LIBRARY_ID);
+        one_track.master_content_id = Some(track.id);
+        one_track.file_name = Some(track.file_name.into());
+        one_track.file_type = Some(FileType::WAV.into());
+        one_track.file_size = Some(track.file_size);
+        one_track.length = Some(track.duration_secs);
+        one_track.sampling_rate = Some(track.sample_rate);
+        one_track.bit_depth = Some(track.bit_depth);
+        one_track.bitrate = Some(track.bitrate);
+        let one_track = modern.insert_content(one_track)?;
+        modern.create_playlist_content(modern_playlist.id, one_track.id, None)?;
+    }
+
+    legacy.save()?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn failure_leaves_no_output_child() -> Result<(), Box<dyn Error>> {
+        let parent = tempfile::tempdir()?;
+        fs::write(parent.path().join("keep"), "original")?;
+        let mut attempted = false;
+        let result = write_fresh_export(parent.path(), |root| {
+            attempted = true;
+            fs::write(root.join("partial"), "incomplete")?;
+            Err("fixture write failed".into())
+        });
+        assert!(attempted);
+        assert_eq!(result.unwrap_err().to_string(), "fixture write failed");
+        assert_eq!(fs::read_dir(parent.path())?.count(), 1);
+        assert_eq!(fs::read_to_string(parent.path().join("keep"))?, "original");
+        Ok(())
+    }
+}

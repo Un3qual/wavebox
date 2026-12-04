@@ -1,0 +1,12 @@
+[package]
+name = "wavebox"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+hound = "3.5"
+rbox = { version = "=0.3.2", default-features = false, features = ["device-library", "one-library", "anlz", "bundled-vendored-openssl"] }
+tempfile = "3.27"
