@@ -35,6 +35,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - Managed re-export and interruption recovery have passed software checks on journaled HFS+ and FAT32. Managed re-export after the RX3 writes to the stick remains open. [Managed re-export spec](superpowers/specs/2026-12-03-wavebox-managed-export.md) · [Verification record](testing/usb-export-fixture.md#check-a-managed-re-export)
 - The GPUI preview deck plays the fixture tracks on macOS and supports waveform seeking. [Preview deck spec](superpowers/specs/2026-12-03-wavebox-gpui-preview-deck.md) · [Launch and verification](superpowers/plans/2026-12-03-gpui-preview-deck.md#launch-and-verification)
 - Wavebox imports one Rekordbox XML playlist at a time into its local catalog. The GPUI preparation deck can choose an XML playlist, reopen saved playlists, and play imported local tracks. A real Rekordbox 7 export passed the catalog comparison. [Playlist import spec](superpowers/specs/2026-12-03-wavebox-rekordbox-playlist-import.md) · [Verification and launch steps](testing/rekordbox-playlist-import.md)
+- The GPUI workspace keeps a playlist sidebar and searchable track table visible below the preview deck. Browse while a track plays and load the next selection explicitly. [Workspace design](superpowers/specs/2026-12-03-wavebox-library-preview-workspace-design.md) · [Desktop verification](superpowers/plans/2026-12-03-library-preview-workspace.md#verification)
 
 ### 2. Library migration and set preparation
 
