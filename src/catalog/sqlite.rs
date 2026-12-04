@@ -8,7 +8,9 @@ use diesel::{
 };
 
 use super::{
-    ImportedTrack, PlaylistImport, Result, SmartPlaylistRules, invalid,
+    ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
+    duplicates::{active_tracks_filter, check_duplicate_source},
+    invalid,
     smart::{parse_rules, read_rules, rules_table_exists},
 };
 
@@ -170,7 +172,8 @@ pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
 
 fn catalog_tracks_in(connection: &mut SqliteConnection, version: i64) -> Result<Vec<CatalogTrack>> {
     let query = track_query(connection, version, "")?;
-    Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
+    let active = active_tracks_filter(connection)?;
+    Ok(sql_query(format!("{query} WHERE 1 = 1 {active} ORDER BY t.id")).load(connection)?)
 }
 
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
@@ -198,8 +201,9 @@ pub(super) fn playlist_tracks_in(
         version,
         "JOIN playlist_entries e ON e.track_id = t.id",
     )?;
+    let active = active_tracks_filter(connection)?;
     Ok(sql_query(format!(
-        "{query} WHERE e.playlist_id = ? ORDER BY e.position"
+        "{query} WHERE e.playlist_id = ? {active} ORDER BY e.position"
     ))
     .bind::<BigInt, _>(id)
     .load(connection)?)
@@ -240,17 +244,26 @@ fn track_query(
     ))
 }
 
+pub(super) fn catalog_rows_in(
+    connection: &mut SqliteConnection,
+    ids: &[i64],
+    version: i64,
+) -> Result<Vec<CatalogTrack>> {
+    let query = track_query(connection, version, "")?;
+    let active = active_tracks_filter(connection)?;
+    Ok(sql_query(format!(
+        "{query} WHERE t.id IN (SELECT value FROM json_each(?)) {active} ORDER BY t.id"
+    ))
+    .bind::<Text, _>(serde_json::to_string(ids)?)
+    .load(connection)?)
+}
+
 #[cfg(feature = "desktop")]
 pub(crate) fn catalog_metadata_rows(path: &Path, ids: &[i64]) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
         let version = check_catalog(connection)?;
-        let query = track_query(connection, version, "")?;
-        Ok(sql_query(format!(
-            "{query} WHERE t.id IN (SELECT value FROM json_each(?))"
-        ))
-        .bind::<Text, _>(serde_json::to_string(ids)?)
-        .load(connection)?)
+        catalog_rows_in(connection, ids, version)
     })
 }
 
@@ -420,6 +433,8 @@ pub(super) fn refresh_track(
     track: &ImportedTrack,
 ) -> Result<i64> {
     let local_path = track.local_path.as_deref().and_then(Path::to_str);
+    let canonical =
+        check_duplicate_source(connection, source_id, key, &track.location, local_path)?;
     let track_id = sql_query(
         "INSERT INTO tracks (source_id, external_key, title, artist, album, location, local_path)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -481,5 +496,5 @@ pub(super) fn refresh_track(
         .bind::<BigInt, _>(grid.beat)
         .execute(connection)?;
     }
-    Ok(track_id)
+    Ok(canonical.unwrap_or(track_id))
 }

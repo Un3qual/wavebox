@@ -3,7 +3,9 @@ use std::sync::Arc;
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    DeviceReview, MarkKind, PositionMark, catalog_playlists, import_usb_device, inspect_usb_device,
+    DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbPlaylistLink, UsbPlaylistReview,
+    UsbPlaylists, browse_usb_playlists, catalog_playlists, import_usb_device, import_usb_playlist,
+    inspect_usb_device, preview_usb_playlist,
 };
 
 use super::PreviewDeck;
@@ -12,6 +14,7 @@ use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 struct Line {
     text: String,
     section: bool,
+    choice: Option<usize>,
 }
 
 impl Line {
@@ -19,22 +22,60 @@ impl Line {
         Self {
             text,
             section: true,
+            choice: None,
         }
     }
     fn text(text: String) -> Self {
         Self {
             text,
             section: false,
+            choice: None,
         }
     }
 }
 
 pub(in crate::desktop) struct DeviceView {
-    review: Arc<DeviceReview>,
+    review: DeviceMode,
     lines: Vec<Line>,
     replacements: bool,
     can_import: bool,
     conflicts: usize,
+}
+
+enum DeviceMode {
+    History(Arc<DeviceReview>),
+    Browse(Arc<UsbPlaylists>),
+    Playlist(Arc<UsbPlaylists>, Arc<UsbPlaylistReview>),
+}
+
+impl DeviceMode {
+    fn heading(&self) -> String {
+        match self {
+            Self::History(review) => format!("USB review · {}", device_name(&review.root)),
+            Self::Browse(browse) => format!("Import USB playlist · {}", device_name(&browse.root)),
+            Self::Playlist(_, review) => review.path.join(" / "),
+        }
+    }
+
+    fn summary(&self) -> String {
+        match self {
+            Self::History(review) => format!(
+                "{} USB tracks without a catalog match · {} analysis issues",
+                review.unmatched_tracks, review.missing_analysis
+            ),
+            Self::Browse(_) => "Choose a playlist to review".into(),
+            Self::Playlist(_, review) => format!(
+                "{} · {} entries · {} analysis issues",
+                review.format.label(),
+                review.entries().len(),
+                review.analysis_issues,
+            ),
+        }
+    }
+}
+
+fn device_name(path: &std::path::Path) -> std::borrow::Cow<'_, str> {
+    path.file_name().unwrap_or_default().to_string_lossy()
 }
 
 impl DeviceView {
@@ -63,25 +104,7 @@ impl DeviceView {
         if review.histories.is_empty() {
             lines.push(Line::section("No play histories on this USB".into()));
         }
-        let mut conflicts = 0;
-        let mut additions = 0;
-        for cue_track in &review.cues {
-            conflicts += cue_track.conflicts.len();
-            additions += cue_track.additions.len();
-            lines.push(Line::section(cue_track.title.clone()));
-            lines.extend(
-                cue_track
-                    .additions
-                    .iter()
-                    .map(|mark| Line::text(format!("Add · {}", mark_label(mark)))),
-            );
-            lines.extend(
-                cue_track
-                    .conflicts
-                    .iter()
-                    .map(|mark| Line::text(format!("Slot conflict · {}", mark_label(mark)))),
-            );
-        }
+        let (additions, conflicts) = append_cue_lines(&mut lines, &review.cues);
         for (title, marks) in &review.unmatched_cues {
             lines.push(Line::section(format!("{title} · No catalog match")));
             lines.extend(marks.iter().map(|mark| Line::text(mark_label(mark))));
@@ -92,13 +115,139 @@ impl DeviceView {
                 .iter()
                 .any(|history| history.plays.iter().any(|play| play.matched));
         Self {
-            review: Arc::new(review),
+            review: DeviceMode::History(Arc::new(review)),
             lines,
             replacements: false,
             can_import,
             conflicts,
         }
     }
+    fn browse(browse: Arc<UsbPlaylists>) -> Self {
+        let mut lines = Vec::new();
+        let mut previous_format = None;
+        for (index, playlist) in browse.playlists().iter().enumerate() {
+            if previous_format != Some(playlist.format) {
+                lines.push(Line::section(playlist.format.label().into()));
+                previous_format = Some(playlist.format);
+            }
+            let title = playlist.path.join(" / ");
+            let name = if title.trim().is_empty() {
+                "Untitled playlist"
+            } else {
+                &title
+            };
+            let duplicate = index
+                .checked_sub(1)
+                .into_iter()
+                .chain([index + 1])
+                .any(|adjacent| {
+                    browse.playlists().get(adjacent).is_some_and(|other| {
+                        other.path == playlist.path && other.format == playlist.format
+                    })
+                });
+            let mut line = Line::text(if duplicate {
+                format!("{name} · Playlist #{}", playlist.id)
+            } else {
+                name.to_owned()
+            });
+            line.choice = Some(index);
+            lines.push(line);
+        }
+        if lines.is_empty() {
+            lines.push(Line::section("No playlists on this USB".into()));
+        }
+        Self {
+            review: DeviceMode::Browse(browse),
+            lines,
+            replacements: false,
+            can_import: false,
+            conflicts: 0,
+        }
+    }
+
+    fn playlist(browse: Arc<UsbPlaylists>, review: UsbPlaylistReview) -> Self {
+        let can_import = review.can_import();
+        let mut lines = Vec::new();
+        if !can_import {
+            lines.push(Line::section("Link every entry before importing".into()));
+            if review
+                .entries()
+                .iter()
+                .any(|entry| entry.link == UsbPlaylistLink::NoCatalogMatch)
+            {
+                lines.push(Line::text(
+                    "Add a local copy of the audio to Wavebox, then review the playlist again."
+                        .into(),
+                ));
+            }
+            if review
+                .entries()
+                .iter()
+                .any(|entry| entry.link == UsbPlaylistLink::AmbiguousCatalogMatch)
+            {
+                lines.push(Line::text(
+                    "Resolve duplicate catalog matches, then review the playlist again.".into(),
+                ));
+            }
+        }
+        lines.push(Line::section("Playlist entries".into()));
+        for (index, entry) in review.entries().iter().enumerate() {
+            let status = match entry.link {
+                UsbPlaylistLink::Matched => "",
+                UsbPlaylistLink::NoCatalogMatch => " · No exact catalog match",
+                UsbPlaylistLink::AmbiguousCatalogMatch => " · Multiple exact catalog matches",
+                UsbPlaylistLink::MissingAudio => " · USB audio unavailable",
+                UsbPlaylistLink::MissingDeviceTrack => " · USB track unavailable",
+            };
+            lines.push(Line::text(format!(
+                "{}. {}{status}",
+                index + 1,
+                entry.title
+            )));
+            if entry.link != UsbPlaylistLink::Matched
+                && let Some(path) = &entry.path
+            {
+                lines.push(Line::text(path.display().to_string()));
+            }
+        }
+        if !review.cues.is_empty() {
+            lines.push(Line::section("Cues and loops".into()));
+        }
+        let (_, conflicts) = append_cue_lines(&mut lines, &review.cues);
+        Self {
+            review: DeviceMode::Playlist(browse, Arc::new(review)),
+            lines,
+            replacements: false,
+            can_import,
+            conflicts,
+        }
+    }
+}
+
+fn append_cue_lines(lines: &mut Vec<Line>, cues: &[DeviceCueReview]) -> (usize, usize) {
+    let mut additions = 0;
+    let mut conflicts = 0;
+    for cue_track in cues {
+        additions += cue_track.additions.len();
+        conflicts += cue_track.conflicts.len();
+        lines.push(Line::section(cue_track.title.clone()));
+        lines.extend(
+            cue_track
+                .additions
+                .iter()
+                .map(|mark| Line::text(format!("Add · {}", mark_label(mark)))),
+        );
+        for mark in &cue_track.conflicts {
+            lines.push(Line::text(format!(
+                "Slot conflict · USB {}",
+                mark_label(mark)
+            )));
+            if let Some(current) = mark.slot.and_then(|slot| cue_track.existing_mark(slot)) {
+                lines.push(Line::text(format!("Catalog {}", mark_label(current))));
+            }
+        }
+    }
+    (additions, conflicts)
 }
 
 fn mark_label(mark: &PositionMark) -> String {
@@ -128,6 +277,14 @@ fn mark_label(mark: &PositionMark) -> String {
 
 impl PreviewDeck {
     pub(super) fn choose_inspect_device(&mut self, cx: &mut Context<Self>) {
+        self.choose_usb_review(false, cx);
+    }
+
+    pub(super) fn choose_import_usb_playlist(&mut self, cx: &mut Context<Self>) {
+        self.choose_usb_review(true, cx);
+    }
+
+    fn choose_usb_review(&mut self, browse_playlists: bool, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
@@ -144,12 +301,26 @@ impl PreviewDeck {
                 Ok(Ok(Some(paths))) => match paths.into_iter().next() {
                     Some(path) => {
                         let _ = view.update(cx, |deck, cx| {
-                            deck.library.message =
-                                Some("Reading Device Library history and cues…".into());
+                            deck.library.message = Some(
+                                if browse_playlists {
+                                    "Reading USB playlists…"
+                                } else {
+                                    "Reading Device Library history and cues…"
+                                }
+                                .into(),
+                            );
                             cx.notify();
                         });
                         cx.background_executor()
-                            .spawn(async move { inspect_usb_device(&path, &catalog).map(Some) })
+                            .spawn(async move {
+                                if browse_playlists {
+                                    browse_usb_playlists(&path)
+                                        .map(|browse| Some(DeviceView::browse(Arc::new(browse))))
+                                } else {
+                                    inspect_usb_device(&path, &catalog)
+                                        .map(|review| Some(DeviceView::new(review)))
+                                }
+                            })
                             .await
                     }
                     None => Ok(None),
@@ -164,10 +335,54 @@ impl PreviewDeck {
                     Ok(Some(review)) => {
                         deck.library.message = None;
                         deck.library.missing = None;
-                        deck.library.device_review = Some(DeviceView::new(review));
+                        deck.library.device_review = Some(review);
                     }
                     Ok(None) => {}
                     Err(error) => deck.library.message = Some(format!("USB read failed: {error}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn review_usb_playlist(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(DeviceView {
+            review: DeviceMode::Browse(browse),
+            ..
+        }) = self
+            .library
+            .device_review
+            .as_ref()
+            .filter(|_| !self.library.busy)
+        else {
+            return;
+        };
+        let browse = browse.clone();
+        let catalog = self.library.path.clone();
+        self.library.busy = true;
+        self.library.message = Some("Matching playlist audio and reviewing cues…".into());
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let reviewed = preview_usb_playlist(&browse, index, &catalog)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeviceView::playlist(
+                        browse, reviewed,
+                    ))
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(reviewed) => {
+                        deck.library.message = None;
+                        deck.library.device_review = Some(reviewed);
+                    }
+                    Err(error) => {
+                        deck.library.message = Some(format!("USB playlist review failed: {error}"))
+                    }
                 }
                 cx.notify();
             });
@@ -185,32 +400,75 @@ impl PreviewDeck {
         else {
             return;
         };
+        let review = match &device.review {
+            DeviceMode::History(review) => DeviceMode::History(review.clone()),
+            DeviceMode::Playlist(browse, review) => {
+                DeviceMode::Playlist(browse.clone(), review.clone())
+            }
+            DeviceMode::Browse(_) => return,
+        };
+        let playlist = matches!(review, DeviceMode::Playlist(..));
         self.library.busy = true;
-        self.library.message = Some("Importing USB history and cues…".into());
-        let review = device.review.clone();
+        self.library.message = Some(
+            if playlist {
+                "Importing USB playlist…"
+            } else {
+                "Importing USB history and cues…"
+            }
+            .into(),
+        );
         let replacements = device.replacements;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
-            let result = cx.background_executor().spawn(async move {
-                let report = import_usb_device(&review, replacements)?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((report, catalog_playlists(&catalog)?))
-            }).await;
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let report = match review {
+                        DeviceMode::History(review) => import_usb_device(&review, replacements),
+                        DeviceMode::Playlist(_, review) => {
+                            import_usb_playlist(&review, replacements)
+                        }
+                        DeviceMode::Browse(_) => return Err("Choose a USB playlist".into()),
+                    }?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                        report,
+                        catalog_playlists(&catalog)?,
+                    ))
+                })
+                .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
                     Ok((report, playlists)) => {
                         deck.library.playlists = playlists;
-                        for (id, prep) in report.updated_tracks { deck.show_saved_preparation(id, prep); }
+                        for (id, prep) in report.updated_tracks {
+                            deck.show_saved_preparation(id, prep);
+                        }
                         deck.library.device_review = None;
-                        if let Some(&id) = report.playlist_ids.first() { deck.open_playlist(id, cx); }
-                        deck.library.message = Some(format!("{} plays imported · {} unmatched · {} marks added · {} replaced · {} skipped",
-                            report.plays, report.unmatched_plays, report.added_marks, report.replaced_marks, report.skipped_conflicts));
+                        if let Some(&id) = report.playlist_ids.first() {
+                            deck.open_playlist(id, cx);
+                        }
+                        let entries = if playlist {
+                            format!("{} playlist entries imported", report.plays)
+                        } else {
+                            format!(
+                                "{} plays imported · {} unmatched",
+                                report.plays, report.unmatched_plays
+                            )
+                        };
+                        deck.library.message = Some(format!(
+                            "{entries} · {} marks added · {} replaced · {} skipped",
+                            report.added_marks, report.replaced_marks, report.skipped_conflicts
+                        ));
                     }
-                    Err(error) => deck.library.message = Some(format!("USB import failed: {error}")),
+                    Err(error) => {
+                        deck.library.message = Some(format!("USB import failed: {error}"))
+                    }
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -219,12 +477,7 @@ impl PreviewDeck {
         device: &DeviceView,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let review = &device.review;
-        let label = review
-            .root
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy();
+        let playlist = matches!(device.review, DeviceMode::Playlist(..));
         div()
             .flex()
             .flex_col()
@@ -247,20 +500,16 @@ impl PreviewDeck {
                             .min_w_0()
                             .flex()
                             .flex_col()
+                            .child(div().truncate().text_sm().child(device.review.heading()))
                             .child(
                                 div()
                                     .truncate()
-                                    .text_sm()
-                                    .child(format!("USB review · {label}")),
-                            )
-                            .child(div().truncate().text_xs().text_color(rgb(MUTED)).child(
-                                format!(
-                                    "{} USB tracks without a catalog match · {} analysis issues",
-                                    review.unmatched_tracks, review.missing_analysis
-                                ),
-                            )),
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(device.review.summary()),
+                            ),
                     )
-                    .when(device.conflicts != 0, |row| {
+                    .when(device.can_import && device.conflicts != 0, |row| {
                         row.child(
                             header_button("usb-replace-cues", "Replace slot conflicts")
                                 .text_xs()
@@ -278,12 +527,39 @@ impl PreviewDeck {
                     })
                     .when(device.can_import, |row| {
                         row.child(
-                            header_button("import-usb-matches", "Import matches")
+                            header_button(
+                                "import-usb-matches",
+                                if playlist {
+                                    "Import playlist"
+                                } else {
+                                    "Import matches"
+                                },
+                            )
+                            .text_xs()
+                            .px_2()
+                            .on_click(
+                                cx.listener(|deck, _, _, cx| deck.import_reviewed_device(cx)),
+                            ),
+                        )
+                    })
+                    .when(playlist, |row| {
+                        row.child(
+                            header_button("back-to-usb-playlists", "Back")
                                 .text_xs()
                                 .px_2()
-                                .on_click(
-                                    cx.listener(|deck, _, _, cx| deck.import_reviewed_device(cx)),
-                                ),
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    if !deck.library.busy
+                                        && let Some(DeviceView {
+                                            review: DeviceMode::Playlist(browse, _),
+                                            ..
+                                        }) = &deck.library.device_review
+                                    {
+                                        deck.library.device_review =
+                                            Some(DeviceView::browse(browse.clone()));
+                                        deck.library.message = None;
+                                        cx.notify();
+                                    }
+                                })),
                         )
                     })
                     .child(
@@ -302,14 +578,15 @@ impl PreviewDeck {
                 uniform_list(
                     "device-review-lines",
                     device.lines.len(),
-                    cx.processor(|deck, range: std::ops::Range<usize>, _, _| {
+                    cx.processor(|deck, range: std::ops::Range<usize>, _, cx| {
                         let Some(device) = &deck.library.device_review else {
                             return Vec::new();
                         };
                         range
-                            .filter_map(|index| device.lines.get(index))
-                            .map(|line| {
+                            .filter_map(|index| device.lines.get(index).map(|line| (index, line)))
+                            .map(|(index, line)| {
                                 div()
+                                    .id(("usb-review-row", index))
                                     .h_7()
                                     .flex()
                                     .items_center()
@@ -319,6 +596,13 @@ impl PreviewDeck {
                                     .text_sm()
                                     .when(!line.section, |row| row.pl_6().text_color(rgb(MUTED)))
                                     .child(div().min_w_0().truncate().child(line.text.clone()))
+                                    .when_some(line.choice, |row, choice| {
+                                        row.cursor_pointer()
+                                            .hover(|row| row.bg(rgb(SELECTED)))
+                                            .on_click(cx.listener(move |deck, _, _, cx| {
+                                                deck.review_usb_playlist(choice, cx)
+                                            }))
+                                    })
                             })
                             .collect::<Vec<_>>()
                     }),

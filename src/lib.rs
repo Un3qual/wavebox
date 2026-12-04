@@ -6,6 +6,10 @@ mod fixture;
 mod harmonic;
 
 pub use catalog::{
+    CatalogDuplicateReview, DuplicateGroup, DuplicateMergeReport, DuplicateTrack,
+    catalog_duplicate_tracks, merge_catalog_duplicates,
+};
+pub use catalog::{
     CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, LocalImportReport,
     MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation, add_local_audio,
     catalog_playlist_tracks, catalog_playlists, catalog_track_preparation, catalog_tracks,
@@ -37,7 +41,9 @@ pub use catalog::{
 
 pub use catalog::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
-    import_usb_device, inspect_usb_device,
+    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
+    browse_usb_playlists, import_usb_device, import_usb_playlist, inspect_usb_device,
+    preview_usb_playlist,
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
@@ -48,3 +54,5 @@ pub use export::{
     BackedUpUsbAdoption, UsbAdoptionPreview, UsbLibraryFormat, UsbLibraryInventory,
     UsbPlaylistInventory, preview_usb_adoption,
 };
+
+pub use export::managed::adoption::restore_usb_backup;

@@ -23,6 +23,12 @@ pub struct SmartPlaylistRules {
     pub min_bpm: Option<f64>,
     pub max_bpm: Option<f64>,
     pub key_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub genre: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_rating: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 impl SmartPlaylistRules {
@@ -31,6 +37,9 @@ impl SmartPlaylistRules {
             && self.min_bpm.is_none()
             && self.max_bpm.is_none()
             && self.key_code.is_none()
+            && !has_text(&self.genre)
+            && self.min_rating.is_none()
+            && !has_text(&self.comment)
         {
             return Err(invalid("Enter at least one smart playlist rule").into());
         }
@@ -54,17 +63,40 @@ impl SmartPlaylistRules {
         {
             return Err(invalid("Enter a valid Camelot key").into());
         }
+        if self
+            .min_rating
+            .is_some_and(|rating| !(1..=5).contains(&rating))
+        {
+            return Err(invalid("Minimum rating must be from 1 to 5 stars").into());
+        }
         Ok(())
     }
 
     pub(crate) fn matcher(&self) -> TrackMatcher {
-        TrackMatcher::new(
-            &self.query,
-            self.min_bpm,
-            self.max_bpm,
-            self.key_code.and_then(MusicalKey::from_code),
-        )
+        TrackMatcher {
+            query: self.query.trim().to_lowercase(),
+            min_bpm: self.min_bpm,
+            max_bpm: self.max_bpm,
+            key: self.key_code.and_then(MusicalKey::from_code),
+            genre: self
+                .genre
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            min_rating: self.min_rating,
+            comment: self
+                .comment
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+        }
     }
+}
+
+fn has_text(value: &Option<String>) -> bool {
+    value.as_ref().is_some_and(|value| !value.trim().is_empty())
 }
 
 /// Create a Wavebox playlist whose entries are calculated from its current catalog.
@@ -164,64 +196,78 @@ pub(crate) struct TrackMatcher {
     min_bpm: Option<f64>,
     max_bpm: Option<f64>,
     key: Option<MusicalKey>,
+    genre: String,
+    min_rating: Option<i32>,
+    comment: String,
+}
+
+pub(crate) struct TrackFilterValues<'a> {
+    pub title: &'a str,
+    pub artist: Option<&'a str>,
+    pub album: Option<&'a str>,
+    pub genre: Option<&'a str>,
+    pub comment: Option<&'a str>,
+    pub rating: Option<i32>,
+    pub bpm: Option<f64>,
+    pub key: Option<MusicalKey>,
 }
 
 impl TrackMatcher {
-    pub(crate) fn new(
-        query: &str,
-        min_bpm: Option<f64>,
-        max_bpm: Option<f64>,
-        key: Option<MusicalKey>,
-    ) -> Self {
-        Self {
-            query: query.trim().to_lowercase(),
-            min_bpm,
-            max_bpm,
-            key,
-        }
-    }
-
     pub(super) fn matches_catalog_track(&self, track: &CatalogTrack) -> bool {
-        self.matches(
-            track.display_title(),
-            track.artist.as_deref(),
-            track.album.as_deref(),
-            track.bpm,
-            track.key_code.and_then(MusicalKey::from_code),
-        )
+        self.matches(&TrackFilterValues {
+            title: track.display_title(),
+            artist: track.artist.as_deref(),
+            album: track.album.as_deref(),
+            genre: track.genre.as_deref(),
+            comment: track.comment.as_deref(),
+            rating: track.rating,
+            bpm: track.bpm,
+            key: track.key_code.and_then(MusicalKey::from_code),
+        })
     }
 
-    pub(crate) fn matches(
-        &self,
-        title: &str,
-        artist: Option<&str>,
-        album: Option<&str>,
-        bpm: Option<f64>,
-        key: Option<MusicalKey>,
-    ) -> bool {
+    pub(crate) fn matches(&self, track: &TrackFilterValues<'_>) -> bool {
         if self
             .key
-            .is_some_and(|reference| key.is_none_or(|key| !reference.compatible_with(key)))
+            .is_some_and(|reference| track.key.is_none_or(|key| !reference.compatible_with(key)))
         {
             return false;
         }
         if (self.min_bpm.is_some() || self.max_bpm.is_some())
-            && !bpm.is_some_and(|bpm| {
+            && !track.bpm.is_some_and(|bpm| {
                 self.min_bpm.is_none_or(|min| bpm >= min)
                     && self.max_bpm.is_none_or(|max| bpm <= max)
             })
         {
             return false;
         }
+        if self
+            .min_rating
+            .is_some_and(|min| track.rating.is_none_or(|rating| rating < min))
+        {
+            return false;
+        }
+        if self.query.is_empty() && self.genre.is_empty() && self.comment.is_empty() {
+            return true;
+        }
+        let genre = track.genre.unwrap_or_default().to_lowercase();
+        let comment = track.comment.unwrap_or_default().to_lowercase();
+        if !genre.contains(&self.genre) || !comment.contains(&self.comment) {
+            return false;
+        }
         if self.query.is_empty() {
             return true;
         }
-        let title = title.to_lowercase();
-        let artist = artist.unwrap_or_default().to_lowercase();
-        let album = album.unwrap_or_default().to_lowercase();
-        self.query
-            .split_whitespace()
-            .all(|word| title.contains(word) || artist.contains(word) || album.contains(word))
+        let title = track.title.to_lowercase();
+        let artist = track.artist.unwrap_or_default().to_lowercase();
+        let album = track.album.unwrap_or_default().to_lowercase();
+        self.query.split_whitespace().all(|word| {
+            title.contains(word)
+                || artist.contains(word)
+                || album.contains(word)
+                || genre.contains(word)
+                || comment.contains(word)
+        })
     }
 }
 
@@ -282,6 +328,30 @@ mod tests {
     }
 
     #[test]
+    fn older_smart_rules_search_track_comments() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = dir.path().join("catalog.sqlite");
+        let manual = create_native_playlist(&catalog, "Audio")?;
+        let tracks = fixture_tracks(&catalog, dir.path(), manual)?;
+        let rules = parse_rules(r#"{"query":"open quiet"}"#)?;
+        let smart = create_smart_playlist(&catalog, "Warmup", &[], &rules)?;
+        crate::edit_catalog_metadata(
+            &catalog,
+            &[tracks[0].id],
+            &crate::TrackMetadataEdit {
+                comment: Some("Open with a quiet track".into()),
+                ..Default::default()
+            },
+        )?;
+        let members = catalog_playlist_tracks(&catalog, smart)?;
+        assert_eq!(
+            members.iter().map(|track| track.id).collect::<Vec<_>>(),
+            [tracks[0].id]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn smart_playlist_reads_current_catalog_membership() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let catalog = dir.path().join("catalog.sqlite");
@@ -296,6 +366,7 @@ mod tests {
             min_bpm: Some(118.0),
             max_bpm: Some(124.0),
             key_code: Some(0),
+            ..Default::default()
         };
         let smart = create_smart_playlist(&catalog, "Dance floor", &[], &rules)?;
         assert!(append_catalog_tracks(&catalog, smart, &[intro.id]).is_err());
@@ -339,6 +410,16 @@ mod tests {
         };
         set_bpm(&catalog, intro, 120.0)?;
         set_bpm(&catalog, finale, 125.0)?;
+        crate::edit_catalog_metadata(
+            &catalog,
+            &[intro.id, finale.id],
+            &crate::TrackMetadataEdit {
+                genre: Some("Progressive house".into()),
+                rating: Some(4),
+                comment: Some("Good for the closing set".into()),
+                ..Default::default()
+            },
+        )?;
         let folder = create_native_folder(&catalog, "Weekend", &[])?;
         let smart = create_smart_playlist(
             &catalog,
@@ -347,6 +428,9 @@ mod tests {
             &SmartPlaylistRules {
                 min_bpm: Some(118.0),
                 max_bpm: Some(124.0),
+                genre: Some("HOUSE".into()),
+                min_rating: Some(4),
+                comment: Some("closing set".into()),
                 ..SmartPlaylistRules::default()
             },
         )?;

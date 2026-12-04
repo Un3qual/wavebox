@@ -1,12 +1,12 @@
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
 };
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Nullable, Text},
 };
 use rbox::{
@@ -22,6 +22,12 @@ use super::{
         Id, check_catalog, import_playlist_id, import_source, open_read_only,
         replace_playlist_entries, update_catalog,
     },
+};
+
+mod playlists;
+pub use playlists::{
+    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
+    browse_usb_playlists, import_usb_playlist, preview_usb_playlist,
 };
 
 #[derive(Debug)]
@@ -45,6 +51,13 @@ pub struct DeviceCueReview {
     pub conflicts: Vec<PositionMark>,
     catalog_id: i64,
     before: Vec<PositionMark>,
+}
+
+impl DeviceCueReview {
+    /// The catalog mark that already occupies an affected hot-cue slot.
+    pub fn existing_mark(&self, slot: i64) -> Option<&PositionMark> {
+        self.before.iter().find(|mark| mark.slot == Some(slot))
+    }
 }
 
 /// A read-only preview from a legacy Device Library and its ANLZ files.
@@ -137,6 +150,91 @@ struct CatalogMedia {
     local_path: Option<String>,
 }
 
+#[derive(Default)]
+struct MediaMatcher {
+    by_size: HashMap<u64, Vec<CatalogMedia>>,
+    local_hashes: HashMap<String, Option<[u8; 32]>>,
+    device_hashes: HashMap<PathBuf, Option<[u8; 32]>>,
+}
+
+enum MediaMatch {
+    Exact(CatalogMedia, [u8; 32]),
+    Unlinked,
+    Ambiguous,
+    Unreadable,
+}
+
+impl MediaMatcher {
+    fn new(connection: Option<&mut SqliteConnection>) -> Result<Self> {
+        let mut matcher = Self::default();
+        if let Some(connection) = connection {
+            let active = super::duplicates::active_tracks_filter(connection)?;
+            for media in sql_query(format!(
+                "SELECT t.id, t.local_path FROM tracks t WHERE t.local_path IS NOT NULL{active}"
+            ))
+            .load::<CatalogMedia>(connection)?
+            {
+                if let Some(path) = &media.local_path
+                    && let Ok(metadata) = fs::metadata(path)
+                    && metadata.is_file()
+                {
+                    matcher
+                        .by_size
+                        .entry(metadata.len())
+                        .or_default()
+                        .push(media);
+                }
+            }
+        }
+        Ok(matcher)
+    }
+
+    fn find(&mut self, audio: PathBuf) -> MediaMatch {
+        let Ok(metadata) = audio.metadata() else {
+            return MediaMatch::Unreadable;
+        };
+        let Some(candidates) = self.by_size.get(&metadata.len()) else {
+            return MediaMatch::Unlinked;
+        };
+        let Some(digest) = *self
+            .device_hashes
+            .entry(audio.clone())
+            .or_insert_with(|| read_fingerprint(&audio).ok())
+        else {
+            return MediaMatch::Unreadable;
+        };
+        let mut matching = candidates.iter().filter(|candidate| {
+            let path = candidate.local_path.as_deref().unwrap_or_default();
+            *self
+                .local_hashes
+                .entry(path.to_owned())
+                .or_insert_with(|| read_fingerprint(Path::new(path)).ok())
+                == Some(digest)
+        });
+        match (matching.next(), matching.next()) {
+            (None, _) => MediaMatch::Unlinked,
+            (Some(media), None) => MediaMatch::Exact(media.clone(), digest),
+            (Some(_), Some(_)) => MediaMatch::Ambiguous,
+        }
+    }
+}
+
+fn track_title(track: &rbox::Track) -> String {
+    track
+        .title
+        .as_deref()
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            track
+                .path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+}
+
 fn rooted_file(root: &Path, path: &Path, library: &str, audio: bool) -> io::Result<PathBuf> {
     let mut components = path.components().peekable();
     if components.peek() == Some(&Component::RootDir) {
@@ -169,18 +267,25 @@ fn rooted_file(root: &Path, path: &Path, library: &str, audio: bool) -> io::Resu
     Ok(file)
 }
 
-fn read_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
+pub(super) fn read_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
+    if !fs::metadata(path)?.is_file() {
+        return Err(invalid("Expected a regular file"));
+    }
     let mut file = File::open(path)?;
     let before = file.metadata()?;
+    if !before.is_file() {
+        return Err(invalid("Expected a regular file"));
+    }
     let mut digest = Sha256::new();
     let count = io::copy(&mut file, &mut digest)?;
     let after = fs::metadata(path)?;
-    if count != before.len()
+    if !after.is_file()
+        || count != before.len()
         || before.len() != after.len()
         || before.modified()? != after.modified()?
         || same_file::Handle::from_file(file)? != same_file::Handle::from_path(path)?
     {
-        return Err(invalid("Audio changed during USB inspection"));
+        return Err(invalid("File changed while checking its contents"));
     }
     Ok(digest.finalize().into())
 }
@@ -188,30 +293,9 @@ fn read_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
 /// Read USB history and cues without writing to the device. Compare audio by content.
 pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
     let root = root.canonicalize()?;
-    let catalog = if catalog.try_exists()? {
-        catalog.canonicalize()?
-    } else {
-        std::path::absolute(catalog)?
-    };
-    if catalog.starts_with(&root) {
-        return Err(invalid("Choose a catalog outside the USB root before importing").into());
-    }
-    let mut library = None;
-    for name in ["PIONEER", ".PIONEER"] {
-        let path = PathBuf::from(name).join("rekordbox/export.pdb");
-        match rooted_file(&root, &path, name, false) {
-            Ok(path) if library.is_none() => library = Some((name, path)),
-            Ok(_) => {
-                return Err(
-                    invalid("Choose a device with one visible or hidden Device Library").into(),
-                );
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    let (library, database) =
-        library.ok_or_else(|| invalid("No Device Library export.pdb at this USB root"))?;
+    let catalog = catalog_outside_usb(&root, catalog)?;
+    let (library, database) = find_usb_library_file(&root, "rekordbox/export.pdb")?
+        .ok_or_else(|| invalid("No Device Library export.pdb at this USB root"))?;
     let generation = crate::export::managed::history_generation(&root, library)?;
     let history_source = match &generation {
         Some(generation) => PathBuf::from(format!("wavebox-usb-generation:{generation}")),
@@ -229,66 +313,31 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
         history_source,
         matched: HashMap::new(),
     };
-    let mut by_size: HashMap<u64, Vec<CatalogMedia>> = HashMap::new();
     let mut connection = if review.catalog.try_exists()? {
         Some(open_read_only(&review.catalog)?)
     } else {
         None
     };
-    let local_media = if let Some(conn) = connection.as_mut() {
-        sql_query("SELECT id, local_path FROM tracks WHERE local_path IS NOT NULL")
-            .load::<CatalogMedia>(conn)?
-    } else {
-        Vec::new()
-    };
-    for file in local_media {
-        if let Some(path) = &file.local_path
-            && let Ok(metadata) = fs::metadata(path)
-            && metadata.is_file()
-        {
-            by_size.entry(metadata.len()).or_default().push(file);
-        }
-    }
-    let mut known_local = HashMap::<String, Option<[u8; 32]>>::new();
-    let mut known_device = HashMap::new();
+    let mut matcher = MediaMatcher::new(connection.as_mut())?;
     let mut track_data = HashMap::new();
     let mut cue_tracks: BTreeMap<i64, (String, Vec<PositionMark>)> = BTreeMap::new();
-    let mut conflicted_cue_tracks = std::collections::HashSet::new();
+    let mut conflicted_cue_tracks = HashSet::new();
     for track in database.get_tracks()? {
         let Some(device_id) = track.id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
             continue;
         };
-        let title = track
-            .title
-            .filter(|title| !title.is_empty())
-            .unwrap_or_else(|| {
-                track
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            });
-        let local = (|| {
-            let audio = rooted_file(&review.root, &track.path, library, true).ok()?;
-            let size = audio.metadata().ok()?.len();
-            let candidates = by_size.get(&size)?;
-            let fingerprint = *known_device
-                .entry(audio.clone())
-                .or_insert_with(|| read_fingerprint(&audio).ok());
-            let digest = fingerprint?;
-            let mut matching = candidates.iter().filter(|candidate| {
-                let path = candidate.local_path.as_deref().unwrap_or_default();
-                *known_local
-                    .entry(path.to_owned())
-                    .or_insert_with(|| read_fingerprint(Path::new(path)).ok())
-                    == Some(digest)
-            });
-            let matched = matching.next()?;
-            matching.next().is_none().then_some(matched)
-        })();
-        track_data.insert(device_id, (title.clone(), local.map(|local| local.id)));
-        if let Some(local) = local {
+        let title = track_title(&track);
+        let local = match rooted_file(&review.root, &track.path, library, true)
+            .map(|audio| matcher.find(audio))
+        {
+            Ok(MediaMatch::Exact(media, _)) => Some(media),
+            _ => None,
+        };
+        track_data.insert(
+            device_id,
+            (title.clone(), local.as_ref().map(|local| local.id)),
+        );
+        if let Some(local) = &local {
             review.matched.insert(local.id, local.clone());
         } else {
             review.unmatched_tracks += 1;
@@ -342,16 +391,8 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
                     review.missing_analysis += 1;
                     continue;
                 }
-                let before = read_preparation(conn, id, version)?.marks;
-                let (additions, conflicts) = compare_marks(&before, marks);
-                if !additions.is_empty() || !conflicts.is_empty() {
-                    review.cues.push(DeviceCueReview {
-                        title,
-                        additions,
-                        conflicts,
-                        catalog_id: id,
-                        before,
-                    });
+                if let Some(cues) = review_marks(conn, version, id, title, marks)? {
+                    review.cues.push(cues);
                 }
             }
             Ok(())
@@ -361,6 +402,59 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
         return Err(invalid("The USB library changed during inspection. Inspect it again.").into());
     }
     Ok(review)
+}
+
+fn catalog_outside_usb(root: &Path, catalog: &Path) -> Result<PathBuf> {
+    let catalog = if catalog.try_exists()? {
+        catalog.canonicalize()?
+    } else {
+        let absolute = std::path::absolute(catalog)?;
+        let parent = absolute.parent().ok_or("Choose a catalog file")?;
+        let name = absolute.file_name().ok_or("Choose a catalog file")?;
+        parent.canonicalize()?.join(name)
+    };
+    if catalog.starts_with(root) {
+        return Err(invalid("Choose a catalog outside the USB root before importing").into());
+    }
+    Ok(catalog)
+}
+
+fn find_usb_library_file(root: &Path, relative: &str) -> Result<Option<(&'static str, PathBuf)>> {
+    let mut library = None;
+    for name in ["PIONEER", ".PIONEER"] {
+        let path = PathBuf::from(name).join(relative);
+        match rooted_file(root, &path, name, false) {
+            Ok(path) if library.is_none() => library = Some((name, path)),
+            Ok(_) => {
+                return Err(
+                    invalid("Choose a device with one visible or hidden library folder").into(),
+                );
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(library)
+}
+
+fn review_marks(
+    connection: &mut SqliteConnection,
+    version: i64,
+    id: i64,
+    title: String,
+    marks: Vec<PositionMark>,
+) -> Result<Option<DeviceCueReview>> {
+    let before = read_preparation(connection, id, version)?.marks;
+    let (additions, conflicts) = compare_marks(&before, marks);
+    Ok(
+        (!additions.is_empty() || !conflicts.is_empty()).then_some(DeviceCueReview {
+            title,
+            additions,
+            conflicts,
+            catalog_id: id,
+            before,
+        }),
+    )
 }
 
 fn read_device_marks(
@@ -525,13 +619,9 @@ pub fn import_usb_device(
 ) -> Result<DeviceImportReport> {
     update_catalog(&review.catalog, |connection| {
         let mut report = DeviceImportReport::default();
-        let mut still_matches = std::collections::HashSet::new();
+        let mut still_matches = HashSet::new();
         for (id, media) in &review.matched {
-            let row = sql_query("SELECT id, local_path FROM tracks WHERE id = ?")
-                .bind::<BigInt, _>(id)
-                .get_result::<CatalogMedia>(connection)
-                .optional()?;
-            if row.is_some_and(|row| row.local_path == media.local_path) {
+            if media.still_points_to_same_track(connection)? {
                 still_matches.insert(*id);
             }
         }
@@ -552,73 +642,256 @@ pub fn import_usb_device(
             replace_playlist_entries(connection, playlist, entries)?;
             report.playlist_ids.push(playlist);
         }
+        let version = check_catalog(connection)?;
         for edits in &review.cues {
-            let count = edits.additions.len() + edits.conflicts.len();
-            if !still_matches.contains(&edits.catalog_id) {
-                report.skipped_conflicts += count;
-                continue;
-            }
-            let version = check_catalog(connection)?;
-            let current = read_preparation(connection, edits.catalog_id, version)?;
-            if current.marks != edits.before {
-                report.skipped_conflicts += count;
-                continue;
-            }
-            let mut after = current.marks.clone();
-            for mark in &edits.additions {
-                after.push(mark.clone());
-            }
-            report.added_marks += edits.additions.len();
-            for mark in &edits.conflicts {
-                let slots = after.iter().filter(|other| other.slot == mark.slot).count();
-                let incoming_slots = edits
-                    .additions
-                    .iter()
-                    .chain(&edits.conflicts)
-                    .filter(|other| other.slot == mark.slot)
-                    .count();
-                if replace_conflicting_hot_cues
-                    && slots == 1
-                    && incoming_slots == 1
-                    && let Some(slot) = after.iter_mut().find(|other| other.slot == mark.slot)
-                {
-                    let name = if mark.name.is_empty() {
-                        slot.name.clone()
-                    } else {
-                        mark.name.clone()
-                    };
-                    *slot = PositionMark {
-                        name,
-                        ..mark.clone()
-                    };
-                    report.replaced_marks += 1;
-                } else {
-                    report.skipped_conflicts += 1;
-                }
-            }
-            if after != current.marks {
-                let saved = save_preparation_in(
+            if still_matches.contains(&edits.catalog_id) {
+                apply_reviewed_marks(
                     connection,
-                    edits.catalog_id,
-                    PreparationEdit::Marks {
-                        before: &current.marks,
-                        after: &after,
-                    },
+                    version,
+                    edits,
+                    replace_conflicting_hot_cues,
+                    &mut report,
                 )?;
-                report.updated_tracks.push((edits.catalog_id, saved));
+            } else {
+                report.skipped_conflicts += edits.additions.len() + edits.conflicts.len();
             }
         }
         Ok(report)
     })
 }
 
+impl CatalogMedia {
+    fn still_points_to_same_track(&self, connection: &mut SqliteConnection) -> Result<bool> {
+        let active = super::duplicates::active_tracks_filter(connection)?;
+        let row = sql_query(format!(
+            "SELECT t.id, t.local_path FROM tracks t WHERE t.id = ?{active}"
+        ))
+        .bind::<BigInt, _>(self.id)
+        .get_result::<CatalogMedia>(connection)
+        .optional()?;
+        Ok(row.is_some_and(|row| row.local_path == self.local_path))
+    }
+}
+
+fn apply_reviewed_marks(
+    connection: &mut SqliteConnection,
+    version: i64,
+    edits: &DeviceCueReview,
+    replace_conflicting_hot_cues: bool,
+    report: &mut DeviceImportReport,
+) -> Result<()> {
+    let current = read_preparation(connection, edits.catalog_id, version)?;
+    if current.marks != edits.before {
+        report.skipped_conflicts += edits.additions.len() + edits.conflicts.len();
+        return Ok(());
+    }
+    let mut after = current.marks.clone();
+    for mark in &edits.additions {
+        after.push(mark.clone());
+    }
+    report.added_marks += edits.additions.len();
+    for mark in &edits.conflicts {
+        let slots = after.iter().filter(|other| other.slot == mark.slot).count();
+        let incoming_slots = edits
+            .additions
+            .iter()
+            .chain(&edits.conflicts)
+            .filter(|other| other.slot == mark.slot)
+            .count();
+        if replace_conflicting_hot_cues
+            && slots == 1
+            && incoming_slots == 1
+            && let Some(slot) = after.iter_mut().find(|other| other.slot == mark.slot)
+        {
+            let name = if mark.name.is_empty() {
+                slot.name.clone()
+            } else {
+                mark.name.clone()
+            };
+            *slot = PositionMark {
+                name,
+                ..mark.clone()
+            };
+            report.replaced_marks += 1;
+        } else {
+            report.skipped_conflicts += 1;
+        }
+    }
+    if after != current.marks {
+        let saved = save_preparation_in(
+            connection,
+            edits.catalog_id,
+            PreparationEdit::Marks {
+                before: &current.marks,
+                after: &after,
+            },
+        )?;
+        report.updated_tracks.push((edits.catalog_id, saved));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        add_local_audio, catalog_playlist_tracks, catalog_playlists, create_native_playlist,
-        export_fixture_for_hfs_plus, save_track_preparation,
+        add_local_audio, append_catalog_tracks, catalog_playlist_tracks, catalog_playlists,
+        create_native_playlist, export_catalog_playlist, export_fixture_for_hfs_plus,
+        save_track_preparation,
     };
+
+    #[test]
+    fn usb_playlist_reuses_exact_audio_and_keeps_repeated_entries() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let fixture = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let source = temporary.path().join("source.sqlite");
+        let playlist = create_native_playlist(&source, "Ordered")?;
+        let files = fs::read_dir(fixture.join("Contents"))?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<io::Result<Vec<_>>>()?;
+        add_local_audio(&source, playlist, &files[..2])?;
+        let source_tracks = catalog_playlist_tracks(&source, playlist)?;
+        save_track_preparation(
+            &source,
+            source_tracks[0].id,
+            PreparationEdit::Marks {
+                before: &[],
+                after: &[PositionMark::hot_cue(0, 1_000_000)],
+            },
+        )?;
+        append_catalog_tracks(
+            &source,
+            playlist,
+            &[source_tracks[0].id, source_tracks[0].id],
+        )?;
+        let usb = export_catalog_playlist(&source, playlist, temporary.path(), true)?;
+        let legacy = usb.join(".PIONEER/rekordbox/export.pdb");
+        let modern = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        let original_databases = (fs::read(&legacy)?, fs::read(&modern)?);
+        let browse = browse_usb_playlists(&usb)?;
+        assert_eq!(browse.playlists().len(), 2);
+        assert_eq!(browse.playlists()[0].path, ["Ordered"]);
+        assert_ne!(browse.playlists()[0].format, browse.playlists()[1].format);
+
+        let catalog = temporary.path().join("destination.sqlite");
+        let local = create_native_playlist(&catalog, "Local audio")?;
+        add_local_audio(&catalog, local, &files[..1])?;
+        let incomplete = preview_usb_playlist(&browse, 0, &catalog)?;
+        assert!(!incomplete.can_import());
+        assert!(incomplete.entries().iter().any(|entry| {
+            entry.link == UsbPlaylistLink::NoCatalogMatch
+                && entry
+                    .path
+                    .as_ref()
+                    .is_some_and(|path| path.starts_with(&usb))
+        }));
+        assert!(import_usb_playlist(&incomplete, true).is_err());
+        assert_eq!(catalog_playlists(&catalog)?.len(), 1);
+        add_local_audio(&catalog, local, &files[1..2])?;
+        let local_tracks = catalog_playlist_tracks(&catalog, local)?;
+        let conflicting_cue = PositionMark::hot_cue(0, 2_000_000);
+        save_track_preparation(
+            &catalog,
+            local_tracks[0].id,
+            PreparationEdit::Marks {
+                before: &[],
+                after: std::slice::from_ref(&conflicting_cue),
+            },
+        )?;
+        for index in 0..browse.playlists().len() {
+            let reviewed = preview_usb_playlist(&browse, index, &catalog)?;
+            assert!(reviewed.can_import());
+            assert_eq!(reviewed.cues[0].conflicts[0].start_us, 1_000_000);
+            if index == 0 {
+                let original = fs::read(&files[0])?;
+                fs::write(&files[0], b"changed since review")?;
+                assert!(import_usb_playlist(&reviewed, true).is_err());
+                assert_eq!(catalog_playlists(&catalog)?.len(), 1);
+                fs::write(&files[0], original)?;
+            }
+            let imported = import_usb_playlist(&reviewed, false)?;
+            assert_eq!(imported.skipped_conflicts, 1);
+            let saved = catalog_playlist_tracks(&catalog, imported.playlist_ids[0])?;
+            assert_eq!(
+                saved.iter().map(|track| track.id).collect::<Vec<_>>(),
+                [
+                    local_tracks[0].id,
+                    local_tracks[1].id,
+                    local_tracks[0].id,
+                    local_tracks[0].id,
+                ]
+            );
+            assert_eq!(
+                import_usb_playlist(&reviewed, false)?.playlist_ids,
+                imported.playlist_ids
+            );
+        }
+        assert_eq!(crate::catalog_tracks(&catalog)?.len(), 2);
+        assert_eq!((fs::read(&legacy)?, fs::read(&modern)?), original_databases);
+        fs::remove_file(&modern)?;
+        let legacy_only = browse_usb_playlists(&usb)?;
+        assert_eq!(legacy_only.playlists().len(), 1);
+        let reviewed = preview_usb_playlist(&legacy_only, 0, &catalog)?;
+        assert_eq!(import_usb_playlist(&reviewed, true)?.replaced_marks, 1);
+        assert_eq!(
+            crate::catalog_track_preparation(&catalog, local_tracks[0].id)?.marks[0].start_us,
+            1_000_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn one_library_only_playlist_reviews_database_hot_loop() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        fs::remove_file(usb.join(".PIONEER/rekordbox/export.pdb"))?;
+        let mut database = rbox::onelib::establish_connection(
+            usb.join(".PIONEER/rekordbox/exportLibrary.db"),
+            &rbox::db::ConnectionOptions::default(),
+        )?;
+        sql_query(
+            "INSERT INTO cue (content_id, kind, inUsec, outUsec)
+             SELECT content_id, 1, 1750000, 2250000 FROM content WHERE title = 'Intro'",
+        )
+        .execute(&mut database)?;
+        drop(database);
+        let catalog = temporary.path().join("local.sqlite");
+        let local = create_native_playlist(&catalog, "Local")?;
+        let files = fs::read_dir(usb.join("Contents"))?
+            .map(|entry| {
+                let source = entry?.path();
+                let copy = temporary
+                    .path()
+                    .join(source.file_name().ok_or("Missing filename")?);
+                fs::copy(source, &copy)?;
+                Ok(copy)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        add_local_audio(&catalog, local, &files)?;
+        let browse = browse_usb_playlists(&usb)?;
+        assert_eq!(browse.playlists().len(), 1);
+        let review = preview_usb_playlist(&browse, 0, &catalog)?;
+        let intro = review
+            .cues
+            .iter()
+            .find(|track| track.title == "Intro")
+            .ok_or("Missing Intro cues")?;
+        assert!(intro.additions.iter().any(|mark| {
+            mark.kind == MarkKind::Loop
+                && mark.slot == Some(0)
+                && mark.start_us == 1_750_000
+                && mark.end_us == Some(2_250_000)
+        }));
+        assert!(
+            !intro
+                .additions
+                .iter()
+                .any(|mark| mark.slot == Some(0) && mark.start_us == 1_000_000)
+        );
+        Ok(())
+    }
 
     #[test]
     fn device_history_preserves_repeats_and_cues_require_review() -> Result<()> {

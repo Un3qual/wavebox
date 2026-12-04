@@ -4,7 +4,6 @@ use gpui::{Context, Entity, IntoElement, ScrollStrategy, Window, div, prelude::*
 
 use crate::{TrackMetadataEdit, catalog::catalog_metadata_rows, edit_catalog_metadata};
 
-use super::browser::SortColumn;
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, TextField, TrackId, TrackRow, WARNING, header_button,
 };
@@ -248,11 +247,7 @@ impl PreviewDeck {
             update(&mut loaded.track);
         }
         self.performance.refresh_track_metadata(&rows);
-        self.browser.refresh_metadata_columns(&[
-            SortColumn::Title,
-            SortColumn::Artist,
-            SortColumn::Album,
-        ]);
+        self.browser.refresh();
     }
 
     pub(super) fn metadata_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

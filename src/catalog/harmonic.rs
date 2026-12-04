@@ -9,7 +9,7 @@ use diesel::{
 
 use crate::MusicalKey;
 
-use super::{Result, invalid, sqlite::update_catalog};
+use super::{Result, duplicates::ensure_active_track, invalid, sqlite::update_catalog};
 
 /// Store a detected key only while the track still points to the analyzed file.
 pub fn save_detected_key(
@@ -22,6 +22,7 @@ pub fn save_detected_key(
         .to_str()
         .ok_or_else(|| invalid("Audio path is not UTF-8"))?;
     update_catalog(catalog, |connection| {
+        ensure_active_track(connection, id)?;
         #[derive(QueryableByName)]
         struct Key {
             #[diesel(sql_type = Integer)]

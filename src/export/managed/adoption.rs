@@ -12,6 +12,9 @@ use super::{
     read_appledouble, read_tree, sync_dir, verify_live, write_json,
 };
 
+mod restore;
+pub use restore::restore_usb_backup;
+
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 const LEGACY: &str = "rekordbox/export.pdb";
@@ -186,6 +189,7 @@ impl OriginalUsb {
         self.verify_source()?;
         // Verify every copied path and flush the files and nested directories.
         self.check_copy(stage.path(), true)?;
+        restore::save_inventory(&self, stage.path())?;
         sync_dir(stage.path())?;
         let stage_name = stage
             .path()
@@ -218,6 +222,7 @@ impl VerifiedBackup {
         if !file_type(&self.path)?.is_some_and(|kind| kind.is_dir())
             || same_file::Handle::from_path(&self.path)? != self.handle
             || self.original.check_copy(&self.path, false).is_err()
+            || restore::verify_inventory(&self.original, &self.path).is_err()
         {
             return Err(conflict(
                 &self.path,
@@ -336,10 +341,10 @@ fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
     Ok(())
 }
 
-struct Playlist {
-    parent: i64,
-    name: String,
-    folder: bool,
+pub(crate) struct Playlist {
+    pub parent: i64,
+    pub name: String,
+    pub folder: bool,
 }
 
 fn read_libraries(
@@ -485,6 +490,23 @@ fn playlist_inventory(
     nodes: impl IntoIterator<Item = (i64, Playlist)>,
     counts: BTreeMap<i64, usize>,
 ) -> Result<Vec<UsbPlaylistInventory>> {
+    let playlists = playlist_paths(nodes)?;
+    let ids: BTreeSet<_> = playlists.iter().map(|(id, _)| *id).collect();
+    if counts.keys().any(|id| !ids.contains(id)) {
+        return Err("USB playlist entries have an invalid playlist".into());
+    }
+    Ok(playlists
+        .into_iter()
+        .map(|(id, path)| UsbPlaylistInventory {
+            path,
+            track_count: counts.get(&id).copied().unwrap_or_default(),
+        })
+        .collect())
+}
+
+pub(crate) fn playlist_paths(
+    nodes: impl IntoIterator<Item = (i64, Playlist)>,
+) -> Result<Vec<(i64, Vec<String>)>> {
     let mut by_id = BTreeMap::new();
     for (id, node) in nodes {
         if id == 0 || by_id.insert(id, node).is_some() {
@@ -509,19 +531,10 @@ fn playlist_inventory(
         }
         if !node.folder {
             path.reverse();
-            playlists.push(UsbPlaylistInventory {
-                path,
-                track_count: counts.get(&id).copied().unwrap_or_default(),
-            });
+            playlists.push((id, path));
         }
     }
-    if counts
-        .keys()
-        .any(|id| by_id.get(id).is_none_or(|node| node.folder))
-    {
-        return Err("USB playlist entries have an invalid playlist".into());
-    }
-    playlists.sort_by(|a, b| a.path.cmp(&b.path));
+    playlists.sort_by(|a, b| a.1.cmp(&b.1));
     Ok(playlists)
 }
 
@@ -539,6 +552,18 @@ pub(in crate::export) mod tests {
     use crate::export::managed::{
         LIBRARY_SIDECAR_BACKUP, add_file, digest_bytes, recover_managed_export,
     };
+
+    #[test]
+    fn adoption_backup_keeps_the_verified_inventory_after_the_session() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = crate::export_fixture(parent.path()).map_err(|error| error.to_string())?;
+        let (preview, _) = OriginalUsb::inspect(&root)?;
+        let backup = preview.back_up(parent.path())?;
+        let path = backup.path().to_owned();
+        drop(backup);
+        assert!(path.join("wavebox-usb-backup.json").is_file());
+        Ok(())
+    }
 
     #[test]
     fn adopted_legacy_usb_rejects_a_changed_backup() -> Result<()> {

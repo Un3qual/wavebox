@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
-pub(super) mod adoption;
+pub(crate) mod adoption;
 mod delta;
 mod player;
 pub(super) use delta::add_file;
@@ -19,6 +19,7 @@ mod tests;
 const CONTENTS: &str = "Contents";
 const MANAGED_AUDIO: &str = "Wavebox";
 const STATE: &str = ".wavebox";
+const RESTORE: &str = ".wavebox-restore";
 const LOCK: &str = "lock-v1";
 const SIGNATURE: &[u8] = b"Wavebox managed export v1\n";
 const CURRENT: &str = "current.json";
@@ -1110,7 +1111,7 @@ fn check_root_names(root: &Path, allowed: &[&str]) -> io::Result<()> {
         let name = entry.file_name();
         let sidecar_for = name.to_str().and_then(|name| name.strip_prefix("._"));
         let primary = sidecar_for.map_or(name.as_os_str(), OsStr::new);
-        let reserved = [STATE, CONTENTS, "PIONEER", ".PIONEER"]
+        let reserved = [STATE, RESTORE, CONTENTS, "PIONEER", ".PIONEER"]
             .iter()
             .any(|reserved| primary.eq_ignore_ascii_case(OsStr::new(reserved)));
         if !reserved {

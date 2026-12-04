@@ -8,7 +8,9 @@ use diesel::{
 };
 
 use super::{
-    GridAnchor, MarkKind, PositionMark, Result, TrackPreparation, invalid,
+    GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
+    duplicates::ensure_active_track,
+    invalid,
     sqlite::{PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
 };
 
@@ -18,6 +20,12 @@ struct Overrides {
     marks_json: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     grid_json: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PreparationOverrideFlags {
+    pub(super) marks: bool,
+    pub(super) grid: bool,
 }
 
 #[derive(QueryableByName)]
@@ -85,6 +93,15 @@ pub(super) fn read_preparation(
     id: i64,
     version: i64,
 ) -> Result<TrackPreparation> {
+    read_preparation_with_overrides(connection, id, version).map(|(preparation, _)| preparation)
+}
+
+pub(super) fn read_preparation_with_overrides(
+    connection: &mut SqliteConnection,
+    id: i64,
+    version: i64,
+) -> Result<(TrackPreparation, PreparationOverrideFlags)> {
+    ensure_active_track(connection, id)?;
     let ExistingTrack { id } = sql_query("SELECT id FROM tracks WHERE id = ?")
         .bind::<BigInt, _>(id)
         .get_result::<ExistingTrack>(connection)
@@ -100,6 +117,10 @@ pub(super) fn read_preparation(
         Overrides::default()
     };
 
+    let flags = PreparationOverrideFlags {
+        marks: edits.marks_json.is_some(),
+        grid: edits.grid_json.is_some(),
+    };
     let marks = if let Some(edited) = edits.marks_json {
         serde_json::from_str(&edited)?
     } else {
@@ -124,7 +145,7 @@ pub(super) fn read_preparation(
                 start_us: anchor.start_us, bpm: anchor.bpm, meter: anchor.meter, beat: anchor.beat,
             }).collect()
     };
-    Ok(TrackPreparation { marks, grid })
+    Ok((TrackPreparation { marks, grid }, flags))
 }
 
 /// Save changed preparation data sets after checking that their previous values still match.
@@ -142,6 +163,16 @@ pub(super) fn save_preparation_in(
     id: i64,
     edit: PreparationEdit<'_>,
 ) -> Result<TrackPreparation> {
+    save_preparation_in_with_override(connection, id, edit, false)
+}
+
+// A merge can carry a user's existing override onto a track with the same inherited value.
+pub(super) fn save_preparation_in_with_override(
+    connection: &mut SqliteConnection,
+    id: i64,
+    edit: PreparationEdit<'_>,
+    keep_equal_override: bool,
+) -> Result<TrackPreparation> {
     let version = check_catalog(connection)?;
     let mut current = read_preparation(connection, id, version)?;
     let stale = || {
@@ -152,7 +183,7 @@ pub(super) fn save_preparation_in(
             if current.marks != before {
                 return Err(stale().into());
             }
-            if before == after {
+            if before == after && !keep_equal_override {
                 return Ok(current);
             }
             if after.iter().any(|mark| {
@@ -208,7 +239,7 @@ pub(super) fn save_preparation_in(
             if current.grid != before {
                 return Err(stale().into());
             }
-            if before == after {
+            if before == after && !keep_equal_override {
                 return Ok(current);
             }
             if after

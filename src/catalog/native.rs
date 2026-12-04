@@ -21,7 +21,9 @@ use symphonia::{
 };
 
 use super::{
-    Result, invalid,
+    Result,
+    duplicates::{lookup_merged_local_path, resolve_duplicate_id},
+    invalid,
     sqlite::{
         CatalogPlaylist, Id, insert_playlist_entry, open_read_only, replace_playlist_entries,
         update_catalog, write_catalog,
@@ -178,6 +180,10 @@ pub(super) fn create_local_playlist(
     folder: &[String],
     track_ids: &[i64],
 ) -> Result<i64> {
+    let track_ids = track_ids
+        .iter()
+        .map(|&id| resolve_duplicate_id(connection, id))
+        .collect::<Result<Vec<_>>>()?;
     let label = serde_json::to_string(&child_path(folder, name)?)?;
     ensure_folder(connection, folder)?;
     ensure_name_is_not_folder(connection, &label)?;
@@ -390,6 +396,9 @@ impl LocalTrack {
             .path
             .to_str()
             .ok_or_else(|| invalid("The audio path is not valid UTF-8"))?;
+        if let Some(id) = lookup_merged_local_path(connection, path)? {
+            return Ok(id);
+        }
         // Favor the native copy or the source track already used by a native playlist.
         // Choose an imported copy by its path only if it identifies a single track.
         let matches = sql_query(
@@ -519,7 +528,8 @@ pub fn append_catalog_tracks(path: &Path, playlist: i64, track_ids: &[i64]) -> R
         manual_playlist_source(connection, playlist)?;
         let end = next_playlist_position(connection, playlist)?;
         for (offset, id) in track_ids.iter().copied().enumerate() {
-            insert_playlist_entry(connection, playlist, end + offset, id)?;
+            let canonical = resolve_duplicate_id(connection, id)?;
+            insert_playlist_entry(connection, playlist, end + offset, canonical)?;
         }
         Ok(())
     })

@@ -1,4 +1,5 @@
 mod device;
+mod duplicates;
 mod export_snapshot;
 mod harmonic;
 mod metadata;
@@ -135,6 +136,11 @@ pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
 }
 
+pub use duplicates::{
+    CatalogDuplicateReview, DuplicateGroup, DuplicateMergeReport, DuplicateTrack,
+    catalog_duplicate_tracks, merge_catalog_duplicates,
+};
+
 pub use migration::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
     import_rekordbox_collection, relink_missing_media,
@@ -161,9 +167,11 @@ pub(crate) use sqlite::catalog_metadata_rows;
 
 pub use device::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
-    import_usb_device, inspect_usb_device,
+    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
+    browse_usb_playlists, import_usb_device, import_usb_playlist, inspect_usb_device,
+    preview_usb_playlist,
 };
 
 #[cfg(feature = "desktop")]
-pub(crate) use smart::TrackMatcher;
+pub(crate) use smart::TrackFilterValues;
 pub use smart::{SmartPlaylistRules, create_smart_playlist, save_smart_playlist_rules};

@@ -13,7 +13,9 @@ use diesel::{
 use serde::Serialize;
 
 use super::{
-    ImportWarning, ImportedTrack, Result, invalid,
+    ImportWarning, ImportedTrack, Result,
+    duplicates::verify_relinked_audio,
+    invalid,
     rekordbox_xml::{local_file_path, read_collection},
     sqlite::{
         CatalogPlaylist, Id, checked_catalog_destination, import_playlist_id, import_source,
@@ -255,6 +257,7 @@ pub fn relink_missing_media(path: &Path, playlist_id: i64, folder: &Path) -> Res
     update_catalog(path, |connection| {
         let scope = migration_scope(connection, playlist_id)?;
         for (track, candidate) in &relinks {
+            verify_relinked_audio(connection, track.id, candidate)?;
             let local_path = candidate
                 .to_str()
                 .ok_or_else(|| invalid("Audio path must be UTF-8"))?;

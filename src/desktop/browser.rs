@@ -1,13 +1,15 @@
 use std::{cmp::Reverse, collections::BTreeSet};
 
 use super::TrackRow;
-use crate::{MusicalKey, SmartPlaylistRules, catalog::TrackMatcher};
+use crate::{MusicalKey, SmartPlaylistRules, catalog::TrackFilterValues};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SortColumn {
     Title,
     Artist,
     Album,
+    Genre,
+    Rating,
     Key,
     Bpm,
 }
@@ -21,9 +23,7 @@ pub(super) enum SelectGesture {
 
 #[derive(Default)]
 pub(super) struct Browser {
-    query: String,
-    harmonic: Option<MusicalKey>,
-    bpm: (Option<f64>, Option<f64>),
+    filters: SmartPlaylistRules,
     sort: Option<(SortColumn, bool)>,
     smart_rules: Option<SmartPlaylistRules>,
     track_count: usize,
@@ -45,9 +45,7 @@ impl Browser {
 
     pub fn replace_smart(&mut self, tracks: Vec<TrackRow>, rules: SmartPlaylistRules) {
         self.smart_rules = Some(rules);
-        self.query.clear();
-        self.harmonic = None;
-        self.bpm = (None, None);
+        self.filters = SmartPlaylistRules::default();
         self.replace_rows(tracks);
     }
 
@@ -72,30 +70,41 @@ impl Browser {
     }
 
     pub fn filter(&mut self, query: &str) -> bool {
-        if self.query == query {
+        if self.filters.query == query {
             return false;
         }
-        self.query = query.to_owned();
+        self.filters.query = query.to_owned();
         self.refresh();
         true
     }
 
     pub fn filter_harmonic(&mut self, key: Option<MusicalKey>) -> bool {
-        if self.harmonic == key {
+        let code = key.map(MusicalKey::code);
+        if self.filters.key_code == code {
             return false;
         }
-        self.harmonic = key;
+        self.filters.key_code = code;
         self.refresh();
         true
     }
 
-    pub fn filter_bpm(&mut self, min: Option<f64>, max: Option<f64>) -> bool {
-        if self.bpm == (min, max) {
+    pub fn filter_fields(&mut self, mut filters: SmartPlaylistRules) -> bool {
+        filters.query = self.filters.query.clone();
+        if self.filters == filters {
             return false;
         }
-        self.bpm = (min, max);
+        self.filters = filters;
         self.refresh();
         true
+    }
+
+    #[cfg(test)]
+    fn filter_bpm(&mut self, min: Option<f64>, max: Option<f64>) -> bool {
+        self.filter_fields(SmartPlaylistRules {
+            min_bpm: min,
+            max_bpm: max,
+            ..self.filters.clone()
+        })
     }
 
     pub fn sort(&mut self, column: Option<SortColumn>) {
@@ -123,38 +132,22 @@ impl Browser {
     }
 
     pub fn refresh_metadata(&mut self, column: SortColumn) {
-        self.refresh_metadata_columns(&[column]);
-    }
-
-    pub fn refresh_metadata_columns(&mut self, columns: &[SortColumn]) {
-        let rules = self.smart_rules.as_ref();
-        let filtered = |column| match column {
-            SortColumn::Bpm => {
-                self.bpm != (None, None)
-                    || rules.is_some_and(|rules| rules.min_bpm.is_some() || rules.max_bpm.is_some())
-            }
-            SortColumn::Key => {
-                self.harmonic.is_some() || rules.is_some_and(|rules| rules.key_code.is_some())
-            }
-            SortColumn::Title | SortColumn::Artist | SortColumn::Album => {
-                !self.query.trim().is_empty()
-                    || rules.is_some_and(|rules| !rules.query.trim().is_empty())
-            }
-        };
-        if columns
-            .iter()
-            .copied()
-            .any(|column| filtered(column) || self.sort.is_some_and(|(sorted, _)| sorted == column))
-        {
+        let filtered = std::iter::once(&self.filters)
+            .chain(self.smart_rules.as_ref())
+            .any(|rules| match column {
+                SortColumn::Bpm => rules.min_bpm.is_some() || rules.max_bpm.is_some(),
+                SortColumn::Key => rules.key_code.is_some(),
+                _ => false,
+            });
+        if filtered || self.sort.is_some_and(|(sorted, _)| sorted == column) {
             self.refresh();
         }
     }
 
-    fn refresh(&mut self) {
+    pub(super) fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last_click = None;
-        let (min, max) = self.bpm;
-        let quick = TrackMatcher::new(&self.query, min, max, self.harmonic);
+        let quick = self.filters.matcher();
         let smart = self.smart_rules.as_ref().map(SmartPlaylistRules::matcher);
         let mut track_count = 0;
         self.matches = self
@@ -162,20 +155,24 @@ impl Browser {
             .iter()
             .enumerate()
             .filter_map(|(index, track)| {
-                let matches = |matcher: &TrackMatcher| {
-                    matcher.matches(
-                        &track.title,
-                        track.artist.as_deref(),
-                        track.album.as_deref(),
-                        track.bpm,
-                        track.key,
-                    )
+                let values = TrackFilterValues {
+                    title: &track.title,
+                    artist: track.artist.as_deref(),
+                    album: track.album.as_deref(),
+                    genre: track.genre.as_deref(),
+                    comment: track.comment.as_deref(),
+                    rating: track.rating,
+                    bpm: track.bpm,
+                    key: track.key,
                 };
-                if smart.as_ref().is_some_and(|matcher| !matches(matcher)) {
+                if smart
+                    .as_ref()
+                    .is_some_and(|matcher| !matcher.matches(&values))
+                {
                     return None;
                 }
                 track_count += 1;
-                matches(&quick).then_some(index)
+                quick.matches(&values).then_some(index)
             })
             .collect();
         self.track_count = track_count;
@@ -199,6 +196,15 @@ impl Browser {
                         .as_ref()
                         .map(|album| album.to_lowercase())
                 }),
+                SortColumn::Genre => sort_matches(matches, descending, |index| {
+                    tracks[index]
+                        .genre
+                        .as_ref()
+                        .map(|genre| genre.to_lowercase())
+                }),
+                SortColumn::Rating => {
+                    sort_matches(matches, descending, |index| tracks[index].rating)
+                }
                 SortColumn::Key => sort_matches(matches, descending, |index| {
                     tracks[index].key.map(|key| {
                         let (number, minor) = key.camelot();
@@ -494,6 +500,47 @@ mod tests {
         browser.tracks[0].bpm = Some(117.0);
         browser.refresh_metadata(SortColumn::Bpm);
         assert_eq!(browser.matches, [1]);
+    }
+
+    #[test]
+    fn searches_comments_and_combines_genre_and_rating_in_live_rules() {
+        let [mut first, mut second, mut third] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.genre = Some("House".into());
+        first.comment = Some("Closing set".into());
+        first.rating = Some(4);
+        second.genre = Some("Techno".into());
+        second.comment = Some("Closing set".into());
+        second.rating = Some(5);
+        third.genre = Some("Deep House".into());
+        third.comment = Some("Closing set".into());
+
+        let mut browser = Browser::default();
+        browser.replace(vec![first.clone(), second.clone(), third.clone()]);
+        browser.filter("closing");
+        assert_eq!(browser.matches, [0, 1, 2]);
+        browser.sort(Some(SortColumn::Rating));
+        browser.sort(Some(SortColumn::Rating));
+        assert_eq!(browser.matches, [1, 0, 2]);
+        browser.sort(Some(SortColumn::Genre));
+        assert_eq!(browser.matches, [2, 0, 1]);
+
+        browser.replace_smart(
+            vec![first, second, third],
+            SmartPlaylistRules {
+                genre: Some("HOUSE".into()),
+                min_rating: Some(4),
+                comment: Some("CLOSING".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(browser.matches, [0]);
+        browser.tracks[2].rating = Some(5);
+        browser.refresh();
+        assert_eq!(browser.matches, [2, 0]);
+        browser.tracks[0].comment = Some("Opening set".into());
+        browser.refresh();
+        assert_eq!(browser.matches, [2]);
     }
 
     #[test]

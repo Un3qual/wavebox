@@ -1,14 +1,16 @@
 use std::{collections::BTreeSet, path::Path};
 
 use diesel::{
-    RunQueryDsl, SqliteConnection,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
 
 use super::{
-    Result, invalid,
+    Result,
+    duplicates::{alias_table_exists, ensure_active_track},
+    invalid,
     sqlite::{Id, update_catalog},
 };
 
@@ -58,36 +60,86 @@ pub fn edit_catalog_metadata(
         return Err(invalid("Rating must be between 0 and 5 stars").into());
     }
     update_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS track_metadata_edits (
-                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                title TEXT, artist TEXT, album TEXT, genre TEXT, comment TEXT,
-                rating INTEGER CHECK (rating BETWEEN 0 AND 5)
-             )",
-        )?;
+        ensure_metadata_edits(connection)?;
         for track_id in &track_ids {
-            sql_query(
-                "INSERT INTO track_metadata_edits (track_id, title, artist, album, genre, comment, rating)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)
-                 ON CONFLICT (track_id) DO UPDATE SET
-                   title = coalesce(excluded.title, track_metadata_edits.title),
-                   artist = coalesce(excluded.artist, track_metadata_edits.artist),
-                   album = coalesce(excluded.album, track_metadata_edits.album),
-                   genre = coalesce(excluded.genre, track_metadata_edits.genre),
-                   comment = coalesce(excluded.comment, track_metadata_edits.comment),
-                   rating = coalesce(excluded.rating, track_metadata_edits.rating)",
-            )
-            .bind::<BigInt, _>(track_id)
-            .bind::<Nullable<Text>, _>(edit.title.as_deref())
-            .bind::<Nullable<Text>, _>(edit.artist.as_deref())
-            .bind::<Nullable<Text>, _>(edit.album.as_deref())
-            .bind::<Nullable<Text>, _>(edit.genre.as_deref())
-            .bind::<Nullable<Text>, _>(edit.comment.as_deref())
-            .bind::<Nullable<Integer>, _>(edit.rating.map(i32::from))
-            .execute(connection)?;
+            ensure_active_track(connection, *track_id)?;
+            save_metadata_edit_in(connection, *track_id, edit)?;
         }
         Ok(track_ids.len())
     })
+}
+
+fn ensure_metadata_edits(connection: &mut SqliteConnection) -> Result<()> {
+    connection.batch_execute(
+        "CREATE TABLE IF NOT EXISTS track_metadata_edits (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            title TEXT, artist TEXT, album TEXT, genre TEXT, comment TEXT,
+            rating INTEGER CHECK (rating BETWEEN 0 AND 5)
+         )",
+    )?;
+    Ok(())
+}
+
+pub(super) fn save_metadata_edit_in(
+    connection: &mut SqliteConnection,
+    id: i64,
+    edit: &TrackMetadataEdit,
+) -> Result<()> {
+    sql_query(
+        "INSERT INTO track_metadata_edits (track_id, title, artist, album, genre, comment, rating)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (track_id) DO UPDATE SET
+           title = coalesce(excluded.title, track_metadata_edits.title),
+           artist = coalesce(excluded.artist, track_metadata_edits.artist),
+           album = coalesce(excluded.album, track_metadata_edits.album),
+           genre = coalesce(excluded.genre, track_metadata_edits.genre),
+           comment = coalesce(excluded.comment, track_metadata_edits.comment),
+           rating = coalesce(excluded.rating, track_metadata_edits.rating)",
+    )
+    .bind::<BigInt, _>(id)
+    .bind::<Nullable<Text>, _>(edit.title.as_deref())
+    .bind::<Nullable<Text>, _>(edit.artist.as_deref())
+    .bind::<Nullable<Text>, _>(edit.album.as_deref())
+    .bind::<Nullable<Text>, _>(edit.genre.as_deref())
+    .bind::<Nullable<Text>, _>(edit.comment.as_deref())
+    .bind::<Nullable<Integer>, _>(edit.rating.map(i32::from))
+    .execute(connection)?;
+    Ok(())
+}
+
+pub(super) fn load_metadata_edit(
+    connection: &mut SqliteConnection,
+    id: i64,
+) -> Result<TrackMetadataEdit> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = Nullable<Text>)]
+        title: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        artist: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        album: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        genre: Option<String>,
+        #[diesel(sql_type = Nullable<Text>)]
+        comment: Option<String>,
+        #[diesel(sql_type = Nullable<Integer>)]
+        rating: Option<i32>,
+    }
+    if table_exists(connection, "track_metadata_edits")?
+        && let Some(row) = sql_query(
+            "SELECT title, artist, album, genre, comment, rating FROM track_metadata_edits WHERE track_id = ?",
+        )
+        .bind::<BigInt, _>(id)
+        .get_result::<Row>(connection)
+        .optional()?
+    {
+        return Ok(TrackMetadataEdit {
+            title: row.title, artist: row.artist, album: row.album, genre: row.genre,
+            comment: row.comment, rating: row.rating.map(u8::try_from).transpose()?,
+        });
+    }
+    Ok(TrackMetadataEdit::default())
 }
 
 pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Result<()> {
@@ -121,15 +173,20 @@ pub(super) fn refresh_source_metadata(
     Ok(())
 }
 
-pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(String, String)> {
-    let mut has_table = |name: &str| {
+fn table_exists(connection: &mut SqliteConnection, name: &str) -> Result<bool> {
+    Ok(
         sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?) AS id")
             .bind::<Text, _>(name)
-            .get_result::<Id>(connection)
-            .map(|row| row.id != 0)
-    };
-    let source = has_table("track_source_metadata")?;
-    let edited = has_table("track_metadata_edits")?;
+            .get_result::<Id>(connection)?
+            .id
+            != 0,
+    )
+}
+
+pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(String, String)> {
+    let source = table_exists(connection, "track_source_metadata")?;
+    let edited = table_exists(connection, "track_metadata_edits")?;
+    let aliases = alias_table_exists(connection)?;
     let mut joins = String::new();
     if source {
         joins.push_str(" LEFT JOIN track_source_metadata sm ON sm.track_id = t.id");
@@ -138,18 +195,48 @@ pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(
         joins.push_str(" LEFT JOIN track_metadata_edits me ON me.track_id = t.id");
     }
     let mut fields = Vec::new();
-    for (name, inherited, empty) in [
-        ("title", "t.title", "''"),
-        ("artist", "t.artist", "''"),
-        ("album", "t.album", "''"),
-        ("genre", if source { "sm.genre" } else { "NULL" }, "''"),
-        ("comment", if source { "sm.comment" } else { "NULL" }, "''"),
-        ("rating", if source { "sm.rating" } else { "NULL" }, "0"),
+    for (name, inherited, alias, empty) in [
+        ("title", "t.title", "alt.title", "''"),
+        ("artist", "t.artist", "alt.artist", "''"),
+        ("album", "t.album", "alt.album", "''"),
+        (
+            "genre",
+            if source { "sm.genre" } else { "NULL" },
+            "asm.genre",
+            "''",
+        ),
+        (
+            "comment",
+            if source { "sm.comment" } else { "NULL" },
+            "asm.comment",
+            "''",
+        ),
+        (
+            "rating",
+            if source { "sm.rating" } else { "NULL" },
+            "asm.rating",
+            "0",
+        ),
     ] {
+        let inherited = if aliases && inherited != "NULL" {
+            let source_join = if alias.starts_with("asm.") {
+                "JOIN track_source_metadata asm ON asm.track_id = a.alias_id"
+            } else {
+                "JOIN tracks alt ON alt.id = a.alias_id"
+            };
+            format!(
+                "coalesce(nullif({inherited}, {empty}), (
+                SELECT {alias} FROM duplicate_track_aliases a {source_join}
+                WHERE a.canonical_id = t.id AND nullif({alias}, {empty}) IS NOT NULL
+                ORDER BY a.alias_id LIMIT 1))"
+            )
+        } else {
+            inherited.to_owned()
+        };
         let effective = if edited {
             format!("coalesce(me.{name}, {inherited})")
         } else {
-            inherited.to_owned()
+            inherited
         };
         fields.push(format!("nullif({effective}, {empty}) AS {name}"));
     }

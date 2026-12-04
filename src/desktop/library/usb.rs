@@ -20,6 +20,70 @@ pub(in crate::desktop) enum AdoptionReview {
 }
 
 impl PreviewDeck {
+    pub(super) fn choose_restore_usb(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = None;
+        self.library.exported = None;
+        let pick_folder = |prompt: &'static str| PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(prompt.into()),
+        };
+        let chooser = cx.prompt_for_paths(pick_folder("Choose a Wavebox USB backup"));
+        cx.spawn(async move |view, cx| {
+            let result = async {
+                let Some(backup) = chooser
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?
+                    .and_then(|paths| paths.into_iter().next())
+                else {
+                    return Ok(false);
+                };
+                let drive_chooser = view
+                    .update(cx, |_, cx| {
+                        cx.prompt_for_paths(pick_folder("Restore backup to a spare USB drive"))
+                    })
+                    .map_err(|error| error.to_string())?;
+                let Some(drive) = drive_chooser
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .map_err(|error| error.to_string())?
+                    .and_then(|paths| paths.into_iter().next())
+                else {
+                    return Ok(false);
+                };
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.message = Some("Verifying and restoring the USB backup…".into());
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::restore_usb_backup(&backup, &drive)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await?;
+                Ok::<_, String>(true)
+            }
+            .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = match result {
+                    Ok(true) => Some("USB backup restored and verified".into()),
+                    Ok(false) => None,
+                    Err(error) => Some(format!("USB restore failed. {error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(in crate::desktop) fn toggle_usb_options(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;

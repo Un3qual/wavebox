@@ -1,5 +1,6 @@
 mod analysis;
 mod device;
+mod duplicates;
 mod local;
 mod migration;
 mod usb;
@@ -42,6 +43,7 @@ pub(super) struct Library {
     pub exported: Option<PathBuf>,
     pub missing: Option<Vec<crate::MissingMediaTrack>>,
     pub device_review: Option<device::DeviceView>,
+    pub(in crate::desktop) duplicates: Option<duplicates::DuplicateReview>,
     pub analysis: analysis::BatchAnalysis,
     collapsed_folders: HashSet<(String, Vec<String>)>,
 }
@@ -70,6 +72,7 @@ impl Library {
             exported: None,
             missing: None,
             device_review: None,
+            duplicates: None,
             analysis: analysis::BatchAnalysis::default(),
             collapsed_folders: HashSet::new(),
         }
@@ -94,6 +97,7 @@ impl Library {
         self.organizer.cancel_edit();
         self.missing = None;
         self.device_review = None;
+        self.duplicates = None;
         self.usb_options = false;
         self.sync_plan = None;
         self.usb_adoption = None;
@@ -534,22 +538,66 @@ impl PreviewDeck {
                 sidebar.child(self.playlist_name_row(cx))
             })
             .child(content)
+            .when(
+                !self.performance.active && self.library.import.is_none(),
+                |sidebar| sidebar.child(self.duplicate_review_button(cx)),
+            )
             .when(self.library.usb_options, |sidebar| {
                 sidebar.child(self.usb_options(cx))
             })
             .when(
                 !self.performance.active && self.library.import.is_none(),
                 |sidebar| {
-                    sidebar.child(
-                        div().px_2().child(
-                            super::icon_label("inspect-usb", super::Icon::Disc, "Inspect USB…")
+                    sidebar
+                        .child(
+                            div().px_2().child(
+                                super::icon_label("inspect-usb", super::Icon::Disc, "Inspect USB…")
+                                    .w_full()
+                                    .px_1()
+                                    .h_7()
+                                    .text_xs()
+                                    .on_click(
+                                        cx.listener(|deck, _, _, cx| {
+                                            deck.choose_inspect_device(cx)
+                                        }),
+                                    ),
+                            ),
+                        )
+                        .child(
+                            div().px_2().child(
+                                super::icon_label(
+                                    "import-usb-playlist",
+                                    super::Icon::Disc,
+                                    "Import USB playlist…",
+                                )
                                 .w_full()
                                 .px_1()
                                 .h_7()
                                 .text_xs()
                                 .on_click(
-                                    cx.listener(|deck, _, _, cx| deck.choose_inspect_device(cx)),
+                                    cx.listener(|deck, _, _, cx| {
+                                        deck.choose_import_usb_playlist(cx)
+                                    }),
                                 ),
+                            ),
+                        )
+                },
+            )
+            .when(
+                !self.performance.active && self.library.import.is_none(),
+                |sidebar| {
+                    sidebar.child(
+                        div().px_2().child(
+                            super::icon_label(
+                                "restore-usb-backup",
+                                super::Icon::Disc,
+                                "Restore USB backup…",
+                            )
+                            .w_full()
+                            .px_1()
+                            .h_7()
+                            .text_xs()
+                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_restore_usb(cx))),
                         ),
                     )
                 },
