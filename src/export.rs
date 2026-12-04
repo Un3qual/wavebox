@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 
 use baken_export::anlz::hash::AnlzSlots;
 use baken_export::pdb::{self, Export, ExportPlaylist, rows::TrackRow};
-use rbox::core::enums::FileType;
 use rbox::devlib::{CreateOptions, DeviceSqlConnection, binary::DatabaseKind};
 use rbox::onelib::models::NewContent;
+use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz, core::enums::FileType};
 
 mod analysis;
 pub(crate) use analysis::Preparation;
 use analysis::write_analysis;
+pub(crate) mod managed;
 mod onelibrary;
 
 const LIBRARY_ID: i64 = 4_262_010;
@@ -151,6 +152,66 @@ pub(crate) fn write_libraries(
     let ext_options = CreateOptions::extended(MY_TAG_LIBRARY_ID)?;
     DeviceSqlConnection::create_with_options(DatabaseKind::Extended, &ext_options)?
         .save_as(database_dir.join("exportExt.pdb"))?;
+    drop(modern);
+    verify_export(root, &database_dir, playlist_name, &legacy.tracks)
+}
+
+fn verify_export(
+    root: &Path,
+    database_dir: &Path,
+    playlist_name: &str,
+    expected: &[TrackRow],
+) -> Result<(), Box<dyn Error>> {
+    let mut legacy = DeviceLibrary::new(database_dir)?;
+    let modern = OneLibrary::from_path(database_dir.join("exportLibrary.db"))?;
+    let legacy_playlists = legacy.get_playlists()?;
+    let modern_playlists = modern.get_playlists()?;
+    let ([legacy_playlist], [modern_playlist]) =
+        (legacy_playlists.as_slice(), modern_playlists.as_slice())
+    else {
+        return Err("staged libraries must each contain one playlist".into());
+    };
+    if legacy_playlist.name != playlist_name || modern_playlist.name != playlist_name {
+        return Err("staged playlist names differ from the export".into());
+    }
+    let legacy_tracks = legacy.get_playlist_contents(legacy_playlist.id)?;
+    let modern_tracks = modern.get_playlist_contents(modern_playlist.id)?;
+    if legacy_tracks.len() != expected.len() || modern_tracks.len() != expected.len() {
+        return Err("staged playlist lengths differ from the export".into());
+    }
+
+    for ((legacy, modern), track) in legacy_tracks.iter().zip(&modern_tracks).zip(expected) {
+        if legacy.title != track.title
+            || modern.title.as_deref() != Some(&track.title)
+            || legacy.path != track.file_path
+            || modern.path != track.file_path
+            || legacy.analysis_path != track.analyze_path
+            || modern.analysis_data_file_path.as_deref() != Some(&track.analyze_path)
+        {
+            return Err(format!(
+                "{}: staged library references differ from the export",
+                track.title
+            )
+            .into());
+        }
+        let audio = root.join(track.file_path.trim_start_matches('/'));
+        if !audio.is_file() {
+            return Err(
+                io::Error::new(io::ErrorKind::NotFound, audio.display().to_string()).into(),
+            );
+        }
+        let dat = root.join(track.analyze_path.trim_start_matches('/'));
+        for extension in ["DAT", "EXT", "2EX"] {
+            let path = dat.with_extension(extension);
+            if Anlz::load(&path)?.get_path()?.as_deref() != Some(&track.file_path) {
+                return Err(format!(
+                    "{}: analysis references a different audio file",
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
     Ok(())
 }
 

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 
-use crate::export::{Preparation, PreparedTrack, write_fresh_export, write_libraries};
+use crate::export::{
+    Preparation, PreparedTrack, managed::publish_managed_export, write_fresh_export,
+    write_libraries,
+};
 
 const SAMPLE_RATE: u32 = 44_100;
 const CHANNELS: u16 = 2;
@@ -27,6 +30,18 @@ pub fn export_fixture(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
 /// Generate a USB test export with the hidden `.PIONEER` directory used on HFS+.
 pub fn export_fixture_for_hfs_plus(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
     export_fixture_with_library_dir(parent, ".PIONEER")
+}
+
+/// Publish a fixture revision to an existing, dedicated export destination.
+pub fn export_managed_fixture(
+    destination: &Path,
+    hfs_plus: bool,
+    revision: FixtureRevision,
+) -> Result<(), Box<dyn Error>> {
+    let library_dir = if hfs_plus { ".PIONEER" } else { "PIONEER" };
+    publish_managed_export(destination, library_dir, |root| {
+        write_fixture(root, library_dir, revision)
+    })
 }
 
 fn export_fixture_with_library_dir(
