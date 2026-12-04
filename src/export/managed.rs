@@ -23,6 +23,29 @@ const BACKUP: &str = "previous-library";
 const INTENT: &str = "intent.json";
 const COMMITTED: &str = "committed";
 const COMMIT_RECORD: &[u8] = b"committed\n";
+const NEXT: &str = "next.json";
+const TRANSACTION_OWNER: &str = "transaction-v1";
+const TRANSACTION_FILES: &[&str] = &[
+    TRANSACTION_OWNER,
+    "transaction-v1.pending",
+    INTENT,
+    "intent.pending",
+    NEXT,
+    "next.pending",
+    COMMITTED,
+    "committed.pending",
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Boundary {
+    Staging,
+    Journaled,
+    FirstMove,
+    Installed,
+    Committed,
+    Recorded,
+    Retired,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Layout {
@@ -68,6 +91,15 @@ pub(crate) fn publish_managed_export(
     library_dir: &str,
     build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
+    publish_with_checkpoint(destination, library_dir, build, |_| Ok(()))
+}
+
+fn publish_with_checkpoint(
+    destination: &Path,
+    library_dir: &str,
+    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
     let layout = match library_dir {
         "PIONEER" => Layout::Visible,
         ".PIONEER" => Layout::HfsPlus,
@@ -87,6 +119,7 @@ pub(crate) fn publish_managed_export(
     verify_live(&destination.root, previous.as_ref())?;
     fs::create_dir(&transaction)?;
     sync_dir(&destination.state)?;
+    write_record(&transaction.join(TRANSACTION_OWNER), SIGNATURE)?;
     let candidate = transaction.join(CANDIDATE);
     fs::create_dir(&candidate)?;
     if let Err(error) = build(&candidate) {
@@ -101,6 +134,7 @@ pub(crate) fn publish_managed_export(
             .ok_or_else(|| conflict(&candidate, "missing staged library"))?,
     };
     sync_dir(&candidate)?;
+    checkpoint(Boundary::Staging)?;
     if previous
         .as_ref()
         .is_some_and(|current| current.audio != next.audio)
@@ -110,21 +144,34 @@ pub(crate) fn publish_managed_export(
     }
     verify_live(&destination.root, previous.as_ref())?;
     let intent = Intent { previous, next };
+    write_json(&transaction.join(NEXT), &intent.next)?;
     write_json(&transaction.join(INTENT), &intent)?;
+    checkpoint(Boundary::Journaled)?;
+    let live_audio = destination.root.join(CONTENTS);
     if intent.previous.is_some() {
         move_tree(
             &destination.root.join(library_dir),
             &transaction.join(BACKUP),
         )?;
     } else {
-        move_tree(&candidate.join(CONTENTS), &destination.root.join(CONTENTS))?;
+        move_tree(&candidate.join(CONTENTS), &live_audio)?;
     }
+    checkpoint(Boundary::FirstMove)?;
+    verify_tree(
+        &live_audio,
+        &intent.next.audio,
+        "managed audio files differ",
+    )?;
     move_tree(
         &candidate.join(library_dir),
         &destination.root.join(library_dir),
     )?;
+    checkpoint(Boundary::Installed)?;
+    verify_live(&destination.root, Some(&intent.next))?;
+    verify_backup(&transaction, &intent)?;
     write_record(&transaction.join(COMMITTED), COMMIT_RECORD)?;
-    destination.finish_commit(&transaction, &intent.next)?;
+    checkpoint(Boundary::Committed)?;
+    destination.finish_commit(&transaction, &intent, checkpoint)?;
     Ok(())
 }
 
@@ -176,7 +223,8 @@ impl Destination {
             .map_err(|error| conflict(&lock_path, format!("cannot lock export: {error}")))?;
         check_state_names(
             &state,
-            &[LOCK, CURRENT, "current.pending", TRANSACTION, CLEANUP],
+            &[LOCK, CURRENT, "current.pending"],
+            &[TRANSACTION, CLEANUP],
         )?;
         Ok(Some(Self {
             root,
@@ -189,10 +237,33 @@ impl Destination {
         read_json(&self.state.join(CURRENT))
     }
 
-    fn finish_commit(&self, transaction: &Path, next: &Inventory) -> io::Result<()> {
-        verify_live(&self.root, Some(next))?;
-        write_json(&self.state.join(CURRENT), next)?;
-        self.retire(transaction)
+    fn finish_commit(
+        &self,
+        transaction: &Path,
+        intent: &Intent,
+        mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> io::Result<()> {
+        verify_live(&self.root, Some(&intent.next))?;
+        verify_backup(transaction, intent)?;
+        let staged = transaction.join(NEXT);
+        match read_json::<Inventory>(&staged)? {
+            Some(next) if next == intent.next => {
+                fs::rename(&staged, self.state.join(CURRENT))?;
+                sync_dir(&self.state)?;
+                sync_dir(transaction)?;
+            }
+            None if self.current()?.as_ref() == Some(&intent.next) => {}
+            _ => {
+                return Err(conflict(
+                    staged,
+                    "missing or mismatched next ownership record",
+                ));
+            }
+        }
+        checkpoint(Boundary::Recorded)?;
+        self.archive(transaction)?;
+        checkpoint(Boundary::Retired)?;
+        self.clean_archive()
     }
 
     fn recover(&self) -> io::Result<()> {
@@ -205,8 +276,7 @@ impl Destination {
                 return Err(conflict(&cleanup, "ambiguous export cleanup"));
             }
             verify_live(&self.root, current.as_ref())?;
-            fs::remove_dir_all(&cleanup)?;
-            return sync_dir(&self.state);
+            return self.clean_archive();
         }
         let Some(kind) = active else {
             return verify_live(&self.root, current.as_ref());
@@ -214,17 +284,13 @@ impl Destination {
         if !kind.is_dir() {
             return Err(conflict(&transaction, "unexpected export transaction type"));
         }
-        check_state_names(
-            &transaction,
-            &[
-                CANDIDATE,
-                BACKUP,
-                INTENT,
-                "intent.pending",
-                COMMITTED,
-                "committed.pending",
-            ],
-        )?;
+        check_state_names(&transaction, TRANSACTION_FILES, &[CANDIDATE, BACKUP])?;
+        if !has_transaction_owner(&transaction)? {
+            verify_live(&self.root, current.as_ref())?;
+            check_state_names(&transaction, &["transaction-v1.pending"], &[])?;
+            fs::remove_dir_all(&transaction)?;
+            return sync_dir(&self.state);
+        }
         let committed = match file_type(&transaction.join(COMMITTED))? {
             None => false,
             Some(kind)
@@ -256,7 +322,7 @@ impl Destination {
             ));
         }
         if committed {
-            return self.finish_commit(&transaction, &intent.next);
+            return self.finish_commit(&transaction, &intent, |_| Ok(()));
         }
         self.rollback(&transaction, &intent)?;
         verify_live(&self.root, intent.previous.as_ref())?;
@@ -333,9 +399,69 @@ impl Destination {
     }
 
     fn retire(&self, transaction: &Path) -> io::Result<()> {
+        self.archive(transaction)?;
+        self.clean_archive()
+    }
+
+    fn archive(&self, transaction: &Path) -> io::Result<()> {
         // Remove the journal from the active name before deleting its contents.
+        move_tree(transaction, &self.state.join(CLEANUP))
+    }
+
+    fn clean_archive(&self) -> io::Result<()> {
         let cleanup = self.state.join(CLEANUP);
-        move_tree(transaction, &cleanup)?;
+        if has_transaction_owner(&cleanup)? {
+            check_state_names(&cleanup, TRANSACTION_FILES, &[CANDIDATE, BACKUP])?;
+            let backup = cleanup.join(BACKUP);
+            if let Some(remaining) = read_tree(&backup, false)? {
+                let previous = read_json::<Intent>(&cleanup.join(INTENT))?
+                    .and_then(|intent| intent.previous)
+                    .ok_or_else(|| {
+                        conflict(&backup, "missing ownership record for cleanup backup")
+                    })?;
+                if remaining
+                    .iter()
+                    .any(|(path, digest)| previous.library.get(path) != Some(digest))
+                {
+                    return Err(conflict(&backup, "previous export library changed"));
+                }
+            }
+            let entries = fs::read_dir(&cleanup)?.collect::<io::Result<Vec<_>>>()?;
+            for entry in entries {
+                let name = entry.file_name();
+                if [
+                    TRANSACTION_OWNER,
+                    "._transaction-v1",
+                    INTENT,
+                    "._intent.json",
+                ]
+                .iter()
+                .any(|record| name == *record)
+                {
+                    continue;
+                }
+                let path = entry.path();
+                // Removing a primary file can also remove its AppleDouble sidecar.
+                match file_type(&path)? {
+                    Some(kind) if kind.is_dir() => fs::remove_dir_all(path)?,
+                    Some(_) => fs::remove_file(path)?,
+                    None => {}
+                }
+            }
+            sync_dir(&cleanup)?;
+            let intent = cleanup.join(INTENT);
+            if file_type(&intent)?.is_some() {
+                fs::remove_file(intent)?;
+            }
+            let intent_sidecar = cleanup.join("._intent.json");
+            if file_type(&intent_sidecar)?.is_some() {
+                fs::remove_file(intent_sidecar)?;
+            }
+            sync_dir(&cleanup)?;
+        } else {
+            // The marker is removed last. Only its sidecar can remain after that.
+            check_state_names(&cleanup, &[TRANSACTION_OWNER], &[])?;
+        }
         fs::remove_dir_all(&cleanup)?;
         sync_dir(&self.state)
     }
@@ -357,17 +483,38 @@ fn check_rollback_move(
     }
 }
 
-fn check_state_names(directory: &Path, allowed: &[&str]) -> io::Result<()> {
+fn has_transaction_owner(directory: &Path) -> io::Result<bool> {
+    let path = directory.join(TRANSACTION_OWNER);
+    match file_type(&path)? {
+        None => Ok(false),
+        Some(kind) if kind.is_file() && fs::read(&path)? == SIGNATURE => Ok(true),
+        Some(_) => Err(conflict(path, "unrecognized export transaction owner")),
+    }
+}
+
+fn verify_backup(transaction: &Path, intent: &Intent) -> io::Result<()> {
+    let path = transaction.join(BACKUP);
+    let expected = intent.previous.as_ref().map(|previous| &previous.library);
+    if read_tree(&path, false)?.as_ref() != expected {
+        return Err(conflict(path, "previous export library changed"));
+    }
+    Ok(())
+}
+
+fn check_state_names(directory: &Path, files: &[&str], directories: &[&str]) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let name = entry.file_name();
-        if allowed.iter().any(|allowed| name == *allowed) {
+        let kind = entry.file_type()?;
+        if (kind.is_file() && files.iter().any(|allowed| name == *allowed))
+            || (kind.is_dir() && directories.iter().any(|allowed| name == *allowed))
+        {
             continue;
         }
         // macOS can store filesystem metadata beside our state files on FAT.
         let sidecar_for = name.to_str().and_then(|name| name.strip_prefix("._"));
-        if sidecar_for.is_some_and(|name| allowed.contains(&name))
-            && entry.file_type()?.is_file()
+        if sidecar_for.is_some_and(|name| files.contains(&name) || directories.contains(&name))
+            && kind.is_file()
             && has_appledouble_header(&entry.path())?
         {
             continue;
@@ -392,14 +539,17 @@ fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {
             check_root_names(root, &[STATE, CONTENTS, current.layout.name()])?;
             let library = root.join(current.layout.name());
             let audio = root.join(CONTENTS);
-            if read_tree(&library, false)?.as_ref() != Some(&current.library) {
-                return Err(conflict(&library, "managed library files differ"));
-            }
-            if read_tree(&audio, false)?.as_ref() != Some(&current.audio) {
-                return Err(conflict(&audio, "managed audio files differ"));
-            }
+            verify_tree(&library, &current.library, "managed library files differ")?;
+            verify_tree(&audio, &current.audio, "managed audio files differ")?;
         }
         None => check_root_names(root, &[STATE])?,
+    }
+    Ok(())
+}
+
+fn verify_tree(path: &Path, expected: &Tree, message: &str) -> io::Result<()> {
+    if read_tree(path, false)?.as_ref() != Some(expected) {
+        return Err(conflict(path, message));
     }
     Ok(())
 }
@@ -408,12 +558,26 @@ fn check_root_names(root: &Path, allowed: &[&str]) -> io::Result<()> {
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let name = entry.file_name();
-        if [STATE, CONTENTS, "PIONEER", ".PIONEER"]
+        let sidecar_for = name.to_str().and_then(|name| name.strip_prefix("._"));
+        let primary = sidecar_for.map_or(name.as_os_str(), OsStr::new);
+        let reserved = [STATE, CONTENTS, "PIONEER", ".PIONEER"]
             .iter()
-            .any(|reserved| name.eq_ignore_ascii_case(OsStr::new(reserved)))
-            && !allowed.iter().any(|allowed| name == *allowed)
-        {
+            .any(|reserved| primary.eq_ignore_ascii_case(OsStr::new(reserved)));
+        if !reserved {
+            continue;
+        }
+        if !allowed.iter().any(|allowed| primary == *allowed) {
             return Err(conflict(entry.path(), "unowned or conflicting export path"));
+        }
+        if sidecar_for.is_some()
+            && (!file_type(&root.join(primary))?.is_some_and(|kind| kind.is_dir())
+                || !entry.file_type()?.is_file()
+                || !has_appledouble_header(&entry.path())?)
+        {
+            return Err(conflict(
+                entry.path(),
+                "unowned or conflicting AppleDouble sidecar",
+            ));
         }
     }
     Ok(())
@@ -505,6 +669,18 @@ fn write_record(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn move_tree(from: &Path, to: &Path) -> io::Result<()> {
     if file_type(to)?.is_some() {
         return Err(conflict(to, "export move would replace an existing path"));
+    }
+    let mut sidecar = std::ffi::OsString::from("._");
+    sidecar.push(
+        to.file_name()
+            .ok_or_else(|| conflict(to, "missing file name"))?,
+    );
+    let sidecar = parent(to)?.join(sidecar);
+    if file_type(&sidecar)?.is_some() {
+        return Err(conflict(
+            sidecar,
+            "export move would replace an AppleDouble sidecar",
+        ));
     }
     fs::rename(from, to)?;
     sync_dir(parent(to)?)?;

@@ -3,9 +3,9 @@ use std::path::Path;
 use std::{fs, io};
 
 use super::{
-    BACKUP, CANDIDATE, CLEANUP, COMMITTED, CONTENTS, CURRENT, Destination, INTENT, Intent,
-    Inventory, Layout, STATE, TRANSACTION, move_tree, publish_managed_export, read_tree,
-    recover_managed_export, write_json, write_record,
+    BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS, CURRENT, Layout, NEXT, STATE,
+    TRANSACTION, move_tree, publish_managed_export, publish_with_checkpoint,
+    recover_managed_export,
 };
 
 fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
@@ -47,22 +47,93 @@ fn managed_replaces_both_libraries_and_reuses_audio() -> Result<(), Box<dyn Erro
 #[test]
 fn managed_refuses_unowned_libraries_audio_and_control_paths() -> Result<(), Box<dyn Error>> {
     for path in [
-        "PIONEER", "pioneer", ".PIONEER", "Contents", ".WAVEBOX", ".wavebox",
+        "PIONEER", "pioneer", ".PIONEER", ".pioneer", "Contents", ".WAVEBOX", ".wavebox",
     ] {
         let root = tempfile::tempdir()?;
         let owned_by_other = root.path().join(path);
         fs::create_dir(&owned_by_other)?;
         fs::write(owned_by_other.join("keep"), "foreign bytes")?;
-        assert!(
-            publish(root.path(), "PIONEER", "original").is_err(),
-            "{path}"
-        );
+        let layout = if path.eq_ignore_ascii_case(".PIONEER") {
+            ".PIONEER"
+        } else {
+            "PIONEER"
+        };
+        assert!(publish(root.path(), layout, "original").is_err(), "{path}");
         assert_eq!(
             fs::read_to_string(owned_by_other.join("keep"))?,
             "foreign bytes"
         );
         assert_eq!(fs::read_dir(root.path())?.count(), 1);
     }
+    Ok(())
+}
+
+#[test]
+fn managed_refuses_orphan_root_sidecars_before_moving_anything() -> Result<(), Box<dyn Error>> {
+    for name in ["._PIONEER", "._.PIONEER", "._Contents", "._.wavebox"] {
+        let root = tempfile::tempdir()?;
+        fs::write(root.path().join(name), "unrelated file")?;
+        assert!(
+            publish(root.path(), "PIONEER", "original").is_err(),
+            "{name}"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join(name))?,
+            "unrelated file"
+        );
+        assert_eq!(fs::read_dir(root.path())?.count(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_recovery_preserves_a_changed_backup() -> Result<(), Box<dyn Error>> {
+    for (boundary, state) in [(Stop::Committed, TRANSACTION), (Stop::Retired, CLEANUP)] {
+        let root = tempfile::tempdir()?;
+        publish(root.path(), "PIONEER", "original")?;
+        interrupt(root.path(), Layout::Visible, boundary)?;
+        let backup = root.path().join(STATE).join(state).join(BACKUP);
+        fs::write(backup.join("legacy"), "external update")?;
+        assert!(recover_managed_export(root.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(backup.join("legacy"))?,
+            "external update"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("PIONEER/legacy"))?,
+            "edited"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_preserves_unrecognized_cleanup_directories() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    publish(root.path(), "PIONEER", "original")?;
+    let foreign = root.path().join(".wavebox/cleanup/previous-library");
+    fs::create_dir_all(&foreign)?;
+    fs::write(foreign.join("keep"), "unexpected replacement")?;
+    assert!(recover_managed_export(root.path()).is_err());
+    assert_eq!(
+        fs::read_to_string(foreign.join("keep"))?,
+        "unexpected replacement"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_refuses_symlinks_at_recognized_state_paths() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    publish(root.path(), "PIONEER", "original")?;
+    let outside = root.path().join("outside");
+    let bad = root.path().join(".wavebox/current.pending");
+    fs::write(&outside, "external")?;
+    std::os::unix::fs::symlink(&outside, &bad)?;
+    assert!(recover_managed_export(root.path()).is_err());
+    assert!(bad.is_symlink());
+    assert_eq!(fs::read_to_string(&outside)?, "external");
     Ok(())
 }
 
@@ -185,55 +256,20 @@ fn managed_invalid_preparation_preserves_published_fixture() -> Result<(), Box<d
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Stop {
-    Building,
-    Journaled,
-    FirstMove,
-    Installed,
-    Committed,
-    Recorded,
-    Retired,
-}
-
 fn interrupt(root: &Path, layout: Layout, point: Stop) -> Result<(), Box<dyn Error>> {
-    let destination = Destination::open(root.canonicalize()?, true)?.unwrap();
-    let tx = root.join(STATE).join(TRANSACTION);
-    let candidate = tx.join(CANDIDATE);
-    fs::create_dir_all(&candidate)?;
-    build(&candidate, layout.name(), "edited")?;
-    if point == Stop::Building {
-        return Ok(());
-    }
-    let intent = Intent {
-        previous: destination.current()?,
-        next: Inventory {
-            layout,
-            audio: read_tree(&candidate.join(CONTENTS), true)?.unwrap(),
-            library: read_tree(&candidate.join(layout.name()), true)?.unwrap(),
+    let result = publish_with_checkpoint(
+        root,
+        layout.name(),
+        |stage| Ok(build(stage, layout.name(), "edited")?),
+        |boundary| {
+            if boundary == point {
+                Err(io::Error::other("simulated interruption"))
+            } else {
+                Ok(())
+            }
         },
-    };
-    write_json(&tx.join(INTENT), &intent)?;
-    if point >= Stop::FirstMove {
-        if intent.previous.is_some() {
-            move_tree(&root.join(layout.name()), &tx.join(BACKUP))?;
-        } else {
-            move_tree(&candidate.join(CONTENTS), &root.join(CONTENTS))?;
-        }
-    }
-    if point >= Stop::Installed {
-        move_tree(&candidate.join(layout.name()), &root.join(layout.name()))?;
-    }
-    if point >= Stop::Committed {
-        write_record(&tx.join(COMMITTED), b"committed\n")?;
-    }
-    if point >= Stop::Recorded {
-        write_json(&root.join(STATE).join(CURRENT), &intent.next)?;
-    }
-    if point >= Stop::Retired {
-        move_tree(&tx, &root.join(STATE).join(CLEANUP))?;
-        fs::remove_file(root.join(STATE).join(CLEANUP).join(INTENT))?;
-    }
+    );
+    assert_eq!(result.unwrap_err().to_string(), "simulated interruption");
     Ok(())
 }
 
@@ -242,7 +278,7 @@ fn recovery_reopens_complete_generations_at_each_publication_boundary() -> Resul
 {
     for first_export in [false, true] {
         for point in [
-            Stop::Building,
+            Stop::Staging,
             Stop::Journaled,
             Stop::FirstMove,
             Stop::Installed,
@@ -257,20 +293,21 @@ fn recovery_reopens_complete_generations_at_each_publication_boundary() -> Resul
                 publish(root, layout.name(), "original")?;
             }
             interrupt(root, layout, point)?;
+            let committed = matches!(point, Stop::Committed | Stop::Recorded | Stop::Retired);
+            if point == Stop::Retired && !first_export {
+                let archived_backup = root.join(STATE).join(CLEANUP).join(BACKUP);
+                fs::remove_file(archived_backup.join("legacy"))?;
+            }
             recover_managed_export(root)?;
             recover_managed_export(root)?;
             assert!(!root.join(STATE).join(TRANSACTION).exists(), "{point:?}");
             assert!(!root.join(STATE).join(CLEANUP).exists(), "{point:?}");
-            if first_export && point < Stop::Committed {
+            if first_export && !committed {
                 assert!(!root.join(CONTENTS).exists(), "{point:?}");
                 assert!(!root.join(layout.name()).exists(), "{point:?}");
                 publish(root, layout.name(), "original")?;
             } else {
-                let expected = if point < Stop::Committed {
-                    "original"
-                } else {
-                    "edited"
-                };
+                let expected = if !committed { "original" } else { "edited" };
                 for file in ["legacy", "modern"] {
                     assert_eq!(
                         fs::read_to_string(root.join(layout.name()).join(file))?,
@@ -285,6 +322,71 @@ fn recovery_reopens_complete_generations_at_each_publication_boundary() -> Resul
             }
         }
     }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_installs_the_preallocated_ownership_record() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    publish(root, "PIONEER", "original")?;
+    interrupt(root, Layout::Visible, Stop::Committed)?;
+    let state = root.join(STATE);
+    let staged = state.join(TRANSACTION).join(NEXT);
+    let staged_inode = fs::metadata(&staged)?.ino();
+    let staged_bytes = fs::read(staged)?;
+    recover_managed_export(root)?;
+    assert_eq!(fs::metadata(state.join(CURRENT))?.ino(), staged_inode);
+    assert_eq!(fs::read(state.join(CURRENT))?, staged_bytes);
+    Ok(())
+}
+
+#[test]
+fn installed_audio_is_verified_before_exposing_the_first_library() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let result = publish_with_checkpoint(
+        root,
+        "PIONEER",
+        |stage| Ok(build(stage, "PIONEER", "original")?),
+        |boundary| {
+            if boundary == Stop::FirstMove {
+                fs::write(root.join(CONTENTS).join("track.wav"), "unexpected bytes")?;
+            }
+            Ok(())
+        },
+    );
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("audio files differ")
+    );
+    assert!(!root.join("PIONEER").exists());
+    assert!(!root.join(".wavebox/transaction/committed").exists());
+    Ok(())
+}
+
+#[test]
+fn first_export_rollback_can_resume_between_library_and_audio_moves() -> Result<(), Box<dyn Error>>
+{
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    interrupt(root, Layout::HfsPlus, Stop::Installed)?;
+    let live = root.join(".PIONEER");
+    let staged = root
+        .join(STATE)
+        .join(TRANSACTION)
+        .join(CANDIDATE)
+        .join(".PIONEER");
+    move_tree(&live, &staged)?;
+    recover_managed_export(root)?;
+    assert!(!live.exists());
+    assert!(!root.join(CONTENTS).exists());
+    publish(root, ".PIONEER", "original")?;
     Ok(())
 }
 
