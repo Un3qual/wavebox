@@ -1,3 +1,4 @@
+mod catalog;
 #[cfg(feature = "desktop")]
 mod desktop;
 mod export;
