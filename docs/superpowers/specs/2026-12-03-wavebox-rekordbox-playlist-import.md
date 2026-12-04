@@ -15,7 +15,7 @@ Import one real Rekordbox playlist into Wavebox’s local SQLite catalog. The ca
 
 ## Implementation choice
 
-The pinned `rbox` XML reader already understands playlists and preparation markers. Its location deserializer normalizes the URI before the caller can inspect it, which loses the original text needed for exact Location matching and relinking. Use the existing locked `quick-xml` and `url` versions directly for a small importer that keeps the source URI and decodes it separately. Use Diesel for the Wavebox catalog. The USB export paths continue to use their existing writers.
+The pinned `rbox` XML reader already understands playlists and preparation markers. Its location deserializer normalizes the URI before the caller can inspect it, which loses the original text needed for exact Location matching and relinking. Use the already locked `roxmltree` version to validate the whole XML document, and `url` to decode each selected local URI separately. Use Diesel for the Wavebox catalog. The USB export paths continue to use their existing writers.
 
 ## Acceptance
 

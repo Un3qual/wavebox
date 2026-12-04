@@ -34,7 +34,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - The headless fixture loads on the XDJ-RX3 with a waveform, hot cues, and memory cues. Both packaged revisions passed the **Playlist** order and Intro hot cue checks. [Fixture implementation plan](superpowers/plans/2026-12-03-dual-format-export-fixture.md) · [Verification record](testing/usb-export-fixture.md)
 - Managed re-export and interruption recovery have passed software checks on journaled HFS+ and FAT32. Managed re-export after the RX3 writes to the stick remains open. [Managed re-export spec](superpowers/specs/2026-12-03-wavebox-managed-export.md) · [Verification record](testing/usb-export-fixture.md#check-a-managed-re-export)
 - The GPUI preview deck plays the fixture tracks on macOS and supports waveform seeking. [Preview deck spec](superpowers/specs/2026-12-03-wavebox-gpui-preview-deck.md) · [Launch and verification](superpowers/plans/2026-12-03-gpui-preview-deck.md#launch-and-verification)
-- The next step imports one Rekordbox XML playlist into a persistent Wavebox catalog and checks the result against a real collection export. [Playlist import spec](superpowers/specs/2026-12-03-wavebox-rekordbox-playlist-import.md) · [Implementation and test plan](superpowers/plans/2026-12-03-rekordbox-playlist-import.md)
+- Wavebox imports one Rekordbox XML playlist at a time into its local catalog. The GPUI preparation deck can choose an XML playlist, reopen saved playlists, and play imported local tracks. A real Rekordbox 7 export passed the catalog comparison. [Playlist import spec](superpowers/specs/2026-12-03-wavebox-rekordbox-playlist-import.md) · [Verification and launch steps](testing/rekordbox-playlist-import.md)
 
 ### 2. Library migration and set preparation
 
