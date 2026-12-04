@@ -7,6 +7,33 @@ use rbox::{DeviceLibrary, OneLibrary};
 use wavebox::export_fixture;
 
 #[test]
+fn writes_legacy_page_reserves_and_export_track_count() -> Result<(), Box<dyn Error>> {
+    const EXPORT_PROPERTIES: usize = 19;
+    let parent = tempfile::tempdir()?;
+    let root = export_fixture(parent.path())?;
+    let pdb = fs::read(root.join("PIONEER/rekordbox/export.pdb"))?;
+    let page_size = le_word(&pdb, 4);
+    let table_count = le_word(&pdb, 8);
+    assert_eq!(table_count, 20);
+    for table in 0..table_count {
+        let candidate = le_word(&pdb, 28 + 16 * table + 4);
+        let start = candidate * page_size;
+        let page = pdb
+            .get(start..start + page_size)
+            .unwrap_or_else(|| panic!("missing empty candidate page for table {table}"));
+        assert!(page.iter().all(|&byte| byte == 0), "table {table}");
+    }
+    let properties_data_page = le_word(&pdb, 28 + 16 * EXPORT_PROPERTIES + 12);
+    let track_count = le_word(&pdb, properties_data_page * page_size + 0x28 + 4);
+    assert_eq!(track_count, 3);
+    Ok(())
+}
+
+fn le_word(bytes: &[u8], offset: usize) -> usize {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize
+}
+
+#[test]
 fn retains_order_and_shared_device_paths() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
     let root = export_fixture(parent.path())?;
@@ -42,7 +69,17 @@ fn retains_order_and_shared_device_paths() -> Result<(), Box<dyn Error>> {
         paths
     );
     assert_eq!(fs::read_dir(root.join("Contents"))?.count(), 3);
-    for (legacy, modern) in legacy_tracks.iter().zip(&modern_tracks) {
+    let player_analysis_paths = [
+        "/PIONEER/USBANLZ/P044/00014840/ANLZ0000.DAT",
+        "/PIONEER/USBANLZ/P047/00014455/ANLZ0000.DAT",
+        "/PIONEER/USBANLZ/P027/0000A545/ANLZ0000.DAT",
+    ];
+    for ((legacy, modern), player_path) in legacy_tracks
+        .iter()
+        .zip(&modern_tracks)
+        .zip(player_analysis_paths)
+    {
+        assert_eq!(legacy.analysis_path, player_path);
         assert_eq!(
             Some(legacy.analysis_path.as_str()),
             modern.analysis_data_file_path.as_deref()

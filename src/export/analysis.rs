@@ -23,7 +23,12 @@ pub(crate) struct Preparation {
     pub saved_loop_ms: Range<u32>,
 }
 
-pub(super) fn write_analysis(root: &Path, track: &PreparedTrack) -> Result<(), Box<dyn Error>> {
+pub(super) fn write_analysis(
+    root: &Path,
+    track: &PreparedTrack,
+    audio_path: &str,
+    analysis_path: &str,
+) -> Result<(), Box<dyn Error>> {
     let prep = &track.preparation;
     let duration_ms = u32::try_from(i64::from(track.duration_secs) * 1_000)?;
     validate_loop(track.title, duration_ms, &prep.saved_loop_ms)?;
@@ -52,13 +57,11 @@ pub(super) fn write_analysis(root: &Path, track: &PreparedTrack) -> Result<(), B
     let preview = resample_peaks(&peaks, 400);
     let broad_preview = resample_peaks(&peaks, 1_200);
 
-    let audio_path = track.audio_path();
-    let analysis_path = track.analysis_path();
     let path = root.join(analysis_path.trim_start_matches('/'));
     fs::create_dir_all(path.parent().ok_or("missing analysis directory")?)?;
 
     let mut dat = Anlz::new_dat(&path)?;
-    dat.set_path(&audio_path)?;
+    dat.set_path(audio_path)?;
     // The fixture uses PCM, so there is no MPEG seek index.
     dat.set_vbr(VBR {
         u1: 0,
@@ -78,7 +81,7 @@ pub(super) fn write_analysis(root: &Path, track: &PreparedTrack) -> Result<(), B
     dat.dump()?;
 
     let mut ext = Anlz::new_ext(&path)?;
-    ext.set_path(&audio_path)?;
+    ext.set_path(audio_path)?;
     ext.set_waveform_detail(WaveformDetail::new(monochrome(&peaks)))?;
     ext.set_hot_cues(CueList::new(CueListType::HotCues, Vec::new()))?;
     ext.set_memory_cues(CueList::new(CueListType::MemoryCues, Vec::new()))?;
@@ -112,7 +115,7 @@ pub(super) fn write_analysis(root: &Path, track: &PreparedTrack) -> Result<(), B
     ext.dump()?;
 
     let mut three_band = Anlz::new_2ex(&path)?;
-    three_band.set_path(&audio_path)?;
+    three_band.set_path(audio_path)?;
     three_band.set_waveform_3band_detail(Waveform3BandDetail::new(band_columns(
         &peaks,
         track.tone_hz,

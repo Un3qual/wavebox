@@ -3,9 +3,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use rbox::DeviceLibrary;
+use baken_export::anlz::hash::AnlzSlots;
+use baken_export::pdb::{self, Export, ExportPlaylist, rows::TrackRow};
 use rbox::core::enums::FileType;
-use rbox::devlib::{LibraryCreateOptions, models::NewDevContent};
+use rbox::devlib::{CreateOptions, DeviceSqlConnection, binary::DatabaseKind};
 use rbox::onelib::models::NewContent;
 
 mod analysis;
@@ -14,7 +15,8 @@ use analysis::write_analysis;
 mod onelibrary;
 
 const LIBRARY_ID: i64 = 4_262_010;
-const MY_TAG_LIBRARY_ID: i64 = 4_262_011;
+const MY_TAG_LIBRARY_ID: u32 = 4_262_011;
+const EXPORT_DATE: &str = "2026-12-03";
 
 pub(crate) struct PreparedTrack {
     pub id: i64,
@@ -32,10 +34,6 @@ pub(crate) struct PreparedTrack {
 impl PreparedTrack {
     fn audio_path(&self) -> String {
         format!("/Contents/{}", self.file_name)
-    }
-
-    fn analysis_path(&self) -> String {
-        format!("/PIONEER/USBANLZ/P000/{:08X}/ANLZ0000.DAT", self.id)
     }
 }
 
@@ -78,33 +76,51 @@ pub(crate) fn write_libraries(
 ) -> Result<(), Box<dyn Error>> {
     let database_dir = root.join("PIONEER/rekordbox");
     fs::create_dir_all(&database_dir)?;
-    let options = LibraryCreateOptions::new("2026-12-03", "Wavebox", MY_TAG_LIBRARY_ID);
-    let mut legacy = DeviceLibrary::create(&database_dir, &options)?;
-    let modern =
-        onelibrary::create_for_export(&database_dir.join("exportLibrary.db"), MY_TAG_LIBRARY_ID)?;
-    let legacy_playlist = legacy.create_playlist(playlist_name, None, None)?;
+    let mut legacy = Export {
+        device_name: "Wavebox".into(),
+        export_date: EXPORT_DATE.into(),
+        ..Export::default()
+    };
+    let mut legacy_playlist = ExportPlaylist {
+        id: 1,
+        parent: 0,
+        sort_order: 1,
+        is_folder: false,
+        name: playlist_name.into(),
+        track_ids: Vec::with_capacity(tracks.len()),
+    };
+    let modern = onelibrary::create_for_export(
+        &database_dir.join("exportLibrary.db"),
+        i64::from(MY_TAG_LIBRARY_ID),
+    )?;
     let modern_playlist = modern.create_playlist(playlist_name, None, None)?;
+    let mut analysis_slots = AnlzSlots::default();
 
-    for track in tracks {
-        write_analysis(root, track)?;
+    for (index, track) in tracks.iter().enumerate() {
         let path = track.audio_path();
-        let analysis_path = track.analysis_path();
-        let bpmx100 = i64::from(track.preparation.bpm) * 100;
-        let mut device_track = NewDevContent::new(&path);
-        device_track.title = track.title.into();
-        device_track.master_db_id = LIBRARY_ID;
-        device_track.master_content_id = track.id;
-        device_track.file_type = FileType::WAV.into();
-        device_track.file_size = track.file_size;
-        device_track.length = track.duration_secs;
-        device_track.sample_rate = track.sample_rate;
-        device_track.bit_depth = track.bit_depth;
-        device_track.bitrate = track.bitrate;
-        device_track.bpmx100 = bpmx100;
-        device_track.analysis_path = analysis_path.clone();
-        device_track.hot_cue_auto_load = "on".into();
-        let device_track = legacy.insert_content(device_track)?;
-        legacy.create_playlist_content(legacy_playlist.id, device_track.id, None)?;
+        let (analysis_dir, slot) = analysis_slots.assign(&path);
+        let analysis_path = format!("{analysis_dir}/ANLZ{slot:04}.DAT");
+        write_analysis(root, track, &path, &analysis_path)?;
+        let bpmx100 = u32::from(track.preparation.bpm) * 100;
+        let device_id = u32::try_from(index + 1)?;
+        legacy.tracks.push(TrackRow {
+            id: device_id,
+            title: track.title.into(),
+            filename: track.file_name.into(),
+            file_path: path.clone(),
+            file_type: pdb::rows::FILE_TYPE_WAV,
+            file_size: track.file_size.try_into()?,
+            duration_seconds: track.duration_secs.try_into()?,
+            sample_rate: track.sample_rate.try_into()?,
+            sample_depth: track.bit_depth.try_into()?,
+            bitrate: track.bitrate.try_into()?,
+            tempo: bpmx100,
+            analyze_path: analysis_path.clone(),
+            date_added: EXPORT_DATE.into(),
+            analyze_date: EXPORT_DATE.into(),
+            ..TrackRow::default()
+        });
+        legacy_playlist.track_ids.push(device_id);
 
         let mut one_track = NewContent::new(path);
         one_track.title = Some(track.title.into());
@@ -117,7 +133,7 @@ pub(crate) fn write_libraries(
         one_track.sampling_rate = Some(track.sample_rate);
         one_track.bit_depth = Some(track.bit_depth);
         one_track.bitrate = Some(track.bitrate);
-        one_track.bpmx100 = Some(bpmx100);
+        one_track.bpmx100 = Some(i64::from(bpmx100));
         one_track.analysis_data_file_path = Some(analysis_path);
         one_track.is_hot_cue_auto_load_on = Some(1);
         one_track.analysed_bits = Some(105);
@@ -126,7 +142,11 @@ pub(crate) fn write_libraries(
         modern.create_playlist_content(modern_playlist.id, one_track.id, None)?;
     }
 
-    legacy.save()?;
+    legacy.playlists.push(legacy_playlist);
+    fs::write(database_dir.join("export.pdb"), pdb::write(&legacy))?;
+    let ext_options = CreateOptions::extended(MY_TAG_LIBRARY_ID)?;
+    DeviceSqlConnection::create_with_options(DatabaseKind::Extended, &ext_options)?
+        .save_as(database_dir.join("exportExt.pdb"))?;
     Ok(())
 }
 
