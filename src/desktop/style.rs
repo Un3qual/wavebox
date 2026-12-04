@@ -45,6 +45,9 @@ pub(super) enum Icon {
     Search,
     Playlist,
     Close,
+    Up,
+    Down,
+    Export,
 }
 
 impl Icon {
@@ -69,6 +72,9 @@ impl Icon {
             Self::Search => "search",
             Self::Playlist => "playlist",
             Self::Close => "close",
+            Self::Up => "up",
+            Self::Down => "down",
+            Self::Export => "export",
         }
     }
 }
@@ -106,6 +112,9 @@ impl AssetSource for Icons {
             "import" => r#"<path d="M3 7V5h6l2 2h10v13H3V7m9 3v7m-3-3 3 3 3-3"/>"#,
             "search" => r#"<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>"#,
             "playlist" => r#"<path d="M4 6h15M4 12h15M4 18h8"/>"#,
+            "up" => r#"<path d="m6 14 6-6 6 6"/>"#,
+            "down" => r#"<path d="m6 10 6 6 6-6"/>"#,
+            "export" => r#"<path d="M12 15V3m-4 4 4-4 4 4M5 16v4h14v-4"/>"#,
             "close" => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
             _ => return Ok(None),
         };

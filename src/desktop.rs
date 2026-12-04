@@ -45,6 +45,7 @@ actions!(
         FocusSearch,
         FocusTracks,
         ApplyTempo,
+        CreatePlaylist,
         PreviousTrack,
         NextTrack,
         DecreaseTempo,
@@ -85,7 +86,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "space",
                 TogglePlayback,
-                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
@@ -94,17 +95,18 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "alt-left",
                 DecreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new(
                 "alt-right",
                 IncreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !GridTempo"),
+                Some("PreviewDeck && !TrackSearch && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", ApplyTempo, Some("GridTempo")),
+            KeyBinding::new("enter", CreatePlaylist, Some("PlaylistName")),
             KeyBinding::new("escape", FocusTracks, Some("GridTempo")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
@@ -280,7 +282,7 @@ impl PreviewDeck {
         let mut browser = Browser::default();
         browser.replace(FIXTURE_TRACKS.map(TrackRow::fixture).into());
         let mut deck = Self {
-            library: Library::new(catalog),
+            library: Library::new(catalog, cx),
             playlist: "Fixture tracks".into(),
             browser,
             loaded: None,
@@ -727,6 +729,21 @@ impl PreviewDeck {
                             .child(self.playlist.clone()),
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .when(
+                        self.has_native_playlist() && !self.performance.active,
+                        |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
+                    )
+                    .when(
+                        self.library.active.is_some() && tracks > 0 && !self.performance.active,
+                        |toolbar| {
+                            toolbar.child(
+                                icon_button("export-usb", Icon::Export, "Export playlist to USB")
+                                    .on_click(
+                                        cx.listener(|deck, _, _, cx| deck.toggle_usb_options(cx)),
+                                    ),
+                            )
+                        },
+                    )
                     .when(!self.performance.active, |toolbar| {
                         toolbar.child(
                             icon_button("load-track", Icon::Load, "Load selected track")
@@ -780,7 +797,7 @@ impl PreviewDeck {
                         "Artist".into(),
                         "Album".into(),
                     ))
-                    .child(div().w(px(48.0)).child("BPM"))
+                    .child(div().w(px(48.0)).flex_none().child("BPM"))
                     .child(div().w(px(78.0)).child("Status")),
             );
         let mut rows = div()
@@ -906,10 +923,11 @@ impl PreviewDeck {
             .child(
                 div()
                     .w(px(48.0))
+                    .flex_none()
                     .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(track.bpm.map(|bpm| bpm.to_string()).unwrap_or_default()),
+                    .child(track.bpm.map(|bpm| format!("{bpm:.2}")).unwrap_or_default()),
             )
             .child(
                 div()
@@ -999,6 +1017,7 @@ impl Render for PreviewDeck {
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck.search.read(cx).focus.is_focused(window)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
+                    || deck.library.name.read(cx).focus.is_focused(window)
                 {
                     cx.propagate();
                 } else {
@@ -1015,6 +1034,7 @@ impl Render for PreviewDeck {
                     deck.table_focus.focus(window);
                 }
             }))
+            .on_action(cx.listener(|deck, _: &CreatePlaylist, _, cx| deck.create_playlist(cx)))
             .on_action(cx.listener(|deck, _: &ApplyTempo, _, cx| {
                 if deck.editor.tempo.read(cx).composing() {
                     cx.propagate();
@@ -1032,6 +1052,7 @@ impl Render for PreviewDeck {
                 if !deck.performance.active
                     || deck.search.read(cx).focus.is_focused(window)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
+                    || deck.library.name.read(cx).focus.is_focused(window)
                 {
                     return;
                 }
@@ -1068,8 +1089,17 @@ impl Render for PreviewDeck {
                         .py_1()
                         .text_xs()
                         .text_color(rgb(WARNING))
-                        .truncate()
-                        .child(message),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().min_w_0().truncate().child(message))
+                        .when_some(self.library.exported.clone(), |row, path| {
+                            row.child(
+                                header_button("show-usb-export", "Show export folder")
+                                    .h_6()
+                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                            )
+                        }),
                 )
             })
             .child(

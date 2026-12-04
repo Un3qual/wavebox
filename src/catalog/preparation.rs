@@ -75,7 +75,7 @@ pub fn catalog_track_preparation(path: &Path, id: i64) -> Result<TrackPreparatio
     })
 }
 
-fn read_preparation(
+pub(super) fn read_preparation(
     connection: &mut SqliteConnection,
     id: i64,
     version: i64,

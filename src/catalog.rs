@@ -1,3 +1,5 @@
+mod export_snapshot;
+mod native;
 mod preparation;
 mod rekordbox_xml;
 mod sqlite;
@@ -125,5 +127,10 @@ pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
 }
 
+pub use native::{
+    LocalImportReport, PlaylistMove, add_local_audio, create_native_playlist, move_playlist_entry,
+};
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
 pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};
+
+pub(crate) use export_snapshot::export_snapshot;

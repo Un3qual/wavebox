@@ -14,9 +14,9 @@ const SCHEMA_VERSION: i64 = 1;
 pub(super) const PREPARATION_VERSION: i64 = 2;
 
 #[derive(QueryableByName)]
-struct Id {
+pub(super) struct Id {
     #[diesel(sql_type = BigInt)]
-    id: i64,
+    pub(super) id: i64,
 }
 
 fn catalog_url(path: &Path) -> Result<url::Url> {
@@ -118,31 +118,40 @@ pub struct CatalogTrack {
 pub fn catalog_playlist_tracks(path: &Path, id: i64) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
-        let source_bpm =
-            "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
-        let (bpm, edits) = if check_catalog(connection)? == PREPARATION_VERSION {
-            (
-                format!(
-                    "CASE WHEN ep.grid_json IS NULL THEN {source_bpm}
-                    ELSE json_extract(ep.grid_json, '$[0].bpm') END"
-                ),
-                "LEFT JOIN preparation_edits ep ON ep.track_id = t.id",
-            )
-        } else {
-            (source_bpm.to_owned(), "")
-        };
-        let tracks = sql_query(format!(
-            "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm
-             FROM playlist_entries e JOIN tracks t ON t.id = e.track_id {edits}
-             WHERE e.playlist_id = ? ORDER BY e.position"
-        ))
-        .bind::<BigInt, _>(id)
-        .load(connection)?;
-        Ok(tracks)
+        let version = check_catalog(connection)?;
+        playlist_tracks_in(connection, id, version)
     })
 }
 
-pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
+pub(super) fn playlist_tracks_in(
+    connection: &mut SqliteConnection,
+    id: i64,
+    version: i64,
+) -> Result<Vec<CatalogTrack>> {
+    let source_bpm =
+        "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
+    let (bpm, edits) = if version == PREPARATION_VERSION {
+        (
+            format!(
+                "CASE WHEN ep.grid_json IS NULL THEN {source_bpm}
+                ELSE json_extract(ep.grid_json, '$[0].bpm') END"
+            ),
+            "LEFT JOIN preparation_edits ep ON ep.track_id = t.id",
+        )
+    } else {
+        (source_bpm.to_owned(), "")
+    };
+    let tracks = sql_query(format!(
+        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm
+         FROM playlist_entries e JOIN tracks t ON t.id = e.track_id {edits}
+         WHERE e.playlist_id = ? ORDER BY e.position"
+    ))
+    .bind::<BigInt, _>(id)
+    .load(connection)?;
+    Ok(tracks)
+}
+
+fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
     let path = std::path::absolute(path)?;
     let file_name = path
         .file_name()
@@ -151,7 +160,11 @@ pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i
         .parent()
         .ok_or_else(|| invalid("Invalid catalog directory"))?
         .canonicalize()?;
-    let path = parent.join(file_name);
+    Ok(parent.join(file_name))
+}
+
+pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
+    let path = catalog_destination(path)?;
     for input in std::iter::once(imported.source.as_path()).chain(
         imported
             .tracks
@@ -166,6 +179,14 @@ pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i
             .into());
         }
     }
+    write_catalog(&path, |connection| refresh_playlist(connection, imported))
+}
+
+pub(super) fn write_catalog<T>(
+    path: &Path,
+    operation: impl Fn(&mut SqliteConnection) -> Result<T>,
+) -> Result<T> {
+    let path = catalog_destination(path)?;
     let destination_exists = match path.symlink_metadata() {
         Ok(_) => true,
         Err(error) if error.kind() == ErrorKind::NotFound => false,
@@ -173,33 +194,51 @@ pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i
     };
     if !destination_exists {
         // Build newly created catalogs beside their destination and publish without overwriting.
+        let parent = path
+            .parent()
+            .ok_or_else(|| invalid("Invalid catalog directory"))?;
         let staged = tempfile::NamedTempFile::new_in(parent)?;
-        let id = write_catalog(staged.path(), imported, true)?;
+        let mut connection = open_for_write(staged.path())?;
+        let result = connection.immediate_transaction(|connection| {
+            connection.batch_execute(include_str!("schema_v1.sql"))?;
+            connection.batch_execute(&format!(
+                "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
+            ))?;
+            operation(connection)
+        })?;
+        drop(connection);
         match staged.persist_noclobber(&path) {
-            Ok(_) => return Ok(id),
+            Ok(_) => return Ok(result),
             Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
             Err(error) => return Err(error.error.into()),
         }
     }
-    drop(open_read_only(&path)?);
-    write_catalog(&path, imported, false)
+    update_catalog(&path, operation)
 }
 
-fn write_catalog(path: &Path, imported: &PlaylistImport, new: bool) -> Result<i64> {
+pub(super) fn update_catalog<T>(
+    path: &Path,
+    operation: impl FnOnce(&mut SqliteConnection) -> Result<T>,
+) -> Result<T> {
     let mut connection = open_for_write(path)?;
-    connection.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(
-        |connection| {
-            if new {
-                connection.batch_execute(include_str!("schema_v1.sql"))?;
-                connection.batch_execute(&format!(
-                    "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
-                ))?;
-            } else {
-                check_catalog(connection)?;
-            }
-            refresh_playlist(connection, imported)
-        },
-    )
+    connection.immediate_transaction(|connection| {
+        check_catalog(connection)?;
+        operation(connection)
+    })
+}
+
+pub(super) fn insert_playlist_entry(
+    connection: &mut SqliteConnection,
+    playlist_id: i64,
+    position: usize,
+    track_id: i64,
+) -> Result<()> {
+    sql_query("INSERT INTO playlist_entries (playlist_id, position, track_id) VALUES (?, ?, ?)")
+        .bind::<BigInt, _>(playlist_id)
+        .bind::<BigInt, _>(i64::try_from(position)?)
+        .bind::<BigInt, _>(track_id)
+        .execute(connection)?;
+    Ok(())
 }
 
 fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
@@ -234,13 +273,7 @@ fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport
                 &imported.tracks[key],
             )?),
         };
-        sql_query(
-            "INSERT INTO playlist_entries (playlist_id, position, track_id) VALUES (?, ?, ?)",
-        )
-        .bind::<BigInt, _>(playlist_id)
-        .bind::<BigInt, _>(i64::try_from(position)?)
-        .bind::<BigInt, _>(track_id)
-        .execute(connection)?;
+        insert_playlist_entry(connection, playlist_id, position, track_id)?;
     }
     Ok(playlist_id)
 }

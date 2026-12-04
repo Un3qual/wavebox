@@ -1,18 +1,20 @@
+mod local;
+mod usb;
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, PathPromptOptions, SharedString, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, PathPromptOptions, SharedString, div, prelude::*, px, rgb};
 
 use crate::{
     CatalogPlaylist, catalog_playlist_tracks, catalog_playlists, import_rekordbox_playlist,
     rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TrackRow};
+use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackRow};
 
-#[derive(Default)]
 pub(super) struct Library {
     pub path: PathBuf,
     pub playlists: Vec<CatalogPlaylist>,
@@ -20,6 +22,10 @@ pub(super) struct Library {
     pub busy: bool,
     pub active: Option<i64>,
     import: Option<ImportPicker>,
+    pub(super) name: Entity<TextField>,
+    naming: bool,
+    usb_options: bool,
+    pub exported: Option<PathBuf>,
 }
 
 struct ImportPicker {
@@ -28,10 +34,18 @@ struct ImportPicker {
 }
 
 impl Library {
-    pub fn new(path: PathBuf) -> Self {
+    pub fn new(path: PathBuf, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
             path,
-            ..Self::default()
+            playlists: Vec::new(),
+            message: None,
+            busy: false,
+            active: None,
+            import: None,
+            name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Playlist name", cx)),
+            naming: false,
+            usb_options: false,
+            exported: None,
         }
     }
 }
@@ -138,6 +152,8 @@ impl PreviewDeck {
                 match result {
                     Ok((report, Ok((tracks, playlists)))) => {
                         deck.library.import = None;
+                        deck.library.exported = None;
+                        deck.library.usb_options = false;
                         deck.library.active = Some(report.playlist_id);
                         deck.library.playlists = playlists;
                         let warnings = report.warnings.len();
@@ -179,6 +195,8 @@ impl PreviewDeck {
         match catalog_playlist_tracks(&self.library.path, id) {
             Ok(tracks) => {
                 self.library.import = None;
+                self.library.usb_options = false;
+                self.library.exported = None;
                 self.library.active = Some(id);
                 self.library.message = None;
                 self.replace_tracks(label, tracks.into_iter().map(TrackRow::from).collect(), cx);
@@ -286,9 +304,23 @@ impl PreviewDeck {
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(super::icon(super::Icon::Playlist, MUTED))
-                    .child(label),
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .when(self.library.import.is_none(), |header| {
+                        header.child(
+                            super::icon_button("new-playlist", super::Icon::Plus, "New playlist")
+                                .on_click(cx.listener(|deck, _, window, cx| {
+                                    deck.start_playlist_name(window, cx)
+                                })),
+                        )
+                    }),
             )
+            .when(self.library.naming, |sidebar| {
+                sidebar.child(self.playlist_name_row(cx))
+            })
             .child(content)
+            .when(self.library.usb_options, |sidebar| {
+                sidebar.child(self.usb_options(cx))
+            })
             .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
                 if self.library.import.is_some() {
                     super::icon_label("cancel-import", super::Icon::Close, "Cancel import")

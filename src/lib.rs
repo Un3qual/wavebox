@@ -5,14 +5,15 @@ mod export;
 mod fixture;
 
 pub use catalog::{
-    CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, MarkKind, PositionMark,
-    PreparationEdit, TrackPreparation, catalog_playlist_tracks, catalog_playlists,
-    catalog_track_preparation, import_rekordbox_playlist, rekordbox_playlist_paths,
+    CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, LocalImportReport,
+    MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation, add_local_audio,
+    catalog_playlist_tracks, catalog_playlists, catalog_track_preparation, create_native_playlist,
+    import_rekordbox_playlist, move_playlist_entry, rekordbox_playlist_paths,
     save_track_preparation,
 };
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};
-pub use export::managed::recover_managed_export;
+pub use export::{export_catalog_playlist, managed::recover_managed_export};
 pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
 };

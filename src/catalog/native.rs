@@ -1,0 +1,516 @@
+use std::{
+    fs::{self, File},
+    path::{Path, PathBuf},
+};
+
+use diesel::{
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
+    sql_types::{BigInt, Bool, Nullable, Text},
+};
+use symphonia::{
+    core::{
+        codecs::{CODEC_TYPE_NULL, DecoderOptions},
+        formats::FormatOptions,
+        io::MediaSourceStream,
+        meta::{Metadata, MetadataOptions, StandardTagKey, Value},
+        probe::Hint,
+    },
+    default::{get_codecs, get_probe},
+};
+
+use super::{
+    Result, invalid,
+    sqlite::{CatalogPlaylist, Id, insert_playlist_entry, update_catalog, write_catalog},
+};
+
+const LOCAL_SOURCE: &str = "wavebox:local";
+
+impl CatalogPlaylist {
+    /// Whether the playlist belongs to Wavebox and can be edited without a source refresh.
+    pub fn is_native(&self) -> bool {
+        self.source == LOCAL_SOURCE
+    }
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct LocalImportReport {
+    pub added: usize,
+    pub skipped: usize,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PlaylistMove {
+    Up,
+    Down,
+}
+
+/// Create an empty playlist owned by Wavebox. A name must be unique among native playlists.
+pub fn create_native_playlist(path: &Path, name: &str) -> Result<i64> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err(invalid("Enter a valid playlist name").into());
+    }
+    let label = serde_json::to_string(&[name])?;
+    write_catalog(path, |connection| {
+        let source = sql_query(
+            "INSERT INTO sources (xml_path) VALUES (?)
+             ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
+        )
+        .bind::<Text, _>(LOCAL_SOURCE)
+        .get_result::<Id>(connection)?;
+        let playlist = sql_query(
+            "INSERT INTO playlists (source_id, path_json) VALUES (?, ?)
+             ON CONFLICT (source_id, path_json) DO NOTHING RETURNING id",
+        )
+        .bind::<BigInt, _>(source.id)
+        .bind::<Text, _>(&label)
+        .get_result::<Id>(connection)
+        .optional()?
+        .ok_or_else(|| invalid(format!("A Wavebox playlist named {name:?} already exists")))?;
+        Ok(playlist.id)
+    })
+}
+
+fn native_source(connection: &mut SqliteConnection, playlist_id: i64) -> Result<i64> {
+    let source = sql_query(
+        "SELECT s.id FROM playlists p JOIN sources s ON s.id = p.source_id
+         WHERE p.id = ? AND s.xml_path = ?",
+    )
+    .bind::<BigInt, _>(playlist_id)
+    .bind::<Text, _>(LOCAL_SOURCE)
+    .get_result::<Id>(connection)
+    .optional()?
+    .ok_or_else(|| invalid("Choose a Wavebox playlist to edit its tracks"))?;
+    Ok(source.id)
+}
+
+#[derive(Default)]
+struct TrackTags {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+}
+
+impl TrackTags {
+    fn capture(&mut self, mut metadata: Metadata<'_>) {
+        let Some(revision) = metadata.skip_to_latest() else {
+            return;
+        };
+        for tag in revision.tags() {
+            let Value::String(value) = &tag.value else {
+                continue;
+            };
+            let value = value.trim_matches(|ch: char| ch == '\0' || ch.is_whitespace());
+            if value.is_empty() {
+                continue;
+            }
+            let field = match tag.std_key {
+                Some(StandardTagKey::TrackTitle) => &mut self.title,
+                Some(StandardTagKey::Artist) => &mut self.artist,
+                Some(StandardTagKey::Album) => &mut self.album,
+                _ => continue,
+            };
+            field.get_or_insert_with(|| value.to_owned());
+        }
+    }
+}
+
+struct LocalTrack {
+    path: PathBuf,
+    location: url::Url,
+    tags: TrackTags,
+}
+
+impl LocalTrack {
+    fn probe(path: PathBuf) -> Option<Self> {
+        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+        if !matches!(
+            extension.as_str(),
+            "aac" | "aif" | "aifc" | "aiff" | "alac" | "flac" | "m4a" | "mp3" | "mp4" | "wav"
+        ) {
+            return None;
+        }
+        let path = path.canonicalize().ok()?;
+        path.to_str()?;
+        let location = url::Url::from_file_path(&path).ok()?;
+        let source = MediaSourceStream::new(Box::new(File::open(&path).ok()?), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension(&extension);
+        let mut reader = get_probe()
+            .format(
+                &hint,
+                source,
+                &FormatOptions::default(),
+                &MetadataOptions::default(),
+            )
+            .ok()?;
+        let audio = reader
+            .format
+            .tracks()
+            .iter()
+            .find(|track| track.codec_params.codec != CODEC_TYPE_NULL)?;
+        let mut decoder = get_codecs()
+            .make(&audio.codec_params, &DecoderOptions::default())
+            .ok()?;
+        let audio_id = audio.id;
+        loop {
+            let packet = reader.format.next_packet().ok()?;
+            if packet.track_id() == audio_id
+                && decoder
+                    .decode(&packet)
+                    .is_ok_and(|decoded| decoded.frames() > 0)
+            {
+                break;
+            }
+        }
+        let mut tags = TrackTags::default();
+        tags.capture(reader.format.metadata());
+        if let Some(metadata) = reader.metadata.get() {
+            tags.capture(metadata);
+        }
+        if tags.title.is_none() {
+            tags.title = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .map(str::to_owned);
+        }
+        Some(Self {
+            path,
+            location,
+            tags,
+        })
+    }
+
+    fn lookup_or_insert(&self, connection: &mut SqliteConnection, source: i64) -> Result<i64> {
+        #[derive(QueryableByName)]
+        struct Match {
+            #[diesel(sql_type = BigInt)]
+            id: i64,
+            #[diesel(sql_type = Bool)]
+            preferred: bool,
+        }
+        let path = self
+            .path
+            .to_str()
+            .ok_or_else(|| invalid("The audio path is not valid UTF-8"))?;
+        // Favor the native copy or the source track already used by a native playlist.
+        // Choose an imported copy by its path only if it identifies a single track.
+        let matches = sql_query(
+            "SELECT t.id, (t.source_id = ? OR EXISTS (
+               SELECT 1 FROM playlist_entries e JOIN playlists p ON p.id = e.playlist_id
+               WHERE e.track_id = t.id AND p.source_id = ?
+             )) AS preferred FROM tracks t WHERE t.local_path = ?
+             ORDER BY preferred DESC, t.id LIMIT 2",
+        )
+        .bind::<BigInt, _>(source)
+        .bind::<BigInt, _>(source)
+        .bind::<Text, _>(path)
+        .load::<Match>(connection)?;
+        if let Some(track) = matches
+            .first()
+            .filter(|track| track.preferred || matches.len() == 1)
+        {
+            return Ok(track.id);
+        }
+        let track = sql_query(
+            "INSERT INTO tracks (source_id, external_key, title, artist, album, location, local_path)
+             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
+        )
+        .bind::<BigInt, _>(source)
+        .bind::<Text, _>(self.location.as_str())
+        .bind::<Nullable<Text>, _>(self.tags.title.as_deref())
+        .bind::<Nullable<Text>, _>(self.tags.artist.as_deref())
+        .bind::<Nullable<Text>, _>(self.tags.album.as_deref())
+        .bind::<Text, _>(self.location.as_str())
+        .bind::<Text, _>(path)
+        .get_result::<Id>(connection)?;
+        Ok(track.id)
+    }
+}
+
+fn collect_tracks(paths: &[PathBuf], skipped: &mut usize) -> Vec<LocalTrack> {
+    // Follow explicitly selected paths. Ignore links found during the folder walk.
+    let mut pending = paths
+        .iter()
+        .rev()
+        .filter_map(|path| match path.canonicalize() {
+            Ok(path) => Some(path),
+            Err(_) => {
+                *skipped += 1;
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let mut tracks = Vec::new();
+    while let Some(path) = pending.pop() {
+        let Ok(metadata) = path.symlink_metadata() else {
+            *skipped += 1;
+            continue;
+        };
+        if metadata.is_dir() {
+            let Ok(entries) = fs::read_dir(&path) else {
+                *skipped += 1;
+                continue;
+            };
+            let mut children = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(entry) => children.push(entry.path()),
+                    Err(_) => *skipped += 1,
+                }
+            }
+            children.sort_unstable();
+            pending.extend(children.into_iter().rev());
+        } else if metadata.is_file() {
+            match LocalTrack::probe(path) {
+                Some(track) => tracks.push(track),
+                None => *skipped += 1,
+            }
+        } else {
+            *skipped += 1;
+        }
+    }
+    tracks
+}
+
+/// Append local audio in selection order, traversing folders in sorted order.
+/// Existing tracks keep their preparation, and playlist entries may repeat.
+pub fn add_local_audio(
+    path: &Path,
+    playlist_id: i64,
+    paths: &[PathBuf],
+) -> Result<LocalImportReport> {
+    let mut skipped = 0;
+    let tracks = collect_tracks(paths, &mut skipped);
+    update_catalog(path, |connection| {
+        let source = native_source(connection, playlist_id)?;
+        if tracks.is_empty() {
+            return Ok(LocalImportReport { added: 0, skipped });
+        }
+        sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
+            .execute(connection)?;
+        let end = sql_query(
+            "SELECT coalesce(max(position) + 1, 0) AS id FROM playlist_entries WHERE playlist_id = ?",
+        )
+        .bind::<BigInt, _>(playlist_id)
+        .get_result::<Id>(connection)?;
+        let end = usize::try_from(end.id)?;
+        for (offset, track) in tracks.iter().enumerate() {
+            let id = track.lookup_or_insert(connection, source)?;
+            insert_playlist_entry(connection, playlist_id, end + offset, id)?;
+        }
+        Ok(LocalImportReport {
+            added: tracks.len(),
+            skipped,
+        })
+    })
+}
+
+/// Move the zero-based entry within the full playlist order and return its new position.
+pub fn move_playlist_entry(
+    path: &Path,
+    playlist_id: i64,
+    position: usize,
+    direction: PlaylistMove,
+) -> Result<usize> {
+    update_catalog(path, |connection| {
+        native_source(connection, playlist_id)?;
+        let track_at = |connection: &mut SqliteConnection, position: usize| -> Result<Option<Id>> {
+            Ok(sql_query("SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? AND position = ?")
+                .bind::<BigInt, _>(playlist_id)
+                .bind::<BigInt, _>(i64::try_from(position)?)
+                .get_result::<Id>(connection).optional()?)
+        };
+        let track = track_at(connection, position)?
+            .ok_or_else(|| invalid("The playlist entry no longer exists"))?;
+        let neighbor = match direction {
+            PlaylistMove::Up => position.checked_sub(1),
+            PlaylistMove::Down => position.checked_add(1),
+        };
+        let Some(neighbor) = neighbor else {
+            return Ok(position);
+        };
+        let Some(other_track) = track_at(connection, neighbor)? else {
+            return Ok(position);
+        };
+        let current = i64::try_from(position)?;
+        let next = i64::try_from(neighbor)?;
+        sql_query(
+            "UPDATE playlist_entries SET track_id = CASE position WHEN ? THEN ? ELSE ? END
+             WHERE playlist_id = ? AND position IN (?, ?)",
+        )
+        .bind::<BigInt, _>(current)
+        .bind::<BigInt, _>(other_track.id)
+        .bind::<BigInt, _>(track.id)
+        .bind::<BigInt, _>(playlist_id)
+        .bind::<BigInt, _>(current)
+        .bind::<BigInt, _>(next)
+        .execute(connection)?;
+        Ok(neighbor)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{
+        PreparationEdit, catalog_playlist_tracks, catalog_playlists, catalog_track_preparation,
+        save_track_preparation,
+    };
+
+    fn write_wav(path: &Path) -> Result<()> {
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut wav = hound::WavWriter::create(path, spec)?;
+        for _ in 0..64 {
+            wav.write_sample(1_i16)?;
+        }
+        wav.finalize()?;
+        Ok(())
+    }
+
+    #[test]
+    fn creates_an_empty_named_playlist_in_a_fresh_catalog() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let id = create_native_playlist(&catalog, " First set ")?;
+        let playlists = catalog_playlists(&catalog)?;
+        assert_eq!(playlists[0].id, id);
+        assert_eq!(playlists[0].path, ["First set"]);
+        assert!(catalog_playlist_tracks(&catalog, id)?.is_empty());
+        assert!(create_native_playlist(&catalog, "First set").is_err());
+        assert!(create_native_playlist(&catalog, "").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn adds_folders_in_order_and_reuses_preparation_for_repeated_files() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let music = directory.path().join("Music");
+        fs::create_dir_all(music.join("B"))?;
+        let album_track = music.join("B").join("Track.WAV");
+        let first_track = music.join("A.wav");
+        write_wav(&album_track)?;
+        write_wav(&first_track)?;
+        fs::write(music.join("readme.txt"), "ignored")?;
+        fs::write(music.join("broken.wav"), "not actually audio")?;
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&music, music.join("B").join("cycle"))?;
+
+        let first = create_native_playlist(&catalog, "First")?;
+        let second = create_native_playlist(&catalog, "Second")?;
+        let report = add_local_audio(&catalog, first, &[music])?;
+        assert_eq!(report.added, 2);
+        assert!(report.skipped >= 2);
+        let tracks = catalog_playlist_tracks(&catalog, first)?;
+        assert_eq!(tracks[0].title.as_deref(), Some("A"));
+        assert_eq!(tracks[1].title.as_deref(), Some("Track"));
+        let track_id = tracks[0].id;
+        save_track_preparation(
+            &catalog,
+            track_id,
+            PreparationEdit::AddHotCue {
+                slot: 2,
+                position_us: 500,
+            },
+        )?;
+        add_local_audio(&catalog, second, std::slice::from_ref(&first_track))?;
+        add_local_audio(&catalog, first, &[first_track])?;
+        assert_eq!(catalog_playlist_tracks(&catalog, second)?[0].id, track_id);
+        assert_eq!(
+            catalog_track_preparation(&catalog, track_id)?.marks[0].slot,
+            Some(2)
+        );
+        assert_eq!(
+            move_playlist_entry(&catalog, first, 2, PlaylistMove::Up)?,
+            1
+        );
+        let order: Vec<_> = catalog_playlist_tracks(&catalog, first)?
+            .into_iter()
+            .map(|track| track.id)
+            .collect();
+        assert_eq!(order, [track_id, track_id, tracks[1].id]);
+        assert_eq!(
+            move_playlist_entry(&catalog, first, 0, PlaylistMove::Up)?,
+            0
+        );
+        assert!(move_playlist_entry(&catalog, first, 3, PlaylistMove::Down).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn reads_tagged_local_audio_without_rewriting_the_file() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("File name.wav");
+        write_wav(&path)?;
+        let mut frames = Vec::new();
+        for (id, value) in [
+            (b"TIT2", "Tagged title"),
+            (b"TPE1", "Tagged artist"),
+            (b"TALB", "Tagged album"),
+        ] {
+            frames.extend_from_slice(id);
+            frames.extend_from_slice(&u32::try_from(value.len() + 1)?.to_be_bytes());
+            frames.extend([0, 0, 3]); // Frame flags and UTF-8 encoding.
+            frames.extend_from_slice(value.as_bytes());
+        }
+        // The fixture fits in one synchsafe byte in the ID3v2 header size field.
+        assert!(frames.len() < 128);
+        let mut bytes = b"ID3\x04\x00\x00\x00\x00\x00".to_vec();
+        bytes.push(u8::try_from(frames.len())?);
+        bytes.extend(frames);
+        bytes.extend(fs::read(&path)?);
+        fs::write(&path, &bytes)?;
+
+        let catalog = directory.path().join("catalog.sqlite");
+        let id = create_native_playlist(&catalog, "Tagged")?;
+        assert_eq!(
+            add_local_audio(&catalog, id, std::slice::from_ref(&path))?.added,
+            1
+        );
+        let tracks = catalog_playlist_tracks(&catalog, id)?;
+        assert_eq!(tracks[0].title.as_deref(), Some("Tagged title"));
+        assert_eq!(tracks[0].artist.as_deref(), Some("Tagged artist"));
+        assert_eq!(tracks[0].album.as_deref(), Some("Tagged album"));
+        assert_eq!(fs::read(path)?, bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn native_playlist_can_use_a_prepared_imported_track() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let xml = directory.path().join("source.xml");
+        let audio = directory.path().join("Prepared.wav");
+        write_wav(&audio)?;
+        let location = url::Url::from_file_path(audio.canonicalize()?).unwrap();
+        fs::write(
+            &xml,
+            format!(
+                r#"<DJ_PLAYLISTS><COLLECTION><TRACK TrackID="1" Location="{location}">
+                    <TEMPO Inizio="0" Bpm="120" Metro="4/4" Battito="1"/>
+                </TRACK></COLLECTION><PLAYLISTS><NODE Type="0"><NODE Type="1" Name="Imported" KeyType="0">
+                    <TRACK Key="1"/>
+                </NODE></NODE></PLAYLISTS></DJ_PLAYLISTS>"#,
+            ),
+        )?;
+        let imported = crate::import_rekordbox_playlist(&xml, &catalog, &["Imported".into()])?;
+        let native = create_native_playlist(&catalog, "Native")?;
+        assert!(
+            add_local_audio(&catalog, imported.playlist_id, std::slice::from_ref(&audio)).is_err()
+        );
+        add_local_audio(&catalog, native, &[audio])?;
+        let imported_tracks = catalog_playlist_tracks(&catalog, imported.playlist_id)?;
+        let native_tracks = catalog_playlist_tracks(&catalog, native)?;
+        assert_eq!(native_tracks[0].id, imported_tracks[0].id);
+        assert_eq!(native_tracks[0].bpm, Some(120.0));
+        Ok(())
+    }
+}
