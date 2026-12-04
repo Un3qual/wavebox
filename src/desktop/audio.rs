@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -100,6 +100,7 @@ impl PreviewAudio {
             frames: self.frames,
             end,
             repeat: looping.map(|range| range.start),
+            applied_loop: INITIAL_LOOP,
             step: 0.0,
             gain: if control.command.load(Ordering::Relaxed) == 0 {
                 1.0
@@ -125,6 +126,18 @@ impl LoopFrames {
         (start < end && end <= frames).then_some(Self { start, end })
     }
 
+    pub fn from_us(audio: &PreviewAudio, start: i64, end: i64) -> Result<Self, &'static str> {
+        if start < 0 || end <= start || end as u128 > audio.duration_at(audio.frames).as_micros() {
+            return Err("Set In before Out, within the track");
+        }
+        Self::new(
+            audio.frame_at_us(start),
+            audio.frame_at_us(end),
+            audio.frames,
+        )
+        .ok_or("The loop must contain at least one audio frame")
+    }
+
     fn contains(self, frame: usize) -> bool {
         (self.start..self.end).contains(&frame)
     }
@@ -135,6 +148,8 @@ impl LoopFrames {
 const COMMAND_MASK: usize = 7;
 const RESUME: usize = 3;
 const PARK: usize = 4;
+const STOP: usize = 5;
+const INITIAL_LOOP: u64 = u64::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum WaveMotion {
@@ -146,7 +161,7 @@ struct PlaybackControl {
     frame: AtomicUsize,
     speed: AtomicU32,
     command: AtomicUsize,
-    loop_disabled: AtomicBool,
+    loop_bounds: AtomicU64,
 }
 
 impl PlaybackControl {
@@ -155,7 +170,7 @@ impl PlaybackControl {
             frame: AtomicUsize::new(frame),
             speed: AtomicU32::new(speed.to_bits()),
             command: AtomicUsize::new(0),
-            loop_disabled: AtomicBool::new(false),
+            loop_bounds: AtomicU64::new(INITIAL_LOOP),
         }
     }
 
@@ -178,6 +193,26 @@ impl PlaybackControl {
 
     fn park_at(&self, frame: usize) {
         self.command.store(frame << 3 | PARK, Ordering::Relaxed);
+    }
+
+    fn set_loop(&self, range: Option<LoopFrames>) -> bool {
+        // Read both endpoints together. Wider ranges can use the source's initial
+        // usize bounds, which also support long decoded files on 64-bit platforms.
+        let bounds = if let Some(range) = range {
+            let (Ok(start), Ok(end)) = (u32::try_from(range.start), u32::try_from(range.end))
+            else {
+                return false;
+            };
+            (u64::from(start) << 32) | u64::from(end)
+        } else {
+            0
+        };
+        self.loop_bounds.store(bounds, Ordering::Release);
+        true
+    }
+
+    fn stop(&self) {
+        self.command.store(STOP, Ordering::Relaxed);
     }
 
     fn parking(&self) -> bool {
@@ -207,6 +242,7 @@ struct PlaybackSource {
     frames: usize,
     end: usize,
     repeat: Option<usize>,
+    applied_loop: u64,
     step: f64,
     gain: f32,
     fade: Option<Fade>,
@@ -251,6 +287,29 @@ impl PlaybackSource {
         self.phase = phase;
     }
 
+    fn apply_loop_change(&mut self) {
+        let bounds = self.control.loop_bounds.load(Ordering::Acquire);
+        if bounds == self.applied_loop {
+            return;
+        }
+        self.applied_loop = bounds;
+        if bounds == 0 {
+            self.repeat = None;
+            self.end = self.frames;
+            return;
+        }
+        let start = (bounds >> 32) as usize;
+        self.repeat = Some(start);
+        self.end = (bounds as u32) as usize;
+        if self.linear && (self.phase < start as f64 || self.phase >= self.end as f64) {
+            if self.fade.is_some() {
+                self.phase = start as f64;
+            } else {
+                self.jump(start as f64);
+            }
+        }
+    }
+
     fn normal_motion(&mut self) {
         self.step = self.control.speed();
         self.gain = (self.gain + self.fade_step).min(1.0);
@@ -260,6 +319,7 @@ impl PlaybackSource {
         let target = (command >> 3) as f64;
         self.linear = command == 0;
         match command & COMMAND_MASK {
+            STOP => return false,
             0 => self.normal_motion(),
             PARK => {
                 self.step = 0.0;
@@ -274,10 +334,6 @@ impl PlaybackSource {
                         self.jump(target);
                     } else {
                         self.phase = target;
-                    }
-                    if self.control.loop_disabled.load(Ordering::Relaxed) {
-                        self.repeat = None;
-                        self.end = self.frames;
                     }
                     self.control.frame.store(target as usize, Ordering::Relaxed);
                     let _ = self.control.command.compare_exchange(
@@ -328,6 +384,7 @@ impl Iterator for PlaybackSource {
             if !self.begin_frame(command) {
                 return None;
             }
+            self.apply_loop_change();
         }
         let (end, repeat) = if self.linear {
             (self.end, self.repeat)
@@ -383,12 +440,26 @@ pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
 
 #[derive(Default)]
 pub(super) struct AudioOutput {
+    #[cfg(test)]
+    test_mixer: Option<Mixer>,
     sink: Option<MixerDeviceSink>,
     errors: Option<mpsc::Receiver<String>>,
 }
 
 impl AudioOutput {
+    #[cfg(test)]
+    fn with_test_mixer(mixer: Mixer) -> Self {
+        Self {
+            test_mixer: Some(mixer),
+            ..Self::default()
+        }
+    }
+
     fn mixer(&mut self) -> AudioResult<&Mixer> {
+        #[cfg(test)]
+        if let Some(mixer) = &self.test_mixer {
+            return Ok(mixer);
+        }
         if self.sink.is_none() {
             let (sender, errors) = mpsc::sync_channel(1);
             let builder = || {
@@ -510,7 +581,7 @@ impl Transport {
             wave.frame = frame;
             if self.loop_frames.is_some_and(|range| !range.contains(frame)) {
                 self.loop_frames = None;
-                control.loop_disabled.store(true, Ordering::Relaxed);
+                control.set_loop(None);
             }
             control.move_to(motion, frame);
         }
@@ -565,28 +636,67 @@ impl Transport {
         Ok(())
     }
 
+    pub fn launch(
+        &mut self,
+        frame: usize,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        if frame >= audio.frames {
+            return Err("Cue is outside the track".into());
+        }
+        self.play_from(Some(frame), None, audio, output)
+    }
+
     pub fn audition(
         &mut self,
         range: LoopFrames,
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
-        let mixer = output.mixer()?;
-        self.stop_at(range.start);
-        self.loop_frames = Some(range);
-        self.start_player(mixer, audio);
-        Ok(())
+        self.play_from(Some(range.start), Some(range), audio, output)
     }
 
-    pub fn exit_loop(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
-        if self.loop_frames.is_some() {
-            let resume = self.is_playing();
-            self.park();
-            self.loop_frames = None;
-            if resume {
-                self.play(audio, output)?;
-            }
+    pub fn engage_loop(
+        &mut self,
+        range: LoopFrames,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        let start = (!range.contains(self.frame())).then_some(range.start);
+        self.play_from(start, Some(range), audio, output)
+    }
+
+    pub fn exit_loop(&mut self) {
+        if self.loop_frames.take().is_some()
+            && let Some((_, control)) = &self.playback
+        {
+            control.set_loop(None);
         }
+    }
+
+    fn play_from(
+        &mut self,
+        frame: Option<usize>,
+        range: Option<LoopFrames>,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        if self.is_playing()
+            && let Some((_, control)) = &self.playback
+            && control.set_loop(range)
+        {
+            self.wave = None;
+            self.loop_frames = range;
+            if let Some(frame) = frame {
+                control.resume_at(frame);
+            }
+            return Ok(());
+        }
+        let mixer = output.mixer()?;
+        self.stop_at(frame.unwrap_or_else(|| self.frame()));
+        self.loop_frames = range;
+        self.start_player(mixer, audio);
         Ok(())
     }
 
@@ -605,7 +715,8 @@ impl Transport {
 
     fn stop_at(&mut self, frame: usize) {
         self.wave = None;
-        if let Some((player, _)) = self.playback.take() {
+        if let Some((player, control)) = self.playback.take() {
+            control.stop();
             player.stop();
         }
         self.anchor = frame;
@@ -800,6 +911,76 @@ mod tests {
         control.resume_at(1_000);
         assert_eq!(source.by_ref().take(800).count(), 800);
         assert_eq!(control.frame(), 1_400);
+    }
+
+    #[test]
+    fn cue_launch_and_saved_loop_hold_then_release_the_incoming_deck() {
+        let rate = nz!(48_000);
+        let a = PreviewAudio::new(vec![0.2; 8_000], nz!(1), rate);
+        let b = PreviewAudio::new(
+            (0..8_000).map(|frame| frame as f32 / 8_000.0).collect(),
+            nz!(1),
+            rate,
+        );
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), rate);
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut a_deck = Transport::default();
+        let mut b_deck = Transport::default();
+        b_deck.set_volume(0.5);
+        a_deck.toggle(&a, &mut output).unwrap();
+        b_deck.launch(900, &b, &mut output).unwrap();
+        assert_eq!(b_deck.frame(), 900);
+        assert_eq!(samples.by_ref().take(120).count(), 120);
+
+        let range = LoopFrames::new(1_000, 1_400, b.frames).unwrap();
+        let incoming = b_deck.playback.as_ref().unwrap().1.clone();
+        b_deck.engage_loop(range, &b, &mut output).unwrap();
+        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().1));
+        assert_eq!(b_deck.frame(), 1_020);
+        let looped: Vec<_> = samples.by_ref().take(430).collect();
+        for (offset, sample) in looped.into_iter().enumerate() {
+            let b_frame = 1_000 + (20 + offset) % 400;
+            assert!((sample - (0.2 + b_frame as f32 / 16_000.0)).abs() < 0.0001);
+        }
+        assert_eq!(a_deck.frame(), 550);
+        assert_eq!(b_deck.frame(), 1_050);
+
+        b_deck.exit_loop();
+        let released = b_deck.frame();
+        a_deck.set_volume(0.0);
+        b_deck.set_volume(1.0);
+        let sample = samples.by_ref().nth(499).unwrap();
+        assert!((sample - (released + 499) as f32 / 8_000.0).abs() < 0.0001);
+        assert_eq!(a_deck.frame(), 1_050);
+        assert_eq!(b_deck.frame(), released + 500);
+        assert_eq!(b_deck.loop_frames(), None);
+        assert!(a_deck.is_playing() && b_deck.is_playing());
+
+        b_deck.engage_loop(range, &b, &mut output).unwrap();
+        assert_eq!(b_deck.frame(), range.start);
+        assert_eq!(samples.by_ref().take(430).count(), 430);
+        assert_eq!(b_deck.frame(), range.start + 30);
+        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().1));
+    }
+
+    #[test]
+    fn retriggering_a_hot_cue_leaves_the_active_loop_without_replacing_the_source() {
+        let rate = nz!(48_000);
+        let audio = PreviewAudio::new(vec![0.2; 5_000], nz!(1), rate);
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), rate);
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut deck = Transport::default();
+        let range = LoopFrames::new(1_000, 1_400, audio.frames).unwrap();
+        deck.audition(range, &audio, &mut output).unwrap();
+        assert_eq!(samples.by_ref().take(235).count(), 235);
+        let control = deck.playback.as_ref().unwrap().1.clone();
+
+        deck.launch(3_000, &audio, &mut output).unwrap();
+        assert_eq!(deck.frame(), 3_000);
+        assert_eq!(deck.loop_frames(), None);
+        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().1));
+        assert_eq!(samples.by_ref().take(600).count(), 600);
+        assert_eq!(deck.frame(), 3_600);
     }
 
     #[test]
@@ -1007,6 +1188,7 @@ mod tests {
         let mut output = AudioOutput {
             sink: None,
             errors: Some(receiver),
+            ..AudioOutput::default()
         };
         let mut transport = Transport {
             anchor: 441,

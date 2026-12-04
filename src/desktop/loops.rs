@@ -21,15 +21,7 @@ impl LoopEditor {
         let (Some(start), Some(end)) = (self.start, self.end) else {
             return Err("Set both In and Out");
         };
-        if start < 0 || end <= start || end as u128 > audio.duration_at(audio.frames).as_micros() {
-            return Err("Set In before Out, within the track");
-        }
-        let frames = LoopFrames::new(
-            audio.frame_at_us(start),
-            audio.frame_at_us(end),
-            audio.frames,
-        )
-        .ok_or("The loop must contain at least one audio frame")?;
+        let frames = LoopFrames::from_us(audio, start, end)?;
         Ok(((start, end), frames))
     }
 }
@@ -142,12 +134,9 @@ impl PreviewDeck {
 
     pub(super) fn leave_loop(&mut self, cx: &mut Context<Self>) {
         self.finish_wave_for(super::WaveDeck::Preview);
-        if let Some(loaded) = &self.loaded {
-            self.error = self
-                .transport
-                .exit_loop(&loaded.audio, &mut self.output)
-                .err()
-                .map(|error| format!("Could not exit loop: {error}"));
+        if self.loaded.is_some() {
+            self.transport.exit_loop();
+            self.error = None;
             cx.notify();
         }
     }

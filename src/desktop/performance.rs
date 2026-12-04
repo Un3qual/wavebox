@@ -1,3 +1,5 @@
+mod marks;
+
 use std::sync::Arc;
 
 use gpui::{
@@ -12,6 +14,7 @@ use super::{
     audio::{PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock, header_button,
+    preparation::paint_marks,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
 };
 
@@ -57,6 +60,7 @@ struct Channel {
     tempo: f32,
     vinyl: bool,
     wave_scale: f64,
+    selected_loop: usize,
     error: Option<String>,
 }
 
@@ -76,6 +80,7 @@ impl Default for Channel {
             tempo: 0.0,
             vinyl: false,
             wave_scale: 1.0,
+            selected_loop: 0,
             error: None,
         }
     }
@@ -374,6 +379,7 @@ impl PreviewDeck {
         }
         let channel = &mut self.performance.channels[side as usize];
         channel.transport.reset();
+        channel.selected_loop = 0;
         if let Some(prep) = &preparation {
             track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
         }
@@ -530,10 +536,10 @@ impl PreviewDeck {
         if let Some(loaded) = &channel.loaded {
             let audio = &loaded.audio;
             let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
-            let duration = audio.duration_at(audio.frames).as_secs_f64() * 1_000_000.0;
+            let duration = audio.duration_at(audio.frames);
             let timeline = Timeline::new(
                 center,
-                duration,
+                duration.as_secs_f64() * 1_000_000.0,
                 self.performance.speed(side),
                 channel.wave_scale,
             );
@@ -544,6 +550,12 @@ impl PreviewDeck {
             };
             let peaks = audio.waveform.clone();
             let preparation = loaded.preparation.clone();
+            let active_loop = channel.transport.loop_frames().map(|range| {
+                (
+                    range.start as f64 / audio.frames as f64,
+                    range.end as f64 / audio.frames as f64,
+                )
+            });
             let entity = cx.weak_entity();
             let color = match side {
                 Side::A => 0xacca97,
@@ -561,10 +573,19 @@ impl PreviewDeck {
                         canvas(
                             |_, _, _| (),
                             move |bounds, _, window, _| {
-                                let grid = preparation
-                                    .as_ref()
-                                    .map_or(&[][..], |prep| prep.grid.as_slice());
+                                let (grid, marks) =
+                                    preparation.as_ref().map_or((&[][..], &[][..]), |prep| {
+                                        (prep.grid.as_slice(), prep.marks.as_slice())
+                                    });
                                 paint_timeline(window, bounds, timeline, &peaks, grid, color);
+                                paint_marks(
+                                    bounds,
+                                    marks,
+                                    duration.as_micros(),
+                                    timeline.track_range(),
+                                    active_loop,
+                                    window,
+                                );
                                 bind_wave_pointer(
                                     window,
                                     entity,
@@ -741,6 +762,7 @@ impl PreviewDeck {
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
+            .child(self.render_performance_marks(side, loaded, cx))
             .when(channel.load.is_some(), |panel| {
                 panel.child(
                     div()

@@ -12,10 +12,10 @@ mod waveform;
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
-    Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, relative, rgb, size,
-    uniform_list,
+    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
+    MouseButton, Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, relative, rgb,
+    size, uniform_list,
 };
 
 use crate::{
@@ -54,6 +54,23 @@ actions!(
         Quit
     ]
 );
+
+#[derive(Debug, PartialEq)]
+enum PerformanceMarkKey {
+    HotPad(usize),
+    Loop,
+}
+
+fn performance_mark_key(event: &KeyDownEvent) -> Option<PerformanceMarkKey> {
+    if event.is_held || event.keystroke.modifiers.modified() {
+        return None;
+    }
+    match event.keystroke.key.as_bytes() {
+        [key @ b'1'..=b'8'] => Some(PerformanceMarkKey::HotPad(usize::from(*key - b'1'))),
+        b"l" => Some(PerformanceMarkKey::Loop),
+        _ => None,
+    }
+}
 
 /// Open the Wavebox preparation deck with the default catalog.
 pub fn run_preview_deck() -> ExitCode {
@@ -1009,6 +1026,22 @@ impl Render for PreviewDeck {
             .on_action(cx.listener(|deck, _: &IncreaseTempo, _, cx| {
                 deck.adjust_performance_tempo(0.0001, cx)
             }))
+            .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
+                if !deck.performance.active
+                    || deck.search.read(cx).focus.is_focused(window)
+                    || deck.editor.tempo.read(cx).focus.is_focused(window)
+                {
+                    return;
+                }
+                match performance_mark_key(event) {
+                    Some(PerformanceMarkKey::HotPad(slot)) => {
+                        deck.trigger_hot_pad(deck.performance.target, slot, cx);
+                    }
+                    Some(PerformanceMarkKey::Loop) => deck.toggle_performance_loop(cx),
+                    None => return,
+                }
+                cx.stop_propagation();
+            }))
             .child(self.render_mode_bar(cx))
             .when(self.performance.active, |view| {
                 view.child(self.render_performance(cx))
@@ -1107,5 +1140,29 @@ fn clock(position: Duration, fractional: bool) -> String {
         format!("{minutes}:{seconds:02}.{:03}", millis % 1_000)
     } else {
         format!("{minutes}:{seconds:02}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::Keystroke;
+
+    use super::*;
+
+    #[test]
+    fn performance_mark_shortcuts_trigger_only_on_initial_unmodified_press() {
+        let key = |keystroke, is_held| {
+            performance_mark_key(&KeyDownEvent {
+                keystroke: Keystroke::parse(keystroke).unwrap(),
+                is_held,
+            })
+        };
+        assert_eq!(key("1", false), Some(PerformanceMarkKey::HotPad(0)));
+        assert_eq!(key("8", false), Some(PerformanceMarkKey::HotPad(7)));
+        assert_eq!(key("l", false), Some(PerformanceMarkKey::Loop));
+        assert_eq!(key("8", true), None);
+        assert_eq!(key("l", true), None);
+        assert_eq!(key("cmd-l", false), None);
+        assert_eq!(key("9", false), None);
     }
 }

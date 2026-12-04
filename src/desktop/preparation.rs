@@ -15,7 +15,7 @@ use super::{
     header_button, loops::LoopEditor,
 };
 
-const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+pub(super) const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -166,13 +166,8 @@ pub(super) fn paint_preparation(
     if duration_us == 0 || bounds.size.width <= px(2.0) {
         return;
     }
-    let at = |time: i64| range.screen_fraction(time as f64 / duration_us as f64);
-    let x_at = |fraction: f64| {
-        bounds.left()
-            + (bounds.size.width * fraction.clamp(0.0, 1.0) as f32).min(bounds.size.width - px(2.0))
-    };
     for anchor in &preparation.grid {
-        let fraction = at(anchor.start_us);
+        let fraction = range.screen_fraction(anchor.start_us as f64 / duration_us as f64);
         if anchor.start_us < 0
             || anchor.start_us as u128 > duration_us
             || !(0.0..=1.0).contains(&fraction)
@@ -181,38 +176,78 @@ pub(super) fn paint_preparation(
         }
         window.paint_quad(fill(
             Bounds::new(
-                point(x_at(fraction), bounds.top()),
+                point(mark_x(bounds, fraction), bounds.top()),
                 size(px(1.0), bounds.size.height),
             ),
             rgba(0x83bbc05e),
         ));
     }
-    for mark in &preparation.marks {
+    paint_marks(bounds, &preparation.marks, duration_us, range, None, window);
+}
+
+fn mark_x(bounds: Bounds<Pixels>, fraction: f64) -> Pixels {
+    bounds.left()
+        + (bounds.size.width * fraction.clamp(0.0, 1.0) as f32).min(bounds.size.width - px(2.0))
+}
+
+pub(super) fn paint_marks(
+    bounds: Bounds<Pixels>,
+    marks: &[PositionMark],
+    duration_us: u128,
+    range: super::WaveRange,
+    active_loop: Option<(f64, f64)>,
+    window: &mut Window,
+) {
+    if duration_us == 0 || bounds.size.width <= px(2.0) {
+        return;
+    }
+    let to_screen = |fraction| range.screen_fraction(fraction);
+    for mark in marks {
         if mark.start_us as u128 > duration_us {
             continue;
         }
-        let start = at(mark.start_us);
-        let x = x_at(start);
-        let color = if mark.slot.is_some() { ACCENT } else { MUTED };
+        let start = to_screen(mark.start_us as f64 / duration_us as f64);
         if let Some(end) = mark.end_us {
-            let end = range.screen_fraction((end as f64 / duration_us as f64).min(1.0));
-            if end < 0.0 || start > 1.0 {
-                continue;
-            }
+            let end = to_screen((end as f64 / duration_us as f64).min(1.0));
+            paint_loop_span(bounds, start, end, false, window);
+        } else if (0.0..=1.0).contains(&start) {
+            let color = if mark.slot.is_some() { ACCENT } else { MUTED };
             window.paint_quad(fill(
                 Bounds::new(
-                    point(x, bounds.bottom() - px(6.0)),
-                    size((x_at(end) - x).max(px(1.0)), px(4.0)),
+                    point(mark_x(bounds, start), bounds.top()),
+                    size(px(2.0), px(16.0)),
                 ),
-                rgb(0xdac188),
-            ));
-        } else if (0.0..=1.0).contains(&start) {
-            window.paint_quad(fill(
-                Bounds::new(point(x, bounds.top()), size(px(2.0), px(16.0))),
                 rgb(color),
             ));
         }
     }
+    if let Some((start, end)) = active_loop {
+        paint_loop_span(bounds, to_screen(start), to_screen(end), true, window);
+    }
+}
+
+fn paint_loop_span(
+    bounds: Bounds<Pixels>,
+    start: f64,
+    end: f64,
+    active: bool,
+    window: &mut Window,
+) {
+    if end <= start || end < 0.0 || start > 1.0 {
+        return;
+    }
+    let x = mark_x(bounds, start);
+    let width = (mark_x(bounds, end) - x).max(px(1.0));
+    if active {
+        window.paint_quad(fill(
+            Bounds::new(point(x, bounds.top()), size(width, bounds.size.height)),
+            rgba(0xdac18835),
+        ));
+    }
+    window.paint_quad(fill(
+        Bounds::new(point(x, bounds.bottom() - px(6.0)), size(width, px(4.0))),
+        rgb(if active { 0xffde97 } else { 0xdac188 }),
+    ));
 }
 
 impl PreviewDeck {
