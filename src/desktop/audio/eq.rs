@@ -6,7 +6,10 @@ use std::{
     },
 };
 
-use super::meter::{Peak, PeakCapture};
+use super::{
+    filter::DeckFilter,
+    meter::{Peak, PeakCapture},
+};
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(in crate::desktop) enum EqBand {
@@ -36,17 +39,29 @@ impl EqBand {
 }
 
 #[derive(Default)]
-pub(super) struct DeckEq {
+pub(super) struct DeckTone {
     db: [AtomicU32; 3],
+    filter: AtomicU32,
 }
 
-impl DeckEq {
+impl DeckTone {
     pub fn set(&self, band: EqBand, db: f32) {
         self.db[band as usize].store(db.clamp(-24.0, 6.0).to_bits(), Ordering::Relaxed);
     }
 
     pub fn get(&self, band: EqBand) -> f32 {
         f32::from_bits(self.db[band as usize].load(Ordering::Relaxed))
+    }
+
+    pub fn set_filter(&self, position: f32) {
+        if position.is_finite() {
+            self.filter
+                .store(position.clamp(-1.0, 1.0).to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    pub fn filter(&self) -> f32 {
+        f32::from_bits(self.filter.load(Ordering::Relaxed))
     }
 }
 
@@ -101,7 +116,7 @@ fn biquad(band: EqBand, db: f32, rate: u32) -> [f64; 5] {
 }
 
 pub(super) struct DeckProcessor {
-    control: Arc<DeckEq>,
+    control: Arc<DeckTone>,
     capture: PeakCapture,
     rate: u32,
     db: [f32; 3],
@@ -111,13 +126,15 @@ pub(super) struct DeckProcessor {
     ramp: u32,
     until_update: u32,
     active: bool,
+    filter: DeckFilter,
 }
 
 impl DeckProcessor {
-    pub fn new(control: Arc<DeckEq>, peak: Arc<Peak>, rate: u32, channels: usize) -> Self {
+    pub fn new(control: Arc<DeckTone>, peak: Arc<Peak>, rate: u32, channels: usize) -> Self {
         let db = EqBand::ALL.map(|band| control.get(band));
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
         Self {
+            filter: DeckFilter::new(rate, channels, control.filter()),
             capture: PeakCapture::new(peak, rate, channels),
             control,
             rate,
@@ -135,6 +152,7 @@ impl DeckProcessor {
         self.until_update -= 1;
         if self.until_update == 0 {
             self.until_update = UPDATE_FRAMES;
+            self.filter.set_position(self.control.filter());
             let db = EqBand::ALL.map(|band| self.control.get(band));
             if db != self.db {
                 self.db = db;
@@ -143,6 +161,7 @@ impl DeckProcessor {
                 self.active = true;
             }
         }
+        self.filter.begin_frame();
         if self.ramp > 0 {
             let frames = f64::from(self.ramp);
             for (current, target) in self.current.iter_mut().zip(self.target) {
@@ -176,7 +195,7 @@ impl DeckProcessor {
                 sample = filtered;
             }
         }
-        let sample = sample as f32;
+        let sample = self.filter.sample(channel, sample) as f32;
         self.capture.push(sample);
         sample
     }
@@ -187,12 +206,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn filter_directions_attenuate_opposite_bands_and_bypass_preserves_stereo() {
+        let rate = 48_000;
+        for (position, passed, rejected) in [(-0.7, 80.0, 8_000.0), (0.7, 8_000.0, 80.0)] {
+            let control = Arc::new(DeckTone::default());
+            control.set_filter(position);
+            let mut processor = DeckProcessor::new(control.clone(), Arc::default(), rate, 2);
+            let mut energies = [0.0; 2];
+            for frame in 0..9_600 {
+                processor.begin_frame();
+                let tone =
+                    |hz: f64| 0.35 * (TAU * f64::from(frame) * hz / f64::from(rate)).sin() as f32;
+                let values = [
+                    processor.sample(0, tone(passed)),
+                    processor.sample(1, tone(rejected)),
+                ];
+                if frame >= 4_800 {
+                    for (energy, sample) in energies.iter_mut().zip(values) {
+                        *energy += sample * sample;
+                    }
+                }
+            }
+            assert!(
+                energies[0] > 270.0,
+                "{position}: passing energy {}",
+                energies[0]
+            );
+            assert!(
+                energies[1] < 0.3,
+                "{position}: rejected energy {}",
+                energies[1]
+            );
+
+            control.set_filter(0.0);
+            for _ in 0..1_200 {
+                processor.begin_frame();
+                processor.sample(0, 0.3);
+                assert!(processor.sample(1, 0.0).is_finite());
+            }
+            assert_eq!(processor.sample(0, -0.35), -0.35);
+            assert_eq!(processor.sample(1, 0.45), 0.45);
+        }
+    }
+
+    #[test]
     fn cutting_from_flat_does_not_create_a_transient_boost() {
         for (rate, band, frequency) in [
             (48_000, EqBand::Low, 2_000.0),
             (384_000, EqBand::High, 16_000.0),
         ] {
-            let control = Arc::new(DeckEq::default());
+            let control = Arc::new(DeckTone::default());
             let mut eq = DeckProcessor::new(control.clone(), Arc::default(), rate, 1);
             let mut peak = 0.0_f32;
             for frame in 0..rate / 20 {
@@ -216,7 +279,7 @@ mod tests {
             (EqBand::Mid, 1_000.0),
             (EqBand::High, 10_000.0),
         ] {
-            let control = Arc::new(DeckEq::default());
+            let control = Arc::new(DeckTone::default());
             let mut eq = DeckProcessor::new(control.clone(), Arc::default(), rate, 2);
             control.set(band, -24.0);
             let mut input_energy = 0.0_f32;

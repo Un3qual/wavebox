@@ -176,7 +176,7 @@ pub(super) fn play_button(id: &'static str, playing: bool) -> Stateful<Div> {
         .tooltip(move |_, cx| cx.new(|_| ControlHint(label)).into())
 }
 
-struct ControlHint(&'static str);
+pub(super) struct ControlHint(pub &'static str);
 
 impl Render for ControlHint {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

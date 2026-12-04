@@ -1,4 +1,5 @@
 mod beats;
+mod filter;
 mod marks;
 mod meter;
 mod sync;
@@ -24,6 +25,7 @@ use super::{
 
 const TEMPO_RANGE: f32 = 0.08;
 const BEND_RANGE: f32 = 0.02;
+use filter::FilterDrag;
 use meter::Level;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -57,6 +59,12 @@ enum Fader {
     Tempo(Side),
     Eq(Side, EqBand),
     Crossfader,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MixerDrag {
+    Slider(Fader),
+    Filter(FilterDrag),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -114,7 +122,8 @@ pub(super) struct Performance {
     crossfader: f32,
     master: Level,
     sync_master: Option<Side>,
-    drag: Option<Fader>,
+    drag: Option<MixerDrag>,
+    filter_click: Option<Side>,
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
 }
@@ -129,6 +138,7 @@ impl Default for Performance {
             master: Level::default(),
             sync_master: None,
             drag: None,
+            filter_click: None,
             bending: None,
             output_error: None,
         };
@@ -193,6 +203,7 @@ impl Performance {
     }
 
     pub fn cancel_interaction(&mut self) -> bool {
+        self.filter_click = None;
         self.drag.take().is_some() | self.release_bend()
     }
 
@@ -999,6 +1010,7 @@ impl PreviewDeck {
                     },
                 )),
             )
+            .child(self.render_filter(side, channel.transport.filter(), cx))
     }
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1068,7 +1080,7 @@ impl PreviewDeck {
                                 if deck.performance.active
                                     && !matches!(fader, Fader::Tempo(side) if deck.performance.following(side))
                                 {
-                                    deck.performance.drag = Some(fader);
+                                    deck.performance.drag = Some(MixerDrag::Slider(fader));
                                     deck.performance
                                         .set_fader(fader, position(event.position.x));
                                     cx.notify();
@@ -1079,7 +1091,7 @@ impl PreviewDeck {
                     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble && event.dragging() {
                             let _ = on_move.update(cx, |deck, cx| {
-                                if deck.performance.drag == Some(fader) {
+                                if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
                                     deck.performance
                                         .set_fader(fader, position(event.position.x));
                                     cx.notify();
@@ -1090,7 +1102,7 @@ impl PreviewDeck {
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
                             let _ = entity.update(cx, |deck, cx| {
-                                if deck.performance.drag == Some(fader) {
+                                if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
                                     deck.performance
                                         .set_fader(fader, position(event.position.x));
                                     deck.performance.drag = None;

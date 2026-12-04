@@ -118,7 +118,7 @@ impl Performance {
             if self.bending.is_some_and(|(deck, _)| deck == side) {
                 self.release_bend();
             }
-            if self.drag == Some(super::Fader::Tempo(side)) {
+            if self.drag == Some(super::MixerDrag::Slider(super::Fader::Tempo(side))) {
                 self.drag = None;
             }
             self.channels[side as usize]

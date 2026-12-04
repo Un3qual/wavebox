@@ -1,5 +1,6 @@
 mod beat_sync;
 mod eq;
+mod filter;
 mod key_lock;
 mod meter;
 
@@ -34,7 +35,7 @@ use super::waveform::Waveform;
 use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 pub(super) use eq::EqBand;
-use eq::{DeckEq, DeckProcessor};
+use eq::{DeckProcessor, DeckTone};
 use key_lock::{KeyLock, StretchInput, StretchRead};
 use meter::{Peak, metered_mixer};
 
@@ -723,7 +724,7 @@ pub(super) struct Transport {
     beat_link: Option<BeatLink>,
     key_lock: bool,
     wave: Option<WaveDrag>,
-    eq: Option<Arc<DeckEq>>,
+    tone: Option<Arc<DeckTone>>,
     peak: Arc<Peak>,
 }
 
@@ -738,7 +739,7 @@ impl Default for Transport {
             beat_link: None,
             key_lock: false,
             wave: None,
-            eq: None,
+            tone: None,
             peak: Arc::default(),
         }
     }
@@ -747,19 +748,29 @@ impl Default for Transport {
 impl Transport {
     pub fn for_performance() -> Self {
         Self {
-            eq: Some(Arc::new(DeckEq::default())),
+            tone: Some(Arc::new(DeckTone::default())),
             ..Self::default()
         }
     }
 
     pub fn set_eq(&self, band: EqBand, db: f32) {
-        if let Some(eq) = &self.eq {
-            eq.set(band, db);
+        if let Some(tone) = &self.tone {
+            tone.set(band, db);
         }
     }
 
     pub fn eq(&self, band: EqBand) -> f32 {
-        self.eq.as_ref().map_or(0.0, |eq| eq.get(band))
+        self.tone.as_ref().map_or(0.0, |tone| tone.get(band))
+    }
+
+    pub fn set_filter(&self, position: f32) {
+        if let Some(tone) = &self.tone {
+            tone.set_filter(position);
+        }
+    }
+
+    pub fn filter(&self) -> f32 {
+        self.tone.as_ref().map_or(0.0, |tone| tone.filter())
     }
 
     pub fn take_peak(&self) -> f32 {
@@ -767,7 +778,7 @@ impl Transport {
     }
 
     pub fn reset_peak(&mut self) {
-        if self.eq.is_some() {
+        if self.tone.is_some() {
             self.peak = Arc::default();
         }
     }
@@ -1142,9 +1153,9 @@ impl Transport {
             control.sync_inbox.send(Some(link.clone()));
         }
         let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
-        playback.processor = self.eq.as_ref().map(|eq| {
+        playback.processor = self.tone.as_ref().map(|tone| {
             DeckProcessor::new(
-                eq.clone(),
+                tone.clone(),
                 self.peak.clone(),
                 audio.sample_rate.get(),
                 usize::from(audio.channels.get()),
@@ -1918,6 +1929,72 @@ mod tests {
     }
 
     #[test]
+    fn channel_filter_sweeps_in_the_mix_and_resets_without_disturbing_eq() {
+        let rate = nz!(48_000);
+        let tone = |frame: i32, hz: f64| {
+            (std::f64::consts::TAU * f64::from(frame) * hz / 48_000.0).sin() as f32
+        };
+        let a = PreviewAudio::new(
+            (0..96_000)
+                .map(|frame| 0.2 * tone(frame, 80.0) + 0.15 * tone(frame, 4_000.0))
+                .collect(),
+            nz!(1),
+            rate,
+        );
+        let b = PreviewAudio::new(
+            (0..96_000).map(|frame| 0.1 * tone(frame, 700.0)).collect(),
+            nz!(1),
+            rate,
+        );
+        let peak = Arc::new(meter::Peak::default());
+        let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
+        let mut a_deck = Transport::for_performance();
+        let mut b_deck = Transport::for_performance();
+        a_deck.set_eq(EqBand::Low, -6.0);
+        a_deck.start_player(&mixer, &a);
+        b_deck.start_player(&mixer, &b);
+
+        let levels = |samples: &[f32]| {
+            [80.0, 700.0, 4_000.0].map(|hz| tone_level(samples.iter().copied(), rate.get(), hz))
+        };
+        let before = levels(&mix.by_ref().take(4_800).collect::<Vec<_>>());
+        peak.take();
+        for position in [-0.2, -0.4, -0.6, -0.8, -1.0] {
+            a_deck.set_filter(position);
+            mix.by_ref().take(480).for_each(drop);
+        }
+        a_deck.take_peak();
+        peak.take();
+        let filtered = mix.by_ref().take(4_800).collect::<Vec<_>>();
+        let during = levels(&filtered);
+        assert!(during[2] < before[2] * 0.02);
+        assert!((during[1] - before[1]).abs() < 0.001);
+        assert!(a_deck.take_peak() < 0.10);
+        assert!(peak.take() > 0.1);
+
+        let mut previous = *filtered.last().unwrap();
+        a_deck.set_filter(0.0);
+        for sample in mix.by_ref().take(1_200) {
+            assert!(
+                (sample - previous).abs() < 0.09,
+                "{sample} after {previous}"
+            );
+            previous = sample;
+        }
+        let after = levels(&mix.by_ref().take(4_800).collect::<Vec<_>>());
+        assert!(
+            after
+                .into_iter()
+                .zip(before)
+                .all(|(after, before)| (after - before).abs() < 0.001)
+        );
+        assert_eq!(a_deck.eq(EqBand::Low), -6.0);
+        assert_eq!(b_deck.filter(), 0.0);
+        assert_eq!((a_deck.frame(), b_deck.frame()), (18_000, 18_000));
+        assert!(a_deck.is_playing() && b_deck.is_playing());
+    }
+
+    #[test]
     fn bass_swap_keeps_playing_and_meters_the_signal_at_both_taps() {
         let rate = nz!(48_000);
         let tone = |bass| {
@@ -1988,6 +2065,7 @@ mod tests {
     fn resetting_a_deck_retires_peaks_from_the_old_playback_source() {
         let mut deck = Transport::for_performance();
         deck.set_eq(EqBand::Low, -8.0);
+        deck.set_filter(0.3);
         let mut retired = meter::PeakCapture::new(deck.peak.clone(), 48_000, 2);
         retired.push(0.7);
 
@@ -1995,6 +2073,7 @@ mod tests {
         drop(retired);
         assert_eq!(deck.take_peak(), 0.0);
         assert_eq!(deck.eq(EqBand::Low), -8.0);
+        assert_eq!(deck.filter(), 0.3);
     }
 
     #[test]
