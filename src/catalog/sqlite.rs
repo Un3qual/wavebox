@@ -11,6 +11,7 @@ use super::{ImportedTrack, PlaylistImport, Result, invalid};
 
 const APPLICATION_ID: i64 = 0x5756_4258; // WVBX
 const SCHEMA_VERSION: i64 = 1;
+pub(super) const PREPARATION_VERSION: i64 = 2;
 
 #[derive(QueryableByName)]
 struct Id {
@@ -33,9 +34,9 @@ fn catalog_version(connection: &mut SqliteConnection) -> Result<(i64, i64)> {
     Ok((app, version))
 }
 
-fn check_catalog(connection: &mut SqliteConnection) -> Result<()> {
+pub(super) fn check_catalog(connection: &mut SqliteConnection) -> Result<i64> {
     match catalog_version(connection)? {
-        (APPLICATION_ID, SCHEMA_VERSION) => Ok(()),
+        (APPLICATION_ID, version @ SCHEMA_VERSION..=PREPARATION_VERSION) => Ok(version),
         (APPLICATION_ID, version) => {
             Err(invalid(format!("Unsupported Wavebox catalog version {version}")).into())
         }
@@ -43,11 +44,19 @@ fn check_catalog(connection: &mut SqliteConnection) -> Result<()> {
     }
 }
 
-fn open_read_only(path: &Path) -> Result<SqliteConnection> {
+pub(super) fn open_read_only(path: &Path) -> Result<SqliteConnection> {
     let mut url = catalog_url(path)?;
     url.set_query(Some("mode=ro"));
     let mut connection = SqliteConnection::establish(url.as_str())?;
     check_catalog(&mut connection)?;
+    Ok(connection)
+}
+
+pub(super) fn open_for_write(path: &Path) -> Result<SqliteConnection> {
+    let mut url = catalog_url(path)?;
+    url.set_query(Some("mode=rw"));
+    let mut connection = SqliteConnection::establish(url.as_str())?;
+    connection.batch_execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     Ok(connection)
 }
 
@@ -108,15 +117,29 @@ pub struct CatalogTrack {
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
 pub fn catalog_playlist_tracks(path: &Path, id: i64) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
-    let tracks = sql_query(
-        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path,
-           (SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1) AS bpm
-         FROM playlist_entries e JOIN tracks t ON t.id = e.track_id
-         WHERE e.playlist_id = ? ORDER BY e.position",
-    )
-    .bind::<BigInt, _>(id)
-    .load(&mut connection)?;
-    Ok(tracks)
+    connection.transaction(|connection| {
+        let source_bpm =
+            "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
+        let (bpm, edits) = if check_catalog(connection)? == PREPARATION_VERSION {
+            (
+                format!(
+                    "CASE WHEN ep.grid_json IS NULL THEN {source_bpm}
+                    ELSE json_extract(ep.grid_json, '$[0].bpm') END"
+                ),
+                "LEFT JOIN preparation_edits ep ON ep.track_id = t.id",
+            )
+        } else {
+            (source_bpm.to_owned(), "")
+        };
+        let tracks = sql_query(format!(
+            "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm
+             FROM playlist_entries e JOIN tracks t ON t.id = e.track_id {edits}
+             WHERE e.playlist_id = ? ORDER BY e.position"
+        ))
+        .bind::<BigInt, _>(id)
+        .load(connection)?;
+        Ok(tracks)
+    })
 }
 
 pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
@@ -163,10 +186,7 @@ pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i
 }
 
 fn write_catalog(path: &Path, imported: &PlaylistImport, new: bool) -> Result<i64> {
-    let mut url = catalog_url(path)?;
-    url.set_query(Some("mode=rw"));
-    let mut connection = SqliteConnection::establish(url.as_str())?;
-    connection.batch_execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+    let mut connection = open_for_write(path)?;
     connection.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(
         |connection| {
             if new {
@@ -264,7 +284,7 @@ fn refresh_track(
         .bind::<BigInt, _>(track_id)
         .bind::<BigInt, _>(i64::try_from(ordinal)?)
         .bind::<Text, _>(&mark.name)
-        .bind::<Text, _>(mark.kind)
+        .bind::<Text, _>(mark.kind.as_sql())
         .bind::<Nullable<BigInt>, _>(mark.slot)
         .bind::<BigInt, _>(mark.start_us)
         .bind::<Nullable<BigInt>, _>(mark.end_us)

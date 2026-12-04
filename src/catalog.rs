@@ -1,3 +1,4 @@
+mod preparation;
 mod rekordbox_xml;
 mod sqlite;
 
@@ -5,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -33,21 +34,43 @@ struct ImportedTrack {
     grid_anchors: Vec<GridAnchor>,
 }
 
-#[derive(Debug)]
-struct PositionMark {
-    name: String,
-    kind: &'static str,
-    slot: Option<i64>,
-    start_us: i64,
-    end_us: Option<i64>,
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MarkKind {
+    Cue,
+    Loop,
 }
 
-#[derive(Debug)]
-struct GridAnchor {
-    start_us: i64,
-    bpm: f64,
-    meter: String,
-    beat: i64,
+impl MarkKind {
+    fn as_sql(self) -> &'static str {
+        match self {
+            Self::Cue => "cue",
+            Self::Loop => "loop",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PositionMark {
+    pub name: String,
+    pub kind: MarkKind,
+    pub slot: Option<i64>,
+    pub start_us: i64,
+    pub end_us: Option<i64>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct GridAnchor {
+    pub start_us: i64,
+    pub bpm: f64,
+    pub meter: String,
+    pub beat: i64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct TrackPreparation {
+    pub marks: Vec<PositionMark>,
+    pub grid: Vec<GridAnchor>,
 }
 
 #[derive(Debug, Serialize)]
@@ -88,4 +111,5 @@ pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
 }
 
+pub use preparation::{catalog_track_preparation, save_track_preparation};
 pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};

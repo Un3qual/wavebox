@@ -6,7 +6,8 @@ use roxmltree::{Document, Node};
 use url::Url;
 
 use super::{
-    GridAnchor, ImportWarning, ImportedTrack, PlaylistImport, PositionMark, Result, invalid,
+    GridAnchor, ImportWarning, ImportedTrack, MarkKind, PlaylistImport, PositionMark, Result,
+    invalid,
 };
 
 type XmlNode<'a> = Node<'a, 'a>;
@@ -276,8 +277,8 @@ fn read_mark(
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<Option<PositionMark>> {
     let kind = match field::<i32>(id, "POSITION_MARK Type", mark.attribute("Type"))? {
-        0 => "cue",
-        4 => "loop",
+        0 => MarkKind::Cue,
+        4 => MarkKind::Loop,
         other => {
             warnings.push(ImportWarning {
                 track_key: id.to_owned(),
@@ -298,7 +299,7 @@ fn read_mark(
     if start_us < 0 {
         return Err(bad_field(id, "POSITION_MARK Start", mark.attribute("Start")).into());
     }
-    let end_us = if kind == "loop" {
+    let end_us = if kind == MarkKind::Loop {
         let end = timestamp(id, "POSITION_MARK End", mark.attribute("End"))?;
         if end <= start_us {
             return Err(bad_field(id, "POSITION_MARK End", mark.attribute("End")).into());
