@@ -58,4 +58,4 @@
 - [x] Wire the CLI to the managed writer and recoverer. Print the destination only on success and include the path in an error.
 - [x] Run `cargo fmt --all -- --check`, `cargo test --locked`, and `cargo clippy --locked --all-targets -- -D warnings`. Inspect both published revisions with rekordcrate and SQLCipher. Test only on scratch directories until a spare USB is designated.
 - [x] Document and commit the commands, tests, and disk-image results. [Managed re-export verification](../../testing/usb-export-fixture.md#check-a-managed-re-export)
-- [ ] On an HFS+ test stick, use **Playlist** to check both orders and verify the revised 1.250 s hot cue after reinserting the USB. Record the firmware and result.
+- [ ] On an HFS+ test stick, check the edited playlist order and the revised 1.250 s hot cue after running both exports on the Mac. Record the firmware and result. The test that plays the original on the RX3 before re-exporting is blocked by the player’s writes to the Device Library. [RX3 test result](../../testing/usb-export-fixture.md#check-a-managed-re-export)

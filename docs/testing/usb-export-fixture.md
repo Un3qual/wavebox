@@ -63,21 +63,18 @@ ORDER BY pc.sequenceNo;
 
 On mounted journaled HFS+ and FAT32 disk images, both revisions passed independent legacy, OneLibrary, and analysis reads. The audio stayed at the same paths with unchanged bytes and file identity. Recovery restored the last complete revision after an interruption between installing the replacement and recording its commit. The managed update still needs an RX3 check.
 
+The RX3 round trip on December 3, 2026 exposed a gap in the play-then-update procedure. After the original stick came back from the RX3, both legacy databases had a one-byte change to the header field at offset `0x10` and a one-byte sequence increment at `0x14`. Player log and filter files had appeared, along with Finder’s `.DS_Store`. The managed update refused the changed library before publishing. An independent reader still found the original Finale, Intro, Élan order, and the audio and ANLZ files matched the manifest. Supporting a managed update after a player has written to the stick is still open.
+
 Use a dedicated spare USB with free export paths. A stick with an existing Rekordbox or manually copied fixture library is refused. The commands write directly to the selected destination. Keep Rekordbox closed while testing so it does not sync to the stick.
 
-For a Mac OS Extended (HFS+) stick mounted at `/Volumes/WaveboxSpare`, run the original revision first.
+To check that the edited export plays, run both revisions on a fresh Mac OS Extended (HFS+) stick while it is still connected to the Mac. Adjust `/Volumes/WaveboxSpare` to its mount path.
 
 ```sh
 cargo run --locked --bin wavebox-export-fixture -- --hfs-plus --managed original /Volumes/WaveboxSpare
-```
-
-Safely eject the stick and check **Wavebox USB Test** in the RX3’s **Playlist** browser. The order is Finale, Intro, Élan. Load Intro and confirm hot cue A at 1.000 s. Reconnect the stick to the Mac and write the edited revision.
-
-```sh
 cargo run --locked --bin wavebox-export-fixture -- --hfs-plus --managed edited /Volumes/WaveboxSpare
 ```
 
-Safely eject, reinsert in the RX3, and check for Intro, Élan, Finale and hot cue A at 1.250 s on Intro. Use the same commands without `--hfs-plus` for FAT32. If either publish was interrupted, reconnect the same drive and run recovery before testing it again.
+Safely eject the stick, insert it in the RX3, and open **Wavebox USB Test** from **Playlist**. Check for Intro, Élan, Finale and hot cue A at 1.250 s on Intro. Use the same commands without `--hfs-plus` for FAT32. If either publish was interrupted, reconnect the same drive and run recovery before testing it again.
 
 ```sh
 cargo run --locked --bin wavebox-export-fixture -- --recover /Volumes/WaveboxSpare
