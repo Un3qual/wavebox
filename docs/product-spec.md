@@ -29,9 +29,10 @@ The priority is local library management, set preparation, USB and SD export, an
 
 ### 1. First dual-format USB export
 
-- Start with a headless exporter using `rbox`, then build a single GPUI preparation deck. Import local tracks and a Rekordbox XML playlist, preview the waveform, edit and persist cues, a loop, and a beatgrid, and produce Device Library and OneLibrary from one playlist snapshot.
+- Start with a headless dual-format exporter, add safe re-export and recovery, then build a single GPUI preparation deck. Import local tracks and a Rekordbox XML playlist, preview the waveform, edit and persist cues, a loop, and a beatgrid, and produce Device Library and OneLibrary from one playlist snapshot.
 - Follow the approved brief for export safety, fixture inputs, tests, and sequencing. RX3 hardware playback and independent OneLibrary software verification are sufficient for this milestone. A modern player's hardware support is claimed after its physical playback check. [Approved detailed design](superpowers/specs/2026-12-03-wavebox-dual-format-export-design.md)
-- The first implementation plan covers the headless fixture and its compatibility checks. [Dual-format export fixture implementation plan](superpowers/plans/2026-12-03-dual-format-export-fixture.md)
+- The headless fixture loads through **Songs** on the XDJ-RX3 with a waveform, hot cues, and memory cues. [Fixture implementation plan](superpowers/plans/2026-12-03-dual-format-export-fixture.md) · [Verification record](testing/usb-export-fixture.md)
+- The next increment covers updating the same Wavebox-managed destination and recovering after an interrupted publish. [Managed re-export spec](superpowers/specs/2026-12-03-wavebox-managed-export.md) · [Implementation plan](superpowers/plans/2026-12-03-managed-usb-re-export.md)
 
 ### 2. Library migration and set preparation
 
