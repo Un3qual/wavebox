@@ -4,11 +4,11 @@ use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
 use super::Side;
 use crate::desktop::{
-    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, TrackId, WARNING, audio::LoopFrames,
-    header_button, preparation::HOT_SLOTS, wave_pointer::WaveDeck,
+    ACCENT, Icon, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
+    audio::LoopFrames, icon_button, preparation::HOT_SLOTS, wave_pointer::WaveDeck,
 };
 
-const LOOP_COLOR: u32 = 0xdac188;
+const LOOP_COLOR: u32 = 0xceced4;
 
 enum HotPad {
     Empty,
@@ -288,6 +288,8 @@ impl PreviewDeck {
                         let pad = hot_pad(loaded, slot);
                         let enabled =
                             can_launch && (!matches!(pad, HotPad::Empty) || !self.editor.saving);
+                        let assigned = matches!(&pad, HotPad::Assigned(_));
+                        let is_loop = matches!(&pad, HotPad::Assigned(HotMark::Loop(_)));
                         let (label, color) = match pad {
                             HotPad::Assigned(HotMark::Cue(_)) => (label.to_owned(), ACCENT),
                             HotPad::Assigned(HotMark::Loop(_)) => (label.to_owned(), LOOP_COLOR),
@@ -303,7 +305,8 @@ impl PreviewDeck {
                             .size(px(26.0))
                             .rounded_sm()
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(if is_loop { LOOP_COLOR } else { LINE }))
+                            .when(assigned, |pad| pad.bg(rgb(SELECTED)))
                             .text_xs()
                             .text_color(rgb(color))
                             .child(label)
@@ -330,7 +333,8 @@ impl PreviewDeck {
                     .gap_1()
                     .child(loop_button(
                         "perf-previous-loop",
-                        "‹",
+                        Icon::Previous,
+                        "Previous saved loop",
                         can_launch && index > 0,
                         cx.listener(move |deck, _, window, cx| {
                             deck.table_focus.focus(window);
@@ -348,7 +352,8 @@ impl PreviewDeck {
                     )
                     .child(loop_button(
                         "perf-next-loop",
-                        "›",
+                        Icon::Next,
+                        "Next saved loop",
                         can_launch && index + 1 < count,
                         cx.listener(move |deck, _, window, cx| {
                             deck.table_focus.focus(window);
@@ -357,39 +362,43 @@ impl PreviewDeck {
                     ))
                     .child(loop_button(
                         "perf-engage-loop",
-                        "Loop",
+                        Icon::Loop,
+                        "Engage saved loop",
                         can_engage,
                         cx.listener(move |deck, _, window, cx| {
                             deck.table_focus.focus(window);
                             deck.engage_saved_loop(side, cx);
                         }),
                     ))
-                    .when(active.is_some(), |row| {
-                        row.child(
-                            header_button("perf-exit-loop", "Exit loop")
-                                .px_2()
-                                .h_6()
-                                .text_color(rgb(LOOP_COLOR))
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    deck.exit_performance_loop(side, cx);
-                                })),
+                    .child(
+                        loop_button(
+                            "perf-exit-loop",
+                            Icon::ExitLoop,
+                            "Exit loop",
+                            active.is_some(),
+                            cx.listener(move |deck, _, window, cx| {
+                                deck.table_focus.focus(window);
+                                deck.exit_performance_loop(side, cx);
+                            }),
                         )
-                    }),
+                        .when(active.is_some(), |button| button.bg(rgb(SELECTED))),
+                    ),
             )
     }
 }
 
 fn loop_button(
     id: &'static str,
+    glyph: Icon,
     label: &'static str,
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let button = header_button(id, label).px_2().h_6();
+    let button = icon_button(id, glyph, label).h_6();
     if enabled {
         button.on_click(handler)
     } else {
-        button.text_color(rgb(MUTED)).cursor_default()
+        button.opacity(0.45).cursor_default()
     }
 }
 

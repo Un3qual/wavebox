@@ -10,7 +10,7 @@ use crate::{
     rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TrackRow, header_button};
+use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TrackRow};
 
 #[derive(Default)]
 pub(super) struct Library {
@@ -246,7 +246,9 @@ impl PreviewDeck {
                                 .child(source),
                         )
                 })
-                .when(active, |row| row.bg(rgb(0x25332c)).text_color(rgb(ACCENT)))
+                .when(active, |row| {
+                    row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                })
                 .on_click(cx.listener(move |deck, _, window, cx| {
                     deck.open_playlist(id, cx);
                     deck.table_focus.focus(window);
@@ -271,7 +273,7 @@ impl PreviewDeck {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0x181c1e))
+            .bg(gpui::rgba(0x131315c4))
             .border_r_1()
             .border_color(rgb(LINE))
             .child(
@@ -280,14 +282,16 @@ impl PreviewDeck {
                     .px_4()
                     .flex()
                     .items_center()
+                    .gap_2()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(super::icon(super::Icon::Playlist, MUTED))
                     .child(label),
             )
             .child(content)
             .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
                 if self.library.import.is_some() {
-                    header_button("cancel-import", "Cancel import")
+                    super::icon_label("cancel-import", super::Icon::Close, "Cancel import")
                         .w_full()
                         .on_click(cx.listener(|deck, _, _, cx| {
                             if !deck.library.busy {
@@ -296,7 +300,7 @@ impl PreviewDeck {
                             }
                         }))
                 } else {
-                    header_button("import-xml", "Import Rekordbox XML")
+                    super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox XML")
                         .w_full()
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx)))
                 },
@@ -313,6 +317,7 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .gap_3()
         .px_3()
         .h_8()
+        .rounded_md()
         .border_b_1()
         .border_color(rgb(LINE))
         .cursor_pointer()

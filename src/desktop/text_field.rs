@@ -254,10 +254,14 @@ impl Render for TextField {
             .flex()
             .items_center()
             .h_8()
-            .rounded_sm()
+            .rounded_md()
+            .gap_2()
             .border_1()
             .border_color(rgb(if focused { ACCENT } else { LINE }))
             .bg(rgb(SURFACE))
+            .when(self.scope == "TrackSearch", |field| {
+                field.child(super::icon(super::Icon::Search, MUTED))
+            })
             .px_2()
             .text_sm()
             .overflow_hidden()
@@ -371,7 +375,7 @@ impl Render for TextField {
                             let color = if selection.is_empty() {
                                 ACCENT
                             } else {
-                                0x34463a
+                                0x55555a
                             };
                             window.paint_quad(fill(
                                 Bounds::new(point(left, bounds.top()), size(width, height)),

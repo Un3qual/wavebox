@@ -120,9 +120,9 @@ pub(super) fn paint_timeline(
         window.paint_quad(fill(
             Bounds::new(point(x, bounds.top()), size(px(1.0), height)),
             if tick.downbeat {
-                rgba(0xc4dba5a0)
+                rgba(0xf0f0f195)
             } else {
-                rgba(0x97aebf46)
+                rgba(0xccccd244)
             },
         ));
     }

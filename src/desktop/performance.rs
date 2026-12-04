@@ -10,10 +10,11 @@ use gpui::{
 use crate::{TrackPreparation, catalog_track_preparation};
 
 use super::{
-    ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SURFACE, TrackId, TrackRow, WARNING,
+    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
+    TrackRow, WARNING, WELL,
     audio::{PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
-    clock, header_button,
+    clock, glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::paint_marks,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
 };
@@ -434,35 +435,66 @@ impl PreviewDeck {
     }
 
     pub(super) fn render_mode_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let drag_region = |region: gpui::Div| {
+            region.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        };
         div()
             .flex_none()
-            .h_9()
+            .h(px(52.0))
             .flex()
             .items_center()
             .px_4()
-            .gap_2()
-            .border_b_1()
-            .border_color(rgb(LINE))
+            .gap_3()
+            .child(drag_region(
+                div()
+                    .when(cfg!(target_os = "macos"), |brand| brand.pl(px(71.0)))
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(icon(Icon::Wave, ACCENT))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child("Wavebox"),
+                    ),
+            ))
             .child(
-                header_button("preparation-mode", "Preparation")
-                    .when(!self.performance.active, |button| {
-                        button.text_color(rgb(ACCENT))
-                    })
-                    .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.switch_performance(false, window, cx)
-                    })),
-            )
-            .child(
-                header_button("performance-mode", "Performance")
-                    .when(self.performance.active, |button| {
-                        button.text_color(rgb(ACCENT))
-                    })
-                    .on_click(
-                        cx.listener(|deck, _, window, cx| {
-                            deck.switch_performance(true, window, cx)
-                        }),
+                div()
+                    .flex()
+                    .gap_1()
+                    .items_center()
+                    .p_1()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(WELL))
+                    .child(
+                        icon_label("preparation-mode", Icon::Sliders, "Preparation")
+                            .h_7()
+                            .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.switch_performance(false, window, cx)
+                            })),
+                    )
+                    .child(
+                        icon_label("performance-mode", Icon::Mixer, "Performance")
+                            .h_7()
+                            .when(self.performance.active, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.switch_performance(true, window, cx)
+                            })),
                     ),
             )
+            .child(drag_region(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .when(cfg!(target_os = "macos"), |spacer| spacer.pr(px(71.0))),
+            ))
     }
 
     pub(super) fn render_performance(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -470,8 +502,11 @@ impl PreviewDeck {
             .flex_none()
             .flex()
             .flex_col()
-            .bg(rgb(0x171c1e))
-            .border_b_1()
+            .mx_3()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(glass())
+            .border_1()
             .border_color(rgb(LINE))
             .child(
                 div()
@@ -534,7 +569,15 @@ impl PreviewDeck {
                     Side::B => "B",
                 }),
         );
-        let surface = div().h_full().flex_1().min_w_0().bg(rgb(SURFACE));
+        let surface = div()
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(WELL));
         if let Some(loaded) = &channel.loaded {
             let audio = &loaded.audio;
             let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
@@ -560,8 +603,8 @@ impl PreviewDeck {
             });
             let entity = cx.weak_entity();
             let color = match side {
-                Side::A => 0xacca97,
-                Side::B => 0x8bbfc4,
+                Side::A => 0xe3e3e5,
+                Side::B => 0x9c9ca3,
             };
 
             lane = lane.child(
@@ -652,7 +695,7 @@ impl PreviewDeck {
             .flex_col()
             .gap_1()
             .px_4()
-            .py_1();
+            .py_2();
         let Some(loaded) = &channel.loaded else {
             return panel
                 .child(title)
@@ -691,18 +734,19 @@ impl PreviewDeck {
                     .items_center()
                     .gap_2()
                     .child(
-                        header_button("play-deck", if playing { "Pause" } else { "Play" })
-                            .px_2()
-                            .text_color(rgb(if can_play { ACCENT } else { MUTED }))
+                        play_button("play-deck", playing)
+                            .when(!can_play, |button| button.opacity(0.5))
                             .on_click(
                                 cx.listener(move |deck, _, _, cx| {
                                     deck.toggle_performance(side, cx)
                                 }),
                             ),
                     )
-                    .child(header_button("start-deck", "To start").px_2().on_click(
-                        cx.listener(move |deck, _, _, cx| deck.seek_performance(side, 0.0, cx)),
-                    ))
+                    .child(
+                        icon_button("start-deck", Icon::Start, "Go to start").on_click(
+                            cx.listener(move |deck, _, _, cx| deck.seek_performance(side, 0.0, cx)),
+                        ),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -718,9 +762,10 @@ impl PreviewDeck {
                             )),
                     )
                     .child(
-                        header_button("vinyl-mode", "Vinyl")
-                            .px_2()
-                            .text_color(rgb(if channel.vinyl { ACCENT } else { MUTED }))
+                        icon_button("vinyl-mode", Icon::Disc, "Vinyl mode")
+                            .when(channel.vinyl, |button| {
+                                button.bg(rgb(SELECTED)).border_1().border_color(rgb(MUTED))
+                            })
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.finish_wave_for(WaveDeck::Performance(side));
                                 let channel = &mut deck.performance.channels[side as usize];
@@ -752,15 +797,16 @@ impl PreviewDeck {
                         cx,
                     )))
                     .child(
-                        header_button("reset-tempo", "Reset")
-                            .px_2()
-                            .on_click(cx.listener(move |deck, _, _, cx| {
+                        icon_button("reset-tempo", Icon::Reset, "Reset tempo").on_click(
+                            cx.listener(move |deck, _, _, cx| {
                                 if deck.performance.active {
                                     deck.performance.set_fader(Fader::Tempo(side), 0.5);
                                     cx.notify();
                                 }
-                            })),
+                            }),
+                        ),
                     )
+                    .child(div().text_xs().px_1().text_color(rgb(MUTED)).child("Bend"))
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
@@ -785,15 +831,15 @@ impl PreviewDeck {
     }
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
-        let (id, label) = match direction {
-            Bend::Slower => ("bend-slower", "Bend −"),
-            Bend::Faster => ("bend-faster", "Bend +"),
+        let (id, glyph, label) = match direction {
+            Bend::Slower => ("bend-slower", Icon::Minus, "Hold to bend slower"),
+            Bend::Faster => ("bend-faster", Icon::Plus, "Hold to bend faster"),
         };
-        header_button(id, label)
-            .px_2()
+        icon_button(id, glyph, label)
+            .w_6()
             .when(
                 self.performance.bending == Some((side, direction)),
-                |button| button.text_color(rgb(ACCENT)),
+                |button| button.bg(rgb(SELECTED)),
             )
             .on_mouse_down(
                 MouseButton::Left,
@@ -819,14 +865,14 @@ impl PreviewDeck {
                     let y = bounds.top() + bounds.size.height / 2.0;
                     window.paint_quad(fill(
                         Bounds::new(point(left, y - px(1.0)), size(width, px(2.0))),
-                        rgb(MUTED),
+                        rgb(0x66666a),
                     ));
                     window.paint_quad(fill(
                         Bounds::new(
-                            point(left + width * value - px(5.0), y - px(6.0)),
-                            size(px(10.0), px(12.0)),
+                            point(left + width * value - px(3.0), y - px(6.0)),
+                            size(px(6.0), px(12.0)),
                         ),
-                        rgb(ACCENT),
+                        rgb(FOREGROUND),
                     ));
                     let on_press = entity.clone();
                     let on_move = entity.clone();

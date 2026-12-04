@@ -5,6 +5,7 @@ mod library;
 mod loops;
 mod performance;
 mod preparation;
+mod style;
 mod text_field;
 mod wave_pointer;
 mod waveform;
@@ -14,8 +15,8 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time:
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
     MouseButton, Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBounds, WindowOptions, actions, canvas, div, fill, point, prelude::*, px, relative, rgb,
-    size, uniform_list,
+    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, fill, point,
+    prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 
 use crate::{
@@ -31,13 +32,10 @@ use text_field::TextField;
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
 use waveform::{WaveRange, Waveform, paint_columns};
 
-const BACKGROUND: u32 = 0x141719;
-const SURFACE: u32 = 0x191e21;
-const LINE: u32 = 0x2a3136;
-const FOREGROUND: u32 = 0xf0f1ec;
-const MUTED: u32 = 0xa2adb0;
-const ACCENT: u32 = 0xbaf4a5;
-const WARNING: u32 = 0xf0b69e;
+use style::{
+    ACCENT, FOREGROUND, HOVER, Icon, Icons, LINE, MUTED, SELECTED, SURFACE, WARNING, WELL, glass,
+    header_button, icon, icon_button, icon_label, play_button,
+};
 
 actions!(
     preview,
@@ -81,7 +79,8 @@ pub fn run_preview_deck() -> ExitCode {
 pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     let result = Rc::new(Cell::new(ExitCode::SUCCESS));
     let exit = result.clone();
-    Application::new().run(move |cx: &mut App| {
+    let app = Application::new().with_assets(Icons);
+    app.run(move |cx: &mut App| {
         cx.bind_keys([
             KeyBinding::new(
                 "space",
@@ -118,8 +117,15 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 window_min_size: Some(size(px(760.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Wavebox".into()),
-                    ..Default::default()
+                    appears_transparent: cfg!(target_os = "macos"),
+                    traffic_light_position: cfg!(target_os = "macos")
+                        .then(|| point(px(16.0), px(20.0))),
                 }),
+                window_background: if cfg!(target_os = "macos") {
+                    WindowBackgroundAppearance::Blurred
+                } else {
+                    WindowBackgroundAppearance::Opaque
+                },
                 ..Default::default()
             },
             |window, cx| {
@@ -506,7 +512,11 @@ impl PreviewDeck {
             .flex_1()
             .min_h(px(98.0))
             .w_full()
-            .bg(rgb(SURFACE))
+            .bg(rgb(WELL))
+            .rounded_md()
+            .overflow_hidden()
+            .border_1()
+            .border_color(rgb(LINE))
             .cursor_grab()
             .when(self.waveform_grabbed(WaveDeck::Preview), |surface| {
                 surface.cursor_grabbing()
@@ -557,8 +567,11 @@ impl PreviewDeck {
             .px_6()
             .py_3()
             .gap_2()
-            .bg(rgb(0x171c1e))
-            .border_b_1()
+            .mx_3()
+            .rounded_xl()
+            .overflow_hidden()
+            .bg(glass())
+            .border_1()
             .border_color(rgb(LINE))
             .child(
                 div()
@@ -586,20 +599,14 @@ impl PreviewDeck {
                     })
                     .when(loaded.is_some(), |bar| {
                         bar.child(
-                            header_button(
-                                "toggle-preparation",
-                                if self.editor.open {
-                                    "Hide preparation"
-                                } else {
-                                    "Prepare"
-                                },
-                            )
-                            .ml_auto()
-                            .flex_none()
-                            .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.editor.open = !deck.editor.open;
-                                cx.notify();
-                            })),
+                            icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
+                                .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
+                                .ml_auto()
+                                .flex_none()
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    deck.editor.open = !deck.editor.open;
+                                    cx.notify();
+                                })),
                         )
                     }),
             );
@@ -646,20 +653,16 @@ impl PreviewDeck {
                         .items_center()
                         .gap_3()
                         .child(
-                            deck_button("play-pause", if playing { "Ⅱ  Pause" } else { "▶  Play" })
-                                .w(px(88.0))
-                                .bg(rgb(ACCENT))
-                                .text_color(rgb(BACKGROUND))
-                                .hover(|button| button.bg(rgb(0xcdfabd)))
+                            play_button("play-pause", playing)
                                 .on_click(cx.listener(|deck, _, _, cx| deck.toggle(cx))),
                         )
                         .child(
-                            header_button("to-start", "To start")
+                            icon_button("to-start", Icon::Start, "Go to start")
                                 .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
                         )
                         .when(self.transport.loop_frames().is_some(), |bar| {
                             bar.child(
-                                header_button("stop-preview-loop", "Exit loop")
+                                icon_button("stop-preview-loop", Icon::ExitLoop, "Exit loop")
                                     .text_color(rgb(ACCENT))
                                     .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
                             )
@@ -747,7 +750,7 @@ impl PreviewDeck {
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
                     .when(!self.performance.active, |toolbar| {
                         toolbar.child(
-                            header_button("load-track", "Load track")
+                            icon_button("load-track", Icon::Load, "Load selected track")
                                 .when(self.browser.selected.is_none(), |button| {
                                     button.text_color(rgb(MUTED))
                                 })
@@ -760,9 +763,9 @@ impl PreviewDeck {
                     .when(self.performance.active, |toolbar| {
                         toolbar
                             .child(
-                                header_button("load-deck-a", "Load A")
+                                icon_label("load-deck-a", Icon::Load, "A")
                                     .when(self.performance.target == Side::A, |button| {
-                                        button.text_color(rgb(ACCENT))
+                                        button.bg(rgb(SELECTED))
                                     })
                                     .on_click(cx.listener(|deck, _, window, cx| {
                                         deck.table_focus.focus(window);
@@ -770,9 +773,9 @@ impl PreviewDeck {
                                     })),
                             )
                             .child(
-                                header_button("load-deck-b", "Load B")
+                                icon_label("load-deck-b", Icon::Load, "B")
                                     .when(self.performance.target == Side::B, |button| {
-                                        button.text_color(rgb(ACCENT))
+                                        button.bg(rgb(SELECTED))
                                     })
                                     .on_click(cx.listener(|deck, _, window, cx| {
                                         deck.table_focus.focus(window);
@@ -904,8 +907,8 @@ impl PreviewDeck {
             .border_b_1()
             .border_color(rgb(LINE))
             .cursor_pointer()
-            .when(selected, |row| row.bg(rgb(0x25332c)))
-            .hover(|row| row.bg(rgb(if selected { 0x314038 } else { SURFACE })))
+            .when(selected, |row| row.bg(rgb(SELECTED)))
+            .hover(|row| row.bg(rgb(if selected { SELECTED } else { HOVER })))
             .child(
                 div()
                     .w(px(36.0))
@@ -986,7 +989,11 @@ impl Render for PreviewDeck {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(BACKGROUND))
+            .bg(if cfg!(target_os = "macos") {
+                rgba(0x111112e8)
+            } else {
+                rgba(0x111112ff)
+            })
             .text_color(rgb(FOREGROUND))
             .key_context("PreviewDeck")
             .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
@@ -1065,30 +1072,17 @@ impl Render for PreviewDeck {
                 div()
                     .flex_1()
                     .min_h_0()
+                    .mt_3()
+                    .mx_3()
+                    .rounded_t_xl()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(LINE))
                     .flex()
                     .child(self.library_panel(cx))
                     .child(self.render_tracks(cx)),
             )
     }
-}
-
-fn header_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    deck_button(id, label).hover(|button| button.bg(rgb(SURFACE)))
-}
-
-fn deck_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .justify_center()
-        .h_8()
-        .px_3()
-        .rounded_sm()
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .child(label)
 }
 
 fn paint_waveform(
@@ -1121,7 +1115,7 @@ fn paint_waveform(
         range,
         range.span == 1.0,
         |fraction| {
-            if fraction < played { ACCENT } else { 0x819398 }
+            if fraction < played { ACCENT } else { 0x858589 }
         },
     );
 

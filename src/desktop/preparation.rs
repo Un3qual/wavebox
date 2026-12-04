@@ -174,7 +174,7 @@ pub(super) fn paint_preparation(
                 point(mark_x(bounds, fraction), bounds.top()),
                 size(px(1.0), bounds.size.height),
             ),
-            rgba(0x83bbc05e),
+            rgba(0xededf16e),
         ));
     }
     paint_marks(bounds, &preparation.marks, duration_us, range, None, window);
@@ -236,12 +236,12 @@ fn paint_loop_span(
     if active {
         window.paint_quad(fill(
             Bounds::new(point(x, bounds.top()), size(width, bounds.size.height)),
-            rgba(0xdac18835),
+            rgba(0xdedee743),
         ));
     }
     window.paint_quad(fill(
         Bounds::new(point(x, bounds.bottom() - px(6.0)), size(width, px(4.0))),
-        rgb(if active { 0xffde97 } else { 0xdac188 }),
+        rgb(if active { 0xffffff } else { 0xaaaaaf }),
     ));
 }
 
@@ -637,7 +637,10 @@ impl PreviewDeck {
             .flex_col()
             .border_b_1()
             .border_color(rgb(LINE))
-            .bg(rgb(0x171c1e));
+            .mx_3()
+            .mt_2()
+            .rounded_lg()
+            .bg(super::glass());
         let Some(prep) = self.preparation() else {
             return panel.child(
                 div().h_8().text_sm().text_color(rgb(MUTED)).child(
@@ -656,7 +659,7 @@ impl PreviewDeck {
             .child(
                 header_button("prepare-cues", "Cues")
                     .when(self.editor.tab == Tab::Cues, |tab| {
-                        tab.text_color(rgb(ACCENT))
+                        tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, _, cx| {
                         deck.editor.tab = Tab::Cues;
@@ -666,7 +669,7 @@ impl PreviewDeck {
             .child(
                 header_button("prepare-loops", "Loops")
                     .when(self.editor.tab == Tab::Loops, |tab| {
-                        tab.text_color(rgb(ACCENT))
+                        tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, _, cx| {
                         deck.editor.tab = Tab::Loops;
@@ -676,7 +679,7 @@ impl PreviewDeck {
             .child(
                 header_button("prepare-grid", "Beatgrid")
                     .when(self.editor.tab == Tab::Beatgrid, |tab| {
-                        tab.text_color(rgb(ACCENT))
+                        tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, _, cx| {
                         deck.editor.tab = Tab::Beatgrid;
@@ -759,7 +762,9 @@ impl PreviewDeck {
                             .w_8()
                             .px_0()
                             .text_color(rgb(if assigned { ACCENT } else { MUTED }))
-                            .when(self.editor.cue == target, |button| button.bg(rgb(0x25332c)))
+                            .when(self.editor.cue == target, |button| {
+                                button.bg(rgb(super::SELECTED))
+                            })
                             .on_click(
                                 self.edit_click(cx, move |deck, cx| deck.select_cue(target, cx)),
                             )
