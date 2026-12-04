@@ -1,37 +1,65 @@
 use std::{
+    error::Error,
+    fs::File,
     num::NonZeroU32,
+    path::Path,
     sync::{Arc, mpsc},
+    time::Duration,
 };
 
 use rodio::{
-    Player,
+    Decoder, Player, Source,
     buffer::SamplesBuffer,
     nz,
-    stream::{DeviceSinkBuilder, DeviceSinkError, MixerDeviceSink},
+    stream::{DeviceSinkBuilder, MixerDeviceSink},
 };
 
-use crate::fixture::{FIXTURE_TRACKS, SAMPLE_RATE, fixture_samples};
+use crate::fixture::{SAMPLE_RATE, fixture_samples};
 
-const PREVIEW_SAMPLE_RATE: NonZeroU32 = NonZeroU32::new(SAMPLE_RATE).unwrap();
+type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
-pub(super) struct PreviewTrack {
-    pub title: &'static str,
-    pub samples: Vec<f32>,
+pub(super) struct PreviewAudio {
+    buffer: SamplesBuffer,
+    pub frames: usize,
+    pub sample_rate: NonZeroU32,
     pub waveform: Arc<[f32]>,
 }
 
-pub(super) fn tracks() -> [PreviewTrack; FIXTURE_TRACKS.len()] {
-    FIXTURE_TRACKS.map(|track| {
-        let samples: Vec<_> = fixture_samples(track.tone_hz)
+impl PreviewAudio {
+    pub fn fixture(tone_hz: u16) -> Self {
+        let samples = fixture_samples(tone_hz)
             .map(|sample| f32::from(sample) / 32_768.0)
             .collect();
+        Self::new(samples, nz!(1), NonZeroU32::new(SAMPLE_RATE).unwrap())
+    }
+
+    pub fn from_file(path: &Path) -> AudioResult<Self> {
+        let decoder = Decoder::try_from(File::open(path)?)?;
+        let channels = decoder.channels();
+        let sample_rate = decoder.sample_rate();
+        let mut samples: Vec<_> = decoder.collect();
+        let channels_per_frame = usize::from(channels.get());
+        samples.truncate(samples.len() / channels_per_frame * channels_per_frame);
+        if samples.is_empty() {
+            return Err("No audio frames were decoded".into());
+        }
+        Ok(Self::new(samples, channels, sample_rate))
+    }
+
+    fn new(samples: Vec<f32>, channels: rodio::ChannelCount, sample_rate: NonZeroU32) -> Self {
+        let frames = samples.len() / usize::from(channels.get());
         let waveform = peaks(&samples, 480).into();
-        PreviewTrack {
-            title: track.title,
-            samples,
+        Self {
+            buffer: SamplesBuffer::new(channels, sample_rate, samples),
+            frames,
+            sample_rate,
             waveform,
         }
-    })
+    }
+
+    pub fn duration_at(&self, frame: usize) -> Duration {
+        Duration::from_secs_f64(frame as f64 / f64::from(self.sample_rate.get()))
+    }
 }
 
 fn peaks(samples: &[f32], columns: usize) -> Vec<f32> {
@@ -66,34 +94,35 @@ impl Transport {
         self.player.as_ref().is_some_and(|player| !player.empty())
     }
 
-    pub fn frame(&self, frames: usize) -> usize {
+    pub fn frame(&self, frames: usize, rate: NonZeroU32) -> usize {
         match &self.player {
             Some(player) if player.empty() => frames,
             Some(player) => {
-                let played = (player.get_pos().as_secs_f64() * f64::from(SAMPLE_RATE)) as usize;
+                let played = (player.get_pos().as_secs_f64() * f64::from(rate.get())) as usize;
                 self.anchor.saturating_add(played).min(frames)
             }
             None => self.anchor,
         }
     }
 
-    pub fn toggle(&mut self, samples: &[f32]) -> Result<(), DeviceSinkError> {
+    pub fn toggle(&mut self, audio: &PreviewAudio) -> AudioResult<()> {
+        let frame = self.frame(audio.frames, audio.sample_rate);
         if self.is_playing() {
-            self.stop_at(self.frame(samples.len()));
+            self.stop_at(frame);
             return Ok(());
         }
-        if self.frame(samples.len()) == samples.len() {
+        if frame == audio.frames {
             self.stop_at(0);
         }
-        self.play(samples)
+        self.play(audio)
     }
 
-    pub fn seek(&mut self, fraction: f32, samples: &[f32]) -> Result<(), DeviceSinkError> {
+    pub fn seek(&mut self, fraction: f32, audio: &PreviewAudio) -> AudioResult<()> {
         let resume = self.is_playing();
-        let frame = frame_at(fraction, samples.len());
+        let frame = frame_at(fraction, audio.frames);
         self.stop_at(frame);
-        if resume && frame < samples.len() {
-            self.play(samples)?;
+        if resume && frame < audio.frames {
+            self.play(audio)?;
         }
         Ok(())
     }
@@ -105,13 +134,13 @@ impl Transport {
         self.anchor = frame;
     }
 
-    pub fn tick(&mut self, frames: usize) -> Result<bool, String> {
+    pub fn tick(&mut self, frames: usize, rate: NonZeroU32) -> Result<bool, String> {
         if let Some(error) = self
             .stream_errors
             .as_ref()
             .and_then(|errors| errors.try_recv().ok())
         {
-            self.stop_at(self.frame(frames));
+            self.stop_at(self.frame(frames, rate));
             self.output = None;
             self.stream_errors = None;
             return Err(error);
@@ -125,7 +154,7 @@ impl Transport {
         Ok(true)
     }
 
-    fn play(&mut self, samples: &[f32]) -> Result<(), DeviceSinkError> {
+    fn play(&mut self, audio: &PreviewAudio) -> AudioResult<()> {
         if self.output.is_none() {
             let (sender, errors) = mpsc::sync_channel(1);
             let output = DeviceSinkBuilder::from_default_device()?
@@ -138,12 +167,9 @@ impl Transport {
         }
         if let Some(output) = &self.output {
             let player = Player::connect_new(output.mixer());
-            // Build the short preview buffer before handing it to the mixer.
-            player.append(SamplesBuffer::new(
-                nz!(1),
-                PREVIEW_SAMPLE_RATE,
-                samples[self.anchor..].to_vec(),
-            ));
+            let mut buffer = audio.buffer.clone();
+            buffer.try_seek(audio.duration_at(self.anchor))?;
+            player.append(buffer);
             self.player = Some(player);
         }
         Ok(())
@@ -153,6 +179,33 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imported_stereo_wav_uses_its_own_frame_count_and_rate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 48_000,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        for _ in 0..4_800 {
+            writer.write_sample(0i16).unwrap();
+            writer.write_sample(i16::MAX).unwrap();
+        }
+        writer.finalize().unwrap();
+        let audio = PreviewAudio::from_file(&path).unwrap();
+        assert_eq!(audio.frames, 4_800);
+        assert_eq!(audio.sample_rate.get(), 48_000);
+        assert_eq!(audio.duration_at(audio.frames), Duration::from_millis(100));
+        assert_eq!(audio.buffer.channels().get(), 2);
+        assert!(audio.waveform.iter().all(|peak| *peak > 0.9));
+    }
 
     #[test]
     fn waveform_captures_each_bucket_and_the_last_sample() {
@@ -178,10 +231,13 @@ mod tests {
             ..Transport::default()
         };
         sender.send("device disconnected".to_owned()).unwrap();
-        assert_eq!(transport.tick(1_000), Err("device disconnected".to_owned()));
-        assert_eq!(transport.frame(1_000), 441);
+        assert_eq!(
+            transport.tick(1_000, nz!(44_100)),
+            Err("device disconnected".to_owned())
+        );
+        assert_eq!(transport.frame(1_000, nz!(44_100)), 441);
         assert!(!transport.is_playing());
         assert!(transport.stream_errors.is_none());
-        assert_eq!(transport.tick(1_000), Ok(false));
+        assert_eq!(transport.tick(1_000, nz!(44_100)), Ok(false));
     }
 }

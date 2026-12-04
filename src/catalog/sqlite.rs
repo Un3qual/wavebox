@@ -1,4 +1,4 @@
-use std::{collections::HashMap, path::Path};
+use std::{collections::HashMap, io::ErrorKind, path::Path};
 
 use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection,
@@ -23,41 +23,160 @@ fn catalog_url(path: &Path) -> Result<url::Url> {
     url::Url::from_file_path(&path).map_err(|_| invalid("Invalid catalog path").into())
 }
 
-fn initialize(connection: &mut SqliteConnection) -> Result<()> {
+fn catalog_version(connection: &mut SqliteConnection) -> Result<(i64, i64)> {
     let app = sql_query("SELECT application_id AS id FROM pragma_application_id")
         .get_result::<Id>(connection)?
         .id;
     let version = sql_query("SELECT user_version AS id FROM pragma_user_version")
         .get_result::<Id>(connection)?
         .id;
-    match (app, version) {
+    Ok((app, version))
+}
+
+fn check_catalog(connection: &mut SqliteConnection) -> Result<()> {
+    match catalog_version(connection)? {
         (APPLICATION_ID, SCHEMA_VERSION) => Ok(()),
-        (0, 0)
-            if sql_query("SELECT COUNT(*) AS id FROM sqlite_schema")
-                .get_result::<Id>(connection)?
-                .id
-                == 0 =>
-        {
-            connection.batch_execute(include_str!("schema_v1.sql"))?;
-            connection.batch_execute(&format!(
-                "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
-            ))?;
-            Ok(())
-        }
-        (APPLICATION_ID, _) => {
+        (APPLICATION_ID, version) => {
             Err(invalid(format!("Unsupported Wavebox catalog version {version}")).into())
         }
         _ => Err(invalid("The destination already contains an unrelated SQLite database").into()),
     }
 }
 
+fn open_read_only(path: &Path) -> Result<SqliteConnection> {
+    let mut url = catalog_url(path)?;
+    url.set_query(Some("mode=ro"));
+    let mut connection = SqliteConnection::establish(url.as_str())?;
+    check_catalog(&mut connection)?;
+    Ok(connection)
+}
+
+#[derive(Debug)]
+pub struct CatalogPlaylist {
+    pub id: i64,
+    pub path: Vec<String>,
+    pub source: String,
+}
+
+/// Open an existing catalog read-only and list the imported playlists.
+pub fn catalog_playlists(path: &Path) -> Result<Vec<CatalogPlaylist>> {
+    #[derive(QueryableByName)]
+    struct Row {
+        #[diesel(sql_type = BigInt)]
+        id: i64,
+        #[diesel(sql_type = Text)]
+        path_json: String,
+        #[diesel(sql_type = Text)]
+        source: String,
+    }
+
+    let mut connection = open_read_only(path)?;
+    let rows = sql_query(
+        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
+         JOIN sources s ON s.id = p.source_id ORDER BY p.id",
+    )
+    .load::<Row>(&mut connection)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(CatalogPlaylist {
+                id: row.id,
+                path: serde_json::from_str(&row.path_json)?,
+                source: row.source,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, QueryableByName)]
+pub struct CatalogTrack {
+    #[diesel(sql_type = BigInt)]
+    pub id: i64,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub title: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub artist: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub album: Option<String>,
+    #[diesel(sql_type = Text)]
+    pub location: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub local_path: Option<String>,
+    #[diesel(sql_type = Nullable<Double>)]
+    pub bpm: Option<f64>,
+}
+
+/// Read tracks in playlist order, including repeated entries, from the saved catalog.
+pub fn catalog_playlist_tracks(path: &Path, id: i64) -> Result<Vec<CatalogTrack>> {
+    let mut connection = open_read_only(path)?;
+    let tracks = sql_query(
+        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path,
+           (SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1) AS bpm
+         FROM playlist_entries e JOIN tracks t ON t.id = e.track_id
+         WHERE e.playlist_id = ? ORDER BY e.position",
+    )
+    .bind::<BigInt, _>(id)
+    .load(&mut connection)?;
+    Ok(tracks)
+}
+
 pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
-    let url = catalog_url(path)?;
+    let path = std::path::absolute(path)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| invalid("Invalid catalog filename"))?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| invalid("Invalid catalog directory"))?
+        .canonicalize()?;
+    let path = parent.join(file_name);
+    for input in std::iter::once(imported.source.as_path()).chain(
+        imported
+            .tracks
+            .values()
+            .filter_map(|track| track.local_path.as_deref()),
+    ) {
+        if path == input || same_file::is_same_file(&path, input).unwrap_or(false) {
+            return Err(invalid(format!(
+                "Catalog destination refers to input file {}",
+                input.display()
+            ))
+            .into());
+        }
+    }
+    let destination_exists = match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
+    if !destination_exists {
+        // Build newly created catalogs beside their destination and publish without overwriting.
+        let staged = tempfile::NamedTempFile::new_in(parent)?;
+        let id = write_catalog(staged.path(), imported, true)?;
+        match staged.persist_noclobber(&path) {
+            Ok(_) => return Ok(id),
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    drop(open_read_only(&path)?);
+    write_catalog(&path, imported, false)
+}
+
+fn write_catalog(path: &Path, imported: &PlaylistImport, new: bool) -> Result<i64> {
+    let mut url = catalog_url(path)?;
+    url.set_query(Some("mode=rw"));
     let mut connection = SqliteConnection::establish(url.as_str())?;
     connection.batch_execute("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     connection.immediate_transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(
         |connection| {
-            initialize(connection)?;
+            if new {
+                connection.batch_execute(include_str!("schema_v1.sql"))?;
+                connection.batch_execute(&format!(
+                    "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
+                ))?;
+            } else {
+                check_catalog(connection)?;
+            }
             refresh_playlist(connection, imported)
         },
     )

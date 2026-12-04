@@ -159,6 +159,27 @@ fn reopens_ordered_metadata_cues_loops_and_grid() {
     );
     assert_eq!(fs::read_to_string(&fixture.xml).unwrap(), fixture.original);
     assert_eq!(fs::read(&fixture.audio).unwrap(), audio);
+
+    let paths = wavebox::rekordbox_playlist_paths(&fixture.xml).unwrap();
+    assert_eq!(
+        paths,
+        [
+            vec!["Test & Sets", "A/B"],
+            vec!["Test & Sets", "Empty"],
+            vec!["Other", "A/B"]
+        ]
+    );
+    let playlists = wavebox::catalog_playlists(&fixture.catalog).unwrap();
+    assert_eq!(playlists.len(), 1);
+    assert_eq!(playlists[0].path, ["Test & Sets", "A/B"]);
+    let tracks = wavebox::catalog_playlist_tracks(&fixture.catalog, playlists[0].id).unwrap();
+    assert_eq!(tracks[0].id, tracks[2].id);
+    assert_eq!(tracks[0].bpm, Some(120.0));
+    assert_eq!(
+        tracks[0].local_path.as_deref().map(Path::new),
+        Some(fixture.audio.as_path())
+    );
+    assert_eq!(tracks[1].title.as_deref(), Some("Missing"));
 }
 
 #[test]
@@ -205,6 +226,24 @@ fn rejects_unrelated_databases_and_rolls_back_failed_refreshes() {
         "SELECT name AS value FROM sqlite_schema WHERE type='table'",
     );
     assert_eq!(tables, ["unrelated"]);
+
+    let fixture = Fixture::new();
+    sql_query("VACUUM").execute(&mut fixture.connect()).unwrap();
+    let unrelated = fs::read(&fixture.catalog).unwrap();
+    assert!(!fixture.import().status.success());
+    assert_eq!(fs::read(&fixture.catalog).unwrap(), unrelated);
+
+    let fixture = Fixture::new();
+    fs::write(&fixture.audio, b"").unwrap();
+    assert!(
+        wavebox::import_rekordbox_playlist(
+            &fixture.xml,
+            &fixture.audio,
+            &["Test & Sets".into(), "A/B".into()]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&fixture.audio).unwrap(), b"");
 
     let fixture = Fixture::new();
     succeeded(fixture.import());

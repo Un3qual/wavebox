@@ -1,133 +1,102 @@
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
+use std::fs;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use roxmltree::{Document, Node};
 use url::Url;
 
 use super::{
     GridAnchor, ImportWarning, ImportedTrack, PlaylistImport, PositionMark, Result, invalid,
 };
 
-#[derive(Deserialize)]
-enum Document {
-    #[serde(rename = "DJ_PLAYLISTS")]
-    DjPlaylists(CollectionExport),
-}
+type XmlNode<'a> = Node<'a, 'a>;
 
-#[derive(Deserialize)]
-struct CollectionExport {
-    #[serde(rename = "COLLECTION")]
-    collection: Collection,
-    #[serde(rename = "PLAYLISTS")]
-    playlists: Playlists,
-}
-
-#[derive(Deserialize)]
-struct Collection {
-    #[serde(rename = "TRACK", default)]
-    tracks: Vec<XmlTrack>,
-}
-
-#[derive(Deserialize)]
-struct Playlists {
-    #[serde(rename = "NODE")]
-    root: Node,
-}
-
-#[derive(Deserialize)]
-struct Node {
-    #[serde(rename = "@Name")]
-    name: String,
-    #[serde(rename = "@Type")]
-    node_type: String,
-    #[serde(rename = "@KeyType")]
-    key_type: Option<String>,
-    #[serde(rename = "NODE", default)]
-    children: Vec<Node>,
-    #[serde(rename = "TRACK", default)]
-    entries: Vec<Key>,
-}
-
-#[derive(Deserialize)]
-struct Key {
-    #[serde(rename = "@Key")]
-    value: String,
-}
-
-#[derive(Deserialize)]
-struct XmlTrack {
-    #[serde(rename = "@TrackID")]
-    id: Option<String>,
-    #[serde(rename = "@Location")]
-    location: Option<String>,
-    #[serde(rename = "@Name")]
-    title: Option<String>,
-    #[serde(rename = "@Artist")]
-    artist: Option<String>,
-    #[serde(rename = "@Album")]
-    album: Option<String>,
-    #[serde(rename = "$value", default)]
-    preparation: Vec<Preparation>,
-}
-
-#[derive(Deserialize)]
-enum Preparation {
-    #[serde(rename = "POSITION_MARK")]
-    Mark(XmlMark),
-    #[serde(rename = "TEMPO")]
-    Grid(XmlGrid),
-    #[serde(other)]
-    Other,
-}
-
-#[derive(Deserialize)]
-struct XmlMark {
-    #[serde(rename = "@Name", default)]
-    name: String,
-    #[serde(rename = "@Type")]
-    kind: Option<String>,
-    #[serde(rename = "@Num")]
-    slot: Option<String>,
-    #[serde(rename = "@Start")]
-    start: Option<String>,
-    #[serde(rename = "@End")]
-    end: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct XmlGrid {
-    #[serde(rename = "@Inizio")]
-    start: Option<String>,
-    #[serde(rename = "@Bpm")]
-    bpm: Option<String>,
-    #[serde(rename = "@Metro")]
-    meter: Option<String>,
-    #[serde(rename = "@Battito")]
-    beat: Option<String>,
-}
-
-fn read_document(path: &Path) -> Result<CollectionExport> {
-    let file = File::open(path)?;
-    let mut reader = quick_xml::reader::NsReader::from_reader(BufReader::new(file));
-    reader.config_mut().trim_text(true);
-    let mut xml = quick_xml::de::Deserializer::buffering(reader);
-    let Document::DjPlaylists(collection) = Document::deserialize(&mut xml)
+fn read_document<'a>(text: &'a str, path: &Path) -> Result<Document<'a>> {
+    let document = Document::parse(text)
         .map_err(|error| invalid(format!("Rekordbox XML {}: {error}", path.display())))?;
-    if !xml.is_empty() {
-        return Err(invalid("Unexpected content after the Rekordbox XML document").into());
+    if !document.root_element().has_tag_name("DJ_PLAYLISTS") {
+        return Err(invalid("Expected a DJ_PLAYLISTS root in Rekordbox XML").into());
     }
-    Ok(collection)
+    Ok(document)
+}
+
+fn children<'a, 'n>(
+    node: XmlNode<'a>,
+    tag: &'n str,
+) -> impl Iterator<Item = XmlNode<'a>> + use<'a, 'n> {
+    node.children().filter(move |node| node.has_tag_name(tag))
+}
+
+fn required_child<'a>(node: XmlNode<'a>, tag: &str) -> Result<XmlNode<'a>> {
+    let mut nodes = children(node, tag);
+    let child = nodes
+        .next()
+        .ok_or_else(|| invalid(format!("Rekordbox XML is missing {tag}")))?;
+    if nodes.next().is_some() {
+        return Err(invalid(format!("Rekordbox XML contains more than one {tag}")).into());
+    }
+    Ok(child)
+}
+
+fn playlist_root<'a>(document: &'a Document<'_>) -> Result<XmlNode<'a>> {
+    required_child(
+        required_child(document.root_element(), "PLAYLISTS")?,
+        "NODE",
+    )
+}
+
+pub(super) fn playlist_paths(path: &Path) -> Result<Vec<Vec<String>>> {
+    fn collect(node: XmlNode<'_>, path: &mut Vec<String>, playlists: &mut Vec<Vec<String>>) {
+        for child in children(node, "NODE") {
+            let Some(name) = child.attribute("Name") else {
+                continue;
+            };
+            path.push(name.to_owned());
+            match child.attribute("Type") {
+                Some("0") => collect(child, path, playlists),
+                Some("1") => playlists.push(path.clone()),
+                _ => {}
+            }
+            path.pop();
+        }
+    }
+    let text = fs::read_to_string(path)?;
+    let document = read_document(&text, path)?;
+    let mut playlists = Vec::new();
+    collect(playlist_root(&document)?, &mut Vec::new(), &mut playlists);
+    Ok(playlists)
+}
+
+fn track_index<'a>(
+    collection: XmlNode<'a>,
+    attribute: &str,
+) -> HashMap<&'a str, Option<XmlNode<'a>>> {
+    let mut index = HashMap::new();
+    for track in children(collection, "TRACK") {
+        if let Some(key) = track.attribute(attribute) {
+            index
+                .entry(key)
+                .and_modify(|found| *found = None)
+                .or_insert(Some(track));
+        }
+    }
+    index
 }
 
 pub(super) fn read_playlist(path: &Path, playlist_path: &[String]) -> Result<PlaylistImport> {
     let source = path.canonicalize()?;
-    let document = read_document(&source)?;
-    let node = select_playlist(&document.playlists.root, playlist_path)?;
-    let by_id = match node.key_type.as_deref() {
-        Some("0") => true,
-        Some("1") => false,
+    let text = fs::read_to_string(&source)?;
+    let document = read_document(&text, &source)?;
+    let collection = required_child(document.root_element(), "COLLECTION")?;
+    let node = select_playlist(playlist_root(&document)?, playlist_path)?;
+    let by_id = track_index(collection, "TrackID");
+    let by_location;
+    let by_key = match node.attribute("KeyType") {
+        Some("0") => &by_id,
+        Some("1") => {
+            by_location = track_index(collection, "Location");
+            &by_location
+        }
         _ => {
             return Err(invalid(format!(
                 "Playlist {playlist_path:?} has an unsupported KeyType"
@@ -135,93 +104,79 @@ pub(super) fn read_playlist(path: &Path, playlist_path: &[String]) -> Result<Pla
             .into());
         }
     };
-    let mut by_key = HashMap::new();
-    for track in &document.collection.tracks {
-        let key = if by_id { &track.id } else { &track.location };
-        if let Some(key) = key.as_deref() {
-            by_key
-                .entry(key)
-                .and_modify(|found| *found = None)
-                .or_insert(Some(track));
-        }
-    }
 
     let mut imported = PlaylistImport {
         source,
         path: playlist_path.to_vec(),
-        entry_keys: Vec::with_capacity(node.entries.len()),
+        entry_keys: Vec::new(),
         tracks: HashMap::new(),
         warnings: Vec::new(),
     };
-    let mut selected = HashMap::new();
-    for entry in &node.entries {
-        let track = match by_key.get(entry.value.as_str()) {
+    for entry in children(node, "TRACK") {
+        let key = entry
+            .attribute("Key")
+            .ok_or_else(|| invalid(format!("A track in playlist {playlist_path:?} has no Key")))?;
+        let track = match by_key.get(key) {
             Some(Some(track)) => *track,
             Some(None) => {
                 return Err(invalid(format!(
-                    "Playlist {playlist_path:?} has an ambiguous track reference {:?}",
-                    entry.value
+                    "Playlist {playlist_path:?} has an ambiguous track reference {key:?}"
                 ))
                 .into());
             }
             None => {
                 return Err(invalid(format!(
-                    "Playlist {playlist_path:?} refers to missing track {:?}",
-                    entry.value
+                    "Playlist {playlist_path:?} refers to missing track {key:?}"
                 ))
                 .into());
             }
         };
         let id = track
-            .id
-            .as_deref()
+            .attribute("TrackID")
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| invalid(format!("Track at {:?} has no TrackID", entry.value)))?;
-        match selected.insert(id, track) {
-            Some(previous) if !std::ptr::eq(previous, track) => {
-                return Err(invalid(format!(
-                    "Playlist {playlist_path:?} has duplicate TrackID {id}"
-                ))
-                .into());
-            }
-            Some(_) => {}
-            None => {
-                let track = import_track(track, id, &mut imported.warnings)?;
-                imported.tracks.insert(id.to_owned(), track);
-            }
+            .ok_or_else(|| invalid(format!("Track at {key:?} has no TrackID")))?;
+        if matches!(by_id.get(id), Some(None)) {
+            return Err(invalid(format!(
+                "Playlist {playlist_path:?} has duplicate TrackID {id}"
+            ))
+            .into());
+        }
+        if !imported.tracks.contains_key(id) {
+            let track = import_track(track, id, &mut imported.warnings)?;
+            imported.tracks.insert(id.to_owned(), track);
         }
         imported.entry_keys.push(id.to_owned());
     }
     Ok(imported)
 }
 
-fn select_playlist<'a>(root: &'a Node, path: &[String]) -> Result<&'a Node> {
+fn select_playlist<'a>(mut node: XmlNode<'a>, path: &[String]) -> Result<XmlNode<'a>> {
     if path.is_empty() {
         return Err(invalid("Supply a Rekordbox playlist name").into());
     }
-    let mut node = root;
     for part in path {
-        let mut matches = node.children.iter().filter(|child| &child.name == part);
+        let mut matches =
+            children(node, "NODE").filter(|child| child.attribute("Name") == Some(part.as_str()));
         node = matches
             .next()
-            .filter(|_| node.node_type == "0")
+            .filter(|_| node.attribute("Type") == Some("0"))
             .ok_or_else(|| invalid(format!("Rekordbox playlist {path:?} was not found")))?;
         if matches.next().is_some() {
             return Err(invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into());
         }
     }
-    if node.node_type != "1" {
+    if node.attribute("Type") != Some("1") {
         return Err(invalid(format!("Rekordbox path {path:?} refers to a folder")).into());
     }
     Ok(node)
 }
 
 fn import_track(
-    track: &XmlTrack,
+    track: XmlNode<'_>,
     id: &str,
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<ImportedTrack> {
-    let location = track.location.clone().unwrap_or_default();
+    let location = track.attribute("Location").unwrap_or_default().to_owned();
     let local_path = local_file_path(&location);
     let media_warning = match &local_path {
         Some(path) if !path.is_file() => Some("missing_media"),
@@ -236,24 +191,21 @@ fn import_track(
         });
     }
     let mut imported = ImportedTrack {
-        title: track.title.clone(),
-        artist: track.artist.clone(),
-        album: track.album.clone(),
+        title: track.attribute("Name").map(str::to_owned),
+        artist: track.attribute("Artist").map(str::to_owned),
+        album: track.attribute("Album").map(str::to_owned),
         location,
         local_path,
         position_marks: Vec::new(),
         grid_anchors: Vec::new(),
     };
-    for datum in &track.preparation {
-        match datum {
-            Preparation::Mark(mark) => {
-                if let Some(mark) = read_mark(mark, id, warnings)? {
-                    imported.position_marks.push(mark);
-                }
-            }
-            Preparation::Grid(grid) => imported.grid_anchors.push(read_grid(grid, id)?),
-            Preparation::Other => {}
+    for mark in children(track, "POSITION_MARK") {
+        if let Some(mark) = read_mark(mark, id, warnings)? {
+            imported.position_marks.push(mark);
         }
+    }
+    for grid in children(track, "TEMPO") {
+        imported.grid_anchors.push(read_grid(grid, id)?);
     }
     Ok(imported)
 }
@@ -300,8 +252,18 @@ fn bad_field(id: &str, name: &str, value: Option<&str>) -> std::io::Error {
     ))
 }
 
+fn decimal(id: &str, name: &str, value: Option<&str>) -> Result<f64> {
+    if let Some(value) = value.filter(|value| value.contains(',')) {
+        return value
+            .replace(',', ".")
+            .parse()
+            .map_err(|_| bad_field(id, name, Some(value)).into());
+    }
+    field(id, name, value)
+}
+
 fn timestamp(id: &str, name: &str, value: Option<&str>) -> Result<i64> {
-    let micros = (field::<f64>(id, name, value)? * 1_000_000.0).round();
+    let micros = (decimal(id, name, value)? * 1_000_000.0).round();
     if !micros.is_finite() || micros < i64::MIN as f64 || micros >= i64::MAX as f64 {
         return Err(bad_field(id, name, value).into());
     }
@@ -309,41 +271,44 @@ fn timestamp(id: &str, name: &str, value: Option<&str>) -> Result<i64> {
 }
 
 fn read_mark(
-    mark: &XmlMark,
+    mark: XmlNode<'_>,
     id: &str,
     warnings: &mut Vec<ImportWarning>,
 ) -> Result<Option<PositionMark>> {
-    let kind = match field::<i32>(id, "POSITION_MARK Type", mark.kind.as_deref())? {
+    let kind = match field::<i32>(id, "POSITION_MARK Type", mark.attribute("Type"))? {
         0 => "cue",
         4 => "loop",
         other => {
             warnings.push(ImportWarning {
                 track_key: id.to_owned(),
                 kind: "unsupported_position_mark",
-                detail: format!("Type {other} ({})", mark.name),
+                detail: format!(
+                    "Type {other} ({})",
+                    mark.attribute("Name").unwrap_or_default()
+                ),
             });
             return Ok(None);
         }
     };
-    let slot = field::<i32>(id, "POSITION_MARK Num", mark.slot.as_deref())?;
+    let slot = field::<i32>(id, "POSITION_MARK Num", mark.attribute("Num"))?;
     if slot < -1 {
-        return Err(bad_field(id, "POSITION_MARK Num", mark.slot.as_deref()).into());
+        return Err(bad_field(id, "POSITION_MARK Num", mark.attribute("Num")).into());
     }
-    let start_us = timestamp(id, "POSITION_MARK Start", mark.start.as_deref())?;
+    let start_us = timestamp(id, "POSITION_MARK Start", mark.attribute("Start"))?;
     if start_us < 0 {
-        return Err(bad_field(id, "POSITION_MARK Start", mark.start.as_deref()).into());
+        return Err(bad_field(id, "POSITION_MARK Start", mark.attribute("Start")).into());
     }
     let end_us = if kind == "loop" {
-        let end = timestamp(id, "POSITION_MARK End", mark.end.as_deref())?;
+        let end = timestamp(id, "POSITION_MARK End", mark.attribute("End"))?;
         if end <= start_us {
-            return Err(bad_field(id, "POSITION_MARK End", mark.end.as_deref()).into());
+            return Err(bad_field(id, "POSITION_MARK End", mark.attribute("End")).into());
         }
         Some(end)
     } else {
         None
     };
     Ok(Some(PositionMark {
-        name: mark.name.clone(),
+        name: mark.attribute("Name").unwrap_or_default().to_owned(),
         kind,
         slot: (slot >= 0).then_some(i64::from(slot)),
         start_us,
@@ -351,13 +316,13 @@ fn read_mark(
     }))
 }
 
-fn read_grid(grid: &XmlGrid, id: &str) -> Result<GridAnchor> {
-    let start_us = timestamp(id, "TEMPO Inizio", grid.start.as_deref())?;
-    let bpm = field::<f64>(id, "TEMPO Bpm", grid.bpm.as_deref())?;
+fn read_grid(grid: XmlNode<'_>, id: &str) -> Result<GridAnchor> {
+    let start_us = timestamp(id, "TEMPO Inizio", grid.attribute("Inizio"))?;
+    let bpm = decimal(id, "TEMPO Bpm", grid.attribute("Bpm"))?;
     if !bpm.is_finite() || bpm <= 0.0 {
-        return Err(bad_field(id, "TEMPO Bpm", grid.bpm.as_deref()).into());
+        return Err(bad_field(id, "TEMPO Bpm", grid.attribute("Bpm")).into());
     }
-    let meter_value = grid.meter.as_deref();
+    let meter_value = grid.attribute("Metro");
     let Some((upper, lower)) = meter_value.and_then(|meter| meter.split_once('/')) else {
         return Err(bad_field(id, "TEMPO Metro", meter_value).into());
     };
@@ -366,14 +331,14 @@ fn read_grid(grid: &XmlGrid, id: &str) -> Result<GridAnchor> {
     if upper == 0 || lower == 0 {
         return Err(bad_field(id, "TEMPO Metro", meter_value).into());
     }
-    let beat: u32 = field(id, "TEMPO Battito", grid.beat.as_deref())?;
+    let beat: u32 = field(id, "TEMPO Battito", grid.attribute("Battito"))?;
     if !(1..=upper).contains(&beat) {
-        return Err(bad_field(id, "TEMPO Battito", grid.beat.as_deref()).into());
+        return Err(bad_field(id, "TEMPO Battito", grid.attribute("Battito")).into());
     }
     Ok(GridAnchor {
         start_us,
         bpm,
-        meter: grid.meter.clone().unwrap_or_default(),
+        meter: meter_value.unwrap_or_default().to_owned(),
         beat: i64::from(beat),
     })
 }
@@ -465,10 +430,41 @@ mod tests {
             ("End=\"4.5\"", "End=\"2\"", "End"),
             ("Battito=\"2\"", "Battito=\"0\"", "Battito"),
             ("</DJ_PLAYLISTS>", "", "XML"),
+            ("</DJ_PLAYLISTS>", "</DJ_PLAYLISTS><EXTRA/>", "XML"),
+            (
+                "Name=\"rekordbox\"",
+                "Name=\"rekordbox\" Name=\"duplicate\"",
+                "XML",
+            ),
+            ("Name=\"rekordbox\"", "Name=unquoted", "XML"),
+            (
+                "</DJ_PLAYLISTS>",
+                "</DJ_PLAYLISTS><?xml version=\"1.0\"?>",
+                "XML",
+            ),
         ] {
             std::fs::write(&xml, FIXTURE.replace(before, after)).unwrap();
             let error = read_playlist(&xml, &path).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
         }
+    }
+
+    #[test]
+    fn reads_decimal_commas_without_aliasing_ids_in_location_playlists() {
+        let directory = tempfile::tempdir().unwrap();
+        let xml = directory.path().join("collection.xml");
+        let path = playlist_path(&["Other", "A/B"]);
+        let localized = FIXTURE.replace("1.250", "1,250").replace("124.5", "124,5");
+        std::fs::write(&xml, &localized).unwrap();
+        let imported = read_playlist(&xml, &path).unwrap();
+        assert_eq!(imported.tracks["42"].position_marks[0].start_us, 1_250_000);
+        assert_eq!(imported.tracks["42"].grid_anchors[1].bpm, 124.5);
+        std::fs::write(&xml, localized.replace("TrackID=\"7\"", "TrackID=\"42\"")).unwrap();
+        assert!(
+            read_playlist(&xml, &path)
+                .unwrap_err()
+                .to_string()
+                .contains("duplicate TrackID 42")
+        );
     }
 }

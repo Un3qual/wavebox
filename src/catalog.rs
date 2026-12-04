@@ -82,3 +82,10 @@ pub fn import_rekordbox_playlist(
         warnings: imported.warnings,
     })
 }
+
+/// List the exact folder and playlist names in the Rekordbox export.
+pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
+    rekordbox_xml::playlist_paths(xml)
+}
+
+pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};
