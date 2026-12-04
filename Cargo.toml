@@ -29,6 +29,7 @@ rodio = { version = "=0.22.2", default-features = false, features = [
     "wav", "mp3", "flac", "mp4", "symphonia-alac", "symphonia-aiff",
 ] }
 roxmltree = "0.20"
+rustfft = "=6.4.1"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

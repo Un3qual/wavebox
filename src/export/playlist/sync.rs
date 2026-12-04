@@ -8,8 +8,8 @@ use sha2::{Digest, Sha256};
 
 use super::super::managed::{SyncTarget, Tree, add_file};
 use super::{
-    ExportPlaylist, Result, SourceTrack, copy_media, invalid, probe_audio, read_media,
-    transfer_path,
+    CatalogExportSelection, ExportTree, Result, SourceTrack, copy_media, invalid, probe_audio,
+    read_media, transfer_path,
 };
 
 /// Audio changes for a managed sync. Both libraries are rebuilt from the selected playlist.
@@ -26,8 +26,9 @@ pub struct CatalogSyncChanges {
 pub struct CatalogSyncPlan {
     target: SyncTarget,
     catalog: PathBuf,
-    playlist_id: i64,
-    playlist: ExportPlaylist,
+    selection: Vec<CatalogExportSelection>,
+    preserve_folders: bool,
+    tree: ExportTree,
     audio: BTreeMap<String, SyncAudio>,
     inventory: Tree,
     changes: CatalogSyncChanges,
@@ -40,7 +41,11 @@ struct SyncAudio {
 
 impl CatalogSyncPlan {
     pub fn playlist_name(&self) -> &str {
-        &self.playlist.name
+        &self.tree.name
+    }
+
+    pub fn playlist_count(&self) -> usize {
+        self.tree.playlist_count
     }
 
     pub fn destination(&self) -> &Path {
@@ -60,9 +65,35 @@ pub fn preview_catalog_sync(
     destination: &Path,
     hfs_plus: bool,
 ) -> Result<CatalogSyncPlan> {
+    preview(
+        catalog,
+        &[CatalogExportSelection::Playlist(playlist_id)],
+        destination,
+        hfs_plus,
+        false,
+    )
+}
+
+/// Review a managed sync for the selected playlists and their folders without writing to either source or destination.
+pub fn preview_catalog_tree_sync(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    destination: &Path,
+    hfs_plus: bool,
+) -> Result<CatalogSyncPlan> {
+    preview(catalog, selection, destination, hfs_plus, true)
+}
+
+fn preview(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    destination: &Path,
+    hfs_plus: bool,
+    preserve_folders: bool,
+) -> Result<CatalogSyncPlan> {
     let catalog = catalog.canonicalize()?;
     let target = SyncTarget::inspect(destination, hfs_plus)?;
-    let playlist = ExportPlaylist::load(&catalog, playlist_id)?;
+    let tree = ExportTree::load(&catalog, selection, preserve_folders)?;
     let previous = target.previous_audio();
     let mut inventory = Tree::new();
     let mut changes = CatalogSyncChanges::default();
@@ -76,7 +107,7 @@ pub fn preview_catalog_sync(
         );
     }
     let mut audio = BTreeMap::new();
-    for source in &playlist.sources {
+    for source in &tree.sources {
         let path = managed_path(source);
         let Entry::Vacant(entry) = audio.entry(path.clone()) else {
             continue;
@@ -115,8 +146,9 @@ pub fn preview_catalog_sync(
     Ok(CatalogSyncPlan {
         target,
         catalog,
-        playlist_id,
-        playlist,
+        selection: selection.to_vec(),
+        preserve_folders,
+        tree,
         audio,
         inventory,
         changes,
@@ -129,13 +161,14 @@ pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
     let CatalogSyncPlan {
         target,
         catalog,
-        playlist_id,
-        playlist,
+        selection,
+        preserve_folders,
+        tree,
         audio,
         inventory,
         ..
     } = plan;
-    if !playlist.matches(&ExportPlaylist::load(&catalog, playlist_id)?) {
+    if !tree.matches(&ExportTree::load(&catalog, &selection, preserve_folders)?) {
         return Err("The playlist changed since preview. Preview the sync again.".into());
     }
     let destination = target.path().to_path_buf();
@@ -144,7 +177,7 @@ pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
         .publish(inventory, |stage| {
             fs::create_dir(stage.join("Contents"))?;
             let mut verified = BTreeMap::<String, PathBuf>::new();
-            playlist.build(stage, library_dir, Some(&destination), |source| {
+            tree.build(stage, library_dir, Some(&destination), |source| {
                 let path = managed_path(source);
                 let file = match verified.entry(path.clone()) {
                     Entry::Occupied(entry) => entry.get().clone(),

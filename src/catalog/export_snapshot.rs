@@ -1,62 +1,92 @@
-use std::{collections::HashMap, path::Path};
-
-use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
-    sql_types::{BigInt, Text},
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
 };
 
+use diesel::Connection;
+
+use crate::export::CatalogExportSelection;
+
 use super::{
-    CatalogTrack, Result, TrackPreparation, invalid,
+    CatalogPlaylist, CatalogTrack, Result, TrackPreparation, invalid,
     preparation::read_preparation,
-    sqlite::{check_catalog, open_read_only, playlist_tracks_in},
+    sqlite::{catalog_playlists_in, check_catalog, open_read_only, playlist_tracks_in},
 };
 
 pub(crate) struct ExportSnapshot {
-    pub name: String,
     pub tracks: Vec<(CatalogTrack, TrackPreparation)>,
+    pub playlists: Vec<SelectedPlaylist>,
+}
+
+pub(crate) struct SelectedPlaylist {
+    pub source: String,
+    pub path: Vec<String>,
     pub entries: Vec<usize>,
 }
 
-/// Read playlist membership and effective preparation from one SQLite snapshot.
-pub(crate) fn export_snapshot(path: &Path, playlist_id: i64) -> Result<ExportSnapshot> {
-    #[derive(QueryableByName)]
-    struct Playlist {
-        #[diesel(sql_type = Text)]
-        path_json: String,
+/// Resolve folder selections, membership, and effective preparation in one SQLite snapshot.
+pub(crate) fn export_snapshot(
+    path: &Path,
+    selection: &[CatalogExportSelection],
+) -> Result<ExportSnapshot> {
+    if selection.is_empty() {
+        return Err(invalid("Select at least one playlist or folder").into());
     }
-
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
         let version = check_catalog(connection)?;
-        let playlist = sql_query("SELECT path_json FROM playlists WHERE id = ?")
-            .bind::<BigInt, _>(playlist_id)
-            .get_result::<Playlist>(connection)
-            .optional()?
-            .ok_or_else(|| invalid("The playlist is no longer in the catalog"))?;
-        let path: Vec<String> = serde_json::from_str(&playlist.path_json)?;
-        let name = path
-            .into_iter()
-            .last()
-            .ok_or_else(|| invalid("The playlist has no name"))?;
-        let mut entries = Vec::new();
+        let catalog = catalog_playlists_in(connection)?;
+        let mut ids = HashSet::new();
+        for choice in selection {
+            let mut found = false;
+            for playlist in &catalog {
+                if !playlist.is_collection() && matches_selection(choice, playlist) {
+                    ids.insert(playlist.id);
+                    found = true;
+                }
+            }
+            if !found {
+                return Err(invalid(
+                    "A selected playlist or folder is missing or has no playlists",
+                )
+                .into());
+            }
+        }
+        let mut playlists = Vec::with_capacity(ids.len());
         let mut tracks = Vec::new();
         let mut indices = HashMap::new();
-        for track in playlist_tracks_in(connection, playlist_id, version)? {
-            let index = match indices.entry(track.id) {
-                std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let prep = read_preparation(connection, track.id, version)?;
-                    let index = tracks.len();
-                    tracks.push((track, prep));
-                    *entry.insert(index)
-                }
-            };
-            entries.push(index);
+        for playlist in catalog.into_iter().filter(|item| ids.contains(&item.id)) {
+            let mut entries = Vec::new();
+            for track in playlist_tracks_in(connection, playlist.id, version)? {
+                let index = match indices.entry(track.id) {
+                    std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let prep = read_preparation(connection, track.id, version)?;
+                        let index = tracks.len();
+                        tracks.push((track, prep));
+                        *entry.insert(index)
+                    }
+                };
+                entries.push(index);
+            }
+            playlists.push(SelectedPlaylist {
+                source: playlist.source,
+                path: playlist.path,
+                entries,
+            });
         }
-        Ok(ExportSnapshot {
-            name,
-            tracks,
-            entries,
-        })
+        Ok(ExportSnapshot { tracks, playlists })
     })
+}
+
+fn matches_selection(choice: &CatalogExportSelection, playlist: &CatalogPlaylist) -> bool {
+    match choice {
+        CatalogExportSelection::Playlist(id) => playlist.id == *id,
+        CatalogExportSelection::Folder { source, path } => {
+            !path.is_empty()
+                && playlist.source == *source
+                && playlist.path.len() > path.len()
+                && playlist.path.starts_with(path)
+        }
+    }
 }

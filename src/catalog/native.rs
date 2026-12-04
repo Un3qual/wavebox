@@ -4,7 +4,9 @@ use std::{
 };
 
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
+    connection::SimpleConnection,
+    sql_query,
     sql_types::{BigInt, Bool, Nullable, Text},
 };
 use symphonia::{
@@ -20,7 +22,10 @@ use symphonia::{
 
 use super::{
     Result, invalid,
-    sqlite::{CatalogPlaylist, Id, insert_playlist_entry, update_catalog, write_catalog},
+    sqlite::{
+        CatalogPlaylist, Id, insert_playlist_entry, open_read_only, replace_playlist_entries,
+        update_catalog, write_catalog,
+    },
 };
 
 const LOCAL_SOURCE: &str = "wavebox:local";
@@ -44,14 +49,111 @@ pub enum PlaylistMove {
     Down,
 }
 
-/// Create an empty playlist owned by Wavebox. A name must be unique among native playlists.
-pub fn create_native_playlist(path: &Path, name: &str) -> Result<i64> {
-    let name = name.trim();
-    if name.is_empty() || name.chars().any(char::is_control) {
-        return Err(invalid("Enter a valid playlist name").into());
+#[derive(QueryableByName)]
+struct FolderPath {
+    #[diesel(sql_type = Text)]
+    path_json: String,
+}
+
+fn folder_table(connection: &mut SqliteConnection) -> Result<bool> {
+    let found = sql_query(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_playlist_folders') AS id",
+    )
+    .get_result::<Id>(connection)?;
+    Ok(found.id != 0)
+}
+
+/// Read the Wavebox folder hierarchy, including folders that do not contain any playlists.
+pub fn catalog_native_folders(path: &Path) -> Result<Vec<Vec<String>>> {
+    let mut connection = open_read_only(path)?;
+    if !folder_table(&mut connection)? {
+        return Ok(Vec::new());
     }
-    let label = serde_json::to_string(&[name])?;
+    let mut folders = sql_query("SELECT path_json FROM native_playlist_folders")
+        .load::<FolderPath>(&mut connection)?
+        .into_iter()
+        .map(|row| serde_json::from_str::<Vec<String>>(&row.path_json))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    folders.sort();
+    Ok(folders)
+}
+
+fn ensure_folder(connection: &mut SqliteConnection, folder: &[String]) -> Result<()> {
+    if !folder.is_empty()
+        && (!folder_table(connection)?
+            || sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
+                .bind::<Text, _>(serde_json::to_string(folder)?)
+                .get_result::<Id>(connection)
+                .optional()?
+                .is_none())
+    {
+        return Err(invalid("The destination folder no longer exists").into());
+    }
+    Ok(())
+}
+
+fn child_path(folder: &[String], label: &str) -> Result<Vec<String>> {
+    let label = label.trim();
+    if label.is_empty() || label.chars().any(char::is_control) {
+        return Err(invalid("Enter a valid name").into());
+    }
+    let mut path = folder.to_vec();
+    path.push(label.to_owned());
+    Ok(path)
+}
+
+/// Create a persistent Wavebox folder under the specified existing folder or the root.
+pub fn create_native_folder(path: &Path, name: &str, parent: &[String]) -> Result<Vec<String>> {
+    let folder = child_path(parent, name)?;
+    let encoded = serde_json::to_string(&folder)?;
     write_catalog(path, |connection| {
+        ensure_folder(connection, parent)?;
+        connection.batch_execute(
+            "CREATE TABLE IF NOT EXISTS native_playlist_folders (path_json TEXT PRIMARY KEY NOT NULL)",
+        )?;
+        let created = sql_query(
+            "INSERT INTO native_playlist_folders (path_json)
+             SELECT ? WHERE NOT EXISTS (
+                 SELECT 1 FROM playlists p JOIN sources s ON s.id = p.source_id
+                 WHERE s.xml_path = ? AND p.path_json = ?
+             ) ON CONFLICT (path_json) DO NOTHING",
+        )
+        .bind::<Text, _>(&encoded)
+        .bind::<Text, _>(LOCAL_SOURCE)
+        .bind::<Text, _>(&encoded)
+        .execute(connection)?;
+        if created == 0 {
+            return Err(invalid("This folder already contains that name").into());
+        }
+        Ok(())
+    })?;
+    Ok(folder)
+}
+
+fn ensure_name_is_not_folder(connection: &mut SqliteConnection, path: &str) -> Result<()> {
+    if folder_table(connection)?
+        && sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
+            .bind::<Text, _>(path)
+            .get_result::<Id>(connection)
+            .optional()?
+            .is_some()
+    {
+        return Err(invalid("This folder already contains that name").into());
+    }
+    Ok(())
+}
+
+/// Create an empty playlist owned by Wavebox at the root.
+pub fn create_native_playlist(path: &Path, name: &str) -> Result<i64> {
+    create_native_playlist_in(path, name, &[])
+}
+
+/// Create an empty Wavebox playlist in an existing folder or the root.
+pub fn create_native_playlist_in(path: &Path, name: &str, folder: &[String]) -> Result<i64> {
+    let label = serde_json::to_string(&child_path(folder, name)?)?;
+    write_catalog(path, |connection| {
+        ensure_folder(connection, folder)?;
+        ensure_name_is_not_folder(connection, &label)?;
         let source = sql_query(
             "INSERT INTO sources (xml_path) VALUES (?)
              ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
@@ -66,8 +168,42 @@ pub fn create_native_playlist(path: &Path, name: &str) -> Result<i64> {
         .bind::<Text, _>(&label)
         .get_result::<Id>(connection)
         .optional()?
-        .ok_or_else(|| invalid(format!("A Wavebox playlist named {name:?} already exists")))?;
+        .ok_or_else(|| {
+            invalid(format!(
+                "A Wavebox playlist named {name:?} already exists here"
+            ))
+        })?;
         Ok(playlist.id)
+    })
+}
+
+/// Move or rename a Wavebox playlist, preserving its ID and entries.
+pub fn organize_native_playlist(
+    path: &Path,
+    playlist: i64,
+    name: &str,
+    folder: &[String],
+) -> Result<()> {
+    let label = serde_json::to_string(&child_path(folder, name)?)?;
+    update_catalog(path, |connection| {
+        let source = native_source(connection, playlist)?;
+        ensure_folder(connection, folder)?;
+        ensure_name_is_not_folder(connection, &label)?;
+        let updated = sql_query(
+            "UPDATE playlists SET path_json = ? WHERE id = ? AND NOT EXISTS (
+                 SELECT 1 FROM playlists WHERE source_id = ? AND path_json = ? AND id != ?
+             )",
+        )
+        .bind::<Text, _>(&label)
+        .bind::<BigInt, _>(playlist)
+        .bind::<BigInt, _>(source)
+        .bind::<Text, _>(&label)
+        .bind::<BigInt, _>(playlist)
+        .execute(connection)?;
+        if updated == 0 {
+            return Err(invalid("This folder already contains that name").into());
+        }
+        Ok(())
     })
 }
 
@@ -289,12 +425,7 @@ pub fn add_local_audio(
         }
         sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
             .execute(connection)?;
-        let end = sql_query(
-            "SELECT coalesce(max(position) + 1, 0) AS id FROM playlist_entries WHERE playlist_id = ?",
-        )
-        .bind::<BigInt, _>(playlist_id)
-        .get_result::<Id>(connection)?;
-        let end = usize::try_from(end.id)?;
+        let end = next_playlist_position(connection, playlist_id)?;
         for (offset, track) in tracks.iter().enumerate() {
             let id = track.lookup_or_insert(connection, source)?;
             insert_playlist_entry(connection, playlist_id, end + offset, id)?;
@@ -303,6 +434,114 @@ pub fn add_local_audio(
             added: tracks.len(),
             skipped,
         })
+    })
+}
+
+/// The track a caller saw at one playlist position. Repeated tracks have distinct positions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PlaylistEntrySelection {
+    pub position: usize,
+    pub track_id: i64,
+}
+
+/// Append existing catalog tracks in the supplied order, preserving their preparation.
+pub fn append_catalog_tracks(path: &Path, playlist: i64, track_ids: &[i64]) -> Result<()> {
+    update_catalog(path, |connection| {
+        native_source(connection, playlist)?;
+        let end = next_playlist_position(connection, playlist)?;
+        for (offset, id) in track_ids.iter().copied().enumerate() {
+            insert_playlist_entry(connection, playlist, end + offset, id)?;
+        }
+        Ok(())
+    })
+}
+
+fn next_playlist_position(connection: &mut SqliteConnection, playlist: i64) -> Result<usize> {
+    let end = sql_query(
+        "SELECT coalesce(max(position) + 1, 0) AS id FROM playlist_entries WHERE playlist_id = ?",
+    )
+    .bind::<BigInt, _>(playlist)
+    .get_result::<Id>(connection)?;
+    Ok(usize::try_from(end.id)?)
+}
+
+fn selected_playlist_entries(
+    connection: &mut SqliteConnection,
+    playlist: i64,
+    selections: &[PlaylistEntrySelection],
+) -> Result<Vec<(i64, bool)>> {
+    native_source(connection, playlist)?;
+    let mut tracks: Vec<_> = sql_query(
+        "SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? ORDER BY position",
+    )
+    .bind::<BigInt, _>(playlist)
+    .load::<Id>(connection)?
+    .into_iter()
+    .map(|row| (row.id, false))
+    .collect();
+    for item in selections {
+        let Some(track) = tracks
+            .get_mut(item.position)
+            .filter(|track| track.0 == item.track_id)
+        else {
+            return Err(invalid("The playlist has changed. Select the entries again").into());
+        };
+        track.1 = true;
+    }
+    Ok(tracks)
+}
+
+/// Remove the specified playlist entries together. Catalog tracks and preparation remain available.
+pub fn remove_playlist_entries(
+    path: &Path,
+    playlist: i64,
+    selections: &[PlaylistEntrySelection],
+) -> Result<()> {
+    update_catalog(path, |connection| {
+        let tracks = selected_playlist_entries(connection, playlist, selections)?;
+        replace_playlist_entries(
+            connection,
+            playlist,
+            tracks
+                .into_iter()
+                .filter_map(|(id, selected)| (!selected).then_some(id)),
+        )
+    })
+}
+
+/// Move the selected entries past one adjacent unselected entry, retaining relative order.
+pub fn move_playlist_entries(
+    path: &Path,
+    playlist: i64,
+    selections: &[PlaylistEntrySelection],
+    direction: PlaylistMove,
+) -> Result<Vec<usize>> {
+    update_catalog(path, |connection| {
+        let mut tracks = selected_playlist_entries(connection, playlist, selections)?;
+        let adjacent = 1..tracks.len();
+        match direction {
+            PlaylistMove::Up => {
+                for i in adjacent {
+                    if tracks[i].1 && !tracks[i - 1].1 {
+                        tracks.swap(i, i - 1);
+                    }
+                }
+            }
+            PlaylistMove::Down => {
+                for i in adjacent.rev() {
+                    if !tracks[i].1 && tracks[i - 1].1 {
+                        tracks.swap(i, i - 1);
+                    }
+                }
+            }
+        }
+        let positions = tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, track)| track.1.then_some(index))
+            .collect();
+        replace_playlist_entries(connection, playlist, tracks.into_iter().map(|(id, _)| id))?;
+        Ok(positions)
     })
 }
 
@@ -511,6 +750,100 @@ mod tests {
         let native_tracks = catalog_playlist_tracks(&catalog, native)?;
         assert_eq!(native_tracks[0].id, imported_tracks[0].id);
         assert_eq!(native_tracks[0].bpm, Some(120.0));
+        Ok(())
+    }
+    #[test]
+    fn native_folders_survive_without_playlists_and_moves_keep_identity() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let gigs = create_native_folder(&catalog, "Gigs", &[])?;
+        let winter = create_native_folder(&catalog, "Winter", &gigs)?;
+        assert_eq!(
+            catalog_native_folders(&catalog)?,
+            [gigs.clone(), winter.clone()]
+        );
+        let id = create_native_playlist_in(&catalog, "Saturday", &winter)?;
+        assert!(create_native_folder(&catalog, "Saturday", &winter).is_err());
+        assert!(organize_native_playlist(&catalog, id, "Saturday", &["Missing".into()]).is_err());
+        organize_native_playlist(&catalog, id, "Friday", &gigs)?;
+        let playlists = catalog_playlists(&catalog)?;
+        assert_eq!(playlists[0].id, id);
+        assert_eq!(playlists[0].path, ["Gigs", "Friday"]);
+        Ok(())
+    }
+
+    #[test]
+    fn bulk_edits_keep_source_order_repeated_entries_and_preparation() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let files: Vec<_> = ["a.wav", "b.wav", "c.wav", "d.wav"]
+            .map(|name| directory.path().join(name))
+            .into();
+        for path in &files {
+            write_wav(path)?;
+        }
+        let from = create_native_playlist(&catalog, "Source")?;
+        let to = create_native_playlist(&catalog, "Target")?;
+        add_local_audio(&catalog, from, &files)?;
+        let tracks: Vec<_> = catalog_playlist_tracks(&catalog, from)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        let a = tracks[0];
+        let b = tracks[1];
+        let c = tracks[2];
+        let d = tracks[3];
+        save_track_preparation(
+            &catalog,
+            b,
+            PreparationEdit::AddHotCue {
+                slot: 1,
+                position_us: 10,
+            },
+        )?;
+        append_catalog_tracks(&catalog, to, &[a, b, a, c, d])?;
+        let selected = [
+            PlaylistEntrySelection {
+                position: 1,
+                track_id: b,
+            },
+            PlaylistEntrySelection {
+                position: 3,
+                track_id: c,
+            },
+        ];
+        assert_eq!(
+            move_playlist_entries(&catalog, to, &selected, PlaylistMove::Up)?,
+            [0, 2]
+        );
+        assert!(remove_playlist_entries(&catalog, to, &selected).is_err());
+        remove_playlist_entries(
+            &catalog,
+            to,
+            &[
+                PlaylistEntrySelection {
+                    position: 0,
+                    track_id: b,
+                },
+                PlaylistEntrySelection {
+                    position: 2,
+                    track_id: c,
+                },
+            ],
+        )?;
+        let remaining: Vec<_> = catalog_playlist_tracks(&catalog, to)?
+            .into_iter()
+            .map(|row| row.id)
+            .collect();
+        assert_eq!(remaining, [a, a, d]);
+        assert_eq!(catalog_playlist_tracks(&catalog, from)?.len(), 4);
+        assert_eq!(
+            catalog_track_preparation(&catalog, b)?.marks[0].slot,
+            Some(1)
+        );
+        assert!(files[1].exists());
+        assert!(append_catalog_tracks(&catalog, to, &[a, i64::MAX]).is_err());
+        assert_eq!(catalog_playlist_tracks(&catalog, to)?.len(), 3);
         Ok(())
     }
 }

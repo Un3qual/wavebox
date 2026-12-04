@@ -8,7 +8,7 @@ use baken_export::anlz::hash::AnlzSlots;
 use baken_export::pdb::{self, Export, ExportPlaylist, rows::TrackRow};
 use rbox::devlib::{CreateOptions, DeviceSqlConnection, binary::DatabaseKind};
 use rbox::onelib::models::NewContent;
-use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz};
+use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz, core::enums::PlaylistType};
 
 mod analysis;
 pub(crate) use analysis::Preparation;
@@ -17,9 +17,23 @@ pub(crate) mod managed;
 mod onelibrary;
 mod playlist;
 pub use playlist::{
-    CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, preview_catalog_sync,
-    sync_catalog_playlist,
+    CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, export_catalog_tree,
+    preview_catalog_sync, preview_catalog_tree_sync, sync_catalog_playlist,
 };
+
+/// One catalog playlist or all playlists below a source-specific folder.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CatalogExportSelection {
+    Playlist(i64),
+    Folder { source: String, path: Vec<String> },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LibraryPlaylist {
+    name: String,
+    parent: Option<usize>,
+    entries: Option<Vec<usize>>,
+}
 
 const LIBRARY_ID: i64 = 4_262_010;
 const MY_TAG_LIBRARY_ID: u32 = 4_262_011;
@@ -129,10 +143,13 @@ pub(crate) fn write_libraries(
     write_device_libraries(
         root,
         library_dir,
-        playlist_name,
         EXPORT_DATE,
         rows,
-        &(0..tracks.len()).collect::<Vec<_>>(),
+        &[LibraryPlaylist {
+            name: playlist_name.to_owned(),
+            parent: None,
+            entries: Some((0..tracks.len()).collect()),
+        }],
         None,
     )
 }
@@ -140,10 +157,9 @@ pub(crate) fn write_libraries(
 fn write_device_libraries(
     root: &Path,
     library_dir: &str,
-    playlist_name: &str,
     export_date: &str,
     tracks: Vec<LibraryTrack>,
-    order: &[usize],
+    playlists: &[LibraryPlaylist],
     reused_audio_root: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let database_dir = root.join(library_dir).join("rekordbox");
@@ -157,7 +173,6 @@ fn write_device_libraries(
         &database_dir.join("exportLibrary.db"),
         i64::from(MY_TAG_LIBRARY_ID),
     )?;
-    let modern_playlist = modern.create_playlist(playlist_name, None, None)?;
     let mut modern_tracks = Vec::with_capacity(tracks.len());
     let mut artists = HashMap::new();
     let mut albums = HashMap::new();
@@ -228,81 +243,156 @@ fn write_device_libraries(
         modern_tracks.push(one_track);
         legacy.tracks.push(row);
     }
-    let mut track_ids = Vec::with_capacity(order.len());
-    for &index in order {
-        let row = legacy
-            .tracks
-            .get(index)
-            .ok_or("Invalid export playlist entry")?;
-        track_ids.push(row.id);
-        // OneLibrary keys entries by (playlist, content). A repeated entry needs
-        // another logical content row pointing at the same audio and analysis.
-        let content = modern.insert_content(modern_tracks[index].clone())?;
-        modern.create_playlist_content(modern_playlist.id, content.id, None)?;
+    let mut modern_ids = Vec::with_capacity(playlists.len());
+    let mut modern_occurrences = vec![Vec::new(); modern_tracks.len()];
+    let mut counts = HashMap::<Option<usize>, u32>::new();
+    for (index, playlist) in playlists.iter().enumerate() {
+        let position = counts.entry(playlist.parent).or_default();
+        let seq = i32::try_from(*position)?;
+        *position += 1;
+        let modern_parent = playlist.parent.map(|parent| modern_ids[parent]);
+        let legacy_parent = playlist
+            .parent
+            .map_or(Ok(0), |parent| u32::try_from(parent + 1))?;
+        let modern_playlist = if playlist.entries.is_some() {
+            modern.create_playlist(playlist.name.as_str(), modern_parent, Some(seq))?
+        } else {
+            modern.create_playlist_folder(playlist.name.as_str(), modern_parent, Some(seq))?
+        };
+        modern_ids.push(modern_playlist.id);
+        let mut track_ids = Vec::new();
+        let mut counts_in_playlist = HashMap::<usize, usize>::new();
+        for &index in playlist.entries.as_deref().unwrap_or_default() {
+            let row = legacy
+                .tracks
+                .get(index)
+                .ok_or("Invalid export playlist entry")?;
+            track_ids.push(row.id);
+            // The same content may appear in different playlists. A repeat within
+            // one playlist needs an extra row sharing the same audio and analysis.
+            let occurrence = counts_in_playlist.entry(index).or_default();
+            let contents = &mut modern_occurrences[index];
+            if *occurrence == contents.len() {
+                contents.push(modern.insert_content(modern_tracks[index].clone())?.id);
+            }
+            modern.create_playlist_content(modern_playlist.id, contents[*occurrence], None)?;
+            *occurrence += 1;
+        }
+        legacy.playlists.push(ExportPlaylist {
+            id: u32::try_from(index + 1)?,
+            parent: legacy_parent,
+            sort_order: *position,
+            is_folder: playlist.entries.is_none(),
+            name: playlist.name.clone(),
+            track_ids,
+        });
     }
-    legacy.playlists.push(ExportPlaylist {
-        id: 1,
-        parent: 0,
-        sort_order: 1,
-        is_folder: false,
-        name: playlist_name.into(),
-        track_ids,
-    });
     fs::write(database_dir.join("export.pdb"), pdb::write(&legacy))?;
     let ext_options = CreateOptions::extended(MY_TAG_LIBRARY_ID)?;
     DeviceSqlConnection::create_with_options(DatabaseKind::Extended, &ext_options)?
         .save_as(database_dir.join("exportExt.pdb"))?;
     drop(modern);
-    verify_export(
-        root,
-        &database_dir,
-        playlist_name,
-        &legacy.tracks,
-        order,
-        reused_audio_root,
-    )
+    verify_export(root, &database_dir, &legacy, &modern_ids, reused_audio_root)
 }
 
 fn verify_export(
     root: &Path,
     database_dir: &Path,
-    playlist_name: &str,
-    tracks: &[TrackRow],
-    order: &[usize],
+    expected: &Export,
+    modern_ids: &[i64],
     reused_audio_root: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let mut legacy = DeviceLibrary::new(database_dir)?;
     let modern = OneLibrary::from_path(database_dir.join("exportLibrary.db"))?;
-    let legacy_playlists = legacy.get_playlists()?;
-    let modern_playlists = modern.get_playlists()?;
-    let ([legacy_playlist], [modern_playlist]) =
-        (legacy_playlists.as_slice(), modern_playlists.as_slice())
-    else {
-        return Err("staged libraries must each contain one playlist".into());
-    };
-    if legacy_playlist.name != playlist_name || modern_playlist.name != playlist_name {
-        return Err("staged playlist names differ from the export".into());
+    let legacy_playlists: HashMap<_, _> = legacy
+        .get_playlists()?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
+    let modern_playlists: HashMap<_, _> = modern
+        .get_playlists()?
+        .into_iter()
+        .map(|item| (item.id, item))
+        .collect();
+    if legacy_playlists.len() != expected.playlists.len()
+        || modern_playlists.len() != expected.playlists.len()
+    {
+        return Err("Staged library playlist counts differ from the export".into());
     }
-    let legacy_tracks = legacy.get_playlist_contents(legacy_playlist.id)?;
-    let modern_tracks = modern.get_playlist_contents(modern_playlist.id)?;
-    if legacy_tracks.len() != order.len() || modern_tracks.len() != order.len() {
-        return Err("staged playlist lengths differ from the export".into());
-    }
-
-    for ((legacy, modern), &index) in legacy_tracks.iter().zip(&modern_tracks).zip(order) {
-        let track = &tracks[index];
-        if legacy.title != track.title
-            || modern.title.as_deref() != Some(&track.title)
-            || legacy.path != track.file_path
-            || modern.path != track.file_path
-            || legacy.analysis_path != track.analyze_path
-            || modern.analysis_data_file_path.as_deref() != Some(&track.analyze_path)
+    let tracks: HashMap<_, _> = expected
+        .tracks
+        .iter()
+        .map(|track| (track.id, track))
+        .collect();
+    for (playlist, &modern_id) in expected.playlists.iter().zip(modern_ids) {
+        let legacy_playlist = legacy_playlists
+            .get(&i64::from(playlist.id))
+            .ok_or("Missing staged Device Library playlist")?;
+        let modern_playlist = modern_playlists
+            .get(&modern_id)
+            .ok_or("Missing staged OneLibrary playlist")?;
+        let modern_parent = if playlist.parent == 0 {
+            0
+        } else {
+            modern_ids[playlist.parent as usize - 1]
+        };
+        let kind = if playlist.is_folder {
+            PlaylistType::Folder
+        } else {
+            PlaylistType::List
+        };
+        if playlist.name != legacy_playlist.name
+            || playlist.name != modern_playlist.name
+            || i64::from(playlist.parent) != legacy_playlist.parent_id
+            || modern_parent != modern_playlist.parent_id
+            || playlist.sort_order != legacy_playlist.seq
+            || i32::try_from(playlist.sort_order - 1)? != modern_playlist.seq
+            || kind != legacy_playlist.attribute
+            || kind != modern_playlist.attribute
+        {
+            return Err(
+                format!("Staged playlist differs from the export: {}", playlist.name).into(),
+            );
+        }
+        if playlist.is_folder {
+            continue;
+        }
+        let legacy_tracks = legacy.get_playlist_contents(legacy_playlist.id)?;
+        let modern_tracks = modern.get_playlist_contents(modern_playlist.id)?;
+        if legacy_tracks.len() != playlist.track_ids.len()
+            || modern_tracks.len() != playlist.track_ids.len()
         {
             return Err(format!(
-                "{}: staged library references differ from the export",
-                track.title
+                "Staged playlist entries differ from the export: {}",
+                playlist.name
             )
             .into());
+        }
+        for ((legacy, modern), id) in legacy_tracks
+            .iter()
+            .zip(&modern_tracks)
+            .zip(&playlist.track_ids)
+        {
+            let track = tracks.get(id).ok_or("Missing staged track")?;
+            if legacy.title != track.title
+                || modern.title.as_deref() != Some(&track.title)
+                || legacy.path != track.file_path
+                || modern.path != track.file_path
+                || legacy.analysis_path != track.analyze_path
+                || modern.analysis_data_file_path.as_deref() != Some(&track.analyze_path)
+            {
+                return Err(format!(
+                    "{}: staged library references differ from the export",
+                    track.title
+                )
+                .into());
+            }
+        }
+    }
+    let mut verified_analysis = std::collections::HashSet::new();
+    for track in &expected.tracks {
+        if !verified_analysis.insert(&track.analyze_path) {
+            continue;
         }
         let audio = root.join(track.file_path.trim_start_matches('/'));
         if !audio.is_file()

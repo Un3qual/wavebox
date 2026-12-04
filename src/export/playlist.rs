@@ -28,10 +28,16 @@ use symphonia::{
 
 use crate::{CatalogTrack, MarkKind, TrackPreparation, catalog::export_snapshot};
 
-use super::{LibraryTrack, track_analysis_path, write_device_libraries, write_fresh_export};
+use super::{
+    CatalogExportSelection, LibraryPlaylist, LibraryTrack, track_analysis_path,
+    write_device_libraries, write_fresh_export,
+};
 
 mod sync;
-pub use sync::{CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, sync_catalog_playlist};
+pub use sync::{
+    CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, preview_catalog_tree_sync,
+    sync_catalog_playlist,
+};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -46,12 +52,31 @@ pub fn export_catalog_playlist(
     output_parent: &Path,
     hfs_plus: bool,
 ) -> Result<PathBuf> {
-    let playlist = ExportPlaylist::load(catalog, playlist_id)?;
+    let tree = ExportTree::load(
+        catalog,
+        &[CatalogExportSelection::Playlist(playlist_id)],
+        false,
+    )?;
+    export_tree(tree, output_parent, hfs_plus)
+}
+
+/// Build a transfer-ready package for the selected playlist trees.
+pub fn export_catalog_tree(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    output_parent: &Path,
+    hfs_plus: bool,
+) -> Result<PathBuf> {
+    let tree = ExportTree::load(catalog, selection, true)?;
+    export_tree(tree, output_parent, hfs_plus)
+}
+
+fn export_tree(tree: ExportTree, output_parent: &Path, hfs_plus: bool) -> Result<PathBuf> {
     let library_dir = if hfs_plus { ".PIONEER" } else { "PIONEER" };
     write_fresh_export(output_parent, |root| {
         let mut layout = Layout::default();
         let mut audio_paths = HashMap::new();
-        playlist.build(root, library_dir, None, |source| {
+        tree.build(root, library_dir, None, |source| {
             let path = copy_audio(root, source, &mut layout, &mut audio_paths)?;
             let file = root.join(transfer_path(&path)?);
             Ok((path, file))
@@ -60,28 +85,93 @@ pub fn export_catalog_playlist(
     .map_err(|error| io::Error::other(error.to_string()).into())
 }
 
-struct ExportPlaylist {
+struct ExportTree {
     name: String,
+    playlist_count: usize,
     sources: Vec<SourceTrack>,
-    order: Vec<usize>,
+    playlists: Vec<LibraryPlaylist>,
 }
 
-impl ExportPlaylist {
-    fn load(catalog: &Path, playlist_id: i64) -> Result<Self> {
-        let snapshot = export_snapshot(catalog, playlist_id)?;
-        if snapshot.entries.is_empty() {
-            return Err("Choose a playlist with at least one track".into());
+impl ExportTree {
+    fn load(
+        catalog: &Path,
+        selection: &[CatalogExportSelection],
+        preserve_folders: bool,
+    ) -> Result<Self> {
+        let snapshot = export_snapshot(catalog, selection)?;
+        if snapshot.tracks.is_empty() {
+            return Err("Choose at least one playlist with tracks".into());
         }
-        validate_text(&snapshot.name, "Playlist name")?;
+        let playlist_count = snapshot.playlists.len();
+        let mut playlists = Vec::<LibraryPlaylist>::new();
+        let mut names = HashMap::<(Option<usize>, String), (String, usize)>::new();
+        for playlist in snapshot.playlists {
+            let mut parent = None;
+            let (name, ancestors) = playlist.path.split_last().ok_or("Missing playlist name")?;
+            if preserve_folders {
+                for folder in ancestors {
+                    validate_text(folder, "Playlist folder name")?;
+                    let key = (parent, folder.to_lowercase());
+                    let index = match names.get(&key) {
+                        Some((source, index))
+                            if *source == playlist.source
+                                && playlists[*index].entries.is_none()
+                                && playlists[*index].name == *folder =>
+                        {
+                            *index
+                        }
+                        Some(_) => {
+                            return Err(
+                                invalid(format!("Conflicting USB folder name: {folder}")).into()
+                            );
+                        }
+                        None => {
+                            let index = playlists.len();
+                            names.insert(key, (playlist.source.clone(), index));
+                            playlists.push(LibraryPlaylist {
+                                name: folder.clone(),
+                                parent,
+                                entries: None,
+                            });
+                            index
+                        }
+                    };
+                    parent = Some(index);
+                }
+            }
+            validate_text(name, "Playlist name")?;
+            let key = (parent, name.to_lowercase());
+            if names
+                .insert(key, (playlist.source, playlists.len()))
+                .is_some()
+            {
+                return Err(invalid(format!("Conflicting USB playlist name: {name}")).into());
+            }
+            playlists.push(LibraryPlaylist {
+                name: name.clone(),
+                parent,
+                entries: Some(playlist.entries),
+            });
+        }
+        let name = if playlist_count == 1 {
+            playlists
+                .last()
+                .ok_or("Missing export playlist")?
+                .name
+                .clone()
+        } else {
+            format!("{playlist_count} playlists")
+        };
         let sources = snapshot
             .tracks
             .into_iter()
             .map(|(track, preparation)| SourceTrack::new(track, preparation))
-            .collect::<Result<Vec<_>>>()?;
+            .collect::<Result<_>>()?;
         Ok(Self {
-            name: snapshot.name,
+            name,
+            playlist_count,
             sources,
-            order: snapshot.entries,
+            playlists,
         })
     }
 
@@ -94,38 +184,49 @@ impl ExportPlaylist {
     ) -> std::result::Result<(), Box<dyn std::error::Error>> {
         let date = baken_export::build::today();
         let mut slots = AnlzSlots::default();
-        let mut tracks = Vec::with_capacity(self.sources.len());
-        for (index, source) in self.sources.into_iter().enumerate() {
-            let title = source.title().to_owned();
+        let mut tracks = Vec::<LibraryTrack>::with_capacity(self.sources.len());
+        let mut generated = HashMap::<String, Vec<usize>>::new();
+        for (index, source) in self.sources.iter().enumerate() {
             let row = (|| {
-                let (audio_path, audio_file) = locate_audio(&source)?;
+                let (audio_path, audio_file) = locate_audio(source)?;
+                let device_id = u32::try_from(index + 1)?;
+                let prior = generated.entry(audio_path.clone()).or_default();
+                // Separate preparations of one file may require distinct cue or grid data.
+                if let Some(&shared) = prior
+                    .iter()
+                    .find(|&&other| self.sources[other].preparation == source.preparation)
+                {
+                    let mut row = tracks[shared].row.clone();
+                    row.id = device_id;
+                    return Ok(source.library_track(row));
+                }
                 let analysis_path = track_analysis_path(library_dir, &audio_path, &mut slots)?;
-                source.stage(
+                let track = source.stage(
                     root,
                     &audio_file,
                     audio_path,
                     analysis_path,
                     &date,
-                    u32::try_from(index + 1)?,
-                )
+                    device_id,
+                )?;
+                prior.push(index);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(track)
             })()
-            .map_err(|error| invalid(format!("{title}: {error}")))?;
+            .map_err(|error| invalid(format!("{}: {error}", source.title())))?;
             tracks.push(row);
         }
         write_device_libraries(
             root,
             library_dir,
-            &self.name,
             &date,
             tracks,
-            &self.order,
+            &self.playlists,
             reused_audio_root,
         )
     }
 
     fn matches(&self, other: &Self) -> bool {
-        self.name == other.name
-            && self.order == other.order
+        self.playlists == other.playlists
             && self.sources.len() == other.sources.len()
             && self
                 .sources
@@ -233,8 +334,18 @@ impl SourceTrack {
         &self.track.name
     }
 
+    fn library_track(&self, mut row: TrackRow) -> LibraryTrack {
+        row.title.clone_from(&self.track.name);
+        LibraryTrack {
+            master_id: self.id,
+            artist: (!self.track.artist.is_empty()).then(|| self.track.artist.clone()),
+            album: (!self.track.album.is_empty()).then(|| self.track.album.clone()),
+            row,
+        }
+    }
+
     fn stage(
-        mut self,
+        &self,
         root: &Path,
         staged_audio: &Path,
         audio_path: String,
@@ -252,9 +363,10 @@ impl SourceTrack {
         if !(1..=2).contains(&measured.channels) {
             return Err("USB export requires mono or stereo audio".into());
         }
-        self.track.tempos = export_tempos(&self.preparation, duration)?;
-        self.track.average_bpm = self.track.tempos.first().map_or(0.0, |anchor| anchor.bpm);
-        self.track.cues = export_cues(&self.preparation, duration)?;
+        let mut track = self.track.clone();
+        track.tempos = export_tempos(&self.preparation, duration)?;
+        track.average_bpm = track.tempos.first().map_or(0.0, |anchor| anchor.bpm);
+        track.cues = export_cues(&self.preparation, duration)?;
         let mpeg = if format == FileType::MP3 {
             let mpeg = rewrite::mp3_audio(staged_audio)?;
             (mpeg.frames != 0).then_some(mpeg)
@@ -264,7 +376,7 @@ impl SourceTrack {
         let dat = root.join(analysis_path.trim_start_matches('/'));
         fs::create_dir_all(dat.parent().ok_or("Missing analysis directory")?)?;
         let analysis = generate::build_files(
-            &self.track,
+            &track,
             &audio_path,
             &measured,
             mpeg.map(|audio| audio.frames),
@@ -275,32 +387,26 @@ impl SourceTrack {
         let bitrate = mpeg
             .and_then(|audio| audio.kbps())
             .unwrap_or_else(|| (f64::from(file_size) * 8.0 / duration).round() as u32);
-        Ok(LibraryTrack {
-            master_id: self.id,
-            artist: (!self.track.artist.is_empty()).then_some(self.track.artist),
-            album: (!self.track.album.is_empty()).then_some(self.track.album),
-            row: TrackRow {
-                id: device_id,
-                title: self.track.name,
-                filename: audio_path
-                    .rsplit('/')
-                    .next()
-                    .ok_or("Missing exported filename")?
-                    .into(),
-                file_path: audio_path,
-                file_type: format as u16,
-                file_size,
-                duration_seconds: (duration / 1_000.0).round() as u16,
-                sample_rate: measured.sample_rate,
-                sample_depth: bit_depth,
-                bitrate,
-                tempo: (self.track.average_bpm * 100.0).round() as u32,
-                analyze_path: analysis_path,
-                date_added: date.into(),
-                analyze_date: date.into(),
-                ..TrackRow::default()
-            },
-        })
+        Ok(self.library_track(TrackRow {
+            id: device_id,
+            filename: audio_path
+                .rsplit('/')
+                .next()
+                .ok_or("Missing exported filename")?
+                .into(),
+            file_path: audio_path,
+            file_type: format as u16,
+            file_size,
+            duration_seconds: (duration / 1_000.0).round() as u16,
+            sample_rate: measured.sample_rate,
+            sample_depth: bit_depth,
+            bitrate,
+            tempo: (track.average_bpm * 100.0).round() as u32,
+            analyze_path: analysis_path,
+            date_added: date.into(),
+            analyze_date: date.into(),
+            ..TrackRow::default()
+        }))
     }
 }
 

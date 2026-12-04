@@ -6797,6 +6797,7 @@ dependencies = [
  "rbox",
  "rodio",
  "roxmltree",
+ "rustfft",
  "same-file",
  "serde",
  "serde_json",

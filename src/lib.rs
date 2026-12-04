@@ -3,6 +3,7 @@ mod catalog;
 mod desktop;
 mod export;
 mod fixture;
+mod harmonic;
 
 pub use catalog::{
     CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, LocalImportReport,
@@ -24,3 +25,18 @@ pub use export::{
 pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
 };
+
+pub use harmonic::{MusicalKey, detect_audio_key};
+
+pub use catalog::{
+    PlaylistEntrySelection, append_catalog_tracks, catalog_native_folders, create_native_folder,
+    create_native_playlist_in, move_playlist_entries, organize_native_playlist,
+    remove_playlist_entries, save_detected_key,
+};
+
+pub use catalog::{
+    DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
+    import_usb_device, inspect_usb_device,
+};
+
+pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};

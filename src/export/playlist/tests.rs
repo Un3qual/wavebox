@@ -225,3 +225,187 @@ fn open_legacy_tracks(databases: &Path) -> Result<Vec<String>> {
         .map(|track| track.path)
         .collect())
 }
+
+#[test]
+fn managed_tree_sync_round_trips_nested_playlists_with_shared_audio() -> Result<()> {
+    use crate::export::{CatalogExportSelection, preview_catalog_tree_sync};
+
+    let scratch = tempfile::tempdir()?;
+    let volume = scratch.path().join("volume");
+    fs::create_dir(&volume)?;
+    let shared = scratch.path().join("shared.wav");
+    let other = scratch.path().join("other.wav");
+    sync_wave(&shared, 900)?;
+    sync_wave(&other, 1200)?;
+    let url = |file: &Path| url::Url::from_file_path(file).unwrap();
+    let xml = scratch.path().join("sets.xml");
+    fs::write(
+        &xml,
+        format!(
+            r#"<DJ_PLAYLISTS Version="1.0.0"><COLLECTION Entries="2">
+        <TRACK TrackID="1" Name="Shared" Location="{}" />
+        <TRACK TrackID="2" Name="Other" Location="{}" />
+        </COLLECTION><PLAYLISTS><NODE Type="0" Name="ROOT" Count="2">
+          <NODE Type="0" Name="Weekend" Count="2">
+            <NODE Type="1" Name="Warmup" KeyType="0" Entries="3">
+              <TRACK Key="1"/><TRACK Key="2"/><TRACK Key="1"/>
+            </NODE>
+            <NODE Type="1" Name="Empty" KeyType="0" Entries="0" />
+          </NODE>
+          <NODE Type="1" Name="Afterparty" KeyType="0" Entries="1"><TRACK Key="1"/></NODE>
+        </NODE></PLAYLISTS></DJ_PLAYLISTS>"#,
+            url(&shared),
+            url(&other)
+        ),
+    )?;
+    let catalog = scratch.path().join("catalog.sqlite");
+    crate::import_rekordbox_collection(&xml, &catalog)?;
+    let playlists = crate::catalog_playlists(&catalog)?;
+    let afterparty = playlists
+        .iter()
+        .find(|item| item.path == ["Afterparty"])
+        .unwrap();
+    let warmup = playlists
+        .iter()
+        .find(|item| item.path == ["Weekend", "Warmup"])
+        .unwrap();
+    let chosen = [
+        CatalogExportSelection::Playlist(afterparty.id),
+        CatalogExportSelection::Folder {
+            source: afterparty.source.clone(),
+            path: vec!["Weekend".into()],
+        },
+        CatalogExportSelection::Playlist(warmup.id),
+    ];
+    let preview = preview_catalog_tree_sync(&catalog, &chosen, &volume, true)?;
+    assert_eq!(preview.playlist_count(), 3);
+    assert_eq!(preview.changes().added, 2);
+    sync_catalog_playlist(preview)?;
+    let database_dir = volume.join(".PIONEER/rekordbox");
+    let mut legacy = DeviceLibrary::new(&database_dir)?;
+    let modern = OneLibrary::from_path(database_dir.join("exportLibrary.db"))?;
+    let legacy_roots = legacy.get_playlist_children(0)?;
+    let modern_roots = modern.get_playlist_children(0)?;
+    assert_eq!(
+        legacy_roots
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Weekend", "Afterparty"]
+    );
+    assert_eq!(
+        modern_roots
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Weekend", "Afterparty"]
+    );
+    let legacy_nested = legacy.get_playlist_children(legacy_roots[0].id)?;
+    let modern_nested = modern.get_playlist_children(modern_roots[0].id)?;
+    assert_eq!(
+        legacy_nested
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Warmup", "Empty"]
+    );
+    assert_eq!(
+        modern_nested
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect::<Vec<_>>(),
+        ["Warmup", "Empty"]
+    );
+    assert!(
+        legacy
+            .get_playlist_contents(legacy_nested[1].id)?
+            .is_empty()
+    );
+    assert!(
+        modern
+            .get_playlist_contents(modern_nested[1].id)?
+            .is_empty()
+    );
+    let legacy_warmup = legacy.get_playlist_contents(legacy_nested[0].id)?;
+    let modern_warmup = modern.get_playlist_contents(modern_nested[0].id)?;
+    let modern_afterparty = modern.get_playlist_contents(modern_roots[1].id)?;
+    assert_eq!(
+        legacy_warmup
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect::<Vec<_>>(),
+        ["Shared", "Other", "Shared"]
+    );
+    assert_eq!(
+        modern_warmup
+            .iter()
+            .map(|t| t.title.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("Shared"), Some("Other"), Some("Shared")]
+    );
+    assert_eq!(modern_warmup[0].id, modern_afterparty[0].id);
+    assert_ne!(modern_warmup[0].id, modern_warmup[2].id);
+    assert_eq!(modern_warmup[0].path, modern_warmup[2].path);
+    assert_eq!(
+        modern_warmup[0].analysis_data_file_path,
+        modern_warmup[2].analysis_data_file_path
+    );
+    let next = preview_catalog_tree_sync(&catalog, &chosen, &volume, true)?;
+    assert_eq!(next.changes().unchanged, 2);
+    assert_eq!(next.changes().bytes_to_copy, 0);
+    let retained_path = volume.join(modern_afterparty[0].path.trim_start_matches('/'));
+    let retained = same_file::Handle::from_path(&retained_path)?;
+    let reduced = preview_catalog_tree_sync(&catalog, &chosen[..1], &volume, true)?;
+    assert_eq!(reduced.changes().removed, 1);
+    assert_eq!(reduced.changes().unchanged, 1);
+    sync_catalog_playlist(reduced)?;
+    assert_eq!(same_file::Handle::from_path(retained_path)?, retained);
+    let mut legacy = DeviceLibrary::new(&database_dir)?;
+    let modern = OneLibrary::from_path(database_dir.join("exportLibrary.db"))?;
+    assert_eq!(legacy.get_playlist_children(0)?[0].name, "Afterparty");
+    assert_eq!(modern.get_playlist_children(0)?[0].name, "Afterparty");
+    Ok(())
+}
+
+#[test]
+fn tree_sync_rejects_colliding_folder_paths_from_different_collections() -> Result<()> {
+    use crate::export::{CatalogExportSelection, preview_catalog_tree_sync};
+
+    let scratch = tempfile::tempdir()?;
+    let root = scratch.path();
+    let catalog = root.join("catalog.sqlite");
+    let volume = root.join("usb");
+    fs::create_dir(&volume)?;
+    let media = root.join("track.wav");
+    sync_wave(&media, 800)?;
+    let location = url::Url::from_file_path(&media).unwrap();
+    let mut chosen = Vec::new();
+    for (file, name, folder) in [
+        ("first.xml", "Early", "Weekend"),
+        ("second.xml", "Late", "weekend"),
+    ] {
+        let xml = root.join(file);
+        fs::write(
+            &xml,
+            format!(
+                r#"<DJ_PLAYLISTS Version="1.0.0"><COLLECTION Entries="1">
+            <TRACK TrackID="1" Name="Track" Location="{location}" />
+            </COLLECTION><PLAYLISTS><NODE Type="0" Name="ROOT" Count="1">
+            <NODE Type="0" Name="{folder}" Count="1">
+            <NODE Type="1" Name="{name}" KeyType="0" Entries="1"><TRACK Key="1"/></NODE>
+            </NODE></NODE></PLAYLISTS></DJ_PLAYLISTS>"#
+            ),
+        )?;
+        let row = crate::import_rekordbox_playlist(&xml, &catalog, &[folder.into(), name.into()])?;
+        chosen.push(CatalogExportSelection::Playlist(row.playlist_id));
+    }
+    assert!(
+        preview_catalog_tree_sync(&catalog, &chosen, &volume, false)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("Conflicting USB folder name")
+    );
+    assert_eq!(fs::read_dir(volume)?.count(), 0);
+    Ok(())
+}

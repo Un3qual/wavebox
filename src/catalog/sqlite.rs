@@ -4,7 +4,7 @@ use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Double, Nullable, Text},
+    sql_types::{BigInt, Double, Integer, Nullable, Text},
 };
 
 use super::{ImportedTrack, PlaylistImport, Result, invalid};
@@ -69,6 +69,13 @@ pub struct CatalogPlaylist {
 
 /// Open an existing catalog read-only and list the imported playlists.
 pub fn catalog_playlists(path: &Path) -> Result<Vec<CatalogPlaylist>> {
+    let mut connection = open_read_only(path)?;
+    connection.transaction(catalog_playlists_in)
+}
+
+pub(super) fn catalog_playlists_in(
+    connection: &mut SqliteConnection,
+) -> Result<Vec<CatalogPlaylist>> {
     #[derive(QueryableByName)]
     struct Row {
         #[diesel(sql_type = BigInt)]
@@ -79,34 +86,31 @@ pub fn catalog_playlists(path: &Path) -> Result<Vec<CatalogPlaylist>> {
         source: String,
     }
 
-    let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let has_collection_order = sql_query(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'rekordbox_playlist_order') AS id",
-        )
-        .get_result::<Id>(connection)?
-        .id != 0;
-        let query = if has_collection_order {
-            "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
-             JOIN sources s ON s.id = p.source_id
-             LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
-             LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
-             ORDER BY coalesce(c.id, p.id), o.position IS NULL, o.position, p.id"
-        } else {
-            "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
-             JOIN sources s ON s.id = p.source_id ORDER BY p.id"
-        };
-        let rows = sql_query(query).load::<Row>(connection)?;
-        rows.into_iter()
-            .map(|row| {
-                Ok(CatalogPlaylist {
-                    id: row.id,
-                    path: serde_json::from_str(&row.path_json)?,
-                    source: row.source,
-                })
+    let has_collection_order = sql_query(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'rekordbox_playlist_order') AS id",
+    )
+    .get_result::<Id>(connection)?
+    .id != 0;
+    let query = if has_collection_order {
+        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
+         JOIN sources s ON s.id = p.source_id
+         LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
+         LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
+         ORDER BY coalesce(c.id, p.id), o.position IS NULL, o.position, p.id"
+    } else {
+        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
+         JOIN sources s ON s.id = p.source_id ORDER BY p.id"
+    };
+    let rows = sql_query(query).load::<Row>(connection)?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(CatalogPlaylist {
+                id: row.id,
+                path: serde_json::from_str(&row.path_json)?,
+                source: row.source,
             })
-            .collect()
-    })
+        })
+        .collect()
 }
 
 #[derive(Debug, QueryableByName)]
@@ -125,6 +129,8 @@ pub struct CatalogTrack {
     pub local_path: Option<String>,
     #[diesel(sql_type = Nullable<Double>)]
     pub bpm: Option<f64>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    pub key_code: Option<i32>,
 }
 
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
@@ -154,8 +160,18 @@ pub(super) fn playlist_tracks_in(
     } else {
         (source_bpm.to_owned(), "")
     };
+    let has_keys =
+        sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_keys') AS id")
+            .get_result::<Id>(connection)?
+            .id
+            != 0;
+    let key = if has_keys {
+        "(SELECT code FROM track_keys WHERE track_id = t.id)"
+    } else {
+        "NULL"
+    };
     let tracks = sql_query(format!(
-        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm
+        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code
          FROM playlist_entries e JOIN tracks t ON t.id = e.track_id {edits}
          WHERE e.playlist_id = ? ORDER BY e.position"
     ))

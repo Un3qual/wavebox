@@ -1,4 +1,6 @@
+mod device;
 mod export_snapshot;
+mod harmonic;
 mod migration;
 mod native;
 mod preparation;
@@ -133,9 +135,19 @@ pub use migration::{
     import_rekordbox_collection, relink_missing_media,
 };
 pub use native::{
-    LocalImportReport, PlaylistMove, add_local_audio, create_native_playlist, move_playlist_entry,
+    LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,
+    append_catalog_tracks, catalog_native_folders, create_native_folder, create_native_playlist,
+    create_native_playlist_in, move_playlist_entries, move_playlist_entry,
+    organize_native_playlist, remove_playlist_entries,
 };
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
 pub use sqlite::{CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists};
 
 pub(crate) use export_snapshot::export_snapshot;
+
+pub use harmonic::save_detected_key;
+
+pub use device::{
+    DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
+    import_usb_device, inspect_usb_device,
+};
