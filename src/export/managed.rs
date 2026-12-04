@@ -22,6 +22,7 @@ const CANDIDATE: &str = "candidate";
 const BACKUP: &str = "previous-library";
 const INTENT: &str = "intent.json";
 const COMMITTED: &str = "committed";
+const COMMIT_RECORD: &[u8] = b"committed\n";
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Layout {
@@ -74,6 +75,7 @@ pub(crate) fn publish_managed_export(
     };
     let root = destination.canonicalize()?;
     let destination = Destination::open(root, true)?.ok_or("missing Wavebox state")?;
+    destination.recover()?;
     let transaction = destination.state.join(TRANSACTION);
     let previous = destination.current()?;
     if previous
@@ -121,8 +123,17 @@ pub(crate) fn publish_managed_export(
         &candidate.join(library_dir),
         &destination.root.join(library_dir),
     )?;
-    write_record(&transaction.join(COMMITTED), b"committed\n")?;
+    write_record(&transaction.join(COMMITTED), COMMIT_RECORD)?;
     destination.finish_commit(&transaction, &intent.next)?;
+    Ok(())
+}
+
+/// Restore a complete export if a managed USB update was interrupted.
+pub fn recover_managed_export(destination: &Path) -> Result<(), Box<dyn Error>> {
+    let root = destination.canonicalize()?;
+    if let Some(destination) = Destination::open(root, false)? {
+        destination.recover()?;
+    }
     Ok(())
 }
 
@@ -184,12 +195,165 @@ impl Destination {
         self.retire(transaction)
     }
 
+    fn recover(&self) -> io::Result<()> {
+        let current = self.current()?;
+        let transaction = self.state.join(TRANSACTION);
+        let cleanup = self.state.join(CLEANUP);
+        let active = file_type(&transaction)?;
+        if let Some(kind) = file_type(&cleanup)? {
+            if !kind.is_dir() || active.is_some() {
+                return Err(conflict(&cleanup, "ambiguous export cleanup"));
+            }
+            verify_live(&self.root, current.as_ref())?;
+            fs::remove_dir_all(&cleanup)?;
+            return sync_dir(&self.state);
+        }
+        let Some(kind) = active else {
+            return verify_live(&self.root, current.as_ref());
+        };
+        if !kind.is_dir() {
+            return Err(conflict(&transaction, "unexpected export transaction type"));
+        }
+        check_state_names(
+            &transaction,
+            &[
+                CANDIDATE,
+                BACKUP,
+                INTENT,
+                "intent.pending",
+                COMMITTED,
+                "committed.pending",
+            ],
+        )?;
+        let committed = match file_type(&transaction.join(COMMITTED))? {
+            None => false,
+            Some(kind)
+                if kind.is_file() && fs::read(transaction.join(COMMITTED))? == COMMIT_RECORD =>
+            {
+                true
+            }
+            Some(_) => return Err(conflict(&transaction, "invalid export commit record")),
+        };
+        let Some(intent) = read_json::<Intent>(&transaction.join(INTENT))? else {
+            if committed || file_type(&transaction.join(BACKUP))?.is_some() {
+                return Err(conflict(
+                    &transaction,
+                    "missing journal for a published change",
+                ));
+            }
+            verify_live(&self.root, current.as_ref())?;
+            return self.retire(&transaction);
+        };
+        let current_matches =
+            current == intent.previous || (committed && current.as_ref() == Some(&intent.next));
+        let consistent = intent.previous.as_ref().is_none_or(|previous| {
+            previous.layout == intent.next.layout && previous.audio == intent.next.audio
+        });
+        if !current_matches || !consistent {
+            return Err(conflict(
+                &transaction,
+                "export journal contradicts the ownership record",
+            ));
+        }
+        if committed {
+            return self.finish_commit(&transaction, &intent.next);
+        }
+        self.rollback(&transaction, &intent)?;
+        verify_live(&self.root, intent.previous.as_ref())?;
+        self.retire(&transaction)
+    }
+
+    fn rollback(&self, transaction: &Path, intent: &Intent) -> io::Result<()> {
+        let library_dir = intent.next.layout.name();
+        check_root_names(&self.root, &[STATE, CONTENTS, library_dir])?;
+        let candidate = transaction.join(CANDIDATE);
+        if !file_type(&candidate)?.is_some_and(|kind| kind.is_dir()) {
+            return Err(conflict(
+                &candidate,
+                "missing staging directory for rollback",
+            ));
+        }
+        let audio = self.root.join(CONTENTS);
+        let library = self.root.join(library_dir);
+        let backup = transaction.join(BACKUP);
+        let live_audio = read_tree(&audio, false)?;
+        let live_library = read_tree(&library, false)?;
+        let backup_inventory = read_tree(&backup, false)?;
+
+        if let Some(previous) = &intent.previous {
+            if live_audio.as_ref() != Some(&previous.audio) {
+                return Err(conflict(&audio, "managed audio changed during the update"));
+            }
+            match backup_inventory {
+                Some(found) if found == previous.library => {
+                    if check_rollback_move(
+                        &library,
+                        live_library.as_ref(),
+                        &intent.next.library,
+                        &candidate.join(library_dir),
+                    )? {
+                        move_tree(&library, &candidate.join(library_dir))?;
+                    }
+                    move_tree(&backup, &library)?;
+                }
+                None if live_library.as_ref() == Some(&previous.library) => {}
+                _ => {
+                    return Err(conflict(
+                        &library,
+                        "cannot locate the previous export library",
+                    ));
+                }
+            }
+        } else {
+            if backup_inventory.is_some() {
+                return Err(conflict(&backup, "unexpected backup for the first export"));
+            }
+            let staged_library = candidate.join(library_dir);
+            let staged_audio = candidate.join(CONTENTS);
+            let undo_library = check_rollback_move(
+                &library,
+                live_library.as_ref(),
+                &intent.next.library,
+                &staged_library,
+            )?;
+            let undo_audio = check_rollback_move(
+                &audio,
+                live_audio.as_ref(),
+                &intent.next.audio,
+                &staged_audio,
+            )?;
+            if undo_library {
+                move_tree(&library, &staged_library)?;
+            }
+            if undo_audio {
+                move_tree(&audio, &staged_audio)?;
+            }
+        }
+        Ok(())
+    }
+
     fn retire(&self, transaction: &Path) -> io::Result<()> {
         // Remove the journal from the active name before deleting its contents.
         let cleanup = self.state.join(CLEANUP);
         move_tree(transaction, &cleanup)?;
         fs::remove_dir_all(&cleanup)?;
         sync_dir(&self.state)
+    }
+}
+
+fn check_rollback_move(
+    source: &Path,
+    found: Option<&Tree>,
+    expected: &Tree,
+    staged: &Path,
+) -> io::Result<bool> {
+    match found {
+        None => Ok(false),
+        Some(tree) if tree == expected && file_type(staged)?.is_none() => Ok(true),
+        Some(_) => Err(conflict(
+            source,
+            "cannot identify an uncommitted export tree",
+        )),
     }
 }
 

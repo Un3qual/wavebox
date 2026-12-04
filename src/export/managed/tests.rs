@@ -2,7 +2,11 @@ use std::error::Error;
 use std::path::Path;
 use std::{fs, io};
 
-use super::publish_managed_export;
+use super::{
+    BACKUP, CANDIDATE, CLEANUP, COMMITTED, CONTENTS, CURRENT, Destination, INTENT, Intent,
+    Inventory, Layout, STATE, TRANSACTION, move_tree, publish_managed_export, read_tree,
+    recover_managed_export, write_json, write_record,
+};
 
 fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
     let contents = root.join("Contents");
@@ -162,5 +166,159 @@ fn managed_invalid_preparation_preserves_published_fixture() -> Result<(), Box<d
     for (path, expected) in paths.into_iter().zip(before) {
         assert_eq!(fs::read(root.path().join(path))?, expected?);
     }
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Stop {
+    Building,
+    Journaled,
+    FirstMove,
+    Installed,
+    Committed,
+    Recorded,
+    Retired,
+}
+
+fn interrupt(root: &Path, layout: Layout, point: Stop) -> Result<(), Box<dyn Error>> {
+    let destination = Destination::open(root.canonicalize()?, true)?.unwrap();
+    let tx = root.join(STATE).join(TRANSACTION);
+    let candidate = tx.join(CANDIDATE);
+    fs::create_dir_all(&candidate)?;
+    build(&candidate, layout.name(), "edited")?;
+    if point == Stop::Building {
+        return Ok(());
+    }
+    let intent = Intent {
+        previous: destination.current()?,
+        next: Inventory {
+            layout,
+            audio: read_tree(&candidate.join(CONTENTS), true)?.unwrap(),
+            library: read_tree(&candidate.join(layout.name()), true)?.unwrap(),
+        },
+    };
+    write_json(&tx.join(INTENT), &intent)?;
+    if point >= Stop::FirstMove {
+        if intent.previous.is_some() {
+            move_tree(&root.join(layout.name()), &tx.join(BACKUP))?;
+        } else {
+            move_tree(&candidate.join(CONTENTS), &root.join(CONTENTS))?;
+        }
+    }
+    if point >= Stop::Installed {
+        move_tree(&candidate.join(layout.name()), &root.join(layout.name()))?;
+    }
+    if point >= Stop::Committed {
+        write_record(&tx.join(COMMITTED), b"committed\n")?;
+    }
+    if point >= Stop::Recorded {
+        write_json(&root.join(STATE).join(CURRENT), &intent.next)?;
+    }
+    if point >= Stop::Retired {
+        move_tree(&tx, &root.join(STATE).join(CLEANUP))?;
+        fs::remove_file(root.join(STATE).join(CLEANUP).join(INTENT))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_reopens_complete_generations_at_each_publication_boundary() -> Result<(), Box<dyn Error>>
+{
+    for first_export in [false, true] {
+        for point in [
+            Stop::Building,
+            Stop::Journaled,
+            Stop::FirstMove,
+            Stop::Installed,
+            Stop::Committed,
+            Stop::Recorded,
+            Stop::Retired,
+        ] {
+            let temp = tempfile::tempdir()?;
+            let root = temp.path();
+            let layout = Layout::HfsPlus;
+            if !first_export {
+                publish(root, layout.name(), "original")?;
+            }
+            interrupt(root, layout, point)?;
+            recover_managed_export(root)?;
+            recover_managed_export(root)?;
+            assert!(!root.join(STATE).join(TRANSACTION).exists(), "{point:?}");
+            assert!(!root.join(STATE).join(CLEANUP).exists(), "{point:?}");
+            if first_export && point < Stop::Committed {
+                assert!(!root.join(CONTENTS).exists(), "{point:?}");
+                assert!(!root.join(layout.name()).exists(), "{point:?}");
+                publish(root, layout.name(), "original")?;
+            } else {
+                let expected = if point < Stop::Committed {
+                    "original"
+                } else {
+                    "edited"
+                };
+                for file in ["legacy", "modern"] {
+                    assert_eq!(
+                        fs::read_to_string(root.join(layout.name()).join(file))?,
+                        expected,
+                        "{point:?}"
+                    );
+                }
+                assert_eq!(
+                    fs::read_to_string(root.join(CONTENTS).join("track.wav"))?,
+                    "unchanged audio"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_can_restart_mid_rollback_and_before_next_publish() -> Result<(), Box<dyn Error>> {
+    for backup_already_restored in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let layout = Layout::Visible;
+        publish(root, layout.name(), "original")?;
+        interrupt(root, layout, Stop::Installed)?;
+        let tx = root.join(STATE).join(TRANSACTION);
+        let live = root.join(layout.name());
+        move_tree(&live, &tx.join(CANDIDATE).join(layout.name()))?;
+        if backup_already_restored {
+            move_tree(&tx.join(BACKUP), &live)?;
+        }
+        let failed = publish_managed_export(root, layout.name(), |_| {
+            assert_eq!(fs::read_to_string(live.join("legacy"))?, "original");
+            assert_eq!(fs::read_to_string(live.join("modern"))?, "original");
+            Err("stop after observing recovery".into())
+        });
+        assert_eq!(
+            failed.unwrap_err().to_string(),
+            "stop after observing recovery"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn recovery_preserves_ambiguous_live_and_backup_files() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    publish(root, "PIONEER", "original")?;
+    interrupt(root, Layout::Visible, Stop::Installed)?;
+    let live = root.join("PIONEER");
+    fs::write(live.join("unexpected"), "foreign")?;
+    assert!(recover_managed_export(root).is_err());
+    assert!(publish(root, "PIONEER", "third").is_err());
+    assert_eq!(fs::read_to_string(live.join("unexpected"))?, "foreign");
+    assert_eq!(fs::read_to_string(live.join("legacy"))?, "edited");
+    assert_eq!(
+        fs::read_to_string(
+            root.join(STATE)
+                .join(TRANSACTION)
+                .join(BACKUP)
+                .join("legacy")
+        )?,
+        "original"
+    );
     Ok(())
 }
