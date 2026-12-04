@@ -8,9 +8,7 @@ use std::{
 };
 
 use rodio::{
-    Decoder, Player, Source,
-    buffer::SamplesBuffer,
-    nz,
+    Decoder, Player, Source, nz,
     stream::{DeviceSinkBuilder, MixerDeviceSink},
 };
 
@@ -19,7 +17,8 @@ use crate::fixture::{SAMPLE_RATE, fixture_samples};
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub(super) struct PreviewAudio {
-    buffer: SamplesBuffer,
+    samples: Arc<[f32]>,
+    channels: rodio::ChannelCount,
     pub frames: usize,
     pub sample_rate: NonZeroU32,
     pub waveform: Arc<[f32]>,
@@ -50,7 +49,8 @@ impl PreviewAudio {
         let frames = samples.len() / usize::from(channels.get());
         let waveform = peaks(&samples, 480).into();
         Self {
-            buffer: SamplesBuffer::new(channels, sample_rate, samples),
+            samples: samples.into(),
+            channels,
             frames,
             sample_rate,
             waveform,
@@ -67,6 +67,80 @@ impl PreviewAudio {
         usize::try_from(frames)
             .unwrap_or(self.frames)
             .min(self.frames)
+    }
+
+    fn source(&self, start: usize, looping: Option<LoopFrames>) -> PlaybackSource {
+        let channels = usize::from(self.channels.get());
+        let end = looping.map_or(self.frames, |range| range.end);
+        let start = start.min(end);
+        PlaybackSource {
+            samples: self.samples.clone(),
+            channels: self.channels,
+            rate: self.sample_rate,
+            cursor: start * channels,
+            end: end * channels,
+            repeat: looping.map(|range| range.start * channels),
+            duration: looping.is_none().then(|| self.duration_at(end - start)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct LoopFrames {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl LoopFrames {
+    pub fn new(start: usize, end: usize, frames: usize) -> Option<Self> {
+        (start < end && end <= frames).then_some(Self { start, end })
+    }
+
+    fn contains(self, frame: usize) -> bool {
+        (self.start..self.end).contains(&frame)
+    }
+
+    fn position(self, anchor: usize, elapsed: usize) -> usize {
+        let length = self.end - self.start;
+        self.start + ((anchor - self.start) + elapsed % length) % length
+    }
+}
+
+struct PlaybackSource {
+    samples: Arc<[f32]>,
+    channels: rodio::ChannelCount,
+    rate: NonZeroU32,
+    cursor: usize,
+    end: usize,
+    repeat: Option<usize>,
+    duration: Option<Duration>,
+}
+
+impl Iterator for PlaybackSource {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.cursor == self.end {
+            self.cursor = self.repeat?;
+        }
+        let sample = self.samples.get(self.cursor).copied()?;
+        self.cursor += 1;
+        Some(sample)
+    }
+}
+
+impl Source for PlaybackSource {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+    fn channels(&self) -> rodio::ChannelCount {
+        self.channels
+    }
+    fn sample_rate(&self) -> NonZeroU32 {
+        self.rate
+    }
+    fn total_duration(&self) -> Option<Duration> {
+        self.duration
     }
 }
 
@@ -89,12 +163,51 @@ pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
 }
 
 #[derive(Default)]
+pub(super) struct AudioOutput {
+    sink: Option<MixerDeviceSink>,
+    errors: Option<mpsc::Receiver<String>>,
+}
+
+impl AudioOutput {
+    fn player(&mut self) -> AudioResult<Player> {
+        if self.sink.is_none() {
+            let (sender, errors) = mpsc::sync_channel(1);
+            let sink = DeviceSinkBuilder::from_default_device()?
+                .with_error_callback(move |error| {
+                    let _ = sender.try_send(error.to_string());
+                })
+                .open_sink_or_fallback()?;
+            self.sink = Some(sink);
+            self.errors = Some(errors);
+        }
+        self.sink
+            .as_ref()
+            .map(|sink| Player::connect_new(sink.mixer()))
+            .ok_or_else(|| "Audio output unavailable".into())
+    }
+
+    pub fn take_error(&mut self) -> Option<String> {
+        let error = self.errors.as_ref()?.try_recv().ok()?;
+        self.errors = None;
+        self.sink = None;
+        Some(error)
+    }
+}
+
 pub(super) struct Transport {
     player: Option<Player>,
-    output: Option<MixerDeviceSink>,
-    stream_errors: Option<mpsc::Receiver<String>>,
-    // Position at the start of the current player, or the parked position when paused.
     anchor: usize,
+    loop_frames: Option<LoopFrames>,
+}
+
+impl Default for Transport {
+    fn default() -> Self {
+        Self {
+            player: None,
+            anchor: 0,
+            loop_frames: None,
+        }
+    }
 }
 
 impl Transport {
@@ -104,93 +217,145 @@ impl Transport {
 
     pub fn frame(&self, frames: usize, rate: NonZeroU32) -> usize {
         match &self.player {
-            Some(player) if player.empty() => frames,
+            Some(player) if player.empty() => self.loop_frames.map_or(frames, |range| range.start),
             Some(player) => {
-                let played = (player.get_pos().as_secs_f64() * f64::from(rate.get())) as usize;
-                self.anchor.saturating_add(played).min(frames)
+                let elapsed = (player.get_pos().as_secs_f64() * f64::from(rate.get())) as usize;
+                self.loop_frames.map_or_else(
+                    || self.anchor.saturating_add(elapsed).min(frames),
+                    |range| range.position(self.anchor, elapsed),
+                )
             }
             None => self.anchor,
         }
     }
 
-    pub fn toggle(&mut self, audio: &PreviewAudio) -> AudioResult<()> {
-        let frame = self.frame(audio.frames, audio.sample_rate);
+    pub fn toggle(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
         if self.is_playing() {
-            self.stop_at(frame);
+            self.park(audio);
             return Ok(());
         }
-        if frame == audio.frames {
+        if self.frame(audio.frames, audio.sample_rate) == audio.frames {
             self.stop_at(0);
         }
-        self.play(audio)
+        self.play(audio, output)
     }
 
-    pub fn seek(&mut self, fraction: f32, audio: &PreviewAudio) -> AudioResult<()> {
-        self.seek_frame(frame_at(fraction, audio.frames), audio)
+    pub fn seek(
+        &mut self,
+        fraction: f32,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        self.seek_frame(frame_at(fraction, audio.frames), audio, output)
     }
 
-    pub fn seek_frame(&mut self, frame: usize, audio: &PreviewAudio) -> AudioResult<()> {
+    pub fn seek_frame(
+        &mut self,
+        frame: usize,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
         let resume = self.is_playing();
         let frame = frame.min(audio.frames);
+        if self.loop_frames.is_some_and(|range| !range.contains(frame)) {
+            self.loop_frames = None;
+        }
         self.stop_at(frame);
         if resume && frame < audio.frames {
-            self.play(audio)?;
+            self.play(audio, output)?;
         }
         Ok(())
     }
 
-    pub fn stop_at(&mut self, frame: usize) {
+    pub fn audition(
+        &mut self,
+        range: LoopFrames,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        let player = output.player()?;
+        self.stop_at(range.start);
+        self.loop_frames = Some(range);
+        self.start_player(player, audio);
+        Ok(())
+    }
+
+    pub fn exit_loop(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
+        if self.loop_frames.is_some() {
+            let resume = self.is_playing();
+            self.park(audio);
+            self.loop_frames = None;
+            if resume {
+                self.play(audio, output)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn loop_frames(&self) -> Option<LoopFrames> {
+        self.loop_frames
+    }
+
+    pub fn park(&mut self, audio: &PreviewAudio) {
+        self.stop_at(self.frame(audio.frames, audio.sample_rate));
+    }
+
+    pub fn reset(&mut self) {
+        self.stop_at(0);
+        self.loop_frames = None;
+    }
+
+    fn stop_at(&mut self, frame: usize) {
         if let Some(player) = self.player.take() {
             player.stop();
         }
         self.anchor = frame;
     }
 
-    pub fn tick(&mut self, frames: usize, rate: NonZeroU32) -> Result<bool, String> {
-        if let Some(error) = self
-            .stream_errors
-            .as_ref()
-            .and_then(|errors| errors.try_recv().ok())
-        {
-            self.stop_at(self.frame(frames, rate));
-            self.output = None;
-            self.stream_errors = None;
-            return Err(error);
+    pub fn tick(&mut self, frames: usize) -> bool {
+        if let Some(player) = &self.player {
+            if player.empty() {
+                self.stop_at(self.loop_frames.map_or(frames, |range| range.start));
+            }
+            return true;
         }
-        let Some(player) = &self.player else {
-            return Ok(false);
-        };
-        if player.empty() {
-            self.stop_at(frames);
-        }
-        Ok(true)
+        false
     }
 
-    fn play(&mut self, audio: &PreviewAudio) -> AudioResult<()> {
-        if self.output.is_none() {
-            let (sender, errors) = mpsc::sync_channel(1);
-            let output = DeviceSinkBuilder::from_default_device()?
-                .with_error_callback(move |error| {
-                    let _ = sender.try_send(error.to_string());
-                })
-                .open_sink_or_fallback()?;
-            self.output = Some(output);
-            self.stream_errors = Some(errors);
-        }
-        if let Some(output) = &self.output {
-            let player = Player::connect_new(output.mixer());
-            let mut buffer = audio.buffer.clone();
-            buffer.try_seek(audio.duration_at(self.anchor))?;
-            player.append(buffer);
-            self.player = Some(player);
-        }
+    fn play(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
+        self.start_player(output.player()?, audio);
         Ok(())
+    }
+
+    fn start_player(&mut self, player: Player, audio: &PreviewAudio) {
+        player.append(audio.source(self.anchor, self.loop_frames));
+        self.player = Some(player);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn loop_source_repeats_whole_stereo_frames_at_the_exact_boundary() {
+        let audio = PreviewAudio::new(
+            vec![0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7],
+            nz!(2),
+            nz!(48_000),
+        );
+        let loop_frames = LoopFrames::new(1, 3, audio.frames).unwrap();
+        let captured = audio
+            .source(2, Some(loop_frames))
+            .take(10)
+            .collect::<Vec<_>>();
+        assert_eq!(captured, [0.4, 0.5, 0.2, 0.3, 0.4, 0.5, 0.2, 0.3, 0.4, 0.5]);
+        assert_eq!(loop_frames.position(2, 0), 2);
+        assert_eq!(loop_frames.position(2, 1), 1);
+        assert_eq!(loop_frames.position(2, 4), 2);
+        assert!(LoopFrames::new(3, 3, audio.frames).is_none());
+        assert!(LoopFrames::new(3, 5, audio.frames).is_none());
+    }
 
     #[test]
     fn imported_stereo_wav_uses_its_own_frame_count_and_rate() {
@@ -218,7 +383,7 @@ mod tests {
         assert_eq!(audio.frame_at_us(-1), 0);
         assert_eq!(audio.frame_at_us(200_000), 4_800);
         assert_eq!(audio.duration_at(audio.frames), Duration::from_millis(100));
-        assert_eq!(audio.buffer.channels().get(), 2);
+        assert_eq!(audio.channels.get(), 2);
         assert!(audio.waveform.iter().all(|peak| *peak > 0.9));
     }
 
@@ -238,21 +403,22 @@ mod tests {
     }
 
     #[test]
-    fn output_failure_parks_the_preview_and_clears_the_stream() {
-        let (sender, errors) = std::sync::mpsc::channel();
+    fn output_failure_clears_the_stream_and_the_transport_keeps_its_position() {
+        let (sender, receiver) = mpsc::channel();
+        let mut output = AudioOutput {
+            sink: None,
+            errors: Some(receiver),
+        };
+        let audio = PreviewAudio::fixture(110);
         let mut transport = Transport {
-            stream_errors: Some(errors),
             anchor: 441,
             ..Transport::default()
         };
         sender.send("device disconnected".to_owned()).unwrap();
-        assert_eq!(
-            transport.tick(1_000, nz!(44_100)),
-            Err("device disconnected".to_owned())
-        );
-        assert_eq!(transport.frame(1_000, nz!(44_100)), 441);
+        assert_eq!(output.take_error().as_deref(), Some("device disconnected"));
+        transport.park(&audio);
+        assert_eq!(transport.frame(audio.frames, audio.sample_rate), 441);
         assert!(!transport.is_playing());
-        assert!(transport.stream_errors.is_none());
-        assert_eq!(transport.tick(1_000, nz!(44_100)), Ok(false));
+        assert!(output.take_error().is_none());
     }
 }

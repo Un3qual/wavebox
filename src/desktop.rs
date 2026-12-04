@@ -1,6 +1,7 @@
 mod audio;
 mod browser;
 mod library;
+mod loops;
 mod preparation;
 mod text_field;
 
@@ -17,7 +18,7 @@ use crate::{
     CatalogTrack, TrackPreparation, catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
-use audio::{PreviewAudio, Transport};
+use audio::{AudioOutput, PreviewAudio, Transport};
 use browser::Browser;
 use library::Library;
 use preparation::{Editor, paint_preparation};
@@ -189,6 +190,7 @@ struct PreviewDeck {
     loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
+    output: AudioOutput,
     table_focus: FocusHandle,
     search: Entity<TextField>,
     editor: Editor,
@@ -225,6 +227,7 @@ impl PreviewDeck {
             loaded: None,
             load: None,
             transport: Transport::default(),
+            output: AudioOutput::default(),
             table_focus: cx.focus_handle(),
             search,
             editor: Editor::new(cx),
@@ -251,14 +254,14 @@ impl PreviewDeck {
                     .await;
                 if view
                     .update(cx, |deck, cx| {
+                        let output_error = deck.output.take_error();
                         if let Some(LoadedTrack { audio, .. }) = &deck.loaded {
-                            match deck.transport.tick(audio.frames, audio.sample_rate) {
-                                Ok(true) => cx.notify(),
-                                Ok(false) => {}
-                                Err(error) => {
-                                    deck.error = Some(format!("Audio output unavailable: {error}"));
-                                    cx.notify();
-                                }
+                            if let Some(error) = output_error {
+                                deck.transport.park(audio);
+                                deck.error = Some(format!("Audio output unavailable: {error}"));
+                                cx.notify();
+                            } else if deck.transport.tick(audio.frames) {
+                                cx.notify();
                             }
                         }
                     })
@@ -276,7 +279,7 @@ impl PreviewDeck {
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
-                .toggle(audio)
+                .toggle(audio, &mut self.output)
                 .err()
                 .map(|error| format!("Playback failed: {error}"));
             cx.notify();
@@ -287,7 +290,7 @@ impl PreviewDeck {
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
-                .seek(fraction, audio)
+                .seek(fraction, audio, &mut self.output)
                 .err()
                 .map(|error| format!("Seek failed: {error}"));
             cx.notify();
@@ -397,7 +400,7 @@ impl PreviewDeck {
         notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        self.transport.stop_at(0);
+        self.transport.reset();
         self.loaded = Some(LoadedTrack {
             track,
             audio,

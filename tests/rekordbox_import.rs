@@ -114,6 +114,40 @@ fn succeeded(output: Output) -> Value {
 }
 
 #[test]
+fn saved_loop_is_recalled_with_its_endpoints_and_unrelated_marks() {
+    use wavebox::{
+        MarkKind, PositionMark, PreparationEdit, catalog_playlist_tracks,
+        catalog_track_preparation, save_track_preparation,
+    };
+    let fixture = Fixture::new();
+    let report = succeeded(fixture.import());
+    let id = catalog_playlist_tracks(&fixture.catalog, report["playlist_id"].as_i64().unwrap())
+        .unwrap()[0]
+        .id;
+    let original = catalog_track_preparation(&fixture.catalog, id).unwrap();
+    let mut marks = original.marks.clone();
+    marks.push(PositionMark {
+        name: "Loop test".into(),
+        kind: MarkKind::Loop,
+        slot: None,
+        start_us: 1_000_000,
+        end_us: Some(2_000_000),
+    });
+    save_track_preparation(
+        &fixture.catalog,
+        id,
+        PreparationEdit::Marks {
+            before: &original.marks,
+            after: &marks,
+        },
+    )
+    .unwrap();
+    let reopened = catalog_track_preparation(&fixture.catalog, id).unwrap();
+    assert_eq!(reopened.marks, marks);
+    assert_eq!(reopened.grid, original.grid);
+}
+
+#[test]
 fn preparation_edits_reopen_and_survive_a_source_refresh() {
     use wavebox::{
         PreparationEdit, catalog_playlist_tracks, catalog_track_preparation, save_track_preparation,

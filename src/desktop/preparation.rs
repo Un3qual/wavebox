@@ -12,7 +12,7 @@ use crate::{
 
 use super::{
     ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, TextField, TrackId, WARNING, clock,
-    header_button,
+    header_button, loops::LoopEditor,
 };
 
 const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
@@ -20,18 +20,20 @@ const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Cues,
+    Loops,
     Beatgrid,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CueTarget {
+pub(super) enum CueTarget {
     Hot(usize),
     Memory(usize),
 }
 
 #[derive(Clone, Copy)]
-enum SelectAfterSave {
+pub(super) enum SelectAfterSave {
     Cue(CueTarget),
+    Loop(Option<usize>),
     Grid(usize),
 }
 
@@ -43,6 +45,7 @@ pub(super) struct Editor {
     anchor: usize,
     pub(super) saving: bool,
     generation: u64,
+    pub(super) loops: LoopEditor,
     notice: Option<String>,
 }
 
@@ -56,6 +59,7 @@ impl Editor {
             anchor: 0,
             saving: false,
             generation: 0,
+            loops: LoopEditor::default(),
             notice: None,
         }
     }
@@ -143,7 +147,7 @@ fn place_anchor(
     Ok(grid.partition_point(|anchor| anchor.start_us < position))
 }
 
-fn position_label(micros: i64) -> String {
+pub(super) fn position_label(micros: i64) -> String {
     let time = clock(Duration::from_micros(micros.unsigned_abs()), true);
     if micros < 0 {
         format!("−{time}")
@@ -201,7 +205,7 @@ pub(super) fn paint_preparation(
 }
 
 impl PreviewDeck {
-    fn preparation(&self) -> Option<&TrackPreparation> {
+    pub(super) fn preparation(&self) -> Option<&TrackPreparation> {
         self.loaded.as_ref()?.preparation.as_deref()
     }
 
@@ -209,6 +213,7 @@ impl PreviewDeck {
         self.editor.generation = self.editor.generation.wrapping_add(1);
         self.editor.cue = CueTarget::Hot(0);
         self.editor.notice = notice;
+        self.reset_loops();
         self.reset_anchor(cx);
     }
 
@@ -235,18 +240,18 @@ impl PreviewDeck {
             .update(cx, |field, cx| field.set_text(value.to_string(), cx));
     }
 
-    fn playhead_us(&self) -> Option<i64> {
+    pub(super) fn playhead_us(&self) -> Option<i64> {
         let audio = &self.loaded.as_ref()?.audio;
         let frame = self.transport.frame(audio.frames, audio.sample_rate);
         i64::try_from(audio.duration_at(frame).as_micros()).ok()
     }
 
-    fn jump_to(&mut self, position: i64, cx: &mut Context<Self>) {
+    pub(super) fn jump_to(&mut self, position: i64, cx: &mut Context<Self>) {
         if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             let frame = audio.frame_at_us(position);
             self.error = self
                 .transport
-                .seek_frame(frame, audio)
+                .seek_frame(frame, audio, &mut self.output)
                 .err()
                 .map(|error| format!("Seek failed: {error}"));
         }
@@ -432,12 +437,12 @@ impl PreviewDeck {
         self.save_preparation(edited, SelectAfterSave::Grid(self.editor.anchor), cx);
     }
 
-    fn preparation_notice(&mut self, notice: &str, cx: &mut Context<Self>) {
+    pub(super) fn preparation_notice(&mut self, notice: &str, cx: &mut Context<Self>) {
         self.editor.notice = Some(notice.to_owned());
         cx.notify();
     }
 
-    fn save_preparation(
+    pub(super) fn save_preparation(
         &mut self,
         edited: TrackPreparation,
         selection: SelectAfterSave,
@@ -461,10 +466,12 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     let edit = match selection {
-                        SelectAfterSave::Cue(_) => PreparationEdit::Marks {
-                            before: &before.marks,
-                            after: &edited.marks,
-                        },
+                        SelectAfterSave::Cue(_) | SelectAfterSave::Loop(_) => {
+                            PreparationEdit::Marks {
+                                before: &before.marks,
+                                after: &edited.marks,
+                            }
+                        }
                         SelectAfterSave::Grid(_) => PreparationEdit::Grid {
                             before: &before.grid,
                             after: &edited.grid,
@@ -498,6 +505,16 @@ impl PreviewDeck {
                             match selection {
                                 SelectAfterSave::Cue(target) => {
                                     deck.editor.cue = target;
+                                    if marks_changed {
+                                        deck.reset_loops();
+                                    }
+                                    if grid_changed {
+                                        deck.reset_anchor(cx);
+                                    }
+                                }
+                                SelectAfterSave::Loop(index) => {
+                                    deck.editor.cue = CueTarget::Hot(0);
+                                    deck.select_saved_loop(index);
                                     if grid_changed {
                                         deck.reset_anchor(cx);
                                     }
@@ -505,6 +522,7 @@ impl PreviewDeck {
                                 SelectAfterSave::Grid(index) => {
                                     if marks_changed {
                                         deck.editor.cue = CueTarget::Hot(0);
+                                        deck.reset_loops();
                                     }
                                     deck.editor.anchor = index;
                                     deck.sync_tempo(cx);
@@ -541,7 +559,7 @@ impl PreviewDeck {
         }
     }
 
-    fn edit_click<F>(
+    pub(super) fn edit_click<F>(
         &self,
         cx: &Context<Self>,
         edit: F,
@@ -594,6 +612,16 @@ impl PreviewDeck {
                     })),
             )
             .child(
+                header_button("prepare-loops", "Loops")
+                    .when(self.editor.tab == Tab::Loops, |tab| {
+                        tab.text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.editor.tab = Tab::Loops;
+                        cx.notify();
+                    })),
+            )
+            .child(
                 header_button("prepare-grid", "Beatgrid")
                     .when(self.editor.tab == Tab::Beatgrid, |tab| {
                         tab.text_color(rgb(ACCENT))
@@ -625,10 +653,10 @@ impl PreviewDeck {
                 )
             });
         let panel = panel.child(tabs);
-        if self.editor.tab == Tab::Cues {
-            panel.child(self.render_cues(prep, cx))
-        } else {
-            panel.child(self.render_grid(prep, cx))
+        match self.editor.tab {
+            Tab::Cues => panel.child(self.render_cues(prep, cx)),
+            Tab::Loops => panel.child(self.render_loops(prep, cx)),
+            Tab::Beatgrid => panel.child(self.render_grid(prep, cx)),
         }
     }
 
