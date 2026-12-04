@@ -1,6 +1,7 @@
 use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use rbox::anlz::{Anlz, CueStatus, CueType};
 use rbox::{DeviceLibrary, OneLibrary};
@@ -37,8 +38,33 @@ fn le_word(bytes: &[u8], offset: usize) -> usize {
 fn retains_order_and_shared_device_paths() -> Result<(), Box<dyn Error>> {
     let parent = tempfile::tempdir()?;
     let root = export_fixture(parent.path())?;
-    let db_dir = root.join("PIONEER/rekordbox");
+    check_device_paths(&root, "PIONEER")?;
+    Ok(())
+}
+
+#[test]
+fn cli_writes_hfs_plus_library_and_analysis_under_hidden_root() -> Result<(), Box<dyn Error>> {
+    let parent = tempfile::tempdir()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_wavebox-export-fixture"))
+        .arg("--hfs-plus")
+        .arg(parent.path())
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout)?;
+    let root = Path::new(stdout.trim());
+    assert!(!root.join("PIONEER").exists());
+    check_device_paths(root, ".PIONEER")?;
+    Ok(())
+}
+
+fn check_device_paths(root: &Path, library_dir: &str) -> Result<(), Box<dyn Error>> {
+    let db_dir = root.join(library_dir).join("rekordbox");
     let mut legacy = DeviceLibrary::new(&db_dir)?;
+    assert!(legacy.has_extended());
     let modern = OneLibrary::from_path(db_dir.join("exportLibrary.db"))?;
     let legacy_playlists = legacy.get_playlists()?;
     let modern_playlists = modern.get_playlists()?;
@@ -70,22 +96,25 @@ fn retains_order_and_shared_device_paths() -> Result<(), Box<dyn Error>> {
     );
     assert_eq!(fs::read_dir(root.join("Contents"))?.count(), 3);
     let player_analysis_paths = [
-        "/PIONEER/USBANLZ/P044/00014840/ANLZ0000.DAT",
-        "/PIONEER/USBANLZ/P047/00014455/ANLZ0000.DAT",
-        "/PIONEER/USBANLZ/P027/0000A545/ANLZ0000.DAT",
+        "USBANLZ/P044/00014840/ANLZ0000.DAT",
+        "USBANLZ/P047/00014455/ANLZ0000.DAT",
+        "USBANLZ/P027/0000A545/ANLZ0000.DAT",
     ];
     for ((legacy, modern), player_path) in legacy_tracks
         .iter()
         .zip(&modern_tracks)
         .zip(player_analysis_paths)
     {
-        assert_eq!(legacy.analysis_path, player_path);
+        assert_eq!(
+            legacy.analysis_path,
+            format!("/{library_dir}/{player_path}")
+        );
         assert_eq!(
             Some(legacy.analysis_path.as_str()),
             modern.analysis_data_file_path.as_deref()
         );
-        assert!(device_path(&root, &legacy.path)?.is_file());
-        let dat = device_path(&root, &legacy.analysis_path)?;
+        assert!(device_path(root, &legacy.path)?.is_file());
+        let dat = device_path(root, &legacy.analysis_path)?;
         for extension in ["DAT", "EXT", "2EX"] {
             let mut analysis = Anlz::load(dat.with_extension(extension))?;
             assert_eq!(analysis.get_path()?.as_deref(), Some(legacy.path.as_str()));

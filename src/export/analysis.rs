@@ -354,7 +354,7 @@ mod tests {
                 source.join("Contents/01 Intro.wav"),
                 root.join("Contents/01 Intro.wav"),
             )?;
-            write_libraries(root, "Invalid prep", &[track])
+            write_libraries(root, "PIONEER", "Invalid prep", &[track])
         });
         let error = result.unwrap_err().to_string();
         assert!(error.contains("Intro") && error.contains("loop end"));

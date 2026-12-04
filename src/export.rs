@@ -71,10 +71,11 @@ pub(crate) fn write_fresh_export(
 
 pub(crate) fn write_libraries(
     root: &Path,
+    library_dir: &str,
     playlist_name: &str,
     tracks: &[PreparedTrack],
 ) -> Result<(), Box<dyn Error>> {
-    let database_dir = root.join("PIONEER/rekordbox");
+    let database_dir = root.join(library_dir).join("rekordbox");
     fs::create_dir_all(&database_dir)?;
     let mut legacy = Export {
         device_name: "Wavebox".into(),
@@ -99,7 +100,10 @@ pub(crate) fn write_libraries(
     for (index, track) in tracks.iter().enumerate() {
         let path = track.audio_path();
         let (analysis_dir, slot) = analysis_slots.assign(&path);
-        let analysis_path = format!("{analysis_dir}/ANLZ{slot:04}.DAT");
+        let analysis_dir = analysis_dir
+            .strip_prefix("/PIONEER/")
+            .ok_or("unexpected analysis directory from baken-export")?;
+        let analysis_path = format!("/{library_dir}/{analysis_dir}/ANLZ{slot:04}.DAT");
         write_analysis(root, track, &path, &analysis_path)?;
         let bpmx100 = u32::from(track.preparation.bpm) * 100;
         let device_id = u32::try_from(index + 1)?;

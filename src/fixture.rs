@@ -12,8 +12,20 @@ const CHANNELS: u16 = 2;
 const BIT_DEPTH: u16 = 16;
 const DURATION_SECS: u32 = 8;
 
-/// Generate a USB test export under a new child of an existing directory.
+/// Generate a USB test export with a visible `PIONEER` directory for FAT or exFAT.
 pub fn export_fixture(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    export_fixture_with_library_dir(parent, "PIONEER")
+}
+
+/// Generate a USB test export with the hidden `.PIONEER` directory used on HFS+.
+pub fn export_fixture_for_hfs_plus(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    export_fixture_with_library_dir(parent, ".PIONEER")
+}
+
+fn export_fixture_with_library_dir(
+    parent: &Path,
+    library_dir: &str,
+) -> Result<PathBuf, Box<dyn Error>> {
     write_fresh_export(parent, |root| {
         let contents = root.join("Contents");
         fs::create_dir(&contents)?;
@@ -45,7 +57,7 @@ pub fn export_fixture(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
                 },
             });
         }
-        write_libraries(root, "Wavebox USB Test", &tracks)
+        write_libraries(root, library_dir, "Wavebox USB Test", &tracks)
     })
 }
 
