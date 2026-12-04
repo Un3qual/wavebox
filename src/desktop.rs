@@ -1,17 +1,25 @@
 mod audio;
+mod browser;
 mod library;
+mod search;
 
 use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    App, Application, Bounds, Context, DispatchPhase, FocusHandle, FontWeight, KeyBinding,
-    MouseButton, MouseDownEvent, Pixels, Task, TitlebarOptions, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size,
+    App, Application, Bounds, Context, DispatchPhase, Entity, FocusHandle, FontWeight, KeyBinding,
+    MouseButton, MouseDownEvent, Pixels, ScrollStrategy, Task, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions, actions, canvas, div, fill,
+    point, prelude::*, px, rgb, size, uniform_list,
 };
 
-use crate::{CatalogTrack, catalog_playlists, fixture::FIXTURE_TRACKS};
+use crate::{
+    CatalogTrack, catalog_playlists,
+    fixture::{FIXTURE_TRACKS, FixtureTrack},
+};
 use audio::{PreviewAudio, Transport};
-use library::{Library, Panel};
+use browser::Browser;
+use library::Library;
+use search::SearchField;
 
 const BACKGROUND: u32 = 0x141719;
 const SURFACE: u32 = 0x191e21;
@@ -21,7 +29,18 @@ const MUTED: u32 = 0xa2adb0;
 const ACCENT: u32 = 0xbaf4a5;
 const WARNING: u32 = 0xf0b69e;
 
-actions!(preview, [TogglePlayback, Quit]);
+actions!(
+    preview,
+    [
+        TogglePlayback,
+        LoadTrack,
+        FocusSearch,
+        FocusTracks,
+        PreviousTrack,
+        NextTrack,
+        Quit
+    ]
+);
 
 /// Open the Wavebox preparation deck with the default catalog.
 pub fn run_preview_deck() -> ExitCode {
@@ -34,15 +53,23 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     let exit = result.clone();
     Application::new().run(move |cx: &mut App| {
         cx.bind_keys([
-            KeyBinding::new("space", TogglePlayback, Some("PreviewDeck")),
+            KeyBinding::new("space", TogglePlayback, Some("PreviewDeck && !TrackSearch")),
+            KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
+            KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
+            KeyBinding::new("down", NextTrack, Some("TrackTable")),
+            KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
+            KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
+            KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
+            KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
+        search::bind(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
-        let bounds = Bounds::centered(None, size(px(944.0), px(650.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
         let window = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(640.0), px(560.0))),
+                window_min_size: Some(size(px(760.0), px(560.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("Wavebox".into()),
                     ..Default::default()
@@ -51,7 +78,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             },
             |window, cx| {
                 let deck = cx.new(|cx| PreviewDeck::new(catalog, cx));
-                window.focus(&deck.read(cx).focus);
+                window.focus(&deck.read(cx).table_focus);
                 deck
             },
         );
@@ -67,7 +94,9 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     result.get()
 }
 
+#[derive(Clone)]
 struct TrackRow {
+    id: TrackId,
     title: String,
     artist: Option<String>,
     album: Option<String>,
@@ -75,6 +104,13 @@ struct TrackRow {
     media: Media,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackId {
+    Fixture(i64),
+    Catalog(i64),
+}
+
+#[derive(Clone)]
 enum Media {
     Fixture(u16),
     Local(PathBuf),
@@ -108,6 +144,7 @@ impl From<CatalogTrack> for TrackRow {
             },
         };
         Self {
+            id: TrackId::Catalog(track.id),
             title,
             artist: track.artist,
             album: track.album,
@@ -117,44 +154,70 @@ impl From<CatalogTrack> for TrackRow {
     }
 }
 
+impl TrackRow {
+    fn fixture(track: FixtureTrack) -> Self {
+        Self {
+            id: TrackId::Fixture(track.id),
+            title: track.title.into(),
+            artist: None,
+            album: None,
+            bpm: Some(120.0),
+            media: Media::Fixture(track.tone_hz),
+        }
+    }
+}
+
+struct LoadedTrack {
+    track: TrackRow,
+    audio: PreviewAudio,
+}
+
 struct PreviewDeck {
     library: Library,
     playlist: String,
-    tracks: Vec<TrackRow>,
-    selected: Option<usize>,
-    audio: Option<PreviewAudio>,
+    browser: Browser,
+    loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
-    focus: FocusHandle,
+    table_focus: FocusHandle,
+    search: Entity<SearchField>,
+    scroll: UniformListScrollHandle,
     error: Option<String>,
 }
 
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(SearchField::new);
+        cx.observe(&search, |deck, search, cx| {
+            let text = &search.read(cx).text;
+            if !deck.browser.filter(text) {
+                return;
+            }
+            if let Some(row) = deck
+                .browser
+                .selected
+                .and_then(|index| deck.browser.matches.binary_search(&index).ok())
+            {
+                deck.scroll.scroll_to_item(row, ScrollStrategy::Top);
+            }
+            cx.notify();
+        })
+        .detach();
+
+        let mut browser = Browser::default();
+        browser.replace(FIXTURE_TRACKS.map(TrackRow::fixture).into());
         let mut deck = Self {
-            library: Library {
-                path: catalog,
-                ..Library::default()
-            },
+            library: Library::new(catalog),
             playlist: "Fixture tracks".into(),
-            tracks: FIXTURE_TRACKS
-                .into_iter()
-                .map(|track| TrackRow {
-                    title: track.title.into(),
-                    artist: None,
-                    album: None,
-                    bpm: Some(120.0),
-                    media: Media::Fixture(track.tone_hz),
-                })
-                .collect(),
-            selected: None,
-            audio: None,
+            browser,
+            loaded: None,
             load: None,
             transport: Transport::default(),
-            focus: cx.focus_handle(),
+            table_focus: cx.focus_handle(),
+            search,
+            scroll: UniformListScrollHandle::new(),
             error: None,
         };
-        deck.select(0, cx);
         if deck.library.path.exists() {
             match catalog_playlists(&deck.library.path) {
                 Ok(playlists) => {
@@ -175,7 +238,7 @@ impl PreviewDeck {
                     .await;
                 if view
                     .update(cx, |deck, cx| {
-                        if let Some(audio) = &deck.audio {
+                        if let Some(LoadedTrack { audio, .. }) = &deck.loaded {
                             match deck.transport.tick(audio.frames, audio.sample_rate) {
                                 Ok(true) => cx.notify(),
                                 Ok(false) => {}
@@ -197,7 +260,7 @@ impl PreviewDeck {
     }
 
     fn toggle(&mut self, cx: &mut Context<Self>) {
-        if let Some(audio) = &self.audio {
+        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
                 .toggle(audio)
@@ -208,7 +271,7 @@ impl PreviewDeck {
     }
 
     fn seek(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        if let Some(audio) = &self.audio {
+        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
             self.error = self
                 .transport
                 .seek(fraction, audio)
@@ -219,31 +282,43 @@ impl PreviewDeck {
     }
 
     fn replace_tracks(&mut self, playlist: String, tracks: Vec<TrackRow>, cx: &mut Context<Self>) {
-        self.reset_track();
         self.playlist = playlist;
-        self.tracks = tracks;
-        self.selected = None;
-        if !self.tracks.is_empty() {
-            self.select(0, cx);
+        self.browser.replace(tracks);
+        if !self.browser.matches.is_empty() {
+            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
         cx.notify();
     }
 
-    fn reset_track(&mut self) {
-        self.transport.stop_at(0);
-        self.load = None;
-        self.audio = None;
-        self.error = None;
+    fn move_selection(&mut self, direction: isize, cx: &mut Context<Self>) {
+        if let Some(row) = self.browser.move_selection(direction) {
+            self.scroll.scroll_to_item(
+                row,
+                if direction < 0 {
+                    ScrollStrategy::Top
+                } else {
+                    ScrollStrategy::Bottom
+                },
+            );
+            cx.notify();
+        }
     }
 
-    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.selected == Some(index) && self.error.is_none() {
+    fn load_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self
+            .browser
+            .selected
+            .and_then(|row| self.browser.tracks.get(row))
+            .cloned()
+        else {
             return;
-        }
-        self.reset_track();
-        self.selected = Some(index);
-        match &self.tracks[index].media {
-            Media::Fixture(tone) => self.audio = Some(PreviewAudio::fixture(*tone)),
+        };
+        self.load = None;
+        match &track.media {
+            Media::Fixture(tone) => {
+                let audio = PreviewAudio::fixture(*tone);
+                self.accept_loaded(track, audio);
+            }
             Media::Unavailable { reason, location } => {
                 self.error = Some(if location.is_empty() {
                     (*reason).to_owned()
@@ -253,6 +328,7 @@ impl PreviewDeck {
             }
             Media::Local(path) => {
                 let path = path.clone();
+                self.error = None;
                 self.load = Some(cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
@@ -260,9 +336,10 @@ impl PreviewDeck {
                         .await;
                     let _ = view.update(cx, |deck, cx| {
                         match result {
-                            Ok(audio) => deck.audio = Some(audio),
+                            Ok(audio) => deck.accept_loaded(track, audio),
                             Err(error) => {
-                                deck.error = Some(format!("Could not decode track: {error}"))
+                                deck.error =
+                                    Some(format!("Could not decode {}: {error}", track.title))
                             }
                         }
                         deck.load = None;
@@ -272,6 +349,12 @@ impl PreviewDeck {
             }
         }
         cx.notify();
+    }
+
+    fn accept_loaded(&mut self, track: TrackRow, audio: PreviewAudio) {
+        self.transport.stop_at(0);
+        self.loaded = Some(LoadedTrack { track, audio });
+        self.error = None;
     }
 
     fn waveform(&self, waveform: Arc<[f32]>, played: f32, cx: &Context<Self>) -> impl IntoElement {
@@ -305,37 +388,57 @@ impl PreviewDeck {
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.selected.map(|index| &self.tracks[index]);
+        let loaded = self.loaded.as_ref();
+        let title = loaded.map_or("Preview deck", |loaded| &loaded.track.title);
+        let details = loaded
+            .map(|loaded| {
+                [
+                    loaded.track.artist.as_deref(),
+                    loaded.track.album.as_deref(),
+                ]
+            })
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ");
         let mut deck = div()
-            .flex_1()
-            .min_h_0()
+            .flex_none()
+            .h(px(244.0))
             .flex()
             .flex_col()
-            .px_7()
-            .py_4()
+            .px_6()
+            .py_3()
             .gap_2()
-            .when_some(selected, |deck, track| {
-                deck.child(
-                    div()
-                        .text_size(px(32.0))
-                        .truncate()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(track.title.clone()),
-                )
-                .when_some(
-                    track.album.clone().filter(|album| !album.is_empty()),
-                    |deck, album| {
-                        deck.child(
+            .bg(rgb(0x171c1e))
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap_4()
+                    .child(
+                        div()
+                            .text_size(px(24.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .min_w_0()
+                            .truncate()
+                            .child(title.to_owned()),
+                    )
+                    .when(!details.is_empty(), |bar| {
+                        bar.child(
                             div()
+                                .min_w_0()
+                                .truncate()
                                 .text_sm()
                                 .text_color(rgb(MUTED))
-                                .truncate()
-                                .child(album),
+                                .child(details),
                         )
-                    },
-                )
-            });
-        if let Some(audio) = &self.audio {
+                    }),
+            );
+        if let Some(LoadedTrack { audio, .. }) = loaded {
             let frame = self.transport.frame(audio.frames, audio.sample_rate);
             let playing = self.transport.is_playing();
             deck = deck
@@ -362,7 +465,7 @@ impl PreviewDeck {
                         .gap_3()
                         .child(
                             deck_button("play-pause", if playing { "Ⅱ  Pause" } else { "▶  Play" })
-                                .w(px(90.0))
+                                .w(px(88.0))
                                 .bg(rgb(ACCENT))
                                 .text_color(rgb(BACKGROUND))
                                 .hover(|button| button.bg(rgb(0xcdfabd)))
@@ -382,115 +485,277 @@ impl PreviewDeck {
                                     clock(audio.duration_at(frame), true),
                                     clock(audio.duration_at(audio.frames), false)
                                 )),
-                        ),
+                        )
+                        .when(self.load.is_some(), |bar| {
+                            bar.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Loading track…"),
+                            )
+                        })
+                        .when_some(self.error.clone(), |bar, error| {
+                            bar.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_sm()
+                                    .text_color(rgb(WARNING))
+                                    .child(error),
+                            )
+                        }),
                 );
         } else {
-            let status = if self.load.is_some() {
-                "Loading waveform…"
-            } else if selected.is_none() {
-                "This playlist is empty"
-            } else {
-                "Preview unavailable"
-            };
             deck = deck.child(
                 div()
                     .flex_1()
-                    .min_h(px(98.0))
+                    .min_h_0()
                     .flex()
                     .items_center()
                     .justify_center()
                     .bg(rgb(SURFACE))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
                     .text_sm()
-                    .child(status),
+                    .px_4()
+                    .child(if let Some(error) = &self.error {
+                        div().truncate().child(error.clone())
+                    } else if self.load.is_some() {
+                        div().child("Loading track…")
+                    } else {
+                        div().child("Load a track to preview it")
+                    }),
             );
         }
-        deck.when_some(self.error.clone(), |deck, error| {
-            deck.child(
-                div()
-                    .text_sm()
-                    .text_color(rgb(WARNING))
-                    .truncate()
-                    .child(error),
-            )
-        })
+        deck
     }
 
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_7()
-            .pt_3()
-            .pb_4()
-            .border_t_1()
-            .border_color(rgb(LINE))
+        let matches = self.browser.matches.len();
+        let tracks = self.browser.tracks.len();
+        let mut table = div()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .mb_2()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.playlist.clone()),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_4()
+                    .h(px(54.0))
+                    .flex_none()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.playlist.clone()),
+                    )
+                    .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .child(
+                        header_button("load-track", "Load track")
+                            .when(self.browser.selected.is_none(), |button| {
+                                button.text_color(rgb(MUTED))
+                            })
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.table_focus.focus(window);
+                                deck.load_selected(cx);
+                            })),
+                    ),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .h_7()
-                    .px_3()
+                    .px_4()
                     .text_xs()
                     .text_color(rgb(MUTED))
+                    .bg(rgb(SURFACE))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(div().flex_1().child("Title"))
-                    .child(div().w_1_4().child("Artist"))
-                    .child(div().w(px(124.0)).child("BPM")),
+                    .child(div().w(px(36.0)).child("#"))
+                    .child(track_columns(
+                        "Title".into(),
+                        "Artist".into(),
+                        "Album".into(),
+                    ))
+                    .child(div().w(px(58.0)).child("BPM"))
+                    .child(div().w(px(84.0)).child("Status")),
+            );
+        let mut rows = div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .key_context("TrackTable")
+            .track_focus(&self.table_focus)
+            .on_action(cx.listener(|deck, _: &LoadTrack, _, cx| deck.load_selected(cx)))
+            .on_action(cx.listener(|deck, _: &PreviousTrack, _, cx| deck.move_selection(-1, cx)))
+            .on_action(cx.listener(|deck, _: &NextTrack, _, cx| deck.move_selection(1, cx)));
+        if matches == 0 {
+            rows = rows.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .text_sm()
+                    .child(if tracks == 0 {
+                        "This playlist is empty"
+                    } else {
+                        "No matching tracks"
+                    }),
+            );
+        } else {
+            rows = rows.child(
+                uniform_list(
+                    "tracks",
+                    matches,
+                    cx.processor(|deck, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .filter_map(|visible| deck.browser.matches.get(visible).copied())
+                            .map(|index| deck.render_track_row(index, cx))
+                            .collect()
+                    }),
+                )
+                .track_scroll(self.scroll.clone())
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            );
+        }
+        table = table.child(rows);
+        table.child(
+            div()
+                .flex_none()
+                .h_7()
+                .px_4()
+                .flex()
+                .items_center()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .child(if tracks == matches {
+                    format!("{tracks} tracks")
+                } else {
+                    format!("{matches} of {tracks} tracks")
+                }),
+        )
+    }
+
+    fn render_track_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let track = &self.browser.tracks[index];
+        let selected = self.browser.selected == Some(index);
+        let generation = self.browser.generation;
+        let loaded = self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.track.id == track.id);
+        let status = match (&track.media, loaded) {
+            (_, true) => "Loaded",
+            (
+                Media::Unavailable {
+                    reason: "Missing file",
+                    ..
+                },
+                _,
+            ) => "Missing file",
+            (Media::Unavailable { .. }, _) => "Unavailable",
+            _ => "",
+        };
+        div()
+            .id(gpui::SharedString::from(format!(
+                "track-{generation}-{index}"
+            )))
+            .flex()
+            .w_full()
+            .items_center()
+            .h_9()
+            .px_4()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .when(selected, |row| row.bg(rgb(0x25332c)))
+            .hover(|row| row.bg(rgb(if selected { 0x314038 } else { SURFACE })))
+            .child(
+                div()
+                    .w(px(36.0))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child((index + 1).to_string()),
+            )
+            .child(track_columns(
+                track.title.clone().into(),
+                track.artist.clone().unwrap_or_default().into(),
+                track.album.clone().unwrap_or_default().into(),
+            ))
+            .child(
+                div()
+                    .w(px(58.0))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(track.bpm.map(|bpm| bpm.to_string()).unwrap_or_default()),
             )
             .child(
                 div()
-                    .id("tracks")
-                    .overflow_y_scroll()
-                    .max_h(px(164.0))
-                    .children(self.tracks.iter().enumerate().map(|(index, track)| {
-                        let selected = self.selected == Some(index);
-                        div()
-                            .id(("track", index))
-                            .flex()
-                            .items_center()
-                            .h(px(41.0))
-                            .px_3()
-                            .border_b_1()
-                            .border_color(rgb(LINE))
-                            .cursor_pointer()
-                            .when(selected, |row| row.bg(rgb(0x222f28)))
-                            .hover(|row| row.bg(rgb(if selected { 0x29392f } else { SURFACE })))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .pr_2()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(if selected { ACCENT } else { FOREGROUND }))
-                                    .child(track.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .w_1_4()
-                                    .min_w_0()
-                                    .pr_2()
-                                    .truncate()
-                                    .text_color(rgb(MUTED))
-                                    .child(track.artist.clone().unwrap_or_default()),
-                            )
-                            .child(div().w(px(124.0)).text_sm().text_color(rgb(MUTED)).child(
-                                match &track.media {
-                                    Media::Unavailable { reason, .. } => (*reason).to_owned(),
-                                    _ => track.bpm.map(|bpm| bpm.to_string()).unwrap_or_default(),
-                                },
-                            ))
-                            .on_click(cx.listener(move |deck, _, _, cx| deck.select(index, cx)))
-                    })),
+                    .w(px(84.0))
+                    .text_xs()
+                    .text_color(rgb(if loaded { ACCENT } else { WARNING }))
+                    .child(status),
+            )
+            .on_click(
+                cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
+                    let Some(load) = deck.browser.click(index, generation, event.click_count())
+                    else {
+                        return;
+                    };
+                    deck.table_focus.focus(window);
+                    if load {
+                        deck.load_selected(cx);
+                    } else {
+                        cx.notify();
+                    }
+                }),
             )
     }
+}
+
+fn track_columns(
+    title: gpui::SharedString,
+    artist: gpui::SharedString,
+    album: gpui::SharedString,
+) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .child(div().w_2_5().min_w_0().pr_3().truncate().child(title))
+        .child(
+            div()
+                .w_1_3()
+                .min_w_0()
+                .pr_3()
+                .truncate()
+                .text_color(rgb(MUTED))
+                .child(artist),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .pr_3()
+                .truncate()
+                .text_color(rgb(MUTED))
+                .child(album),
+        )
 }
 
 impl Render for PreviewDeck {
@@ -502,73 +767,43 @@ impl Render for PreviewDeck {
             .bg(rgb(BACKGROUND))
             .text_color(rgb(FOREGROUND))
             .key_context("PreviewDeck")
-            .track_focus(&self.focus)
-            .on_action(cx.listener(|deck, _: &TogglePlayback, _, cx| deck.toggle(cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_7()
-                    .h_12()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child("Preparation"),
-                    )
-                    .when(
-                        !self.library.busy && !self.library.playlists.is_empty(),
-                        |bar| {
-                            bar.child(header_button("saved-playlists", "Playlists").on_click(
-                                cx.listener(|deck, _, _, cx| {
-                                    deck.library.panel =
-                                        if matches!(deck.library.panel, Some(Panel::Playlists)) {
-                                            None
-                                        } else {
-                                            Some(Panel::Playlists)
-                                        };
-                                    cx.notify();
-                                }),
-                            ))
-                        },
-                    )
-                    .child(
-                        header_button("import-xml", "Import Rekordbox XML")
-                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx))),
-                    )
-                    .when(!self.library.busy && self.library.panel.is_some(), |bar| {
-                        bar.child(
-                            header_button("close-library", "Close").on_click(cx.listener(
-                                |deck, _, _, cx| {
-                                    deck.library.panel = None;
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .when_some(self.library.message.clone(), |root, message| {
-                root.child(
+            .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
+                if deck.search.read(cx).focus.is_focused(window) {
+                    cx.propagate();
+                } else {
+                    deck.toggle(cx);
+                }
+            }))
+            .on_action(cx.listener(|deck, _: &FocusSearch, window, cx| {
+                deck.search.read(cx).focus.focus(window)
+            }))
+            .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
+                if deck.search.read(cx).composing() {
+                    cx.propagate();
+                } else {
+                    deck.table_focus.focus(window);
+                }
+            }))
+            .child(self.render_deck(cx))
+            .when_some(self.library.message.clone(), |view, message| {
+                view.child(
                     div()
-                        .px_7()
-                        .pt_2()
-                        .text_sm()
+                        .px_4()
+                        .py_1()
+                        .text_xs()
                         .text_color(rgb(WARNING))
                         .truncate()
                         .child(message),
                 )
             })
-            .child(self.render_deck(cx))
-            .when(self.library.panel.is_some(), |root| {
-                root.child(self.library_panel(cx))
-            })
-            .when(self.library.panel.is_none(), |root| {
-                root.child(self.render_tracks(cx))
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(self.library_panel(cx))
+                    .child(self.render_tracks(cx)),
+            )
     }
 }
 

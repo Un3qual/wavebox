@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
 
 use gpui::{Context, PathPromptOptions, SharedString, div, prelude::*, px, rgb};
 
@@ -7,7 +10,7 @@ use crate::{
     rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TrackRow};
+use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TrackRow, header_button};
 
 #[derive(Default)]
 pub(super) struct Library {
@@ -15,15 +18,22 @@ pub(super) struct Library {
     pub playlists: Vec<CatalogPlaylist>,
     pub message: Option<String>,
     pub busy: bool,
-    pub panel: Option<Panel>,
+    pub active: Option<i64>,
+    import: Option<ImportPicker>,
 }
 
-pub(super) enum Panel {
-    Playlists,
-    Import {
-        source: PathBuf,
-        paths: Vec<Vec<String>>,
-    },
+struct ImportPicker {
+    source: PathBuf,
+    paths: Vec<Vec<String>>,
+}
+
+impl Library {
+    pub fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            ..Self::default()
+        }
+    }
 }
 
 pub(super) fn default_catalog_path() -> PathBuf {
@@ -88,7 +98,7 @@ impl PreviewDeck {
                 deck.library.busy = false;
                 match result {
                     Ok(Some((source, paths))) if !paths.is_empty() => {
-                        deck.library.panel = Some(Panel::Import { source, paths });
+                        deck.library.import = Some(ImportPicker { source, paths });
                     }
                     Ok(Some(_)) => {
                         deck.library.message = Some("The XML contains no playlists".into())
@@ -127,7 +137,8 @@ impl PreviewDeck {
                 deck.library.busy = false;
                 match result {
                     Ok((report, Ok((tracks, playlists)))) => {
-                        deck.library.panel = None;
+                        deck.library.import = None;
+                        deck.library.active = Some(report.playlist_id);
                         deck.library.playlists = playlists;
                         let warnings = report.warnings.len();
                         deck.library.message = (warnings > 0).then(|| {
@@ -167,7 +178,8 @@ impl PreviewDeck {
         let label = playlist_label(&playlist.path);
         match catalog_playlist_tracks(&self.library.path, id) {
             Ok(tracks) => {
-                self.library.panel = None;
+                self.library.import = None;
+                self.library.active = Some(id);
                 self.library.message = None;
                 self.replace_tracks(label, tracks.into_iter().map(TrackRow::from).collect(), cx);
             }
@@ -180,49 +192,115 @@ impl PreviewDeck {
         let mut content = div()
             .id("library-options")
             .overflow_y_scroll()
-            .max_h(px(193.0));
-        let label = match &self.library.panel {
-            Some(Panel::Import { source, paths }) => {
-                content = content.children(paths.iter().enumerate().map(|(index, path)| {
-                    let source = source.clone();
-                    let path = path.clone();
-                    library_row(("xml-playlist", index), playlist_label(&path).into()).on_click(
-                        cx.listener(move |deck, _, _, cx| {
-                            deck.import_selected(source.clone(), path.clone(), cx);
-                        }),
+            .flex_1()
+            .min_h_0()
+            .px_2();
+        let label = if let Some(ImportPicker { source, paths }) = &self.library.import {
+            content = content.children(paths.iter().enumerate().map(|(index, path)| {
+                let source = source.clone();
+                let path = path.clone();
+                library_row(("xml-playlist", index), playlist_label(&path).into()).on_click(
+                    cx.listener(move |deck, _, _, cx| {
+                        deck.import_selected(source.clone(), path.clone(), cx);
+                    }),
+                )
+            }));
+            "Choose a playlist"
+        } else {
+            let mut path_counts = HashMap::new();
+            for playlist in &self.library.playlists {
+                *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
+            }
+            content = content.children(self.library.playlists.iter().map(|playlist| {
+                let id = playlist.id;
+                let active = self.library.active == Some(id);
+                let source = (path_counts[playlist.path.as_slice()] > 1).then(|| {
+                    let source = Path::new(&playlist.source);
+                    source.parent().and_then(Path::file_name).map_or_else(
+                        || source.to_string_lossy().into_owned(),
+                        |parent| {
+                            format!(
+                                "{}/{}",
+                                parent.to_string_lossy(),
+                                source.file_name().unwrap_or_default().to_string_lossy()
+                            )
+                        },
                     )
-                }));
-                "Choose a playlist to import"
-            }
-            Some(Panel::Playlists) => {
-                content = content.children(self.library.playlists.iter().map(|playlist| {
-                    let id = playlist.id;
-                    let mut row = library_row(
-                        ("saved-playlist", id as usize),
-                        playlist_label(&playlist.path).into(),
-                    );
-                    if let Some(source) = Path::new(&playlist.source).file_name() {
-                        row = row.child(
+                });
+                let row = library_row(
+                    ("saved-playlist", id as usize),
+                    playlist_label(&playlist.path).into(),
+                );
+                row.when_some(source, |row, source| {
+                    row.h_11()
+                        .flex_col()
+                        .items_start()
+                        .justify_center()
+                        .gap_0()
+                        .child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .w_full()
+                                .truncate()
                                 .text_xs()
-                                .child(source.to_string_lossy().into_owned()),
-                        );
-                    }
-                    row.on_click(cx.listener(move |deck, _, _, cx| deck.open_playlist(id, cx)))
-                }));
-                "Saved playlists"
+                                .text_color(rgb(MUTED))
+                                .child(source),
+                        )
+                })
+                .when(active, |row| row.bg(rgb(0x25332c)).text_color(rgb(ACCENT)))
+                .on_click(cx.listener(move |deck, _, window, cx| {
+                    deck.open_playlist(id, cx);
+                    deck.table_focus.focus(window);
+                }))
+            }));
+            if self.library.playlists.is_empty() {
+                content = content.child(
+                    div()
+                        .px_3()
+                        .pt_2()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("No saved playlists"),
+                );
             }
-            None => return div(),
+            "Playlists"
         };
+
         div()
-            .px_7()
-            .pt_3()
-            .pb_4()
-            .border_t_1()
+            .w(px(214.0))
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(0x181c1e))
+            .border_r_1()
             .border_color(rgb(LINE))
-            .child(div().mb_2().text_sm().text_color(rgb(ACCENT)).child(label))
+            .child(
+                div()
+                    .h(px(54.0))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .text_sm()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(label),
+            )
             .child(content)
+            .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
+                if self.library.import.is_some() {
+                    header_button("cancel-import", "Cancel import")
+                        .w_full()
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            if !deck.library.busy {
+                                deck.library.import = None;
+                                cx.notify();
+                            }
+                        }))
+                } else {
+                    header_button("import-xml", "Import Rekordbox XML")
+                        .w_full()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx)))
+                },
+            ))
     }
 }
 
@@ -239,5 +317,5 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .border_color(rgb(LINE))
         .cursor_pointer()
         .hover(|row| row.bg(rgb(SURFACE)))
-        .child(div().min_w_0().truncate().child(title))
+        .child(div().w_full().min_w_0().truncate().child(title))
 }
