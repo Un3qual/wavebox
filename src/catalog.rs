@@ -50,6 +50,8 @@ impl MarkKind {
     }
 }
 
+pub(crate) const HOT_CUE_COUNT: usize = 8;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PositionMark {
     pub name: String,
@@ -57,6 +59,18 @@ pub struct PositionMark {
     pub slot: Option<i64>,
     pub start_us: i64,
     pub end_us: Option<i64>,
+}
+
+impl PositionMark {
+    pub(crate) fn hot_cue(slot: usize, position_us: i64) -> Self {
+        Self {
+            name: String::new(),
+            kind: MarkKind::Cue,
+            slot: Some(slot as i64),
+            start_us: position_us,
+            end_us: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

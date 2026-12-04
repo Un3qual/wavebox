@@ -15,7 +15,8 @@ use super::{
     header_button, loops::LoopEditor,
 };
 
-pub(super) const HOT_SLOTS: [&str; 8] = ["A", "B", "C", "D", "E", "F", "G", "H"];
+pub(super) const HOT_SLOTS: [&str; crate::catalog::HOT_CUE_COUNT] =
+    ["A", "B", "C", "D", "E", "F", "G", "H"];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -98,13 +99,7 @@ fn set_cue(
 ) -> Result<(), &'static str> {
     match (target, editable_cue(marks, target)?) {
         (_, Some(index)) => marks[index].start_us = position,
-        (CueTarget::Hot(slot), None) => marks.push(PositionMark {
-            name: String::new(),
-            kind: MarkKind::Cue,
-            slot: Some(slot as i64),
-            start_us: position,
-            end_us: None,
-        }),
+        (CueTarget::Hot(slot), None) => marks.push(PositionMark::hot_cue(slot, position)),
         (CueTarget::Memory(_), None) => return Err("Select a memory cue to move it"),
     }
     Ok(())
@@ -593,11 +588,15 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
+    pub(super) fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
         let bpm = saved.grid.first().map(|anchor| anchor.bpm);
         self.performance
             .refresh_preparation(TrackId::Catalog(id), &saved);
-        if let Some(loaded) = &mut self.loaded {
+        if let Some(loaded) = self
+            .loaded
+            .as_mut()
+            .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
+        {
             loaded.track.bpm = bpm;
             loaded.preparation = Some(Arc::new(saved));
         }

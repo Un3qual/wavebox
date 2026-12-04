@@ -58,6 +58,8 @@ pub enum PreparationEdit<'a> {
         before: &'a [PositionMark],
         after: &'a [PositionMark],
     },
+    /// Fill a free hot-cue slot, preserving any mark already assigned to it.
+    AddHotCue { slot: usize, position_us: i64 },
     Grid {
         before: &'a [GridAnchor],
         after: &'a [GridAnchor],
@@ -146,6 +148,16 @@ pub fn save_track_preparation(
                 }
                 current.marks = after.to_vec();
                 (Some(serde_json::to_string(after)?), None)
+            }
+            PreparationEdit::AddHotCue { slot, position_us } => {
+                if slot >= super::HOT_CUE_COUNT || position_us < 0 {
+                    return Err(invalid("Invalid hot cue slot or position").into());
+                }
+                if current.marks.iter().any(|mark| mark.slot == Some(slot as i64)) {
+                    return Ok(current);
+                }
+                current.marks.push(PositionMark::hot_cue(slot, position_us));
+                (Some(serde_json::to_string(&current.marks)?), None)
             }
             PreparationEdit::Grid {before, after} => {
                 if current.grid != before { return Err(stale().into()); }

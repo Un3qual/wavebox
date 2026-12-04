@@ -1,14 +1,20 @@
 use gpui::{App, ClickEvent, Context, Div, Stateful, Window, div, prelude::*, px, rgb};
 
-use crate::{MarkKind, PositionMark};
+use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
 use super::Side;
 use crate::desktop::{
-    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, audio::LoopFrames, header_button,
-    preparation::HOT_SLOTS, wave_pointer::WaveDeck,
+    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, TrackId, WARNING, audio::LoopFrames,
+    header_button, preparation::HOT_SLOTS, wave_pointer::WaveDeck,
 };
 
 const LOOP_COLOR: u32 = 0xdac188;
+
+enum HotPad {
+    Empty,
+    Assigned(HotMark),
+    Unavailable,
+}
 
 enum HotMark {
     Cue(usize),
@@ -32,10 +38,15 @@ fn saved_loops(loaded: &LoadedTrack) -> impl Iterator<Item = (&PositionMark, Loo
         .filter_map(|mark| Some((mark, loop_range(loaded, mark)?)))
 }
 
-fn hot_mark(loaded: &LoadedTrack, slot: usize) -> Option<HotMark> {
-    marks(loaded)
+fn hot_pad(loaded: &LoadedTrack, slot: usize) -> HotPad {
+    let mut assigned = marks(loaded)
         .iter()
         .filter(|mark| mark.slot == Some(slot as i64))
+        .peekable();
+    if assigned.peek().is_none() {
+        return HotPad::Empty;
+    }
+    assigned
         .find_map(|mark| match mark.kind {
             MarkKind::Cue if mark.start_us >= 0 => {
                 let frame = loaded.audio.frame_at_us(mark.start_us);
@@ -44,6 +55,7 @@ fn hot_mark(loaded: &LoadedTrack, slot: usize) -> Option<HotMark> {
             MarkKind::Loop => loop_range(loaded, mark).map(HotMark::Loop),
             MarkKind::Cue => None,
         })
+        .map_or(HotPad::Unavailable, HotPad::Assigned)
 }
 
 impl PreviewDeck {
@@ -53,20 +65,31 @@ impl PreviewDeck {
         slot: usize,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active {
+        if !self.performance.active || slot >= HOT_SLOTS.len() {
             return;
         }
         let channel = &self.performance.channels[side as usize];
-        let Some(mark) = channel
-            .loaded
-            .as_ref()
-            .filter(|_| channel.load.is_none())
-            .and_then(|loaded| hot_mark(loaded, slot))
-        else {
+        let Some(loaded) = channel.loaded.as_ref().filter(|_| channel.load.is_none()) else {
             return;
         };
-        self.finish_wave_for(WaveDeck::Performance(side));
+        let pad = hot_pad(loaded, slot);
         self.performance.target = side;
+        let mark = match pad {
+            HotPad::Empty => {
+                self.set_performance_hot_cue(side, slot, cx);
+                return;
+            }
+            HotPad::Unavailable => {
+                self.performance.channels[side as usize].error = Some(format!(
+                    "Hot cue {} is outside this track or has an invalid loop range",
+                    HOT_SLOTS[slot]
+                ));
+                cx.notify();
+                return;
+            }
+            HotPad::Assigned(mark) => mark,
+        };
+        self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if let Some(loaded) = &channel.loaded {
             let result = match mark {
@@ -88,6 +111,63 @@ impl PreviewDeck {
                 .err()
                 .map(|error| format!("Could not launch hot cue: {error}"));
         }
+        cx.notify();
+    }
+
+    fn set_performance_hot_cue(&mut self, side: Side, slot: usize, cx: &mut Context<Self>) {
+        if self.editor.saving {
+            return;
+        }
+        let channel = &mut self.performance.channels[side as usize];
+        let Some(loaded) = &channel.loaded else {
+            return;
+        };
+        let audio = &loaded.audio;
+        let frame = channel.transport.frame().min(audio.frames - 1);
+        let position_us = audio.duration_at(frame).as_micros() as i64;
+        let track_id = loaded.track.id;
+        channel.error = None;
+        let TrackId::Catalog(id) = track_id else {
+            let mut preparation = loaded.preparation.as_deref().cloned().unwrap_or_default();
+            preparation
+                .marks
+                .push(PositionMark::hot_cue(slot, position_us));
+            self.performance.refresh_preparation(track_id, &preparation);
+            cx.notify();
+            return;
+        };
+        let catalog = self.library.path.clone();
+        self.editor.saving = true;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    save_track_preparation(
+                        &catalog,
+                        id,
+                        PreparationEdit::AddHotCue { slot, position_us },
+                    )
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.editor.saving = false;
+                match result {
+                    Ok(preparation) => deck.show_saved_preparation(id, preparation),
+                    Err(error) => {
+                        let channel = &mut deck.performance.channels[side as usize];
+                        if channel
+                            .loaded
+                            .as_ref()
+                            .is_some_and(|loaded| loaded.track.id == track_id)
+                        {
+                            channel.error = Some(format!("Could not save hot cue: {error}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -171,6 +251,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
+        let track_id = loaded.track.id;
         let can_launch = channel.load.is_none();
         let active = channel.transport.loop_frames();
         let count = saved_loops(loaded).count();
@@ -204,13 +285,16 @@ impl PreviewDeck {
                             .child("Hot cues"),
                     )
                     .children(HOT_SLOTS.into_iter().enumerate().map(|(slot, label)| {
-                        let mark = hot_mark(loaded, slot);
-                        let enabled = can_launch && mark.is_some();
-                        let color = match mark {
-                            Some(HotMark::Loop(_)) if enabled => LOOP_COLOR,
-                            Some(HotMark::Cue(_)) if enabled => ACCENT,
-                            _ => MUTED,
+                        let pad = hot_pad(loaded, slot);
+                        let enabled =
+                            can_launch && (!matches!(pad, HotPad::Empty) || !self.editor.saving);
+                        let (label, color) = match pad {
+                            HotPad::Assigned(HotMark::Cue(_)) => (label.to_owned(), ACCENT),
+                            HotPad::Assigned(HotMark::Loop(_)) => (label.to_owned(), LOOP_COLOR),
+                            HotPad::Empty => (format!("{label}+"), MUTED),
+                            HotPad::Unavailable => (format!("{label}!"), WARNING),
                         };
+                        let color = if can_launch { color } else { MUTED };
                         div()
                             .id(("hot-pad", slot))
                             .flex()
@@ -227,8 +311,14 @@ impl PreviewDeck {
                                 pad.cursor_pointer()
                                     .hover(|pad| pad.border_color(rgb(color)))
                                     .on_click(cx.listener(move |deck, _, window, cx| {
-                                        deck.table_focus.focus(window);
-                                        deck.trigger_hot_pad(side, slot, cx);
+                                        if deck.performance.channels[side as usize]
+                                            .loaded
+                                            .as_ref()
+                                            .is_some_and(|loaded| loaded.track.id == track_id)
+                                        {
+                                            deck.table_focus.focus(window);
+                                            deck.trigger_hot_pad(side, slot, cx);
+                                        }
                                     }))
                             })
                     })),
@@ -339,12 +429,16 @@ mod tests {
             })),
         };
         let at = |micros| loaded.audio.frame_at_us(micros);
-        assert!(matches!(hot_mark(&loaded, 0), Some(HotMark::Cue(frame)) if frame == at(100_000)));
-        assert!(hot_mark(&loaded, 1).is_none());
-        assert!(matches!(hot_mark(&loaded, 2), Some(HotMark::Loop(range))
-            if (range.start, range.end) == (at(500_000), at(700_000))));
-        assert!(hot_mark(&loaded, 3).is_none());
-        assert!(hot_mark(&loaded, 4).is_none());
+        assert!(
+            matches!(hot_pad(&loaded, 0), HotPad::Assigned(HotMark::Cue(frame)) if frame == at(100_000))
+        );
+        assert!(matches!(hot_pad(&loaded, 1), HotPad::Empty));
+        assert!(
+            matches!(hot_pad(&loaded, 2), HotPad::Assigned(HotMark::Loop(range))
+            if (range.start, range.end) == (at(500_000), at(700_000)))
+        );
+        assert!(matches!(hot_pad(&loaded, 3), HotPad::Unavailable));
+        assert!(matches!(hot_pad(&loaded, 4), HotPad::Unavailable));
         assert_eq!(saved_loops(&loaded).count(), 2);
     }
 }

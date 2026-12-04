@@ -114,6 +114,48 @@ fn succeeded(output: Output) -> Value {
 }
 
 #[test]
+fn adding_a_hot_cue_keeps_existing_cues_and_never_replaces_an_occupied_pad() {
+    use wavebox::{
+        MarkKind, PositionMark, PreparationEdit, catalog_playlist_tracks,
+        catalog_track_preparation, save_track_preparation,
+    };
+
+    let fixture = Fixture::new();
+    let report = succeeded(fixture.import());
+    let id = catalog_playlist_tracks(&fixture.catalog, report["playlist_id"].as_i64().unwrap())
+        .unwrap()[0]
+        .id;
+    let original = catalog_track_preparation(&fixture.catalog, id).unwrap();
+    let add = |slot, position_us| {
+        save_track_preparation(
+            &fixture.catalog,
+            id,
+            PreparationEdit::AddHotCue { slot, position_us },
+        )
+    };
+
+    let saved = add(3, 750_000).unwrap();
+    let mut expected = original.clone();
+    expected.marks.push(PositionMark {
+        name: String::new(),
+        kind: MarkKind::Cue,
+        slot: Some(3),
+        start_us: 750_000,
+        end_us: None,
+    });
+    assert_eq!(saved, expected);
+    for existing in [0, 3, 7] {
+        assert_eq!(add(existing, 900_000).unwrap(), expected);
+    }
+    assert!(add(8, 0).is_err());
+    assert!(add(4, -1).is_err());
+    assert_eq!(
+        catalog_track_preparation(&fixture.catalog, id).unwrap(),
+        expected
+    );
+}
+
+#[test]
 fn saved_loop_is_recalled_with_its_endpoints_and_unrelated_marks() {
     use wavebox::{
         MarkKind, PositionMark, PreparationEdit, catalog_playlist_tracks,

@@ -228,7 +228,9 @@ impl Performance {
                 .filter(|loaded| loaded.track.id == id)
             {
                 let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
-                track.track.bpm = current.grid.first().map(|anchor| anchor.bpm);
+                if matches!(id, TrackId::Catalog(_)) {
+                    track.track.bpm = current.grid.first().map(|anchor| anchor.bpm);
+                }
                 track.preparation = Some(current.clone());
             }
             if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
