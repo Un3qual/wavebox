@@ -1,4 +1,5 @@
 mod analysis;
+mod device;
 mod local;
 mod migration;
 mod usb;
@@ -25,12 +26,14 @@ pub(super) struct Library {
     pub active: Option<i64>,
     import: Option<ImportPicker>,
     pub(super) name: Entity<TextField>,
-    naming: bool,
+    pub(super) organizer: local::Organizer,
     usb_options: bool,
     usb_sync_mode: bool,
+    usb_selected: HashSet<i64>,
     pub sync_plan: Option<crate::CatalogSyncPlan>,
     pub exported: Option<PathBuf>,
     pub missing: Option<Vec<crate::MissingMediaTrack>>,
+    pub device_review: Option<device::DeviceView>,
     pub analysis: analysis::BatchAnalysis,
     collapsed_folders: HashSet<(String, Vec<String>)>,
 }
@@ -49,13 +52,15 @@ impl Library {
             busy: false,
             active: None,
             import: None,
-            name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Playlist name", cx)),
-            naming: false,
+            name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
+            organizer: local::Organizer::default(),
             usb_options: false,
             usb_sync_mode: false,
+            usb_selected: HashSet::new(),
             sync_plan: None,
             exported: None,
             missing: None,
+            device_review: None,
             analysis: analysis::BatchAnalysis::default(),
             collapsed_folders: HashSet::new(),
         }
@@ -205,10 +210,22 @@ impl PreviewDeck {
             return;
         };
         let label = playlist_label(&playlist.path);
+        let native_parent = playlist.is_native().then(|| {
+            playlist
+                .path
+                .split_last()
+                .map(|(_, parent)| parent.to_vec())
+                .unwrap_or_default()
+        });
         match catalog_playlist_tracks(&self.library.path, id) {
             Ok(tracks) => {
                 self.library.import = None;
+                self.library.organizer.cancel_edit();
+                if let Some(parent) = native_parent {
+                    self.library.organizer.selected_folder = parent;
+                }
                 self.library.missing = None;
+                self.library.device_review = None;
                 self.library.usb_options = false;
                 self.library.sync_plan = None;
                 self.library.exported = None;
@@ -247,13 +264,24 @@ impl PreviewDeck {
                 )
             }));
             "Import Rekordbox"
+        } else if let Some(destination) = &self.library.organizer.destination {
+            content = content.children(self.destination_rows(destination, cx));
+            match destination {
+                local::Destination::Move { .. } => "Move playlist to",
+                local::Destination::Copy { .. } => "Copy tracks to",
+            }
         } else {
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
             }
             let mut shown_folders = HashSet::new();
-            for playlist in &self.library.playlists {
+            for playlist in self
+                .library
+                .playlists
+                .iter()
+                .filter(|playlist| !playlist.is_native())
+            {
                 let mut hidden = false;
                 for depth in 1..playlist.path.len() {
                     let key = (playlist.source.clone(), playlist.path[..depth].to_vec());
@@ -319,7 +347,8 @@ impl PreviewDeck {
                     })),
                 );
             }
-            if self.library.playlists.is_empty() {
+            content = content.children(self.native_folder_rows(cx));
+            if self.library.playlists.is_empty() && self.library.organizer.folders.is_empty() {
                 content = content.child(
                     div()
                         .px_3()
@@ -352,24 +381,69 @@ impl PreviewDeck {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(super::icon(super::Icon::Playlist, MUTED))
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(self.library.import.is_none(), |header| {
-                        header.child(
-                            super::icon_button("new-playlist", super::Icon::Plus, "New playlist")
-                                .on_click(cx.listener(|deck, _, window, cx| {
-                                    deck.start_playlist_name(window, cx)
-                                })),
-                        )
-                    }),
+                    .when(
+                        self.library.import.is_none()
+                            && self.library.organizer.destination.is_none(),
+                        |header| {
+                            header
+                                .child(
+                                    super::icon_button(
+                                        "new-folder",
+                                        super::Icon::FolderPlus,
+                                        "New Wavebox folder",
+                                    )
+                                    .on_click(cx.listener(
+                                        |deck, _, window, cx| deck.start_folder_name(window, cx),
+                                    )),
+                                )
+                                .child(
+                                    super::icon_button(
+                                        "new-playlist",
+                                        super::Icon::Plus,
+                                        "New playlist",
+                                    )
+                                    .on_click(cx.listener(
+                                        |deck, _, window, cx| deck.start_playlist_name(window, cx),
+                                    )),
+                                )
+                        },
+                    ),
             )
-            .when(self.library.naming, |sidebar| {
+            .when(self.library.organizer.naming(), |sidebar| {
                 sidebar.child(self.playlist_name_row(cx))
             })
             .child(content)
             .when(self.library.usb_options, |sidebar| {
                 sidebar.child(self.usb_options(cx))
             })
+            .when(
+                !self.performance.active && self.library.import.is_none(),
+                |sidebar| {
+                    sidebar.child(
+                        div().px_2().child(
+                            super::icon_label("inspect-usb", super::Icon::Disc, "Inspect USB…")
+                                .w_full()
+                                .px_1()
+                                .h_7()
+                                .text_xs()
+                                .on_click(
+                                    cx.listener(|deck, _, _, cx| deck.choose_inspect_device(cx)),
+                                ),
+                        ),
+                    )
+                },
+            )
             .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
-                if self.library.import.is_some() {
+                if self.library.organizer.destination.is_some() {
+                    super::icon_label("cancel-playlist-destination", super::Icon::Close, "Cancel")
+                        .w_full()
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            if !deck.library.busy {
+                                deck.library.organizer.destination = None;
+                                cx.notify();
+                            }
+                        }))
+                } else if self.library.import.is_some() {
                     super::icon_label("cancel-import", super::Icon::Close, "Cancel import")
                         .w_full()
                         .on_click(cx.listener(|deck, _, _, cx| {

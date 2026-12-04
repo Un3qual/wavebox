@@ -10,10 +10,22 @@ use std::{
 use beat_grid::neural::BeatModel;
 use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
 
-use crate::catalog_playlist_tracks;
+use crate::{
+    MusicalKey, TrackPreparation, catalog_playlist_tracks, detect_audio_key, save_detected_key,
+};
 
 use super::PreviewDeck;
 use crate::desktop::{LINE, MUTED, TrackId, header_button, track_analysis::analyze_track};
+
+enum Analysis {
+    Grid(Option<PathBuf>),
+    Key,
+}
+
+enum Analyzed {
+    Grid(TrackPreparation, bool),
+    Key(MusicalKey),
+}
 
 #[derive(Default)]
 pub(in crate::desktop) struct BatchAnalysis {
@@ -51,14 +63,16 @@ impl PreviewDeck {
                             .analysis
                             .status
                             .clone()
-                            .unwrap_or_else(|| "Analyze ungridded tracks in this playlist".into()),
+                            .unwrap_or_else(|| "Analyze tracks in this playlist".into()),
                     ),
             )
             .when(!running, |row| {
-                row.child(
-                    header_button("batch-fast-analysis", "Fast BPM")
-                        .on_click(cx.listener(|deck, _, _, cx| deck.analyze_playlist(None, cx))),
-                )
+                row.child(header_button("batch-fast-analysis", "Fast BPM").on_click(
+                    cx.listener(|deck, _, _, cx| deck.analyze_playlist(Analysis::Grid(None), cx)),
+                ))
+                .child(header_button("batch-key-analysis", "Key").on_click(
+                    cx.listener(|deck, _, _, cx| deck.analyze_playlist(Analysis::Key, cx)),
+                ))
                 .child(
                     header_button("batch-model-analysis", "BPM + downbeats…")
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_beat_model(cx))),
@@ -101,7 +115,7 @@ impl PreviewDeck {
                 match selected {
                     Ok(Ok(Some(paths))) => {
                         if let Some(path) = paths.into_iter().next() {
-                            deck.analyze_playlist(Some(path), cx);
+                            deck.analyze_playlist(Analysis::Grid(Some(path)), cx);
                         }
                     }
                     Ok(Ok(None)) => {}
@@ -121,13 +135,18 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn analyze_playlist(&mut self, model_path: Option<PathBuf>, cx: &mut Context<Self>) {
+    fn analyze_playlist(&mut self, analysis: Analysis, cx: &mut Context<Self>) {
         let Some(playlist) = self
             .library
             .active
             .filter(|_| !self.library.busy && self.library.analysis.cancel.is_none())
         else {
             return;
+        };
+        let keys = matches!(analysis, Analysis::Key);
+        let model_path = match analysis {
+            Analysis::Grid(path) => path,
+            Analysis::Key => None,
         };
         let catalog = Arc::new(self.library.path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
@@ -139,12 +158,13 @@ impl PreviewDeck {
             let prepare_cancel = cancel.clone();
             let prepared = cx.background_executor().spawn(async move {
                 let mut seen = HashSet::new();
-                let mut skipped_grids = 0;
+                let mut existing = 0;
                 let mut unavailable = 0;
                 let mut work = Vec::new();
                 for track in catalog_playlist_tracks(&prepare_catalog, playlist)? {
                     if !seen.insert(track.id) { continue; }
-                    if track.bpm.is_some() { skipped_grids += 1; continue; }
+                    let analyzed = if keys { track.key_code.is_some() } else { track.bpm.is_some() };
+                    if analyzed { existing += 1; continue; }
                     match track.local_path.map(PathBuf::from).filter(|path| path.is_file()) {
                         Some(path) => work.push((track.id, path)),
                         None => unavailable += 1,
@@ -154,13 +174,14 @@ impl PreviewDeck {
                     Some(path) => Some(Box::new(BeatModel::load(&path, prepare_cancel).map_err(|e| format!("{e:#}"))?)),
                     None => None,
                 };
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, skipped_grids, unavailable, model))
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, existing, unavailable, model))
             }).await;
             let status = match prepared {
-                Ok((work, skipped_grids, unavailable, mut model)) => {
+                Ok((work, existing, unavailable, mut model)) => {
                     let total = work.len();
                     let mut saved = 0;
                     let mut failed = 0;
+                    let mut uncertain = 0;
                     let mut review = 0;
                     let mut first_error = None;
                     for (i, (id, path)) in work.into_iter().enumerate() {
@@ -172,28 +193,50 @@ impl PreviewDeck {
                         let catalog = catalog.clone();
                         let worker_cancel = cancel.clone();
                         let (next_model, result) = cx.background_executor().spawn(async move {
-                            let result = analyze_track(&catalog, id, &path, model.as_deref_mut(), &worker_cancel);
+                            let result = if keys {
+                                (|| {
+                                    let before = std::fs::metadata(&path)?;
+                                    let key = detect_audio_key(&path, &worker_cancel)?;
+                                    if worker_cancel.load(Ordering::Relaxed) { return Err("Analysis cancelled".into()); }
+                                    let after = std::fs::metadata(&path)?;
+                                    if before.len() != after.len() || before.modified()? != after.modified()? { return Err("Audio changed during key analysis".into()); }
+                                    key.map(|key| save_detected_key(&catalog, id, &path, key).map(Analyzed::Key))
+                                        .transpose()
+                                })()
+                            } else {
+                                analyze_track(&catalog, id, &path, model.as_deref_mut(), &worker_cancel)
+                                    .map(|(preparation, bar_aligned)| Some(Analyzed::Grid(preparation, bar_aligned)))
+                            };
                             (model, result)
                         }).await;
                         model = next_model;
                         match result {
-                            Ok((preparation, bar_aligned)) => {
+                            Ok(Some(result)) => {
                                 saved += 1;
-                                review += usize::from(!bar_aligned);
                                 if view.update(cx, |deck, cx| {
-                                    deck.show_saved_preparation(id, preparation);
-                                    if deck.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
-                                        deck.reset_anchor(cx);
+                                    match result {
+                                        Analyzed::Key(key) => deck.show_saved_key(TrackId::Catalog(id), key),
+                                        Analyzed::Grid(preparation, bar_aligned) => {
+                                            review += usize::from(!bar_aligned);
+                                            deck.show_saved_preparation(id, preparation);
+                                            if deck.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
+                                                deck.reset_anchor(cx);
+                                            }
+                                        }
                                     }
                                     cx.notify();
                                 }).is_err() { return; }
                             }
+                            Ok(None) => uncertain += 1,
                             Err(_) if cancel.load(Ordering::Relaxed) => break,
                             Err(error) => { failed += 1; first_error.get_or_insert_with(|| error.to_string()); }
                         }
                     }
                     let prefix = if cancel.load(Ordering::Relaxed) { "Stopped · " } else { "" };
-                    let mut status = format!("{prefix}{saved} saved · {skipped_grids} existing · {unavailable} unavailable · {failed} failed · {review} review beat 1");
+                    let result = if keys { "keys" } else { "grids" };
+                    let mut status = format!("{prefix}{saved} {result} saved · {existing} existing · {unavailable} unavailable · {failed} failed");
+                    if uncertain != 0 { status.push_str(&format!(" · {uncertain} uncertain")); }
+                    if review != 0 { status.push_str(&format!(" · {review} review beat 1")); }
                     if saved == 0 && let Some(error) = first_error { status.push_str(&format!(" · {error}")); }
                     status
                 }
@@ -207,5 +250,20 @@ impl PreviewDeck {
             });
         }).detach();
         cx.notify();
+    }
+
+    fn show_saved_key(&mut self, id: TrackId, key: MusicalKey) {
+        for track in &mut self.browser.tracks {
+            if track.id == id {
+                track.key = Some(key);
+            }
+        }
+        if let Some(loaded) = self.loaded.as_mut().filter(|loaded| loaded.track.id == id) {
+            loaded.track.key = Some(key);
+        }
+        self.performance.refresh_key(id, key);
+        if self.harmonic_enabled {
+            self.browser.refresh();
+        }
     }
 }

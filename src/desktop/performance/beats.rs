@@ -136,7 +136,7 @@ impl Channel {
                 let range = LoopFrames::new(start, frame, audio.frames)
                     .ok_or("Set Loop Out after Loop In")?;
                 self.transport
-                    .beat_jump(range.start, Some(range), audio, output)
+                    .engage_loop_from_start(range, audio, output)
                     .map_err(|error| format!("Could not engage manual loop: {error}"))?;
                 self.manual_loop_in = None;
                 Ok(())

@@ -12,7 +12,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -120,6 +120,8 @@ impl PreviewAudio {
             channel: 0,
             started: false,
             linear: true,
+            reverse: false,
+            slip_phase: control.slip_position(),
             looping: looping.is_some(),
             frames: self.frames,
             end,
@@ -177,6 +179,10 @@ const COMMAND_MASK: usize = 7;
 const RESUME: usize = 3;
 const PARK: usize = 4;
 const STOP: usize = 5;
+const SEEK: usize = 6;
+const SLIP_MODE: u8 = 1;
+const REVERSE_MODE: u8 = 2;
+const NO_SLIP_POSITION: u64 = u64::MAX;
 const INITIAL_LOOP: u64 = u64::MAX;
 const NO_LOOP_EXIT: usize = usize::MAX;
 const LOOP_EXITED: usize = usize::MAX - 1;
@@ -189,6 +195,8 @@ pub(super) enum WaveMotion {
 
 struct PlaybackControl {
     phase: AtomicU64,
+    slip_phase: AtomicU64,
+    motion_modes: AtomicU8,
     seek_epoch: AtomicUsize,
     speed: AtomicU32,
     follow_speed: AtomicU32,
@@ -204,6 +212,8 @@ impl PlaybackControl {
     fn new(frame: usize, speed: f32) -> Self {
         Self {
             phase: AtomicU64::new((frame as f64).to_bits()),
+            slip_phase: AtomicU64::new(NO_SLIP_POSITION),
+            motion_modes: AtomicU8::new(0),
             seek_epoch: AtomicUsize::new(0),
             speed: AtomicU32::new(speed.to_bits()),
             follow_speed: AtomicU32::new(0),
@@ -219,13 +229,32 @@ impl PlaybackControl {
     fn frame(&self) -> usize {
         let command = self.command.load(Ordering::Relaxed);
         match command & COMMAND_MASK {
-            RESUME | PARK => command >> 3,
+            RESUME | PARK | SEEK => command >> 3,
             _ => self.phase() as usize,
         }
     }
 
     fn phase(&self) -> f64 {
         f64::from_bits(self.phase.load(Ordering::Relaxed))
+    }
+
+    fn slip_position(&self) -> Option<f64> {
+        let position = self.slip_phase.load(Ordering::Relaxed);
+        (position != NO_SLIP_POSITION).then(|| f64::from_bits(position))
+    }
+
+    fn publish_slip_position(&self, position: Option<f64>) {
+        self.slip_phase.store(
+            position.map_or(NO_SLIP_POSITION, f64::to_bits),
+            Ordering::Relaxed,
+        );
+    }
+
+    fn set_motion_modes(&self, slip: bool, reverse: bool) {
+        self.motion_modes.store(
+            (u8::from(slip) * SLIP_MODE) | (u8::from(reverse) * REVERSE_MODE),
+            Ordering::Release,
+        );
     }
 
     fn move_to(&self, motion: WaveMotion, frame: usize) {
@@ -262,13 +291,13 @@ impl PlaybackControl {
         true
     }
 
-    fn move_loop(&self, range: Option<LoopFrames>, frame: usize) -> bool {
+    fn move_loop(&self, range: Option<LoopFrames>, frame: usize, command: usize) -> bool {
         // Publish the bounds and destination together. The source keeps its
         // previous motion if it reaches a frame while this write is in progress.
         self.loop_revision.fetch_add(1, Ordering::AcqRel);
         let applied = self.set_loop(range);
         if applied {
-            self.resume_at(frame);
+            self.command.store(frame << 3 | command, Ordering::Release);
         }
         self.loop_revision.fetch_add(1, Ordering::Release);
         applied
@@ -291,7 +320,12 @@ impl PlaybackControl {
     }
 
     fn finished(&self, frames: usize) -> bool {
-        self.command.load(Ordering::Acquire) == 0 && self.phase() >= frames as f64
+        self.command.load(Ordering::Acquire) == 0
+            && if self.motion_modes.load(Ordering::Acquire) & REVERSE_MODE != 0 {
+                self.phase() < 0.0 && self.slip_position().is_none()
+            } else {
+                self.phase() >= frames as f64
+            }
     }
 
     fn set_speed(&self, speed: f32) {
@@ -315,6 +349,8 @@ struct PlaybackSource {
     channel: usize,
     started: bool,
     linear: bool,
+    reverse: bool,
+    slip_phase: Option<f64>,
     looping: bool,
     frames: usize,
     end: usize,
@@ -343,7 +379,7 @@ struct Fade {
 impl PlaybackSource {
     fn sample(&self, phase: f64, end: usize, repeat: Option<usize>) -> f32 {
         let frame = phase as usize;
-        if frame >= end {
+        if phase < 0.0 || frame >= end {
             return 0.0;
         }
         let channels = usize::from(self.channels.get());
@@ -456,12 +492,13 @@ impl PlaybackSource {
     }
 
     fn normal_motion(&mut self) {
-        self.step = self.control.speed();
+        let speed = self.control.speed();
+        self.step = if self.reverse { -speed } else { speed };
         self.gain = (self.gain + self.fade_step).min(1.0);
     }
 
-    fn begin_frame(&mut self, command: usize) -> bool {
-        let target = (command >> 3) as f64;
+    fn begin_frame(&mut self, command: usize, resume_slip: Option<f64>) -> bool {
+        let target = resume_slip.unwrap_or((command >> 3) as f64);
         self.linear = command == 0;
         match command & COMMAND_MASK {
             STOP => return false,
@@ -473,7 +510,7 @@ impl PlaybackSource {
                     return false;
                 }
             }
-            RESUME => {
+            RESUME | SEEK => {
                 if self.fade.is_none() {
                     if (self.phase - target).abs() >= 1.0 {
                         self.jump(target);
@@ -519,6 +556,97 @@ impl PlaybackSource {
         }
         true
     }
+    fn apply_controls(&mut self, command: usize, bounds: u64, exit: usize) -> bool {
+        let was_slipping = self.slip_phase.is_some();
+        let modes = self.control.motion_modes.load(Ordering::Acquire);
+        let slip = modes & SLIP_MODE != 0;
+        let reverse = modes & REVERSE_MODE != 0;
+        if self.reverse != reverse {
+            if self.key_read.is_some() && self.fade.is_none() {
+                self.fade_current();
+            }
+            self.reverse = reverse;
+        }
+
+        let command_type = command & COMMAND_MASK;
+        let grabbing = command_type == WaveMotion::Scratch as usize
+            || command_type == WaveMotion::Scrub as usize;
+        let loop_armed = exit != LOOP_EXITED
+            && if bounds == INITIAL_LOOP {
+                self.repeat.is_some()
+            } else {
+                bounds != 0
+            };
+        if !slip {
+            self.slip_phase = None;
+        } else if command_type == SEEK {
+            // An intentional seek establishes a new timeline, even inside a loop.
+            self.slip_phase = (loop_armed || reverse).then_some((command >> 3) as f64);
+        } else if self.slip_phase.is_none() && (loop_armed || reverse || grabbing) {
+            // Capture before a loop or grab can relocate the audible playhead.
+            self.slip_phase = Some(self.phase.max(0.0));
+        }
+        let resume_slip = self
+            .slip_phase
+            .filter(|_| command_type == RESUME && !loop_armed && !reverse);
+        if !self.begin_frame(command, resume_slip) {
+            return false;
+        }
+        self.apply_loop_change(bounds);
+        if self.linear && !reverse {
+            self.advance_beat_follower(exit, matches!(command_type, RESUME | SEEK));
+        }
+        self.looping = self.linear
+            && self.repeat.is_some()
+            && exit != LOOP_EXITED
+            && (reverse || !self.loop_exit_reached(exit));
+        let releasing_grab = command_type == RESUME && !self.linear;
+        if !reverse
+            && !self.looping
+            && !grabbing
+            && !releasing_grab
+            && let Some(position) = self.slip_phase.take()
+            && position != self.phase
+        {
+            self.jump(position);
+        }
+        if reverse && self.linear && self.phase >= self.frames as f64 {
+            self.phase = self.frames.saturating_sub(1) as f64;
+        }
+        if was_slipping && self.slip_phase.is_none() {
+            self.control.publish_slip_position(None);
+        }
+        // A slipped reverse remains silent at the beginning until release.
+        !reverse || !self.linear || self.phase >= 0.0 || self.slip_phase.is_some()
+    }
+
+    fn advance_beat_follower(&mut self, exit: usize, resumed: bool) {
+        let looping = self
+            .repeat
+            .filter(|_| exit != LOOP_EXITED)
+            .map(|start| LoopFrames {
+                start,
+                end: self.end,
+            });
+        if let Some(position) = self.beat_follower.advance(
+            &self.control,
+            self.phase,
+            self.rate.get(),
+            self.frames,
+            looping,
+            resumed,
+        ) {
+            if self.fade.is_some() || !self.started {
+                self.key_lock.reset();
+                self.phase = position;
+            } else {
+                self.jump(position);
+            }
+        }
+        if let Some(speed) = self.beat_follower.speed() {
+            self.step = speed;
+        }
+    }
 }
 
 impl Iterator for PlaybackSource {
@@ -534,47 +662,14 @@ impl Iterator for PlaybackSource {
             let bounds = self.control.loop_bounds.load(Ordering::Acquire);
             if revision.is_multiple_of(2)
                 && revision == self.control.loop_revision.load(Ordering::Acquire)
+                && !self.apply_controls(command, bounds, exit)
             {
-                if !self.begin_frame(command) {
-                    return None;
-                }
-                self.apply_loop_change(bounds);
-                if self.linear {
-                    let looping =
-                        self.repeat
-                            .filter(|_| exit != LOOP_EXITED)
-                            .map(|start| LoopFrames {
-                                start,
-                                end: self.end,
-                            });
-                    if let Some(position) = self.beat_follower.advance(
-                        &self.control,
-                        self.phase,
-                        self.rate.get(),
-                        self.frames,
-                        looping,
-                        command & COMMAND_MASK == RESUME,
-                    ) {
-                        if self.fade.is_some() || !self.started {
-                            self.key_lock.reset();
-                            self.phase = position;
-                        } else {
-                            self.jump(position);
-                        }
-                    }
-                    if let Some(speed) = self.beat_follower.speed() {
-                        self.step = speed;
-                    }
-                }
-                // Latch the exit for the entire stereo frame, including
-                // interpolation across Loop Out at fractional speeds.
-                self.looping =
-                    self.linear && self.repeat.is_some() && !self.loop_exit_reached(exit);
+                return None;
             }
             if let Some(processor) = &mut self.processor {
                 processor.begin_frame();
                 let speed = if self.linear {
-                    self.step
+                    self.step.abs()
                 } else {
                     self.control.speed()
                 };
@@ -589,7 +684,7 @@ impl Iterator for PlaybackSource {
         };
         if self.channel == 0 {
             self.key_read = self.key_lock.advance(
-                self.linear && self.control.key_lock.load(Ordering::Relaxed),
+                self.linear && !self.reverse && self.control.key_lock.load(Ordering::Relaxed),
                 StretchInput {
                     samples: &self.samples,
                     channels: usize::from(self.channels.get()),
@@ -612,11 +707,31 @@ impl Iterator for PlaybackSource {
         self.channel += 1;
         if self.channel == usize::from(self.channels.get()) {
             self.channel = 0;
-            self.phase = (self.phase + self.step).max(0.0);
-            if self.phase >= end as f64 {
-                self.phase = repeat.map_or(end as f64, |start| {
-                    start as f64 + (self.phase - end as f64) % (end - start) as f64
-                });
+            let next = self.phase + self.step;
+            self.phase = if let Some(start) = repeat {
+                if next < start as f64 || next >= end as f64 {
+                    start as f64 + (next - start as f64).rem_euclid((end - start) as f64)
+                } else {
+                    next
+                }
+            } else {
+                next.clamp(
+                    if self.linear && self.reverse {
+                        -1.0
+                    } else {
+                        0.0
+                    },
+                    end as f64,
+                )
+            };
+            if let Some(position) = &mut self.slip_phase {
+                let speed = self
+                    .beat_follower
+                    .speed()
+                    .filter(|_| !self.reverse)
+                    .unwrap_or_else(|| self.control.speed());
+                *position = (*position + speed).min(self.frames as f64);
+                self.control.publish_slip_position(Some(*position));
             }
             self.control
                 .phase
@@ -732,6 +847,9 @@ pub(super) struct Transport {
     speed: f32,
     beat_link: Option<BeatLink>,
     key_lock: bool,
+    slip: bool,
+    reverse: bool,
+    paused_slip: Option<f64>,
     wave: Option<WaveDrag>,
     tone: Option<Arc<DeckTone>>,
     peak: Arc<Peak>,
@@ -748,6 +866,9 @@ impl Default for Transport {
             speed: 1.0,
             beat_link: None,
             key_lock: false,
+            slip: false,
+            reverse: false,
+            paused_slip: None,
             wave: None,
             tone: None,
             peak: Arc::default(),
@@ -920,8 +1041,17 @@ impl Transport {
             self.park();
             return Ok(());
         }
-        if self.frame() == audio.frames {
-            self.stop_at(0);
+        if self.frame() == audio.frames
+            || (self.reverse && self.frame() == 0 && self.paused_slip.is_none())
+        {
+            let frame = if self.reverse {
+                self.loop_frames()
+                    .map_or(audio.frames, |range| range.end)
+                    .saturating_sub(1)
+            } else {
+                0
+            };
+            self.stop_at(frame);
         }
         self.play(audio, output)
     }
@@ -944,7 +1074,7 @@ impl Transport {
         let frame = frame.min(audio.frames);
         let range = self.loop_frames().filter(|range| range.contains(frame));
         if self.is_playing() && frame < audio.frames {
-            return self.play_from(Some(frame), range, audio, output);
+            return self.play_from(Some(frame), range, SEEK, audio, output);
         }
         self.stop_at(frame);
         self.loop_frames = range;
@@ -958,8 +1088,28 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
+        self.relocate_preserving_play_state(frame, range, SEEK, audio, output)
+    }
+
+    pub fn engage_loop_from_start(
+        &mut self,
+        range: LoopFrames,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        self.relocate_preserving_play_state(range.start, Some(range), RESUME, audio, output)
+    }
+
+    fn relocate_preserving_play_state(
+        &mut self,
+        frame: usize,
+        range: Option<LoopFrames>,
+        command: usize,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
         if self.is_playing() {
-            self.play_from(Some(frame), range, audio, output)
+            self.play_from(Some(frame), range, command, audio, output)
         } else {
             self.stop_at(frame);
             self.remember_loop(range);
@@ -976,7 +1126,7 @@ impl Transport {
         if frame >= audio.frames {
             return Err("Cue is outside the track".into());
         }
-        self.play_from(Some(frame), None, audio, output)
+        self.play_from(Some(frame), None, SEEK, audio, output)
     }
 
     pub fn audition(
@@ -985,7 +1135,7 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
-        self.play_from(Some(range.start), Some(range), audio, output)
+        self.play_from(Some(range.start), Some(range), RESUME, audio, output)
     }
 
     pub fn engage_loop(
@@ -995,7 +1145,7 @@ impl Transport {
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
         let start = (!range.contains(self.frame())).then_some(range.start);
-        self.play_from(start, Some(range), audio, output)
+        self.play_from(start, Some(range), RESUME, audio, output)
     }
 
     pub fn can_reloop(&self) -> bool {
@@ -1004,7 +1154,7 @@ impl Transport {
 
     pub fn reloop(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
         if let Some(range) = self.last_loop.filter(|_| self.can_reloop()) {
-            self.beat_jump(range.start, Some(range), audio, output)?;
+            self.engage_loop_from_start(range, audio, output)?;
         }
         Ok(())
     }
@@ -1022,10 +1172,12 @@ impl Transport {
         {
             control.set_loop(None);
         }
+        self.release_paused_slip();
     }
 
     pub fn queue_loop_exit(&self, frame: usize) -> bool {
-        if self.is_playing()
+        if !self.reverse
+            && self.is_playing()
             && let Some(range) = self.loop_frames()
             && (range.start..=range.end).contains(&frame)
             && let Some((_, control)) = &self.playback
@@ -1054,13 +1206,14 @@ impl Transport {
         &mut self,
         frame: Option<usize>,
         range: Option<LoopFrames>,
+        command: usize,
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
         if self.is_playing()
             && let Some((_, control)) = &self.playback
             && match frame {
-                Some(frame) => control.move_loop(range, frame),
+                Some(frame) => control.move_loop(range, frame, command),
                 None => control.set_loop(range),
             }
         {
@@ -1084,18 +1237,28 @@ impl Transport {
     }
 
     pub fn park(&mut self) {
+        let slip = self
+            .playback
+            .as_ref()
+            .and_then(|(_, control)| control.slip_position())
+            .or(self.paused_slip);
         self.stop_at(self.frame());
+        self.paused_slip = slip;
+        self.release_paused_slip();
     }
 
     pub fn reset(&mut self) {
         self.stop_at(0);
         self.loop_frames = None;
         self.last_loop = None;
+        self.slip = false;
+        self.reverse = false;
         self.reset_peak();
     }
 
     fn stop_at(&mut self, frame: usize) {
         self.wave = None;
+        self.paused_slip = None;
         if let Some((player, control)) = self.playback.take() {
             control.stop();
             if control.loop_exit.swap(NO_LOOP_EXIT, Ordering::AcqRel) == LOOP_EXITED {
@@ -1120,7 +1283,8 @@ impl Transport {
             return false;
         }
         if player.empty() || control.finished(frames) {
-            self.stop_at(self.loop_frames().map_or(frames, |range| range.start));
+            let end = if self.reverse { 0 } else { frames };
+            self.stop_at(self.loop_frames().map_or(end, |range| range.start));
         }
         true
     }
@@ -1139,7 +1303,7 @@ impl Transport {
         follower_grid: Arc<TrackPreparation>,
     ) -> Option<BeatLink> {
         let (_, control) = self.playback.as_ref()?;
-        self.is_playing().then(|| {
+        (self.is_playing() && !self.reverse).then(|| {
             BeatLink::new(
                 control,
                 master_grid,
@@ -1188,9 +1352,50 @@ impl Transport {
     }
 
     pub fn set_key_lock(&mut self, enabled: bool) {
-        self.key_lock = enabled;
+        self.key_lock = enabled && !self.reverse;
         if let Some((_, control)) = &self.playback {
-            control.set_key_lock(enabled);
+            control.set_key_lock(self.key_lock);
+        }
+    }
+
+    pub fn slip_enabled(&self) -> bool {
+        self.slip
+    }
+
+    pub fn set_slip(&mut self, enabled: bool) {
+        self.slip = enabled;
+        if !enabled {
+            self.paused_slip = None;
+        }
+        self.update_motion_modes();
+    }
+
+    pub fn reversing(&self) -> bool {
+        self.reverse
+    }
+
+    pub fn set_reverse(&mut self, enabled: bool) {
+        self.reverse = enabled;
+        if enabled {
+            self.set_key_lock(false);
+            self.cancel_loop_exit();
+        }
+        self.update_motion_modes();
+        self.release_paused_slip();
+    }
+
+    fn update_motion_modes(&self) {
+        if let Some((_, control)) = &self.playback {
+            control.set_motion_modes(self.slip, self.reverse);
+        }
+    }
+
+    fn release_paused_slip(&mut self) {
+        if !self.reverse
+            && self.loop_frames.is_none()
+            && let Some(position) = self.paused_slip.take()
+        {
+            self.anchor = position as usize;
         }
     }
 
@@ -1220,6 +1425,10 @@ impl Transport {
         let (player, source) = Player::new();
         player.set_volume(self.volume);
         control.set_key_lock(self.key_lock);
+        if control.command.load(Ordering::Relaxed) == 0 {
+            control.set_motion_modes(self.slip, self.reverse);
+            control.publish_slip_position(self.paused_slip.take());
+        }
         if let Some(link) = &self.beat_link {
             control.sync_inbox.send(Some(link.clone()));
         }
@@ -1734,6 +1943,111 @@ mod tests {
             [7.5, -7.5, 8.5, -8.5]
         );
         assert_eq!(control.frame(), 9);
+    }
+
+    #[test]
+    fn reverse_keeps_stereo_frames_together_and_wraps_at_loop_in() {
+        let audio = PreviewAudio::new(
+            (0..8)
+                .flat_map(|frame| [frame as f32, -(frame as f32)])
+                .collect(),
+            nz!(2),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(4, 1.0));
+        control.set_motion_modes(false, true);
+        let range = LoopFrames::new(2, 5, audio.frames);
+        let mut source = audio.source(4, range, control.clone());
+        assert_eq!(
+            source.by_ref().take(8).collect::<Vec<_>>(),
+            [4.0, -4.0, 3.0, -3.0, 2.0, -2.0, 4.0, -4.0]
+        );
+        control.set_loop(None);
+        assert_eq!(
+            source.take(20).collect::<Vec<_>>(),
+            [3.0, -3.0, 2.0, -2.0, 1.0, -1.0, 0.0, 0.0]
+        );
+        assert_eq!(control.frame(), 0);
+    }
+
+    #[test]
+    fn slip_uses_the_current_tempo_under_a_loop_and_rejoins_on_exit() {
+        let audio = PreviewAudio::new(
+            (0..256).map(|frame| frame as f32).collect(),
+            nz!(1),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(20, 1.0));
+        let mut source = audio.source(20, None, control.clone());
+        control.set_motion_modes(true, false);
+        assert!(control.move_loop(LoopFrames::new(100, 105, audio.frames), 100, RESUME));
+        assert_eq!(source.by_ref().take(8).count(), 8);
+        control.set_speed(1.5);
+        assert_eq!(source.by_ref().take(8).count(), 8);
+        assert_eq!(control.slip_position(), Some(40.0));
+        assert!((100..105).contains(&control.frame()));
+        control.set_loop(None);
+        assert_eq!(source.by_ref().nth(4), Some(46.0));
+        assert_eq!(control.slip_position(), None);
+    }
+
+    #[test]
+    fn slip_returns_from_wave_grabs_and_reverse_on_the_audio_clock() {
+        let audio = PreviewAudio::new(
+            (0..256).map(|frame| frame as f32).collect(),
+            nz!(1),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(90, 1.0));
+        let mut source = audio.source(90, None, control.clone());
+        control.set_motion_modes(true, false);
+        control.move_to(WaveMotion::Scratch, 20);
+        assert_eq!(source.by_ref().take(12).count(), 12);
+        assert_eq!(control.slip_position(), Some(102.0));
+        control.resume_at(20);
+        assert_eq!(source.by_ref().nth(4), Some(106.0));
+        control.set_motion_modes(true, true);
+        assert_eq!(
+            source.by_ref().take(3).collect::<Vec<_>>(),
+            [107.0, 106.0, 105.0]
+        );
+        assert_eq!(control.slip_position(), Some(110.0));
+        control.set_motion_modes(true, false);
+        assert_eq!(source.nth(4), Some(114.0));
+    }
+
+    #[test]
+    fn pausing_freezes_the_slip_clock_and_track_reset_clears_the_modes() {
+        let audio = PreviewAudio::new(vec![0.25; 256], nz!(1), nz!(1_000));
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), nz!(1_000));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut deck = Transport::default();
+        deck.set_slip(true);
+        deck.seek_frame(20, &audio, &mut output).unwrap();
+        deck.toggle(&audio, &mut output).unwrap();
+        deck.engage_loop_from_start(
+            LoopFrames::new(80, 85, audio.frames).unwrap(),
+            &audio,
+            &mut output,
+        )
+        .unwrap();
+        mix.by_ref().take(24).for_each(drop);
+        let resume = deck.playback.as_ref().unwrap().1.slip_position().unwrap();
+        assert!(resume > 20.0 && resume < 80.0);
+        deck.park();
+        assert!(!deck.is_playing());
+        assert_eq!(deck.paused_slip, Some(resume));
+        mix.by_ref().take(32).for_each(drop);
+        deck.exit_loop();
+        assert_eq!(deck.frame(), resume as usize);
+        assert!(!deck.is_playing());
+        deck.set_key_lock(true);
+        deck.set_reverse(true);
+        assert!(!deck.key_locked());
+        assert!(deck.slip_enabled() && deck.reversing());
+        deck.reset();
+        assert!(!deck.slip_enabled() && !deck.reversing());
+        assert_eq!(deck.frame(), 0);
     }
 
     #[test]

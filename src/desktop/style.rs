@@ -48,6 +48,7 @@ pub(super) enum Icon {
     Up,
     Down,
     Export,
+    FolderPlus,
 }
 
 impl Icon {
@@ -75,6 +76,7 @@ impl Icon {
             Self::Up => "up",
             Self::Down => "down",
             Self::Export => "export",
+            Self::FolderPlus => "folder-plus",
         }
     }
 }
@@ -115,6 +117,7 @@ impl AssetSource for Icons {
             "up" => r#"<path d="m6 14 6-6 6 6"/>"#,
             "down" => r#"<path d="m6 10 6 6 6-6"/>"#,
             "export" => r#"<path d="M12 15V3m-4 4 4-4 4 4M5 16v4h14v-4"/>"#,
+            "folder-plus" => r#"<path d="M3 18V6h6l2 2h10v10H3m9-8v6m-3-3h6"/>"#,
             "close" => r#"<path d="m6 6 12 12M18 6 6 18"/>"#,
             _ => return Ok(None),
         };
@@ -153,8 +156,11 @@ fn button(id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
         .active(move |button| button.bg(rgb(if primary { 0xc5c5c8 } else { SELECTED })))
 }
 
-pub(super) fn header_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    button(id, false).px_3().child(label)
+pub(super) fn header_button(
+    id: &'static str,
+    label: impl Into<gpui::SharedString>,
+) -> Stateful<Div> {
+    button(id, false).px_3().child(label.into())
 }
 
 pub(super) fn icon_label(id: &'static str, glyph: Icon, label: &'static str) -> Stateful<Div> {

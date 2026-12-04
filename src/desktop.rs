@@ -21,11 +21,11 @@ use gpui::{
 };
 
 use crate::{
-    CatalogTrack, TrackPreparation, catalog_playlists, catalog_track_preparation,
+    CatalogTrack, MusicalKey, TrackPreparation, catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
-use browser::Browser;
+use browser::{Browser, SelectGesture};
 use library::Library;
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
@@ -49,6 +49,8 @@ actions!(
         CreatePlaylist,
         PreviousTrack,
         NextTrack,
+        ExtendPreviousTrack,
+        ExtendNextTrack,
         DecreaseTempo,
         IncreaseTempo,
         Quit
@@ -92,6 +94,8 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
             KeyBinding::new("down", NextTrack, Some("TrackTable")),
+            KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
+            KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
             KeyBinding::new(
                 "alt-left",
@@ -168,6 +172,7 @@ struct TrackRow {
     artist: Option<String>,
     album: Option<String>,
     bpm: Option<f64>,
+    key: Option<MusicalKey>,
     media: Media,
 }
 
@@ -216,6 +221,7 @@ impl From<CatalogTrack> for TrackRow {
             artist: track.artist,
             album: track.album,
             bpm: track.bpm,
+            key: track.key_code.and_then(MusicalKey::from_code),
             media,
         }
     }
@@ -229,6 +235,7 @@ impl TrackRow {
             artist: None,
             album: None,
             bpm: Some(120.0),
+            key: None,
             media: Media::Fixture(track.tone_hz),
         }
     }
@@ -244,6 +251,7 @@ struct PreviewDeck {
     library: Library,
     playlist: String,
     browser: Browser,
+    harmonic_enabled: bool,
     loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
@@ -286,6 +294,7 @@ impl PreviewDeck {
             library: Library::new(catalog, cx),
             playlist: "Fixture tracks".into(),
             browser,
+            harmonic_enabled: false,
             loaded: None,
             load: None,
             transport: Transport::default(),
@@ -300,6 +309,12 @@ impl PreviewDeck {
             error: None,
         };
         if deck.library.path.exists() {
+            match crate::catalog::catalog_native_folders(&deck.library.path) {
+                Ok(folders) => deck.library.organizer.folders = folders,
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not read Wavebox folders: {error}"))
+                }
+            }
             match catalog_playlists(&deck.library.path) {
                 Ok(playlists) => {
                     deck.library.playlists = playlists;
@@ -391,8 +406,13 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn move_selection(&mut self, direction: isize, cx: &mut Context<Self>) {
-        if let Some(row) = self.browser.move_selection(direction) {
+    fn move_selection(&mut self, direction: isize, extend: bool, cx: &mut Context<Self>) {
+        let row = if extend {
+            self.browser.extend_selection(direction)
+        } else {
+            self.browser.move_selection(direction)
+        };
+        if let Some(row) = row {
             self.scroll.scroll_to_item(
                 row,
                 if direction < 0 {
@@ -485,7 +505,7 @@ impl PreviewDeck {
 
     fn accept_loaded(
         &mut self,
-        track: TrackRow,
+        mut track: TrackRow,
         audio: PreviewAudio,
         preparation: Option<TrackPreparation>,
         notice: Option<String>,
@@ -494,6 +514,9 @@ impl PreviewDeck {
         self.clear_wave(WaveDeck::Preview);
         self.preview_wave = WaveRange::default();
         self.transport.reset();
+        if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
+            track.key = updated.key;
+        }
         self.loaded = Some(LoadedTrack {
             track,
             audio,
@@ -552,6 +575,9 @@ impl PreviewDeck {
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loaded = self.loaded.as_ref();
         let title = loaded.map_or("Preview", |loaded| &loaded.track.title);
+        let key = loaded
+            .and_then(|loaded| loaded.track.key)
+            .map(|key| key.to_string());
         let details = loaded
             .into_iter()
             .flat_map(|loaded| {
@@ -561,6 +587,7 @@ impl PreviewDeck {
                 ]
             })
             .flatten()
+            .chain(key.as_deref())
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
@@ -704,6 +731,14 @@ impl PreviewDeck {
             )
     }
 
+    fn key_reference(&self) -> Option<MusicalKey> {
+        if self.performance.active {
+            self.performance.harmonic_reference()
+        } else {
+            self.loaded.as_ref().and_then(|loaded| loaded.track.key)
+        }
+    }
+
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.tracks.len();
@@ -730,18 +765,32 @@ impl PreviewDeck {
                             .child(self.playlist.clone()),
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .when_some(self.key_reference(), |toolbar, key| {
+                        toolbar.child(
+                            header_button("filter-harmonic", format!("Mix {key}"))
+                                .px_2()
+                                .text_xs()
+                                .when(self.harmonic_enabled, |button| button.bg(rgb(SELECTED)))
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    deck.harmonic_enabled = !deck.harmonic_enabled;
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .when(
-                        self.has_native_playlist() && !self.performance.active,
+                        self.library.active.is_some() && !self.performance.active,
                         |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
                     )
                     .when(
-                        self.library.playlists.iter().any(|playlist| {
-                            self.library.active == Some(playlist.id) && !playlist.is_collection()
-                        }) && tracks > 0
-                            && !self.performance.active,
+                        !self.performance.active
+                            && self
+                                .library
+                                .playlists
+                                .iter()
+                                .any(|playlist| !playlist.is_collection()),
                         |toolbar| {
                             toolbar.child(
-                                icon_button("export-usb", Icon::Export, "Export playlist to USB")
+                                icon_button("export-usb", Icon::Export, "Export or sync playlists")
                                     .on_click(
                                         cx.listener(|deck, _, _, cx| deck.toggle_usb_options(cx)),
                                     ),
@@ -807,6 +856,12 @@ impl PreviewDeck {
                             )
                     }),
             )
+            .when(
+                self.library.organizer.open
+                    && self.library.active.is_some()
+                    && !self.performance.active,
+                |table| table.child(self.playlist_organizer(cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -824,6 +879,7 @@ impl PreviewDeck {
                         "Artist".into(),
                         "Album".into(),
                     ))
+                    .child(div().w(px(42.0)).flex_none().child("Key"))
                     .child(div().w(px(48.0)).flex_none().child("BPM"))
                     .child(div().w(px(78.0)).child("Status")),
             );
@@ -835,8 +891,18 @@ impl PreviewDeck {
             .key_context("TrackTable")
             .track_focus(&self.table_focus)
             .on_action(cx.listener(|deck, _: &LoadTrack, _, cx| deck.load_selected(cx)))
-            .on_action(cx.listener(|deck, _: &PreviousTrack, _, cx| deck.move_selection(-1, cx)))
-            .on_action(cx.listener(|deck, _: &NextTrack, _, cx| deck.move_selection(1, cx)));
+            .on_action(
+                cx.listener(|deck, _: &PreviousTrack, _, cx| deck.move_selection(-1, false, cx)),
+            )
+            .on_action(cx.listener(|deck, _: &NextTrack, _, cx| deck.move_selection(1, false, cx)))
+            .on_action(
+                cx.listener(|deck, _: &ExtendPreviousTrack, _, cx| {
+                    deck.move_selection(-1, true, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|deck, _: &ExtendNextTrack, _, cx| deck.move_selection(1, true, cx)),
+            );
         if matches == 0 {
             rows = rows.child(
                 div()
@@ -892,7 +958,7 @@ impl PreviewDeck {
 
     fn render_track_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
         let track = &self.browser.tracks[index];
-        let selected = self.browser.selected == Some(index);
+        let selected = self.browser.is_selected(index);
         let generation = self.browser.generation;
         let assignment = if self.performance.active {
             self.performance.row_status(track.id)
@@ -949,6 +1015,15 @@ impl PreviewDeck {
             ))
             .child(
                 div()
+                    .w(px(42.0))
+                    .flex_none()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(track.key.map(|key| key.to_string()).unwrap_or_default()),
+            )
+            .child(
+                div()
                     .w(px(48.0))
                     .flex_none()
                     .truncate()
@@ -965,7 +1040,17 @@ impl PreviewDeck {
             )
             .on_click(
                 cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
-                    let Some(load) = deck.browser.click(index, generation, event.click_count())
+                    let modifiers = event.modifiers();
+                    let gesture = if modifiers.shift {
+                        SelectGesture::Range
+                    } else if modifiers.secondary() {
+                        SelectGesture::Toggle
+                    } else {
+                        SelectGesture::Single
+                    };
+                    let Some(load) =
+                        deck.browser
+                            .click(index, generation, event.click_count(), gesture)
                     else {
                         return;
                     };
@@ -1020,6 +1105,11 @@ fn track_columns(
 
 impl Render for PreviewDeck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.browser.filter_harmonic(if self.harmonic_enabled {
+            self.key_reference()
+        } else {
+            None
+        });
         let waveform_height = if window.viewport_size().height < px(600.0) {
             px(36.0)
         } else {
@@ -1151,13 +1241,21 @@ impl Render for PreviewDeck {
                     .child(self.library_panel(cx))
                     .when_some(
                         self.library
+                            .device_review
+                            .as_ref()
+                            .filter(|_| !self.performance.active),
+                        |library, device| library.child(self.device_review_panel(device, cx)),
+                    )
+                    .when_some(
+                        self.library
                             .missing
                             .as_deref()
                             .filter(|_| !self.performance.active),
                         |library, tracks| library.child(self.missing_media_panel(tracks, cx)),
                     )
                     .when(
-                        self.library.missing.is_none() || self.performance.active,
+                        (self.library.missing.is_none() && self.library.device_review.is_none())
+                            || self.performance.active,
                         |library| library.child(self.render_tracks(cx)),
                     ),
             )

@@ -81,13 +81,18 @@ impl Performance {
     }
 
     fn can_follow(&self, side: Side) -> bool {
+        let channel = &self.channels[side as usize];
+        let leader = &self.channels[side.other() as usize];
         self.sync_ratio(side).is_some()
-            && self.channels[side as usize].load.is_none()
-            && self.channels[side.other() as usize].transport.is_playing()
+            && channel.load.is_none()
+            && !channel.transport.reversing()
+            && !leader.transport.reversing()
+            && leader.transport.is_playing()
     }
 
     fn select_master(&mut self, side: Side) {
-        if grid_bpm(&self.channels[side as usize]).is_none() {
+        let channel = &self.channels[side as usize];
+        if channel.transport.reversing() || grid_bpm(channel).is_none() {
             return;
         }
         self.release_all_sync();
@@ -142,7 +147,8 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let master = self.performance.sync_master == Some(side);
-        let can_lead = grid_bpm(&self.performance.channels[side as usize]).is_some();
+        let channel = &self.performance.channels[side as usize];
+        let can_lead = !channel.transport.reversing() && grid_bpm(channel).is_some();
         let following = self.performance.following(side);
         let can_follow = following || self.performance.can_follow(side);
         let limited = following

@@ -1,7 +1,10 @@
-use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
+use std::collections::{HashMap, HashSet};
+
+use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
 
 use crate::{
-    export_catalog_playlist, preview_catalog_sync, recover_managed_export, sync_catalog_playlist,
+    CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync, recover_managed_export,
+    sync_catalog_playlist,
 };
 
 use super::PreviewDeck;
@@ -13,7 +16,121 @@ impl PreviewDeck {
             return;
         }
         self.library.usb_options = !self.library.usb_options;
+        if self.library.usb_options {
+            self.library.usb_selected = self
+                .library
+                .active
+                .into_iter()
+                .filter(|id| {
+                    self.library
+                        .playlists
+                        .iter()
+                        .any(|playlist| playlist.id == *id && !playlist.is_collection())
+                })
+                .collect();
+        }
         cx.notify();
+    }
+
+    fn toggle_usb_selection(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        if ids.iter().all(|id| self.library.usb_selected.contains(id)) {
+            self.library.usb_selected.retain(|id| !ids.contains(id));
+        } else {
+            self.library.usb_selected.extend(ids);
+        }
+        cx.notify();
+    }
+
+    fn usb_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut folders = HashMap::<(&str, &[String]), Vec<i64>>::new();
+        for playlist in &self.library.playlists {
+            for depth in 1..playlist.path.len() {
+                folders
+                    .entry((&playlist.source, &playlist.path[..depth]))
+                    .or_default()
+                    .push(playlist.id);
+            }
+        }
+        let mut rows = div()
+            .id("usb-playlist-picker")
+            .max_h(px(104.0))
+            .overflow_y_scroll();
+        let mut seen_folders = HashSet::new();
+        for playlist in self
+            .library
+            .playlists
+            .iter()
+            .filter(|playlist| !playlist.is_collection())
+        {
+            for depth in 1..playlist.path.len() {
+                let folder = (&*playlist.source, &playlist.path[..depth]);
+                if seen_folders.insert(folder) {
+                    let ids = folders[&folder].clone();
+                    let label = format!("▸ {}", playlist.path[depth - 1]);
+                    rows = rows.child(self.usb_choice_row(
+                        ("usb-folder", seen_folders.len()),
+                        label,
+                        depth - 1,
+                        ids,
+                        cx,
+                    ));
+                }
+            }
+            if let Some(name) = playlist.path.last() {
+                rows = rows.child(self.usb_choice_row(
+                    ("usb-playlist", playlist.id as usize),
+                    name.clone(),
+                    playlist.path.len() - 1,
+                    vec![playlist.id],
+                    cx,
+                ));
+            }
+        }
+        rows
+    }
+
+    fn usb_choice_row(
+        &self,
+        id: (&'static str, usize),
+        label: String,
+        depth: usize,
+        ids: Vec<i64>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let checked = ids
+            .iter()
+            .filter(|id| self.library.usb_selected.contains(id))
+            .count();
+        let mark = if checked == ids.len() {
+            "✓"
+        } else if checked != 0 {
+            "−"
+        } else {
+            "□"
+        };
+        div()
+            .id(id)
+            .h_6()
+            .pl(px(4.0 + depth.min(5) as f32 * 8.0))
+            .flex()
+            .items_center()
+            .gap_1()
+            .cursor_pointer()
+            .text_xs()
+            .rounded_sm()
+            .hover(|row| row.bg(rgb(SELECTED)))
+            .child(div().w_3().flex_none().child(mark))
+            .child(div().min_w_0().truncate().child(label))
+            .on_click(cx.listener(move |deck, _, _, cx| deck.toggle_usb_selection(&ids, cx)))
+    }
+
+    fn usb_selection(&self) -> Vec<CatalogExportSelection> {
+        self.library
+            .usb_selected
+            .iter()
+            .copied()
+            .map(CatalogExportSelection::Playlist)
+            .collect()
     }
 
     pub(super) fn usb_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -54,6 +171,14 @@ impl PreviewDeck {
                             })),
                     ),
             )
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{} selected", self.library.usb_selected.len())),
+            )
+            .child(self.usb_choices(cx))
             .child(
                 div()
                     .px_1()
@@ -113,9 +238,15 @@ impl PreviewDeck {
     }
 
     fn choose_sync_drive(&mut self, hfs_plus: Option<bool>, cx: &mut Context<Self>) {
-        let Some(id) = self.library.active.filter(|_| !self.library.busy) else {
+        if self.library.busy {
             return;
-        };
+        }
+        let selection = self.usb_selection();
+        if hfs_plus.is_some() && selection.is_empty() {
+            self.library.message = Some("Select a playlist or folder to sync".into());
+            cx.notify();
+            return;
+        }
         let catalog = self.library.path.clone();
         self.library.busy = true;
         self.library.usb_options = false;
@@ -142,7 +273,7 @@ impl PreviewDeck {
                         let _ = view.update(cx, |deck, cx| {
                             deck.library.message = Some(
                                 if hfs_plus.is_some() {
-                                    "Comparing playlist and USB…"
+                                    "Comparing selected playlists and USB…"
                                 } else {
                                     "Checking the recovery journal…"
                                 }
@@ -153,7 +284,7 @@ impl PreviewDeck {
                         cx.background_executor()
                             .spawn(async move {
                                 if let Some(hfs_plus) = hfs_plus {
-                                    preview_catalog_sync(&catalog, id, &root, hfs_plus)
+                                    preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus)
                                         .map(|plan| (Some(plan), None))
                                         .map_err(|error| error.to_string())
                                 } else {
@@ -220,9 +351,12 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(id) = self.library.active else {
+        let selection = self.usb_selection();
+        if selection.is_empty() {
+            self.library.message = Some("Select a playlist or folder to export".into());
+            cx.notify();
             return;
-        };
+        }
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
@@ -245,7 +379,8 @@ impl PreviewDeck {
                         });
                         cx.background_executor()
                             .spawn(async move {
-                                export_catalog_playlist(&catalog, id, &parent, hfs_plus).map(Some)
+                                export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
+                                    .map(Some)
                             })
                             .await
                     }

@@ -1,60 +1,165 @@
-use std::path::PathBuf;
+use std::{collections::HashSet, path::PathBuf};
 
-use gpui::{Context, PathPromptOptions, ScrollStrategy, div, prelude::*};
-
-use crate::{
-    PlaylistMove, add_local_audio, catalog_playlist_tracks, catalog_playlists,
-    create_native_playlist, move_playlist_entry,
+use gpui::{
+    Context, IntoElement, PathPromptOptions, ScrollStrategy, Window, div, prelude::*, px, rgb,
 };
 
-use super::{PreviewDeck, TrackRow, playlist_label, prepare_catalog};
-use crate::desktop::{Icon, header_button, icon_button};
+use crate::catalog::{
+    PlaylistEntrySelection, PlaylistMove, add_local_audio, append_catalog_tracks,
+    catalog_native_folders, catalog_playlist_tracks, catalog_playlists, create_native_folder,
+    create_native_playlist_in, move_playlist_entries, organize_native_playlist,
+    remove_playlist_entries,
+};
+
+use super::{PreviewDeck, TrackRow, library_row, playlist_label, prepare_catalog};
+use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+#[derive(Default)]
+pub(in crate::desktop) struct Organizer {
+    pub(in crate::desktop) folders: Vec<Vec<String>>,
+    pub(super) selected_folder: Vec<String>,
+    collapsed: HashSet<Vec<String>>,
+    pub(in crate::desktop) open: bool,
+    name_edit: Option<NameEdit>,
+    pub(super) destination: Option<Destination>,
+}
+
+impl Organizer {
+    pub(super) fn naming(&self) -> bool {
+        self.name_edit.is_some()
+    }
+
+    pub(super) fn cancel_edit(&mut self) {
+        self.name_edit = None;
+        self.destination = None;
+    }
+}
+
+#[derive(Clone)]
+enum NameEdit {
+    Playlist(Vec<String>),
+    Folder(Vec<String>),
+    Rename { playlist: i64, folder: Vec<String> },
+}
+
+#[derive(Clone)]
+pub(super) enum Destination {
+    Copy { source: i64, tracks: Vec<i64> },
+    Move { playlist: i64, name: String },
+}
+
 struct Change {
-    id: i64,
+    active: Option<i64>,
     message: Option<String>,
-    select: Option<usize>,
+    select: Vec<usize>,
+    folder: Option<Vec<String>>,
+}
+
+impl Change {
+    fn open(id: i64) -> Self {
+        Self {
+            active: Some(id),
+            message: None,
+            select: Vec::new(),
+            folder: None,
+        }
+    }
 }
 
 impl PreviewDeck {
-    fn native_playlist(&self) -> Option<i64> {
+    fn active_native_playlist(&self) -> Option<&crate::CatalogPlaylist> {
         let id = self.library.active?;
         self.library
             .playlists
             .iter()
-            .any(|playlist| playlist.id == id && playlist.is_native())
-            .then_some(id)
+            .find(|playlist| playlist.id == id && playlist.is_native())
+    }
+
+    fn native_playlist(&self) -> Option<i64> {
+        Some(self.active_native_playlist()?.id)
     }
 
     pub(in crate::desktop) fn has_native_playlist(&self) -> bool {
-        self.native_playlist().is_some()
+        self.active_native_playlist().is_some()
     }
 
-    pub(super) fn start_playlist_name(
+    pub(super) fn start_playlist_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let folder = self.library.organizer.selected_folder.clone();
+        self.edit_name(NameEdit::Playlist(folder), String::new(), window, cx);
+    }
+
+    pub(super) fn start_folder_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let parent = self.library.organizer.selected_folder.clone();
+        self.edit_name(NameEdit::Folder(parent), String::new(), window, cx);
+    }
+
+    fn rename_playlist(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(playlist) = self.active_native_playlist()
+            && let Some((name, folder)) = playlist.path.split_last()
+        {
+            self.edit_name(
+                NameEdit::Rename {
+                    playlist: playlist.id,
+                    folder: folder.to_vec(),
+                },
+                name.clone(),
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn edit_name(
         &mut self,
-        window: &mut gpui::Window,
+        edit: NameEdit,
+        text: String,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.library.busy {
             return;
         }
-        self.library.naming = true;
+        self.library.organizer.destination = None;
+        self.library.organizer.name_edit = Some(edit);
+        self.library.message = None;
         self.library
             .name
-            .update(cx, |input, cx| input.set_text(String::new(), cx));
+            .update(cx, |input, cx| input.set_text(text, cx));
         window.focus(&self.library.name.read(cx).focus);
         cx.notify();
     }
 
     pub(super) fn playlist_name_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match &self.library.organizer.name_edit {
+            Some(NameEdit::Playlist(folder)) => creation_label("New playlist", folder),
+            Some(NameEdit::Folder(parent)) => creation_label("New folder", parent),
+            Some(NameEdit::Rename { .. }) => "Rename playlist".into(),
+            None => String::new(),
+        };
+        let submit = if matches!(
+            self.library.organizer.name_edit,
+            Some(NameEdit::Rename { .. })
+        ) {
+            "Save"
+        } else {
+            "Create"
+        };
         div()
             .px_2()
             .pb_2()
             .flex()
             .flex_col()
             .gap_1()
+            .child(
+                div()
+                    .px_1()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .truncate()
+                    .child(title),
+            )
             .child(self.library.name.clone())
             .child(
                 div()
@@ -65,13 +170,13 @@ impl PreviewDeck {
                             .h_7()
                             .px_1()
                             .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.library.naming = false;
+                                deck.library.organizer.name_edit = None;
                                 window.focus(&deck.table_focus);
                                 cx.notify();
                             })),
                     )
                     .child(
-                        header_button("create-playlist", "Create")
+                        header_button("create-playlist", submit)
                             .h_7()
                             .px_1()
                             .on_click(cx.listener(|deck, _, _, cx| deck.create_playlist(cx))),
@@ -80,18 +185,31 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn create_playlist(&mut self, cx: &mut Context<Self>) {
-        if !self.library.naming || self.library.name.read(cx).composing() {
+        if self.library.busy || self.library.name.read(cx).composing() {
             return;
         }
+        let Some(edit) = self.library.organizer.name_edit.clone() else {
+            return;
+        };
         let name = self.library.name.read(cx).text.clone();
+        let active = self.library.active;
         self.change_playlist(cx, move |catalog| {
             prepare_catalog(&catalog)?;
-            let id = create_native_playlist(&catalog, &name)?;
-            Ok(Change {
-                id,
-                message: None,
-                select: None,
-            })
+            match edit {
+                NameEdit::Playlist(folder) => Ok(Change::open(create_native_playlist_in(
+                    &catalog, &name, &folder,
+                )?)),
+                NameEdit::Rename { playlist, folder } => {
+                    organize_native_playlist(&catalog, playlist, &name, &folder)?;
+                    Ok(Change::open(playlist))
+                }
+                NameEdit::Folder(parent) => Ok(Change {
+                    active,
+                    folder: Some(create_native_folder(&catalog, &name, &parent)?),
+                    message: None,
+                    select: Vec::new(),
+                }),
+            }
         });
     }
 
@@ -103,26 +221,354 @@ impl PreviewDeck {
             .flex()
             .flex_none()
             .gap_1()
-            .child(
-                icon_button("add-local-audio", Icon::Plus, "Add audio files or folders")
-                    .on_click(cx.listener(|deck, _, _, cx| deck.choose_local_audio(cx))),
-            )
-            .when_some(self.browser.selected, |row, position| {
-                row.when(position > 0, |row| {
-                    row.child(
-                        icon_button("move-track-up", Icon::Up, "Move track up").on_click(
-                            cx.listener(|deck, _, _, cx| deck.move_track(PlaylistMove::Up, cx)),
-                        ),
-                    )
-                })
-                .when(position + 1 < self.browser.tracks.len(), |row| {
-                    row.child(
-                        icon_button("move-track-down", Icon::Down, "Move track down").on_click(
-                            cx.listener(|deck, _, _, cx| deck.move_track(PlaylistMove::Down, cx)),
-                        ),
-                    )
-                })
+            .when(self.has_native_playlist(), |row| {
+                row.child(
+                    icon_button("add-local-audio", Icon::Plus, "Add audio files or folders")
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_local_audio(cx))),
+                )
             })
+            .child(
+                icon_button("organize-playlist", Icon::Playlist, "Organize playlist")
+                    .when(self.library.organizer.open, |button| {
+                        button.bg(rgb(SELECTED))
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        if deck.library.busy {
+                            return;
+                        }
+                        let open = !deck.library.organizer.open;
+                        deck.library.organizer.open = open;
+                        if !open {
+                            deck.library.organizer.destination = None;
+                        }
+                        cx.notify();
+                    })),
+            )
+    }
+
+    pub(in crate::desktop) fn playlist_organizer(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let selected = self.browser.selected_positions().count();
+        let native = self.has_native_playlist();
+        let can_copy =
+            selected > 0
+                && self.library.playlists.iter().any(|playlist| {
+                    playlist.is_native() && Some(playlist.id) != self.library.active
+                });
+        let editing_tracks = selected > 0 && native;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .h_9()
+            .flex_none()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!("{selected} selected")),
+            )
+            .when(native, |row| {
+                row.child(
+                    header_button("rename-playlist", "Rename")
+                        .h_7()
+                        .px_1()
+                        .on_click(
+                            cx.listener(|deck, _, window, cx| deck.rename_playlist(window, cx)),
+                        ),
+                )
+                .child(
+                    header_button("move-playlist", "Move…")
+                        .h_7()
+                        .px_1()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_playlist_move(cx))),
+                )
+            })
+            .when(can_copy, |row| {
+                row.child(
+                    header_button("copy-selected-tracks", "Copy to…")
+                        .h_7()
+                        .px_1()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_track_copy(cx))),
+                )
+            })
+            .when(editing_tracks, |row| {
+                row.child(
+                    header_button("remove-selected-tracks", "Remove")
+                        .h_7()
+                        .px_1()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.remove_tracks(cx))),
+                )
+                .child(
+                    icon_button("move-track-up", Icon::Up, "Move selected tracks up")
+                        .h_7()
+                        .on_click(
+                            cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Up, cx)),
+                        ),
+                )
+                .child(
+                    icon_button("move-track-down", Icon::Down, "Move selected tracks down")
+                        .h_7()
+                        .on_click(
+                            cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Down, cx)),
+                        ),
+                )
+            })
+    }
+
+    fn choose_playlist_move(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        if let Some(playlist) = self.active_native_playlist()
+            && let Some(name) = playlist.path.last()
+        {
+            self.library.organizer.destination = Some(Destination::Move {
+                playlist: playlist.id,
+                name: name.clone(),
+            });
+            cx.notify();
+        }
+    }
+
+    fn choose_track_copy(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let Some(source) = self.library.active else {
+            return;
+        };
+        let tracks: Vec<_> = self
+            .selected_entries()
+            .into_iter()
+            .map(|entry| entry.track_id)
+            .collect();
+        if tracks.is_empty() {
+            return;
+        }
+        self.library.organizer.destination = Some(Destination::Copy { source, tracks });
+        cx.notify();
+    }
+
+    pub(super) fn destination_rows(
+        &self,
+        destination: &Destination,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        match destination {
+            Destination::Move { playlist, name } => std::iter::once(Vec::new())
+                .chain(self.library.organizer.folders.iter().cloned())
+                .enumerate()
+                .map(|(index, folder)| {
+                    let title = if folder.is_empty() {
+                        "Wavebox root".to_owned()
+                    } else {
+                        playlist_label(&folder)
+                    };
+                    let id = *playlist;
+                    let name = name.clone();
+                    library_row(("move-to-folder", index), title.into()).on_click(cx.listener(
+                        move |deck, _, _, cx| {
+                            let name = name.clone();
+                            let folder = folder.clone();
+                            deck.change_playlist(cx, move |catalog| {
+                                organize_native_playlist(&catalog, id, &name, &folder)?;
+                                Ok(Change {
+                                    message: Some(format!("Moved {name}")),
+                                    ..Change::open(id)
+                                })
+                            });
+                        },
+                    ))
+                })
+                .collect(),
+            Destination::Copy { source, tracks } => self
+                .library
+                .playlists
+                .iter()
+                .filter(|playlist| playlist.is_native() && playlist.id != *source)
+                .map(|playlist| {
+                    let target = playlist.id;
+                    let source = *source;
+                    let tracks = tracks.clone();
+                    let title = playlist_label(&playlist.path);
+                    library_row(("copy-to-playlist", target as usize), title.clone().into())
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            let tracks = tracks.clone();
+                            let title = title.clone();
+                            let select = deck.browser.selected_positions().collect();
+                            deck.change_playlist(cx, move |catalog| {
+                                append_catalog_tracks(&catalog, target, &tracks)?;
+                                Ok(Change {
+                                    message: Some(format!(
+                                        "Copied {} tracks to {title}",
+                                        tracks.len()
+                                    )),
+                                    select,
+                                    ..Change::open(source)
+                                })
+                            });
+                        }))
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn native_folder_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
+        enum Item<'a> {
+            Folder(&'a [String]),
+            Playlist(&'a crate::CatalogPlaylist),
+        }
+        let organizer = &self.library.organizer;
+        let mut items = Vec::new();
+        items.extend(
+            organizer
+                .folders
+                .iter()
+                .map(|path| (path.as_slice(), Item::Folder(path))),
+        );
+        items.extend(
+            self.library
+                .playlists
+                .iter()
+                .filter(|playlist| playlist.is_native())
+                .map(|playlist| (playlist.path.as_slice(), Item::Playlist(playlist))),
+        );
+        if items.is_empty() {
+            return Vec::new();
+        }
+        items.sort_by_key(|(path, _)| *path);
+        let mut rows = vec![
+            library_row(("native-root", 0), "Wavebox root".into())
+                .text_color(rgb(MUTED))
+                .on_click(cx.listener(|deck, _, _, cx| {
+                    if !deck.library.busy {
+                        deck.library.organizer.selected_folder.clear();
+                        cx.notify();
+                    }
+                }))
+                .into_any_element(),
+        ];
+        for (index, (path, item)) in items.into_iter().enumerate() {
+            if (1..path.len()).any(|depth| organizer.collapsed.contains(&path[..depth])) {
+                continue;
+            }
+            let Some(name) = path.last() else {
+                continue;
+            };
+            let indent = px(8.0 + path.len().saturating_sub(1).min(5) as f32 * 9.0);
+            let row = match item {
+                Item::Folder(folder) => {
+                    let collapsed = organizer.collapsed.contains(folder);
+                    let selected = organizer.selected_folder == folder;
+                    let folder = folder.to_vec();
+                    let toggle = folder.clone();
+                    div()
+                        .id(("native-folder", index))
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .h_7()
+                        .pl(indent)
+                        .pr_2()
+                        .text_sm()
+                        .rounded_sm()
+                        .border_b_1()
+                        .border_color(rgb(LINE))
+                        .text_color(rgb(if selected { super::ACCENT } else { MUTED }))
+                        .when(selected, |row| row.bg(rgb(super::SURFACE)))
+                        .cursor_pointer()
+                        .child(
+                            div()
+                                .id("folder-chevron")
+                                .w_4()
+                                .flex_none()
+                                .text_center()
+                                .child(if collapsed { "▸" } else { "▾" })
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !deck.library.organizer.collapsed.remove(&toggle) {
+                                        deck.library.organizer.collapsed.insert(toggle.clone());
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            if !deck.library.busy {
+                                deck.library.organizer.selected_folder = folder.clone();
+                                cx.notify();
+                            }
+                        }))
+                }
+                Item::Playlist(playlist) => {
+                    let id = playlist.id;
+                    library_row(("native-playlist", id as usize), name.clone().into())
+                        .pl(indent)
+                        .when(self.library.active == Some(id), |row| {
+                            row.bg(rgb(SELECTED)).text_color(rgb(super::ACCENT))
+                        })
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.open_playlist(id, cx);
+                            deck.table_focus.focus(window);
+                        }))
+                }
+            };
+            rows.push(row.into_any_element());
+        }
+        rows
+    }
+
+    fn selected_entries(&self) -> Vec<PlaylistEntrySelection> {
+        self.browser
+            .selected_positions()
+            .filter_map(|position| match self.browser.tracks[position].id {
+                TrackId::Catalog(track_id) => Some(PlaylistEntrySelection { position, track_id }),
+                TrackId::Fixture(_) => None,
+            })
+            .collect()
+    }
+
+    fn remove_tracks(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.native_playlist() else {
+            return;
+        };
+        let selections = self.selected_entries();
+        if selections.is_empty() {
+            return;
+        }
+        self.change_playlist(cx, move |catalog| {
+            remove_playlist_entries(&catalog, id, &selections)?;
+            Ok(Change {
+                message: Some(format!("Removed {} playlist entries", selections.len())),
+                ..Change::open(id)
+            })
+        });
+    }
+
+    fn move_tracks(&mut self, direction: PlaylistMove, cx: &mut Context<Self>) {
+        let Some(id) = self.native_playlist() else {
+            return;
+        };
+        let selections = self.selected_entries();
+        if selections.is_empty() {
+            return;
+        }
+        self.change_playlist(cx, move |catalog| {
+            let select = move_playlist_entries(&catalog, id, &selections, direction)?;
+            Ok(Change {
+                select,
+                ..Change::open(id)
+            })
+        });
     }
 
     fn choose_local_audio(&mut self, cx: &mut Context<Self>) {
@@ -168,9 +614,8 @@ impl PreviewDeck {
                         message.push_str(&format!(" · {} skipped", report.skipped));
                     }
                     Ok(Change {
-                        id,
                         message: Some(message),
-                        select: None,
+                        ..Change::open(id)
                     })
                 });
                 deck.library.message = Some("Adding audio…".into());
@@ -179,20 +624,6 @@ impl PreviewDeck {
         })
         .detach();
         cx.notify();
-    }
-
-    fn move_track(&mut self, direction: PlaylistMove, cx: &mut Context<Self>) {
-        let (Some(id), Some(position)) = (self.native_playlist(), self.browser.selected) else {
-            return;
-        };
-        self.change_playlist(cx, move |catalog| {
-            let select = move_playlist_entry(&catalog, id, position, direction)?;
-            Ok(Change {
-                id,
-                message: None,
-                select: Some(select),
-            })
-        });
     }
 
     fn change_playlist(
@@ -206,39 +637,62 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.message = None;
         self.library.exported = None;
+        self.library.sync_plan = None;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let change = edit(catalog.clone())?;
-                    let rows = catalog_playlist_tracks(&catalog, change.id)?;
+                    let rows = change
+                        .active
+                        .map(|id| catalog_playlist_tracks(&catalog, id))
+                        .transpose()?;
                     let playlists = catalog_playlists(&catalog)?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((change, rows, playlists))
+                    let folders = catalog_native_folders(&catalog)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                        change, rows, playlists, folders,
+                    ))
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok((change, rows, playlists)) => {
-                        let label = playlists
+                    Ok((change, rows, playlists, folders)) => {
+                        let playlist = playlists
                             .iter()
-                            .find(|playlist| playlist.id == change.id)
+                            .find(|playlist| Some(playlist.id) == change.active);
+                        let label = playlist
                             .map_or_else(String::new, |playlist| playlist_label(&playlist.path));
-                        deck.library.active = Some(change.id);
+                        let folder = change.folder.or_else(|| {
+                            let playlist = playlist.filter(|playlist| playlist.is_native())?;
+                            Some(playlist.path.split_last()?.1.to_vec())
+                        });
+                        if let Some(folder) = folder {
+                            for depth in 1..=folder.len() {
+                                deck.library.organizer.collapsed.remove(&folder[..depth]);
+                            }
+                            deck.library.organizer.selected_folder = folder;
+                        }
+                        deck.library.active = change.active;
                         deck.library.playlists = playlists;
                         deck.library.message = change.message;
-                        deck.library.naming = false;
-                        deck.replace_tracks(
-                            label,
-                            rows.into_iter().map(TrackRow::from).collect(),
-                            cx,
-                        );
-                        if let Some(index) = change.select
-                            && let Ok(visible) = deck.browser.matches.binary_search(&index)
-                        {
-                            deck.browser.selected = Some(index);
-                            deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
+                        deck.library.organizer.folders = folders;
+                        deck.library.organizer.cancel_edit();
+                        if let Some(rows) = rows {
+                            deck.replace_tracks(
+                                label,
+                                rows.into_iter().map(TrackRow::from).collect(),
+                                cx,
+                            );
+                            if !change.select.is_empty() {
+                                deck.browser.select_positions(&change.select);
+                                if let Some(index) = deck.browser.selected
+                                    && let Ok(visible) = deck.browser.matches.binary_search(&index)
+                                {
+                                    deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
+                                }
+                            }
                         }
                     }
                     Err(error) => {
@@ -250,5 +704,13 @@ impl PreviewDeck {
         })
         .detach();
         cx.notify();
+    }
+}
+
+fn creation_label(action: &str, parent: &[String]) -> String {
+    if parent.is_empty() {
+        action.to_owned()
+    } else {
+        format!("{action} in {}", playlist_label(parent))
     }
 }

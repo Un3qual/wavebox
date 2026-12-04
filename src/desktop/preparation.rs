@@ -815,7 +815,7 @@ impl PreviewDeck {
                         let id = [
                             "hot-a", "hot-b", "hot-c", "hot-d", "hot-e", "hot-f", "hot-g", "hot-h",
                         ][slot];
-                        header_button(id, label)
+                        header_button(id, *label)
                             .w_8()
                             .px_0()
                             .text_color(rgb(if assigned { ACCENT } else { MUTED }))

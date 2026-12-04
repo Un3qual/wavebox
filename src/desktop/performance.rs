@@ -12,7 +12,7 @@ use gpui::{
     Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use crate::{TrackPreparation, catalog_track_preparation};
+use crate::{MusicalKey, TrackPreparation, catalog_track_preparation};
 
 use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
@@ -105,6 +105,7 @@ struct PendingLoad {
     _task: Task<()>,
     id: TrackId,
     preparation: Option<Arc<TrackPreparation>>,
+    key: Option<MusicalKey>,
 }
 
 impl Default for Channel {
@@ -322,6 +323,46 @@ impl Performance {
         }
     }
 
+    pub(super) fn harmonic_reference(&self) -> Option<MusicalKey> {
+        self.channels[self.target as usize]
+            .loaded
+            .as_ref()?
+            .track
+            .key
+    }
+
+    pub(super) fn refresh_key(&mut self, id: TrackId, key: MusicalKey) {
+        for channel in &mut self.channels {
+            if let Some(loaded) = channel
+                .loaded
+                .as_mut()
+                .filter(|loaded| loaded.track.id == id)
+            {
+                loaded.track.key = Some(key);
+            }
+            if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
+                pending.key = Some(key);
+            }
+        }
+    }
+
+    fn toggle_reverse(&mut self, side: Side) {
+        let channel = &self.channels[side as usize];
+        if channel.loaded.is_none() || channel.load.is_some() {
+            return;
+        }
+        let reverse = !channel.transport.reversing();
+        if reverse {
+            self.release_sync(side);
+            if self.sync_master == Some(side) {
+                self.release_sync(side.other());
+                self.sync_master = None;
+            }
+        }
+        self.target = side;
+        self.channels[side as usize].transport.set_reverse(reverse);
+    }
+
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
         let mut sorted = None;
         let mut updated = [false; 2];
@@ -460,6 +501,7 @@ impl PreviewDeck {
                 let path = path.clone();
                 let catalog = self.library.path.clone();
                 let track_id = track.id;
+                let key = track.key;
                 let task = cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
@@ -483,9 +525,13 @@ impl PreviewDeck {
                         {
                             return;
                         }
-                        let updated = channel.load.take().and_then(|pending| pending.preparation);
+                        let Some(pending) = channel.load.take() else {
+                            return;
+                        };
+                        let mut track = track;
+                        track.key = pending.key;
                         match result {
-                            Ok((audio, prep)) => match updated.map_or_else(
+                            Ok((audio, prep)) => match pending.preparation.map_or_else(
                                 || prep.map(|preparation| preparation.map(sorted_preparation)),
                                 |current| Ok(Some(current)),
                             ) {
@@ -511,6 +557,7 @@ impl PreviewDeck {
                     _task: task,
                     id: track_id,
                     preparation: None,
+                    key,
                 });
             }
         }
@@ -789,6 +836,7 @@ impl PreviewDeck {
         let artist = loaded
             .and_then(|loaded| loaded.track.artist.as_deref())
             .filter(|artist| !artist.is_empty());
+        let key = loaded.and_then(|loaded| loaded.track.key);
         let title = div()
             .flex()
             .items_center()
@@ -821,13 +869,31 @@ impl PreviewDeck {
                             .truncate()
                             .child(title.to_owned()),
                     )
-                    .when_some(artist, |column, artist| {
+                    .when(artist.is_some() || key.is_some(), |column| {
                         column.child(
                             div()
-                                .truncate()
+                                .flex()
+                                .items_baseline()
+                                .gap_1()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(artist.to_owned()),
+                                .when_some(artist, |metadata, artist| {
+                                    metadata.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(rgb(MUTED))
+                                            .child(artist.to_owned()),
+                                    )
+                                })
+                                .when_some(key, |metadata, key| {
+                                    metadata.child(
+                                        div()
+                                            .flex_none()
+                                            .font_family("Menlo")
+                                            .text_color(rgb(ACCENT))
+                                            .child(key.to_string()),
+                                    )
+                                }),
                         )
                     }),
             );
@@ -860,6 +926,7 @@ impl PreviewDeck {
         let playing = channel.transport.is_playing();
         let following = self.performance.following(side);
         let key_locked = channel.transport.key_locked();
+        let reverse = channel.transport.reversing();
         let speed = self.performance.speed(side);
         let tempo = if following {
             speed - 1.0
@@ -976,7 +1043,8 @@ impl PreviewDeck {
                                     cx.notify();
                                 }
                             })),
-                    ),
+                    )
+                    .child(self.render_motion_controls(side, cx)),
             )
             .child(
                 div()
@@ -990,14 +1058,24 @@ impl PreviewDeck {
                             .px_1()
                             .text_xs()
                             .when(key_locked, |button| button.bg(rgb(SELECTED)))
-                            .on_click(cx.listener(move |deck, _, window, cx| {
-                                deck.table_focus.focus(window);
-                                deck.performance.target = side;
-                                let transport =
-                                    &mut deck.performance.channels[side as usize].transport;
-                                transport.set_key_lock(!transport.key_locked());
-                                cx.notify();
-                            })),
+                            .when(reverse, |button| {
+                                button.opacity(0.45).cursor_default().tooltip(|_, cx| {
+                                    cx.new(|_| {
+                                        ControlHint("Key Lock is available in forward playback")
+                                    })
+                                    .into()
+                                })
+                            })
+                            .when(!reverse, |button| {
+                                button.on_click(cx.listener(move |deck, _, window, cx| {
+                                    deck.table_focus.focus(window);
+                                    deck.performance.target = side;
+                                    let transport =
+                                        &mut deck.performance.channels[side as usize].transport;
+                                    transport.set_key_lock(!transport.key_locked());
+                                    cx.notify();
+                                }))
+                            }),
                     )
                     .child(div().flex_1())
                     .child(self.bend_button(side, Bend::Slower, cx))
@@ -1028,6 +1106,68 @@ impl PreviewDeck {
                             .child(status.to_owned()),
                     )
                 },
+            )
+    }
+
+    fn render_motion_controls(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = &self.performance.channels[side as usize];
+        let enabled = channel.load.is_none();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_none()
+            .child(
+                header_button("slip-mode", "Slip")
+                    .h_6()
+                    .px_1()
+                    .text_xs()
+                    .when(channel.transport.slip_enabled(), |button| {
+                        button.bg(rgb(SELECTED))
+                    })
+                    .when(!enabled, |button| button.opacity(0.45).cursor_default())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            ControlHint(
+                                "Resume the underlying playhead after a loop, grab, or reverse",
+                            )
+                        })
+                        .into()
+                    })
+                    .when(enabled, |button| {
+                        button.on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.finish_wave_for(WaveDeck::Performance(side));
+                            deck.table_focus.focus(window);
+                            deck.performance.target = side;
+                            let transport = &mut deck.performance.channels[side as usize].transport;
+                            transport.set_slip(!transport.slip_enabled());
+                            cx.notify();
+                        }))
+                    }),
+            )
+            .child(
+                header_button("reverse-mode", "Rev")
+                    .h_6()
+                    .px_1()
+                    .text_xs()
+                    .when(channel.transport.reversing(), |button| {
+                        button.bg(rgb(SELECTED))
+                    })
+                    .when(!enabled, |button| button.opacity(0.45).cursor_default())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            ControlHint("Reverse playback · releases Beat Sync and Key Lock")
+                        })
+                        .into()
+                    })
+                    .when(enabled, |button| {
+                        button.on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.finish_wave_for(WaveDeck::Performance(side));
+                            deck.table_focus.focus(window);
+                            deck.performance.toggle_reverse(side);
+                            cx.notify();
+                        }))
+                    }),
             )
     }
 
@@ -1234,6 +1374,7 @@ mod tests {
             _task: Task::ready(()),
             id,
             preparation: None,
+            key: None,
         });
         let saved = TrackPreparation {
             grid: vec![
