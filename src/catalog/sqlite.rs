@@ -7,7 +7,10 @@ use diesel::{
     sql_types::{BigInt, Double, Integer, Nullable, Text},
 };
 
-use super::{ImportedTrack, PlaylistImport, Result, invalid};
+use super::{
+    ImportedTrack, PlaylistImport, Result, SmartPlaylistRules, invalid,
+    smart::{parse_rules, read_rules, rules_table_exists},
+};
 
 const APPLICATION_ID: i64 = 0x5756_4258; // WVBX
 const SCHEMA_VERSION: i64 = 1;
@@ -65,6 +68,8 @@ pub struct CatalogPlaylist {
     pub id: i64,
     pub path: Vec<String>,
     pub source: String,
+    /// The defining catalog filters for a Smart Playlist.
+    pub smart_rules: Option<SmartPlaylistRules>,
 }
 
 /// Open an existing catalog read-only and list the imported playlists.
@@ -84,6 +89,8 @@ pub(super) fn catalog_playlists_in(
         path_json: String,
         #[diesel(sql_type = Text)]
         source: String,
+        #[diesel(sql_type = Nullable<Text>)]
+        rules_json: Option<String>,
     }
 
     let has_collection_order = sql_query(
@@ -91,15 +98,27 @@ pub(super) fn catalog_playlists_in(
     )
     .get_result::<Id>(connection)?
     .id != 0;
+    let (rules, smart_join) = if rules_table_exists(connection)? {
+        (
+            "r.rules_json",
+            "LEFT JOIN smart_playlist_rules r ON r.playlist_id = p.id",
+        )
+    } else {
+        ("NULL", "")
+    };
+    let select = format!(
+        "SELECT p.id, p.path_json, s.xml_path AS source, {rules} AS rules_json
+         FROM playlists p JOIN sources s ON s.id = p.source_id {smart_join}"
+    );
     let query = if has_collection_order {
-        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
-         JOIN sources s ON s.id = p.source_id
+        format!(
+            "{select}
          LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
          LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
          ORDER BY coalesce(c.id, p.id), o.position IS NULL, o.position, p.id"
+        )
     } else {
-        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
-         JOIN sources s ON s.id = p.source_id ORDER BY p.id"
+        format!("{select} ORDER BY p.id")
     };
     let rows = sql_query(query).load::<Row>(connection)?;
     rows.into_iter()
@@ -108,6 +127,7 @@ pub(super) fn catalog_playlists_in(
                 id: row.id,
                 path: serde_json::from_str(&row.path_json)?,
                 source: row.source,
+                smart_rules: row.rules_json.as_deref().map(parse_rules).transpose()?,
             })
         })
         .collect()
@@ -123,6 +143,12 @@ pub struct CatalogTrack {
     pub artist: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub album: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub genre: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    pub comment: Option<String>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    pub rating: Option<i32>,
     #[diesel(sql_type = Text)]
     pub location: String,
     #[diesel(sql_type = Nullable<Text>)]
@@ -138,9 +164,13 @@ pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
         let version = check_catalog(connection)?;
-        let query = track_query(connection, version, "")?;
-        Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
+        catalog_tracks_in(connection, version)
     })
+}
+
+fn catalog_tracks_in(connection: &mut SqliteConnection, version: i64) -> Result<Vec<CatalogTrack>> {
+    let query = track_query(connection, version, "")?;
+    Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
 }
 
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
@@ -157,6 +187,12 @@ pub(super) fn playlist_tracks_in(
     id: i64,
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
+    if let Some(rules) = read_rules(connection, id)? {
+        let matcher = rules.matcher();
+        let mut tracks = catalog_tracks_in(connection, version)?;
+        tracks.retain(|track| matcher.matches_catalog_track(track));
+        return Ok(tracks);
+    }
     let query = track_query(
         connection,
         version,
@@ -197,10 +233,25 @@ fn track_query(
     } else {
         "NULL"
     };
+    let (metadata, metadata_joins) = super::metadata::metadata_projection(connection)?;
     Ok(format!(
-        "SELECT t.id, t.title, t.artist, t.album, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code
-         FROM tracks t {entry_join} {edits}"
+        "SELECT t.id, {metadata}, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code
+         FROM tracks t {entry_join} {edits} {metadata_joins}"
     ))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn catalog_metadata_rows(path: &Path, ids: &[i64]) -> Result<Vec<CatalogTrack>> {
+    let mut connection = open_read_only(path)?;
+    connection.transaction(|connection| {
+        let version = check_catalog(connection)?;
+        let query = track_query(connection, version, "")?;
+        Ok(sql_query(format!(
+            "{query} WHERE t.id IN (SELECT value FROM json_each(?))"
+        ))
+        .bind::<Text, _>(serde_json::to_string(ids)?)
+        .load(connection)?)
+    })
 }
 
 fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
@@ -341,6 +392,7 @@ pub(super) fn replace_playlist_entries(
 }
 
 fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
+    super::metadata::ensure_source_metadata(connection)?;
     let source_id = import_source(connection, &imported.source)?;
     let playlist_id = import_playlist_id(connection, source_id, &imported.path)?;
     let mut track_ids = HashMap::new();
@@ -388,6 +440,13 @@ pub(super) fn refresh_track(
     .get_result::<Id>(connection)?
     .id;
 
+    super::metadata::refresh_source_metadata(
+        connection,
+        track_id,
+        track.genre.as_deref(),
+        track.comment.as_deref(),
+        track.rating,
+    )?;
     sql_query("DELETE FROM position_marks WHERE track_id = ?")
         .bind::<BigInt, _>(track_id)
         .execute(connection)?;

@@ -1,10 +1,12 @@
 mod device;
 mod export_snapshot;
 mod harmonic;
+mod metadata;
 mod migration;
 mod native;
 mod preparation;
 mod rekordbox_xml;
+mod smart;
 mod sqlite;
 
 use std::collections::HashMap;
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, message.into())
@@ -33,6 +35,9 @@ struct ImportedTrack {
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
+    genre: Option<String>,
+    comment: Option<String>,
+    rating: Option<u8>,
     location: String,
     local_path: Option<PathBuf>,
     position_marks: Vec<PositionMark>,
@@ -150,8 +155,15 @@ pub(crate) use export_snapshot::export_snapshot;
 pub(crate) use native::save_setlist_playlist;
 
 pub use harmonic::save_detected_key;
+pub use metadata::{TrackMetadataEdit, edit_catalog_metadata};
+#[cfg(feature = "desktop")]
+pub(crate) use sqlite::catalog_metadata_rows;
 
 pub use device::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
     import_usb_device, inspect_usb_device,
 };
+
+#[cfg(feature = "desktop")]
+pub(crate) use smart::TrackMatcher;
+pub use smart::{SmartPlaylistRules, create_smart_playlist, save_smart_playlist_rules};

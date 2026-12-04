@@ -1,7 +1,7 @@
 use std::{cmp::Reverse, collections::BTreeSet};
 
 use super::TrackRow;
-use crate::MusicalKey;
+use crate::{MusicalKey, SmartPlaylistRules, catalog::TrackMatcher};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SortColumn {
@@ -25,6 +25,8 @@ pub(super) struct Browser {
     harmonic: Option<MusicalKey>,
     bpm: (Option<f64>, Option<f64>),
     sort: Option<(SortColumn, bool)>,
+    smart_rules: Option<SmartPlaylistRules>,
+    track_count: usize,
     pub tracks: Vec<TrackRow>,
     pub matches: Vec<usize>,
     visible_positions: Vec<Option<usize>>,
@@ -37,6 +39,31 @@ pub(super) struct Browser {
 
 impl Browser {
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
+        self.smart_rules = None;
+        self.replace_rows(tracks);
+    }
+
+    pub fn replace_smart(&mut self, tracks: Vec<TrackRow>, rules: SmartPlaylistRules) {
+        self.smart_rules = Some(rules);
+        self.query.clear();
+        self.harmonic = None;
+        self.bpm = (None, None);
+        self.replace_rows(tracks);
+    }
+
+    pub fn track_count(&self) -> usize {
+        self.track_count
+    }
+
+    pub fn row_number(&self, index: usize) -> usize {
+        if self.smart_rules.is_some() {
+            self.visible_position(index).unwrap_or(index) + 1
+        } else {
+            index + 1
+        }
+    }
+
+    fn replace_rows(&mut self, tracks: Vec<TrackRow>) {
         self.tracks = tracks;
         self.selected = None;
         self.selection.clear();
@@ -96,12 +123,29 @@ impl Browser {
     }
 
     pub fn refresh_metadata(&mut self, column: SortColumn) {
-        let filtered = match column {
-            SortColumn::Bpm => self.bpm != (None, None),
-            SortColumn::Key => self.harmonic.is_some(),
-            _ => false,
+        self.refresh_metadata_columns(&[column]);
+    }
+
+    pub fn refresh_metadata_columns(&mut self, columns: &[SortColumn]) {
+        let rules = self.smart_rules.as_ref();
+        let filtered = |column| match column {
+            SortColumn::Bpm => {
+                self.bpm != (None, None)
+                    || rules.is_some_and(|rules| rules.min_bpm.is_some() || rules.max_bpm.is_some())
+            }
+            SortColumn::Key => {
+                self.harmonic.is_some() || rules.is_some_and(|rules| rules.key_code.is_some())
+            }
+            SortColumn::Title | SortColumn::Artist | SortColumn::Album => {
+                !self.query.trim().is_empty()
+                    || rules.is_some_and(|rules| !rules.query.trim().is_empty())
+            }
         };
-        if filtered || self.sort.is_some_and(|(sorted, _)| sorted == column) {
+        if columns
+            .iter()
+            .copied()
+            .any(|column| filtered(column) || self.sort.is_some_and(|(sorted, _)| sorted == column))
+        {
             self.refresh();
         }
     }
@@ -109,40 +153,32 @@ impl Browser {
     fn refresh(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.last_click = None;
-        let query = self.query.to_lowercase();
-        let words: Vec<_> = query.split_whitespace().collect();
         let (min, max) = self.bpm;
-        self.matches =
-            self.tracks
-                .iter()
-                .enumerate()
-                .filter_map(|(index, track)| {
-                    if self.harmonic.is_some_and(|key| {
-                        track.key.is_none_or(|other| !key.compatible_with(other))
-                    }) {
-                        return None;
-                    }
-                    if (min.is_some() || max.is_some())
-                        && !track.bpm.is_some_and(|bpm| {
-                            min.is_none_or(|min| bpm >= min) && max.is_none_or(|max| bpm <= max)
-                        })
-                    {
-                        return None;
-                    }
-                    if words.is_empty() {
-                        return Some(index);
-                    }
-                    let title = track.title.to_lowercase();
-                    let artist = track.artist.as_deref().unwrap_or_default().to_lowercase();
-                    let album = track.album.as_deref().unwrap_or_default().to_lowercase();
-                    words
-                        .iter()
-                        .all(|word| {
-                            title.contains(word) || artist.contains(word) || album.contains(word)
-                        })
-                        .then_some(index)
-                })
-                .collect();
+        let quick = TrackMatcher::new(&self.query, min, max, self.harmonic);
+        let smart = self.smart_rules.as_ref().map(SmartPlaylistRules::matcher);
+        let mut track_count = 0;
+        self.matches = self
+            .tracks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, track)| {
+                let matches = |matcher: &TrackMatcher| {
+                    matcher.matches(
+                        &track.title,
+                        track.artist.as_deref(),
+                        track.album.as_deref(),
+                        track.bpm,
+                        track.key,
+                    )
+                };
+                if smart.as_ref().is_some_and(|matcher| !matches(matcher)) {
+                    return None;
+                }
+                track_count += 1;
+                matches(&quick).then_some(index)
+            })
+            .collect();
+        self.track_count = track_count;
 
         if let Some((column, descending)) = self.sort {
             let matches = &mut self.matches;
@@ -426,6 +462,38 @@ mod tests {
         assert_eq!(browser.matches, [1]);
         browser.filter_harmonic(crate::MusicalKey::from_code(6));
         assert_eq!(browser.matches, [2]);
+    }
+
+    #[test]
+    fn smart_playlist_membership_reacts_to_metadata_and_keeps_search_separate() {
+        let [mut first, mut second, _] = crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.title = "Warmup".into();
+        second.title = "Main set".into();
+        second.bpm = Some(126.0);
+        let mut browser = Browser::default();
+        browser.replace_smart(
+            vec![first, second],
+            SmartPlaylistRules {
+                min_bpm: Some(118.0),
+                max_bpm: Some(124.0),
+                ..SmartPlaylistRules::default()
+            },
+        );
+        assert_eq!(browser.matches, [0]);
+        browser.filter("main");
+        assert_eq!(browser.track_count(), 1);
+        assert!(browser.matches.is_empty());
+
+        browser.tracks[1].bpm = Some(124.0);
+        browser.refresh_metadata(SortColumn::Bpm);
+        assert_eq!(browser.track_count(), 2);
+        assert_eq!(browser.matches, [1]);
+        browser.filter("");
+        assert_eq!(browser.matches, [0, 1]);
+
+        browser.tracks[0].bpm = Some(117.0);
+        browser.refresh_metadata(SortColumn::Bpm);
+        assert_eq!(browser.matches, [1]);
     }
 
     #[test]

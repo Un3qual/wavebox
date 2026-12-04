@@ -272,6 +272,13 @@ fn import_track(
         title: track.attribute("Name").map(str::to_owned),
         artist: track.attribute("Artist").map(str::to_owned),
         album: track.attribute("Album").map(str::to_owned),
+        genre: track.attribute("Genre").map(str::to_owned),
+        comment: track.attribute("Comments").map(str::to_owned),
+        rating: track
+            .attribute("Rating")
+            .and_then(|rating| rating.parse::<u8>().ok())
+            .filter(|rating| rating % 51 == 0)
+            .map(|rating| rating / 51),
         location,
         local_path,
         position_marks: Vec::new(),

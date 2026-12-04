@@ -26,6 +26,7 @@ pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
 };
 
+pub use catalog::{TrackMetadataEdit, edit_catalog_metadata};
 pub use harmonic::{MusicalKey, detect_audio_key};
 
 pub use catalog::{
@@ -40,3 +41,10 @@ pub use catalog::{
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
+
+pub use catalog::{SmartPlaylistRules, create_smart_playlist, save_smart_playlist_rules};
+
+pub use export::{
+    BackedUpUsbAdoption, UsbAdoptionPreview, UsbLibraryFormat, UsbLibraryInventory,
+    UsbPlaylistInventory, preview_usb_adoption,
+};

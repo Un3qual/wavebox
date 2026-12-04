@@ -5,13 +5,15 @@ use gpui::{
 };
 
 use crate::catalog::{
-    PlaylistEntrySelection, PlaylistMove, add_local_audio, append_catalog_tracks,
-    catalog_native_folders, catalog_playlist_tracks, catalog_playlists, create_native_folder,
-    create_native_playlist_in, move_playlist_entries, organize_native_playlist,
-    remove_playlist_entries,
+    PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio,
+    append_catalog_tracks, catalog_native_folders, catalog_playlists, create_native_folder,
+    create_native_playlist_in, create_smart_playlist, move_playlist_entries,
+    organize_native_playlist, remove_playlist_entries, save_smart_playlist_rules,
 };
 
-use super::{PreviewDeck, TrackRow, TrackSource, library_row, playlist_label, prepare_catalog};
+use super::{
+    PreviewDeck, TrackSource, library_row, load_playlist_rows, playlist_label, prepare_catalog,
+};
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
@@ -40,8 +42,15 @@ impl Organizer {
 #[derive(Clone)]
 enum NameEdit {
     Playlist(Vec<String>),
+    SmartPlaylist {
+        folder: Vec<String>,
+        rules: SmartPlaylistRules,
+    },
     Folder(Vec<String>),
-    Rename { playlist: i64, folder: Vec<String> },
+    Rename {
+        playlist: i64,
+        folder: Vec<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -70,15 +79,15 @@ impl Change {
 
 impl PreviewDeck {
     fn active_native_playlist(&self) -> Option<&crate::CatalogPlaylist> {
-        let id = self.library.playlist_id()?;
         self.library
-            .playlists
-            .iter()
-            .find(|playlist| playlist.id == id && playlist.is_native())
+            .active_playlist()
+            .filter(|playlist| playlist.is_native())
     }
 
-    fn native_playlist(&self) -> Option<i64> {
-        Some(self.active_native_playlist()?.id)
+    fn manual_playlist(&self) -> Option<i64> {
+        self.active_native_playlist()
+            .filter(|playlist| playlist.smart_rules.is_none())
+            .map(|playlist| playlist.id)
     }
 
     pub(in crate::desktop) fn has_native_playlist(&self) -> bool {
@@ -88,6 +97,34 @@ impl PreviewDeck {
     pub(super) fn start_playlist_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.library.organizer.selected_folder.clone();
         self.edit_name(NameEdit::Playlist(folder), String::new(), window, cx);
+    }
+
+    pub(in crate::desktop) fn start_smart_playlist_name(
+        &mut self,
+        rules: SmartPlaylistRules,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folder = self.library.organizer.selected_folder.clone();
+        self.edit_name(
+            NameEdit::SmartPlaylist { folder, rules },
+            String::new(),
+            window,
+            cx,
+        );
+    }
+
+    pub(in crate::desktop) fn update_smart_playlist(
+        &mut self,
+        rules: SmartPlaylistRules,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(id) = self.library.playlist_id() {
+            self.change_playlist(cx, move |catalog| {
+                save_smart_playlist_rules(&catalog, id, &rules)?;
+                Ok(Change::open(id))
+            });
+        }
     }
 
     pub(super) fn start_folder_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -134,6 +171,9 @@ impl PreviewDeck {
     pub(super) fn playlist_name_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.library.organizer.name_edit {
             Some(NameEdit::Playlist(folder)) => creation_label("New playlist", folder),
+            Some(NameEdit::SmartPlaylist { folder, .. }) => {
+                creation_label("New smart playlist", folder)
+            }
             Some(NameEdit::Folder(parent)) => creation_label("New folder", parent),
             Some(NameEdit::Rename { .. }) => "Rename playlist".into(),
             None => String::new(),
@@ -199,6 +239,9 @@ impl PreviewDeck {
                 NameEdit::Playlist(folder) => Ok(Change::open(create_native_playlist_in(
                     &catalog, &name, &folder,
                 )?)),
+                NameEdit::SmartPlaylist { folder, rules } => Ok(Change::open(
+                    create_smart_playlist(&catalog, &name, &folder, &rules)?,
+                )),
                 NameEdit::Rename { playlist, folder } => {
                     organize_native_playlist(&catalog, playlist, &name, &folder)?;
                     Ok(Change::open(playlist))
@@ -221,7 +264,7 @@ impl PreviewDeck {
             .flex()
             .flex_none()
             .gap_1()
-            .when(self.has_native_playlist(), |row| {
+            .when(self.manual_playlist().is_some(), |row| {
                 row.child(
                     icon_button("add-local-audio", Icon::Plus, "Add audio files or folders")
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_local_audio(cx))),
@@ -254,9 +297,11 @@ impl PreviewDeck {
         let native = self.has_native_playlist();
         let can_copy = selected > 0
             && self.library.playlists.iter().any(|playlist| {
-                playlist.is_native() && Some(playlist.id) != self.library.playlist_id()
+                playlist.is_native()
+                    && playlist.smart_rules.is_none()
+                    && Some(playlist.id) != self.library.playlist_id()
             });
-        let editing_tracks = selected > 0 && native;
+        let editing_tracks = selected > 0 && self.manual_playlist().is_some();
         div()
             .flex()
             .items_center()
@@ -393,7 +438,9 @@ impl PreviewDeck {
                 .library
                 .playlists
                 .iter()
-                .filter(|playlist| playlist.is_native() && playlist.id != *source)
+                .filter(|playlist| {
+                    playlist.is_native() && playlist.smart_rules.is_none() && playlist.id != *source
+                })
                 .map(|playlist| {
                     let target = playlist.id;
                     let source = *source;
@@ -512,6 +559,9 @@ impl PreviewDeck {
                     let id = playlist.id;
                     library_row(("native-playlist", id as usize), name.clone().into())
                         .pl(indent)
+                        .when(playlist.smart_rules.is_some(), |row| {
+                            row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart"))
+                        })
                         .when(self.library.playlist_id() == Some(id), |row| {
                             row.bg(rgb(SELECTED)).text_color(rgb(super::ACCENT))
                         })
@@ -537,7 +587,7 @@ impl PreviewDeck {
     }
 
     fn remove_tracks(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.native_playlist() else {
+        let Some(id) = self.manual_playlist() else {
             return;
         };
         let selections = self.selected_entries();
@@ -554,7 +604,7 @@ impl PreviewDeck {
     }
 
     fn move_tracks(&mut self, direction: PlaylistMove, cx: &mut Context<Self>) {
-        let Some(id) = self.native_playlist() else {
+        let Some(id) = self.manual_playlist() else {
             return;
         };
         let selections = self.selected_entries();
@@ -574,7 +624,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(id) = self.native_playlist() else {
+        let Some(id) = self.manual_playlist() else {
             return;
         };
         self.library.busy = true;
@@ -643,11 +693,16 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     let change = edit(catalog.clone())?;
+                    let playlists = catalog_playlists(&catalog)?;
                     let rows = change
                         .active
-                        .map(|id| catalog_playlist_tracks(&catalog, id))
+                        .map(|id| {
+                            let smart = playlists.iter().any(|playlist| {
+                                playlist.id == id && playlist.smart_rules.is_some()
+                            });
+                            load_playlist_rows(&catalog, id, smart)
+                        })
                         .transpose()?;
-                    let playlists = catalog_playlists(&catalog)?;
                     let folders = catalog_native_folders(&catalog)?;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                         change, rows, playlists, folders,
@@ -681,11 +736,7 @@ impl PreviewDeck {
                         deck.library.organizer.folders = folders;
                         deck.library.organizer.cancel_edit();
                         if let Some(rows) = rows {
-                            deck.replace_tracks(
-                                label,
-                                rows.into_iter().map(TrackRow::from).collect(),
-                                cx,
-                            );
+                            deck.replace_tracks(label, rows, cx);
                             if !change.select.is_empty() {
                                 deck.browser.select_positions(&change.select);
                                 if let Some(visible) = deck.browser.selected_visible() {

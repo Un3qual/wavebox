@@ -16,6 +16,8 @@ use analysis::write_analysis;
 pub(crate) mod managed;
 mod onelibrary;
 mod playlist;
+pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
+pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
     CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, export_catalog_tree,
     preview_catalog_sync, preview_catalog_tree_sync, sync_catalog_playlist,
@@ -94,6 +96,7 @@ struct LibraryTrack {
     master_id: i64,
     artist: Option<String>,
     album: Option<String>,
+    genre: Option<String>,
     row: TrackRow,
 }
 
@@ -121,6 +124,7 @@ pub(crate) fn write_libraries(
             master_id: track.id,
             artist: None,
             album: None,
+            genre: None,
             row: TrackRow {
                 id: u32::try_from(index + 1)?,
                 title: track.title.into(),
@@ -176,12 +180,14 @@ fn write_device_libraries(
     let mut modern_tracks = Vec::with_capacity(tracks.len());
     let mut artists = HashMap::new();
     let mut albums = HashMap::new();
+    let mut genres = HashMap::new();
 
     for LibraryTrack {
         mut row,
         master_id,
         artist,
         album,
+        genre,
     } in tracks
     {
         let artist_ids = if let Some(name) = artist {
@@ -221,11 +227,29 @@ fn write_device_libraries(
         };
         row.artist_id = legacy_artist_id;
         row.album_id = album_ids.map_or(0, |(id, _)| id);
+        let genre_ids = if let Some(name) = genre {
+            if let Some(&ids) = genres.get(&name) {
+                Some(ids)
+            } else {
+                let legacy_id = u32::try_from(legacy.genres.len() + 1)?;
+                let modern_id = modern.create_genre(name.clone())?.id;
+                legacy.genres.push((legacy_id, name.clone()));
+                let ids = (legacy_id, modern_id);
+                genres.insert(name, ids);
+                Some(ids)
+            }
+        } else {
+            None
+        };
+        row.genre_id = genre_ids.map_or(0, |(id, _)| id);
 
         let mut one_track = NewContent::new(row.file_path.clone());
         one_track.title = Some(row.title.clone());
         one_track.artist_id = modern_artist_id;
         one_track.album_id = album_ids.map(|(_, id)| id);
+        one_track.genre_id = genre_ids.map(|(_, id)| id);
+        one_track.dj_comment = (!row.comment.is_empty()).then(|| row.comment.clone());
+        one_track.rating = (row.rating > 0).then(|| i32::from(row.rating));
         one_track.master_db_id = Some(LIBRARY_ID);
         one_track.master_content_id = Some(master_id);
         one_track.file_name = Some(row.filename.clone());
@@ -380,6 +404,11 @@ fn verify_export(
                 || modern.path != track.file_path
                 || legacy.analysis_path != track.analyze_path
                 || modern.analysis_data_file_path.as_deref() != Some(&track.analyze_path)
+                || legacy.genre_id != i64::from(track.genre_id)
+                || legacy.comment != track.comment
+                || modern.dj_comment.as_deref().unwrap_or_default() != track.comment
+                || legacy.rating != i32::from(track.rating)
+                || modern.rating.unwrap_or_default() != i32::from(track.rating)
             {
                 return Err(format!(
                     "{}: staged library references differ from the export",

@@ -1,14 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
 
 use crate::{
-    CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync, recover_managed_export,
+    BackedUpUsbAdoption, CatalogExportSelection, UsbAdoptionPreview, UsbPlaylistInventory,
+    export_catalog_tree, preview_catalog_tree_sync, preview_usb_adoption, recover_managed_export,
     sync_catalog_playlist,
 };
 
 use super::PreviewDeck;
 use crate::desktop::{LINE, MUTED, SELECTED, header_button};
+
+pub(in crate::desktop) enum AdoptionReview {
+    Inspected(UsbAdoptionPreview),
+    BackedUp(BackedUpUsbAdoption),
+}
 
 impl PreviewDeck {
     pub(in crate::desktop) fn toggle_usb_options(&mut self, cx: &mut Context<Self>) {
@@ -204,6 +213,12 @@ impl PreviewDeck {
                         cx.listener(|deck, _, _, cx| deck.select_usb_destination(true, cx)),
                     )),
             )
+            .child(
+                header_button("adopt-rekordbox-usb", "Adopt Rekordbox USB…")
+                    .h_7()
+                    .px_1()
+                    .on_click(cx.listener(|deck, _, _, cx| deck.choose_adoption_usb(cx))),
+            )
             .when(self.library.usb_sync_mode, |panel| {
                 panel.child(
                     header_button("recover-usb", "Recover USB…")
@@ -294,6 +309,7 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
+        self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
         let chooser = cx.prompt_for_paths(PathPromptOptions {
@@ -403,6 +419,7 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
+        self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
         let catalog = self.library.path.clone();
@@ -451,6 +468,284 @@ impl PreviewDeck {
                         };
                     cx.notify();
                 });
+        })
+        .detach();
+        cx.notify();
+    }
+}
+
+fn adoption_playlist_label(playlist: &UsbPlaylistInventory) -> String {
+    format!(
+        "{} · {} tracks",
+        playlist.path.join(" / "),
+        playlist.track_count
+    )
+}
+
+impl PreviewDeck {
+    pub(in crate::desktop) fn usb_adoption_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let panel = div()
+            .flex_none()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .flex()
+            .flex_col()
+            .gap_1();
+        let Some(review) = self.library.usb_adoption.as_ref() else {
+            return panel;
+        };
+        let (target, libraries, replacement, changes, backup) = match review {
+            AdoptionReview::Inspected(review) => (
+                review.destination(),
+                review.libraries(),
+                review.replacement(),
+                review.changes(),
+                None,
+            ),
+            AdoptionReview::BackedUp(review) => (
+                review.destination(),
+                review.libraries(),
+                review.replacement(),
+                review.changes(),
+                Some(review.backup_path()),
+            ),
+        };
+        let mut inventory = div()
+            .id("usb-adoption-inventory")
+            .max_h(px(128.0))
+            .overflow_y_scroll()
+            .text_xs();
+        for library in libraries {
+            inventory = inventory
+                .child(div().text_color(rgb(MUTED)).child(format!(
+                    "On USB · {} · {} playlists · {} tracks",
+                    library.format.label(),
+                    library.playlists.len(),
+                    library.track_count,
+                )))
+                .children(
+                    library
+                        .playlists
+                        .iter()
+                        .map(|playlist| div().pl_2().child(adoption_playlist_label(playlist))),
+                );
+        }
+        inventory = inventory
+            .child(div().mt_1().text_color(rgb(MUTED)).child(format!(
+                "Device Library + OneLibrary replacement · {} playlists · {} audio files · {:.1} MiB to copy",
+                replacement.len(),
+                changes.added,
+                changes.bytes_to_copy as f64 / 1_048_576.0,
+            )))
+            .children(
+                replacement
+                    .iter()
+                    .map(|playlist| div().pl_2().child(adoption_playlist_label(playlist))),
+            );
+        panel
+            .child(div().text_sm().child(format!("Adopt USB · {}", target.display())))
+            .child(div().text_xs().child(
+                "Adoption replaces the active libraries, including old playlists, history and player edits. The backup keeps those files and the original Contents. Existing audio and other root files stay on the USB.",
+            ))
+            .child(inventory)
+            .when_some(backup, |panel, path| {
+                panel.child(div().text_xs().child(format!("Verified backup at {}", path.display())))
+            })
+            .child(
+                div().flex().gap_2()
+                    .child(header_button("cancel-usb-adoption", "Cancel").on_click(cx.listener(
+                        |deck, _, _, cx| {
+                            if !deck.library.busy {
+                                deck.library.usb_adoption = None;
+                                cx.notify();
+                            }
+                        },
+                    )))
+                    .when_some(backup.map(Path::to_owned), |row, path| {
+                        row.child(header_button("reveal-adoption-backup", "Show backup")
+                            .on_click(move |_, _, cx| cx.reveal_path(&path)))
+                    })
+                    .child(
+                        header_button(
+                            "continue-usb-adoption",
+                            if backup.is_some() { "Replace libraries and adopt" } else { "Choose backup folder…" },
+                        )
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            if matches!(deck.library.usb_adoption, Some(AdoptionReview::BackedUp(_))) {
+                                deck.apply_usb_adoption(cx);
+                            } else {
+                                deck.choose_adoption_backup(cx);
+                            }
+                        })),
+                    ),
+            )
+    }
+
+    fn choose_adoption_usb(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let selection = self.usb_selection();
+        if selection.is_empty() {
+            self.library.message =
+                Some("Select a playlist or folder to sync on the adopted USB".into());
+            cx.notify();
+            return;
+        }
+        let catalog = self.library.path.clone();
+        self.library.busy = true;
+        self.library.usb_options = false;
+        self.library.sync_plan = None;
+        self.library.usb_adoption = None;
+        self.library.exported = None;
+        self.library.message = None;
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a Rekordbox USB root to inspect".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = match chooser.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(root) => {
+                        let _ = view.update(cx, |deck, cx| {
+                            deck.library.message =
+                                Some("Inspecting the existing USB libraries…".into());
+                            cx.notify();
+                        });
+                        cx.background_executor()
+                            .spawn(async move {
+                                preview_usb_adoption(&catalog, &selection, &root)
+                                    .map(Some)
+                                    .map_err(|error| error.to_string())
+                            })
+                            .await
+                    }
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = None;
+                match result {
+                    Ok(review) => deck.library.usb_adoption = review.map(AdoptionReview::Inspected),
+                    Err(error) => {
+                        deck.library.usb_options = true;
+                        deck.library.message = Some(format!("USB adoption check failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn choose_adoption_backup(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = None;
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a backup folder outside the Rekordbox USB".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = match chooser.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(parent) => {
+                        let review = view
+                            .update(cx, |deck, cx| {
+                                deck.library.message =
+                                    Some("Copying and verifying the USB backup…".into());
+                                cx.notify();
+                                deck.library.usb_adoption.take()
+                            })
+                            .ok()
+                            .flatten();
+                        if let Some(AdoptionReview::Inspected(review)) = review {
+                            cx.background_executor()
+                                .spawn(async move {
+                                    review
+                                        .back_up(&parent)
+                                        .map(Some)
+                                        .map_err(|error| error.to_string())
+                                })
+                                .await
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = None;
+                match result {
+                    Ok(Some(review)) => {
+                        deck.library.usb_adoption = Some(AdoptionReview::BackedUp(review))
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        deck.library.usb_options = true;
+                        deck.library.message = Some(format!("USB backup failed: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn apply_usb_adoption(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let Some(AdoptionReview::BackedUp(review)) = self.library.usb_adoption.take() else {
+            return;
+        };
+        let target = review.destination().to_owned();
+        let backup = review.backup_path().to_owned();
+        self.library.busy = true;
+        self.library.message = Some("Verifying backup and adopting the USB…".into());
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { review.apply() })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = Some(match result {
+                    Ok(()) => format!(
+                        "Adopted {}. Original libraries and Contents backed up at {}",
+                        target.display(),
+                        backup.display()
+                    ),
+                    Err(error) => {
+                        deck.library.usb_options = true;
+                        deck.library.usb_sync_mode = true;
+                        format!("USB adoption failed: {error}")
+                    }
+                });
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();

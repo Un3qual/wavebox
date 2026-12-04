@@ -167,54 +167,63 @@ fn create_playlist_with_entries(
     folder: &[String],
     track_ids: &[i64],
 ) -> Result<i64> {
-    let label = serde_json::to_string(&child_path(folder, name)?)?;
     write_catalog(path, |connection| {
-        ensure_folder(connection, folder)?;
-        ensure_name_is_not_folder(connection, &label)?;
-        let source = sql_query(
-            "INSERT INTO sources (xml_path) VALUES (?)
-             ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
-        )
-        .bind::<Text, _>(LOCAL_SOURCE)
-        .get_result::<Id>(connection)?;
-        let playlist = sql_query(
-            "INSERT INTO playlists (source_id, path_json) VALUES (?, ?)
-             ON CONFLICT (source_id, path_json) DO NOTHING RETURNING id",
-        )
-        .bind::<BigInt, _>(source.id)
-        .bind::<Text, _>(&label)
-        .get_result::<Id>(connection)
-        .optional()?;
-        let Some(playlist) = playlist else {
-            if !track_ids.is_empty() {
-                let existing =
-                    sql_query("SELECT id FROM playlists WHERE source_id = ? AND path_json = ?")
-                        .bind::<BigInt, _>(source.id)
-                        .bind::<Text, _>(&label)
-                        .get_result::<Id>(connection)?;
-                let entries = sql_query(
-                    "SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? ORDER BY position",
-                )
-                .bind::<BigInt, _>(existing.id)
-                .load::<Id>(connection)?;
-                if entries
-                    .iter()
-                    .map(|entry| entry.id)
-                    .eq(track_ids.iter().copied())
-                {
-                    return Ok(existing.id);
-                }
-            }
-            return Err(invalid(format!(
-                "A Wavebox playlist named {name:?} already exists here"
-            ))
-            .into());
-        };
-        for (position, id) in track_ids.iter().copied().enumerate() {
-            insert_playlist_entry(connection, playlist.id, position, id)?;
-        }
-        Ok(playlist.id)
+        create_local_playlist(connection, name, folder, track_ids)
     })
+}
+
+pub(super) fn create_local_playlist(
+    connection: &mut SqliteConnection,
+    name: &str,
+    folder: &[String],
+    track_ids: &[i64],
+) -> Result<i64> {
+    let label = serde_json::to_string(&child_path(folder, name)?)?;
+    ensure_folder(connection, folder)?;
+    ensure_name_is_not_folder(connection, &label)?;
+    let source = sql_query(
+        "INSERT INTO sources (xml_path) VALUES (?)
+         ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
+    )
+    .bind::<Text, _>(LOCAL_SOURCE)
+    .get_result::<Id>(connection)?;
+    let playlist = sql_query(
+        "INSERT INTO playlists (source_id, path_json) VALUES (?, ?)
+         ON CONFLICT (source_id, path_json) DO NOTHING RETURNING id",
+    )
+    .bind::<BigInt, _>(source.id)
+    .bind::<Text, _>(&label)
+    .get_result::<Id>(connection)
+    .optional()?;
+    let Some(playlist) = playlist else {
+        if !track_ids.is_empty() {
+            let existing =
+                sql_query("SELECT id FROM playlists WHERE source_id = ? AND path_json = ?")
+                    .bind::<BigInt, _>(source.id)
+                    .bind::<Text, _>(&label)
+                    .get_result::<Id>(connection)?;
+            let entries = sql_query(
+                "SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? ORDER BY position",
+            )
+            .bind::<BigInt, _>(existing.id)
+            .load::<Id>(connection)?;
+            if entries
+                .iter()
+                .map(|entry| entry.id)
+                .eq(track_ids.iter().copied())
+            {
+                return Ok(existing.id);
+            }
+        }
+        return Err(invalid(format!(
+            "A Wavebox playlist named {name:?} already exists here"
+        ))
+        .into());
+    };
+    for (position, id) in track_ids.iter().copied().enumerate() {
+        insert_playlist_entry(connection, playlist.id, position, id)?;
+    }
+    Ok(playlist.id)
 }
 
 /// Move or rename a Wavebox playlist, preserving its ID and entries.
@@ -260,11 +269,21 @@ fn native_source(connection: &mut SqliteConnection, playlist_id: i64) -> Result<
     Ok(source.id)
 }
 
+fn manual_playlist_source(connection: &mut SqliteConnection, playlist: i64) -> Result<i64> {
+    let source = native_source(connection, playlist)?;
+    if super::smart::read_rules(connection, playlist)?.is_some() {
+        return Err(invalid("Smart playlist tracks are determined by its rules").into());
+    }
+    Ok(source)
+}
+
 #[derive(Default)]
 struct TrackTags {
     title: Option<String>,
     artist: Option<String>,
     album: Option<String>,
+    genre: Option<String>,
+    comment: Option<String>,
 }
 
 impl TrackTags {
@@ -284,6 +303,8 @@ impl TrackTags {
                 Some(StandardTagKey::TrackTitle) => &mut self.title,
                 Some(StandardTagKey::Artist) => &mut self.artist,
                 Some(StandardTagKey::Album) => &mut self.album,
+                Some(StandardTagKey::Genre) => &mut self.genre,
+                Some(StandardTagKey::Comment) => &mut self.comment,
                 _ => continue,
             };
             field.get_or_insert_with(|| value.to_owned());
@@ -400,6 +421,13 @@ impl LocalTrack {
         .bind::<Text, _>(self.location.as_str())
         .bind::<Text, _>(path)
         .get_result::<Id>(connection)?;
+        super::metadata::refresh_source_metadata(
+            connection,
+            track.id,
+            self.tags.genre.as_deref(),
+            self.tags.comment.as_deref(),
+            None,
+        )?;
         Ok(track.id)
     }
 }
@@ -459,12 +487,13 @@ pub fn add_local_audio(
     let mut skipped = 0;
     let tracks = collect_tracks(paths, &mut skipped);
     update_catalog(path, |connection| {
-        let source = native_source(connection, playlist_id)?;
+        let source = manual_playlist_source(connection, playlist_id)?;
         if tracks.is_empty() {
             return Ok(LocalImportReport { added: 0, skipped });
         }
         sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
             .execute(connection)?;
+        super::metadata::ensure_source_metadata(connection)?;
         let end = next_playlist_position(connection, playlist_id)?;
         for (offset, track) in tracks.iter().enumerate() {
             let id = track.lookup_or_insert(connection, source)?;
@@ -487,7 +516,7 @@ pub struct PlaylistEntrySelection {
 /// Append existing catalog tracks in the supplied order, preserving their preparation.
 pub fn append_catalog_tracks(path: &Path, playlist: i64, track_ids: &[i64]) -> Result<()> {
     update_catalog(path, |connection| {
-        native_source(connection, playlist)?;
+        manual_playlist_source(connection, playlist)?;
         let end = next_playlist_position(connection, playlist)?;
         for (offset, id) in track_ids.iter().copied().enumerate() {
             insert_playlist_entry(connection, playlist, end + offset, id)?;
@@ -510,7 +539,7 @@ fn selected_playlist_entries(
     playlist: i64,
     selections: &[PlaylistEntrySelection],
 ) -> Result<Vec<(i64, bool)>> {
-    native_source(connection, playlist)?;
+    manual_playlist_source(connection, playlist)?;
     let mut tracks: Vec<_> = sql_query(
         "SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? ORDER BY position",
     )
@@ -593,7 +622,7 @@ pub fn move_playlist_entry(
     direction: PlaylistMove,
 ) -> Result<usize> {
     update_catalog(path, |connection| {
-        native_source(connection, playlist_id)?;
+        manual_playlist_source(connection, playlist_id)?;
         let track_at = |connection: &mut SqliteConnection, position: usize| -> Result<Option<Id>> {
             Ok(sql_query("SELECT track_id AS id FROM playlist_entries WHERE playlist_id = ? AND position = ?")
                 .bind::<BigInt, _>(playlist_id)

@@ -3,6 +3,7 @@ mod beatgrid;
 mod browser;
 mod library;
 mod loops;
+mod metadata;
 mod performance;
 mod preparation;
 mod recording;
@@ -22,7 +23,8 @@ use gpui::{
 };
 
 use crate::{
-    CatalogTrack, MusicalKey, TrackPreparation, catalog_playlists, catalog_track_preparation,
+    CatalogTrack, MusicalKey, SmartPlaylistRules, TrackPreparation, catalog_playlists,
+    catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
@@ -90,7 +92,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "space",
                 TogglePlayback,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
@@ -101,12 +103,12 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "alt-left",
                 DecreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new(
                 "alt-right",
                 IncreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !GridTempo && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !PlaylistName"),
             ),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
@@ -190,6 +192,9 @@ struct TrackRow {
     title: String,
     artist: Option<String>,
     album: Option<String>,
+    genre: Option<String>,
+    comment: Option<String>,
+    rating: Option<i32>,
     bpm: Option<f64>,
     key: Option<MusicalKey>,
     media: Media,
@@ -213,16 +218,8 @@ enum Media {
 
 impl From<CatalogTrack> for TrackRow {
     fn from(track: CatalogTrack) -> Self {
+        let title = track.display_title().to_owned();
         let path = track.local_path.map(PathBuf::from);
-        let title = track
-            .title
-            .filter(|title| !title.trim().is_empty())
-            .or_else(|| {
-                path.as_ref()
-                    .and_then(|path| path.file_name())
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
-            .unwrap_or_else(|| "Untitled track".to_owned());
         let media = match path {
             Some(path) if path.is_file() => Media::Local(path),
             Some(path) => Media::Unavailable {
@@ -239,6 +236,9 @@ impl From<CatalogTrack> for TrackRow {
             title,
             artist: track.artist,
             album: track.album,
+            genre: track.genre,
+            comment: track.comment,
+            rating: track.rating,
             bpm: track.bpm,
             key: track.key_code.and_then(MusicalKey::from_code),
             media,
@@ -253,6 +253,9 @@ impl TrackRow {
             title: track.title.into(),
             artist: None,
             album: None,
+            genre: None,
+            comment: None,
+            rating: None,
             bpm: Some(120.0),
             key: None,
             media: Media::Fixture(track.tone_hz),
@@ -266,26 +269,19 @@ struct LoadedTrack {
     preparation: Option<Arc<TrackPreparation>>,
 }
 
-struct TrackFilters {
-    open: bool,
+struct FilterFields {
     min_bpm: Entity<TextField>,
     max_bpm: Entity<TextField>,
     key: Entity<TextField>,
 }
 
-impl TrackFilters {
+impl FilterFields {
     fn new(cx: &mut Context<PreviewDeck>) -> Self {
-        let filters = Self {
-            open: false,
+        Self {
             min_bpm: cx.new(|cx| TextField::new("filter-min-bpm", "TrackFilter", "Min", cx)),
             max_bpm: cx.new(|cx| TextField::new("filter-max-bpm", "TrackFilter", "Max", cx)),
             key: cx.new(|cx| TextField::new("filter-mix-key", "TrackFilter", "8A", cx)),
-        };
-        for field in filters.fields() {
-            cx.observe(field, |deck, _, cx| deck.update_track_filters(cx))
-                .detach();
         }
-        filters
     }
 
     fn fields(&self) -> [&Entity<TextField>; 3] {
@@ -298,14 +294,130 @@ impl TrackFilters {
             .any(|field| !field.read(cx).text.trim().is_empty())
     }
 
+    fn set(&self, rules: &SmartPlaylistRules, cx: &mut Context<PreviewDeck>) {
+        for (field, value) in self.fields().into_iter().zip([
+            rules.min_bpm.map(|bpm| bpm.to_string()),
+            rules.max_bpm.map(|bpm| bpm.to_string()),
+            rules
+                .key_code
+                .and_then(MusicalKey::from_code)
+                .map(|key| key.to_string()),
+        ]) {
+            field.update(cx, |input, cx| {
+                input.set_text(value.unwrap_or_default(), cx)
+            });
+        }
+    }
+
+    fn rules(
+        &self,
+        query: &str,
+        mix_reference: Option<MusicalKey>,
+        cx: &App,
+    ) -> Result<SmartPlaylistRules, &'static str> {
+        let min = self.min_bpm.read(cx).text.trim();
+        let max = self.max_bpm.read(cx).text.trim();
+        let key = self.key.read(cx).text.trim();
+        let min_bpm = parse_bpm_bound(min);
+        let max_bpm = parse_bpm_bound(max);
+        let explicit_key = parse_mix_key(key);
+        if (!min.is_empty() && min_bpm.is_none()) || (!max.is_empty() && max_bpm.is_none()) {
+            return Err("Enter a positive BPM");
+        }
+        if min_bpm.zip(max_bpm).is_some_and(|(min, max)| min > max) {
+            return Err("Minimum BPM exceeds maximum");
+        }
+        if !key.is_empty() && explicit_key.is_none() {
+            return Err("Enter a Camelot key such as 8A");
+        }
+        Ok(SmartPlaylistRules {
+            query: query.trim().to_owned(),
+            min_bpm,
+            max_bpm,
+            key_code: explicit_key.or(mix_reference).map(MusicalKey::code),
+        })
+    }
+
+    fn render(&self) -> gpui::Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child("BPM")
+            .child(div().w(px(70.0)).child(self.min_bpm.clone()))
+            .child("–")
+            .child(div().w(px(70.0)).child(self.max_bpm.clone()))
+            .child("Mix key")
+            .child(div().w(px(53.0)).child(self.key.clone()))
+    }
+}
+
+struct SmartRuleEditor {
+    query: Entity<TextField>,
+    fields: FilterFields,
+}
+
+impl SmartRuleEditor {
+    fn new(rules: &SmartPlaylistRules, cx: &mut Context<PreviewDeck>) -> Self {
+        let query = cx.new(|cx| {
+            let mut field = TextField::new("smart-rule-text", "TrackFilter", "Search text", cx);
+            field.set_text(rules.query.clone(), cx);
+            field
+        });
+        let fields = FilterFields::new(cx);
+        fields.set(rules, cx);
+        for field in fields.fields().into_iter().chain([&query]) {
+            cx.observe(field, |_, _, cx| cx.notify()).detach();
+        }
+        Self { query, fields }
+    }
+
+    fn rules(&self, cx: &App) -> Result<SmartPlaylistRules, &'static str> {
+        let query = &self.query.read(cx).text;
+        if query.trim().is_empty() && !self.fields.filled(cx) {
+            return Err("Enter at least one rule");
+        }
+        self.fields.rules(query, None, cx)
+    }
+}
+
+struct TrackFilters {
+    open: bool,
+    fields: FilterFields,
+    editor: Option<SmartRuleEditor>,
+}
+
+impl TrackFilters {
+    fn new(cx: &mut Context<PreviewDeck>) -> Self {
+        let fields = FilterFields::new(cx);
+        for field in fields.fields() {
+            cx.observe(field, |deck, _, cx| deck.update_track_filters(cx))
+                .detach();
+        }
+        Self {
+            open: false,
+            fields,
+            editor: None,
+        }
+    }
+
+    fn visible_fields(&self) -> impl Iterator<Item = &Entity<TextField>> {
+        let editor = self.editor.as_ref();
+        editor
+            .map_or(&self.fields, |editor| &editor.fields)
+            .fields()
+            .into_iter()
+            .chain(editor.map(|editor| &editor.query))
+    }
+
     fn focused(&self, window: &Window, cx: &App) -> bool {
-        self.fields()
-            .iter()
+        self.visible_fields()
             .any(|field| field.read(cx).focus.is_focused(window))
     }
 
     fn composing(&self, cx: &App) -> bool {
-        self.fields().iter().any(|field| field.read(cx).composing())
+        self.visible_fields()
+            .any(|field| field.read(cx).composing())
     }
 }
 
@@ -315,6 +427,7 @@ struct PreviewDeck {
     browser: Browser,
     harmonic_enabled: bool,
     filters: TrackFilters,
+    metadata: metadata::MetadataEditor,
     loaded: Option<LoadedTrack>,
     load: Option<Task<()>>,
     transport: Transport,
@@ -356,6 +469,7 @@ impl PreviewDeck {
             browser,
             harmonic_enabled: false,
             filters: TrackFilters::new(cx),
+            metadata: metadata::MetadataEditor::new(cx),
             loaded: None,
             load: None,
             transport: Transport::default(),
@@ -464,8 +578,23 @@ impl PreviewDeck {
     }
 
     fn replace_tracks(&mut self, playlist: String, tracks: Vec<TrackRow>, cx: &mut Context<Self>) {
+        self.metadata.close();
         self.playlist = playlist;
-        self.browser.replace(tracks);
+        self.filters.editor = None;
+        if let Some(rules) = self
+            .library
+            .active_playlist()
+            .and_then(|entry| entry.smart_rules.clone())
+        {
+            self.harmonic_enabled = false;
+            self.search
+                .update(cx, |input, cx| input.set_text(String::new(), cx));
+            self.filters.fields.set(&SmartPlaylistRules::default(), cx);
+            self.filters.open = true;
+            self.browser.replace_smart(tracks, rules);
+        } else {
+            self.browser.replace(tracks);
+        }
         if !self.browser.matches.is_empty() {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -582,6 +711,7 @@ impl PreviewDeck {
         self.transport.reset();
         if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
             track.key = updated.key;
+            track.update_metadata_from(updated);
         }
         self.loaded = Some(LoadedTrack {
             track,
@@ -806,9 +936,9 @@ impl PreviewDeck {
     }
 
     fn update_track_filters(&mut self, cx: &mut Context<Self>) {
-        let min = parse_bpm_bound(&self.filters.min_bpm.read(cx).text);
-        let max = parse_bpm_bound(&self.filters.max_bpm.read(cx).text);
-        let key = &self.filters.key.read(cx).text;
+        let min = parse_bpm_bound(&self.filters.fields.min_bpm.read(cx).text);
+        let max = parse_bpm_bound(&self.filters.fields.max_bpm.read(cx).text);
+        let key = &self.filters.fields.key.read(cx).text;
         if !key.trim().is_empty() {
             self.harmonic_enabled = false;
         }
@@ -827,28 +957,22 @@ impl PreviewDeck {
         if self.harmonic_enabled {
             self.key_reference()
         } else {
-            parse_mix_key(&self.filters.key.read(cx).text)
+            parse_mix_key(&self.filters.fields.key.read(cx).text)
         }
     }
 
+    fn current_smart_rules(&self, cx: &App) -> Result<SmartPlaylistRules, &'static str> {
+        let mix_reference = self
+            .harmonic_enabled
+            .then(|| self.key_reference())
+            .flatten();
+        self.filters
+            .fields
+            .rules(&self.search.read(cx).text, mix_reference, cx)
+    }
+
     fn track_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let min = self.filters.min_bpm.read(cx).text.trim();
-        let max = self.filters.max_bpm.read(cx).text.trim();
-        let key = self.filters.key.read(cx).text.trim();
-        let min_bound = parse_bpm_bound(min);
-        let max_bound = parse_bpm_bound(max);
-        let message = if (!min.is_empty() && min_bound.is_none())
-            || (!max.is_empty() && max_bound.is_none())
-        {
-            Some("Enter a positive BPM")
-        } else if min_bound.zip(max_bound).is_some_and(|(min, max)| min > max) {
-            Some("Minimum BPM exceeds maximum")
-        } else if !key.is_empty() && parse_mix_key(key).is_none() {
-            Some("Enter a Camelot key such as 8A")
-        } else {
-            None
-        };
-        div()
+        let row = div()
             .flex()
             .flex_none()
             .items_center()
@@ -858,34 +982,93 @@ impl PreviewDeck {
             .text_xs()
             .text_color(rgb(MUTED))
             .border_b_1()
-            .border_color(rgb(LINE))
-            .child("BPM")
-            .child(div().w(px(70.0)).child(self.filters.min_bpm.clone()))
-            .child("–")
-            .child(div().w(px(70.0)).child(self.filters.max_bpm.clone()))
-            .child("Mix key")
-            .child(div().w(px(53.0)).child(self.filters.key.clone()))
-            .when(self.filters.filled(cx), |row| {
+            .border_color(rgb(LINE));
+        if let Some(editor) = &self.filters.editor {
+            let rules = editor.rules(cx);
+            return row
+                .child("Smart rules")
+                .child(div().w_32().min_w_0().child(editor.query.clone()))
+                .child(editor.fields.render())
+                .child(
+                    header_button("cancel-smart-rules", "Cancel")
+                        .px_2()
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            deck.filters.editor = None;
+                            deck.table_focus.focus(window);
+                            cx.notify();
+                        })),
+                )
+                .when(rules.is_ok(), |row| {
+                    row.child(
+                        header_button("update-smart-rules", "Save rules")
+                            .px_2()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if !deck.filters.composing(cx)
+                                    && let Some(editor) = &deck.filters.editor
+                                    && let Ok(rules) = editor.rules(cx)
+                                {
+                                    deck.update_smart_playlist(rules, cx);
+                                }
+                            })),
+                    )
+                })
+                .when_some(rules.err(), show_filter_error);
+        }
+
+        let smart_rules = self
+            .library
+            .active_playlist()
+            .and_then(|playlist| playlist.smart_rules.as_ref());
+        let has_filters = self.filters.fields.filled(cx)
+            || !self.search.read(cx).text.trim().is_empty()
+            || (self.harmonic_enabled && self.key_reference().is_some());
+        let rules = self.current_smart_rules(cx);
+        row.child(self.filters.fields.render())
+            .when(self.filters.fields.filled(cx), |row| {
                 row.child(
                     header_button("clear-track-filters", "Clear")
                         .px_2()
                         .on_click(cx.listener(|deck, _, window, cx| {
-                            for field in deck.filters.fields() {
-                                field.update(cx, |input, cx| input.set_text(String::new(), cx));
-                            }
+                            deck.filters.fields.set(&SmartPlaylistRules::default(), cx);
                             deck.table_focus.focus(window);
                         })),
                 )
             })
-            .when_some(message, |row, message| {
+            .when_some(smart_rules, |row, rules| {
+                let rules = rules.clone();
                 row.child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(rgb(WARNING))
-                        .child(message),
+                    header_button("edit-smart-rules", "Edit rules")
+                        .px_2()
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            if !deck.library.busy {
+                                let editor = SmartRuleEditor::new(&rules, cx);
+                                editor.query.read(cx).focus.focus(window);
+                                deck.filters.editor = Some(editor);
+                                cx.notify();
+                            }
+                        })),
                 )
             })
+            .when(
+                has_filters && smart_rules.is_none() && !self.performance.active,
+                |row| {
+                    row.when_some(rules.as_ref().ok(), |row, _| {
+                        row.child(
+                            header_button("save-smart-playlist", "Save as smart playlist…")
+                                .px_2()
+                                .on_click(cx.listener(|deck, _, window, cx| {
+                                    if !deck.search.read(cx).composing()
+                                        && !deck.filters.composing(cx)
+                                        && let Ok(rules) = deck.current_smart_rules(cx)
+                                    {
+                                        deck.start_smart_playlist_name(rules, window, cx);
+                                    }
+                                })),
+                        )
+                    })
+                },
+            )
+            .when_some(rules.err(), show_filter_error)
     }
 
     fn sort_heading(
@@ -919,7 +1102,11 @@ impl PreviewDeck {
 
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
-        let tracks = self.browser.tracks.len();
+        let tracks = self.browser.track_count();
+        let smart = self
+            .library
+            .active_playlist()
+            .is_some_and(|playlist| playlist.smart_rules.is_some());
         let mut table = div()
             .flex_1()
             .min_w_0()
@@ -947,13 +1134,17 @@ impl PreviewDeck {
                         header_button("track-filters", "Filters")
                             .px_2()
                             .text_xs()
-                            .when(self.filters.open || self.filters.filled(cx), |button| {
-                                button.bg(rgb(SELECTED))
-                            })
+                            .when(
+                                self.filters.open || self.filters.fields.filled(cx),
+                                |button| button.bg(rgb(SELECTED)),
+                            )
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.filters.open = !deck.filters.open;
-                                if !deck.filters.open && deck.filters.focused(window, cx) {
-                                    deck.table_focus.focus(window);
+                                if !deck.filters.open {
+                                    if deck.filters.focused(window, cx) {
+                                        deck.table_focus.focus(window);
+                                    }
+                                    deck.filters.editor = None;
                                 }
                                 cx.notify();
                             })),
@@ -967,7 +1158,7 @@ impl PreviewDeck {
                                 .on_click(cx.listener(|deck, _, _, cx| {
                                     deck.harmonic_enabled = !deck.harmonic_enabled;
                                     if deck.harmonic_enabled {
-                                        deck.filters.key.update(cx, |input, cx| {
+                                        deck.filters.fields.key.update(cx, |input, cx| {
                                             input.set_text(String::new(), cx)
                                         });
                                     }
@@ -978,6 +1169,20 @@ impl PreviewDeck {
                     .when(
                         self.library.playlist_id().is_some() && !self.performance.active,
                         |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
+                    )
+                    .when(
+                        !self.performance.active && self.has_metadata_selection(),
+                        |toolbar| {
+                            toolbar.child(
+                                icon_button(
+                                    "edit-track-metadata",
+                                    Icon::Sliders,
+                                    "Edit track metadata",
+                                )
+                                .when(self.metadata.is_open(), |button| button.bg(rgb(SELECTED)))
+                                .on_click(cx.listener(|deck, _, _, cx| deck.open_metadata(cx))),
+                            )
+                        },
                     )
                     .when(
                         !self.performance.active
@@ -1060,6 +1265,10 @@ impl PreviewDeck {
                 table.child(self.track_filters(cx))
             })
             .when(
+                !self.performance.active && self.metadata.is_open(),
+                |table| table.child(self.metadata_panel(cx)),
+            )
+            .when(
                 self.library.organizer.open
                     && self.library.playlist_id().is_some()
                     && !self.performance.active,
@@ -1127,7 +1336,9 @@ impl PreviewDeck {
                     .justify_center()
                     .text_color(rgb(MUTED))
                     .text_sm()
-                    .child(if tracks == 0 && self.library.playlist_id().is_some() {
+                    .child(if tracks == 0 && smart {
+                        "No tracks match these rules"
+                    } else if tracks == 0 && self.library.playlist_id().is_some() {
                         "This playlist is empty"
                     } else if tracks == 0 {
                         "No tracks in the library"
@@ -1223,7 +1434,7 @@ impl PreviewDeck {
                     .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child((index + 1).to_string()),
+                    .child(self.browser.row_number(index).to_string()),
             )
             .child(track_columns(
                 track.title.clone(),
@@ -1280,6 +1491,16 @@ impl PreviewDeck {
                 }),
             )
     }
+}
+
+fn show_filter_error(row: gpui::Div, message: &str) -> gpui::Div {
+    row.child(
+        div()
+            .min_w_0()
+            .truncate()
+            .text_color(rgb(WARNING))
+            .child(message.to_owned()),
+    )
 }
 
 fn track_columns(
@@ -1438,6 +1659,10 @@ impl Render for PreviewDeck {
                     .as_ref()
                     .filter(|_| !self.performance.active),
                 |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
+            )
+            .when(
+                !self.performance.active && self.library.usb_adoption.is_some(),
+                |workspace| workspace.child(self.usb_adoption_panel(cx)),
             )
             .when_some(self.library.message.clone(), |view, message| {
                 view.child(

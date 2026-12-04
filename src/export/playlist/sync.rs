@@ -6,7 +6,10 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
-use super::super::managed::{SyncTarget, Tree, add_file};
+use super::super::managed::{
+    SyncTarget, Tree, add_file,
+    adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
+};
 use super::{
     CatalogExportSelection, ExportTree, Result, SourceTrack, copy_media, invalid, probe_audio,
     read_media, transfer_path,
@@ -32,6 +35,119 @@ pub struct CatalogSyncPlan {
     audio: BTreeMap<String, SyncAudio>,
     inventory: Tree,
     changes: CatalogSyncChanges,
+}
+
+/// The exact USB and selected playlists reviewed for adoption.
+pub struct UsbAdoptionPreview {
+    original: OriginalUsb,
+    plan: CatalogSyncPlan,
+    replacement: Vec<UsbPlaylistInventory>,
+}
+
+/// An adoption preview with the original USB data verified at a separate location.
+pub struct BackedUpUsbAdoption {
+    backup: VerifiedBackup,
+    plan: CatalogSyncPlan,
+    replacement: Vec<UsbPlaylistInventory>,
+}
+
+impl UsbAdoptionPreview {
+    pub fn destination(&self) -> &Path {
+        self.plan.destination()
+    }
+
+    pub fn libraries(&self) -> &[UsbLibraryInventory] {
+        &self.original.libraries
+    }
+
+    pub fn replacement(&self) -> &[UsbPlaylistInventory] {
+        &self.replacement
+    }
+
+    pub fn changes(&self) -> &CatalogSyncChanges {
+        self.plan.changes()
+    }
+
+    /// Back up and verify the old library and Contents without writing to the USB.
+    pub fn back_up(self, destination: &Path) -> Result<BackedUpUsbAdoption> {
+        Ok(BackedUpUsbAdoption {
+            backup: self.original.back_up(destination)?,
+            plan: self.plan,
+            replacement: self.replacement,
+        })
+    }
+}
+
+impl BackedUpUsbAdoption {
+    pub fn destination(&self) -> &Path {
+        self.plan.destination()
+    }
+
+    pub fn backup_path(&self) -> &Path {
+        self.backup.path()
+    }
+
+    pub fn libraries(&self) -> &[UsbLibraryInventory] {
+        self.backup.libraries()
+    }
+
+    pub fn replacement(&self) -> &[UsbPlaylistInventory] {
+        &self.replacement
+    }
+
+    pub fn changes(&self) -> &CatalogSyncChanges {
+        self.plan.changes()
+    }
+
+    /// Apply the approved Wavebox sync only if the USB and backup still match.
+    pub fn apply(self) -> Result<()> {
+        sync(self.plan, Some(self.backup))
+    }
+}
+
+/// Inspect an unmanaged Rekordbox USB and preview replacing its active libraries.
+pub fn preview_usb_adoption(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    destination: &Path,
+) -> Result<UsbAdoptionPreview> {
+    let (original, target) = OriginalUsb::inspect(destination)?;
+    let catalog = catalog.canonicalize()?;
+    if catalog.starts_with(target.path()) {
+        return Err("Open a Wavebox catalog outside the USB before adopting it".into());
+    }
+    let plan = preview(catalog, selection, target, true)?;
+    if plan.tree.sources.iter().any(|source| {
+        source
+            .path
+            .starts_with(plan.destination().join(plan.target.library_dir()))
+    }) {
+        return Err(
+            "Selected catalog audio is inside the USB library that adoption will replace".into(),
+        );
+    }
+    let mut replacement = Vec::new();
+    for playlist in &plan.tree.playlists {
+        if let Some(entries) = &playlist.entries {
+            let mut path = vec![playlist.name.clone()];
+            let mut parent = playlist.parent;
+            while let Some(index) = parent {
+                let folder = &plan.tree.playlists[index];
+                path.push(folder.name.clone());
+                parent = folder.parent;
+            }
+            path.reverse();
+            replacement.push(UsbPlaylistInventory {
+                path,
+                track_count: entries.len(),
+            });
+        }
+    }
+    Ok(UsbAdoptionPreview {
+        original,
+        plan,
+        replacement,
+    })
 }
 
 struct SyncAudio {
@@ -71,10 +187,9 @@ pub fn preview_catalog_sync(
     hfs_plus: bool,
 ) -> Result<CatalogSyncPlan> {
     preview(
-        catalog,
+        catalog.canonicalize()?,
         &[CatalogExportSelection::Playlist(playlist_id)],
-        destination,
-        hfs_plus,
+        SyncTarget::inspect(destination, hfs_plus)?,
         false,
     )
 }
@@ -86,18 +201,20 @@ pub fn preview_catalog_tree_sync(
     destination: &Path,
     hfs_plus: bool,
 ) -> Result<CatalogSyncPlan> {
-    preview(catalog, selection, destination, hfs_plus, true)
+    preview(
+        catalog.canonicalize()?,
+        selection,
+        SyncTarget::inspect(destination, hfs_plus)?,
+        true,
+    )
 }
 
 fn preview(
-    catalog: &Path,
+    catalog: PathBuf,
     selection: &[CatalogExportSelection],
-    destination: &Path,
-    hfs_plus: bool,
+    target: SyncTarget,
     preserve_folders: bool,
 ) -> Result<CatalogSyncPlan> {
-    let catalog = catalog.canonicalize()?;
-    let target = SyncTarget::inspect(destination, hfs_plus)?;
     let tree = ExportTree::load(&catalog, selection, preserve_folders)?;
     verify_player_import(&target, &catalog)?;
     let previous = target.previous_audio();
@@ -164,6 +281,10 @@ fn preview(
 /// Publish the approved preview. A changed catalog, source file, or destination
 /// requires a new preview. Unchanged audio is read for waveform analysis in place.
 pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
+    sync(plan, None)
+}
+
+fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
     let CatalogSyncPlan {
         target,
         catalog,
@@ -180,38 +301,41 @@ pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
     verify_player_import(&target, &catalog)?;
     let destination = target.path().to_path_buf();
     let library_dir = target.library_dir();
-    target
-        .publish(inventory, |stage| {
-            fs::create_dir(stage.join("Contents"))?;
-            let mut verified = BTreeMap::<String, PathBuf>::new();
-            tree.build(stage, library_dir, Some(&destination), |source| {
-                let path = managed_path(source);
-                let file = match verified.entry(path.clone()) {
-                    Entry::Occupied(entry) => entry.get().clone(),
-                    Entry::Vacant(entry) => {
-                        let expected = audio.get(&path).ok_or("Missing sync audio plan")?;
-                        let relative = transfer_path(&path)?;
-                        let file = if expected.unchanged {
-                            if digest_media(&source.path)?.0 != expected.digest {
-                                return Err(
-                                    "Audio source changed since preview. Preview the sync again."
-                                        .into(),
-                                );
-                            }
-                            destination.join(relative)
-                        } else {
-                            let file = stage.join(relative);
-                            // The managed publisher compares the staged digests to the preview before moving files.
-                            copy_media(&source.path, &file)?;
-                            file
-                        };
-                        entry.insert(file).clone()
-                    }
-                };
-                Ok((path, file))
-            })
+    let build = |stage: &Path| {
+        fs::create_dir(stage.join("Contents"))?;
+        let mut verified = BTreeMap::<String, PathBuf>::new();
+        tree.build(stage, library_dir, Some(&destination), |source| {
+            let path = managed_path(source);
+            let file = match verified.entry(path.clone()) {
+                Entry::Occupied(entry) => entry.get().clone(),
+                Entry::Vacant(entry) => {
+                    let expected = audio.get(&path).ok_or("Missing sync audio plan")?;
+                    let relative = transfer_path(&path)?;
+                    let file = if expected.unchanged {
+                        if digest_media(&source.path)?.0 != expected.digest {
+                            return Err(
+                                "Audio source changed since preview. Preview the sync again."
+                                    .into(),
+                            );
+                        }
+                        destination.join(relative)
+                    } else {
+                        let file = stage.join(relative);
+                        // The managed publisher compares the staged digests to the preview before moving files.
+                        copy_media(&source.path, &file)?;
+                        file
+                    };
+                    entry.insert(file).clone()
+                }
+            };
+            Ok((path, file))
         })
-        .map_err(|error| std::io::Error::other(error.to_string()).into())
+    };
+    match backup {
+        Some(backup) => backup.publish(inventory, build),
+        None => target.publish(inventory, build),
+    }
+    .map_err(|error| std::io::Error::other(error.to_string()).into())
 }
 
 fn verify_player_import(target: &SyncTarget, catalog: &Path) -> Result<()> {

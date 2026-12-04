@@ -34,6 +34,7 @@ use super::{
 };
 
 mod sync;
+pub use sync::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use sync::{
     CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, preview_catalog_tree_sync,
     sync_catalog_playlist,
@@ -239,6 +240,9 @@ impl ExportTree {
                         && left.track.name == right.track.name
                         && left.track.artist == right.track.artist
                         && left.track.album == right.track.album
+                        && left.track.genre == right.track.genre
+                        && left.track.rating == right.track.rating
+                        && left.track.comments == right.track.comments
                         && left.preparation == right.preparation
                 })
     }
@@ -302,6 +306,9 @@ impl SourceTrack {
                 .to_owned(),
             artist: row.artist.unwrap_or_default(),
             album: row.album.unwrap_or_default(),
+            genre: row.genre.unwrap_or_default(),
+            comments: row.comment.unwrap_or_default(),
+            rating: u32::try_from(row.rating.unwrap_or_default())?.min(5) * 51,
             location: path
                 .to_str()
                 .ok_or("Audio filename must be UTF-8")?
@@ -312,6 +319,8 @@ impl SourceTrack {
             (&track.name, "Title"),
             (&track.artist, "Artist"),
             (&track.album, "Album"),
+            (&track.genre, "Genre"),
+            (&track.comments, "Comments"),
         ] {
             validate_text(value, field).map_err(|error| invalid(format!("{label}: {error}")))?;
         }
@@ -336,10 +345,13 @@ impl SourceTrack {
 
     fn library_track(&self, mut row: TrackRow) -> LibraryTrack {
         row.title.clone_from(&self.track.name);
+        row.comment.clone_from(&self.track.comments);
+        row.rating = self.track.stars();
         LibraryTrack {
             master_id: self.id,
             artist: (!self.track.artist.is_empty()).then(|| self.track.artist.clone()),
             album: (!self.track.album.is_empty()).then(|| self.track.album.clone()),
+            genre: (!self.track.genre.is_empty()).then(|| self.track.genre.clone()),
             row,
         }
     }

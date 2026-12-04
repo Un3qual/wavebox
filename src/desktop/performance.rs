@@ -380,6 +380,20 @@ impl Performance {
         self.channels[side as usize].transport.set_reverse(reverse);
     }
 
+    pub(super) fn refresh_track_metadata(
+        &mut self,
+        rows: &std::collections::HashMap<i64, TrackRow>,
+    ) {
+        for channel in &mut self.channels {
+            if let Some(loaded) = &mut channel.loaded
+                && let TrackId::Catalog(id) = loaded.track.id
+                && let Some(row) = rows.get(&id)
+            {
+                loaded.track.update_metadata_from(row);
+            }
+        }
+    }
+
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
         let mut sorted = None;
         let mut updated = [false; 2];
@@ -585,10 +599,13 @@ impl PreviewDeck {
     fn accept_performance(
         &mut self,
         side: Side,
-        track: TrackRow,
+        mut track: TrackRow,
         audio: PreviewAudio,
         preparation: Option<Arc<TrackPreparation>>,
     ) -> bool {
+        if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
+            track.update_metadata_from(updated);
+        }
         if self
             .performance
             .replace_track(side, track, audio, preparation)

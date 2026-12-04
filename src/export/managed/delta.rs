@@ -133,15 +133,19 @@ impl<'a> AudioDelta<'a> {
         check_subset(backup, remaining, &self.backup())
     }
 
-    pub(super) fn rollback(&self, live: &Path, staged: &Path, backup: &Path) -> io::Result<()> {
-        let live_tree = read_audio_tree(live, false, true)?
-            .ok_or_else(|| conflict(live, "missing live audio"))?;
+    pub(super) fn rollback(
+        &self,
+        live: &Path,
+        live_tree: &Tree,
+        staged: &Path,
+        backup: &Path,
+    ) -> io::Result<()> {
         let staged_tree = read_audio_tree(staged, false, true)?
             .ok_or_else(|| conflict(staged, "missing staged audio"))?;
         let backup_tree = read_audio_tree(backup, false, true)?.unwrap_or_default();
         check_subset(staged, &staged_tree, &self.staged())?;
         check_subset(backup, &backup_tree, &self.backup())?;
-        for (path, value) in &live_tree {
+        for (path, value) in live_tree {
             if self.previous.get(path) != Some(value) && self.next.get(path) != Some(value) {
                 return Err(conflict(
                     live.join(path),

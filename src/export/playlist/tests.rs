@@ -598,3 +598,120 @@ fn managed_resync_imports_player_history_and_cues_before_rebuilding() -> Result<
     assert!(preview()?.has_player_edits());
     Ok(())
 }
+
+#[test]
+fn adopted_usb_keeps_existing_audio_and_root_files() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backup_dir = crate::export::managed::adoption::tests::backup_fixture_dir()?;
+    let catalog = dir.path().join("adopt.sqlite");
+    let source = dir.path().join("source.wav");
+    sync_wave(&source, 1_333)?;
+    let id = crate::create_native_playlist(&catalog, "Replacement")?;
+    crate::add_local_audio(&catalog, id, &[source])?;
+    let selection = [CatalogExportSelection::Playlist(id)];
+
+    use crate::UsbLibraryFormat::{DeviceLibrary as Legacy, OneLibrary as Modern};
+
+    for (hfs_plus, has_legacy, has_modern) in [
+        (false, true, false),
+        (true, true, true),
+        (false, false, true),
+    ] {
+        let parent = tempfile::tempdir_in(dir.path())?;
+        let (library, root) = if hfs_plus {
+            (
+                ".PIONEER",
+                crate::export_fixture_for_hfs_plus(parent.path()),
+            )
+        } else {
+            ("PIONEER", crate::export_fixture(parent.path()))
+        };
+        let root = root.map_err(|error| error.to_string())?;
+        let database = Path::new(library).join("rekordbox");
+        let legacy = database.join("export.pdb");
+        let modern = database.join("exportLibrary.db");
+        if !has_legacy {
+            fs::remove_file(root.join(&legacy))?;
+            fs::remove_file(root.join(database.join("exportExt.pdb")))?;
+        }
+        if !has_modern {
+            fs::remove_file(root.join(&modern))?;
+        }
+        let original = root.join("Contents/01 Intro.wav");
+        let original_handle = same_file::Handle::from_path(&original)?;
+        let other = root.join("other.txt");
+        fs::write(&other, b"keep")?;
+        let companion = [0, 5, 0x16, 7, 0, 2, 0, 0, 17, 31];
+        if !hfs_plus {
+            fs::write(root.join("._PIONEER"), companion)?;
+        }
+
+        let adoption = crate::preview_usb_adoption(&catalog, &selection, &root)?;
+        let formats: Vec<_> = adoption
+            .libraries()
+            .iter()
+            .map(|library| library.format)
+            .collect();
+        let expected_formats: Vec<_> = [has_legacy.then_some(Legacy), has_modern.then_some(Modern)]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(formats, expected_formats);
+        assert!(adoption.libraries().iter().all(|library| {
+            library.track_count == 3
+                && library.playlists.len() == 1
+                && library.playlists[0].path == ["Wavebox USB Test"]
+                && library.playlists[0].track_count == 3
+        }));
+        assert!(!root.join(".wavebox").exists());
+        let backup = adoption.back_up(backup_dir.path())?;
+        let backup_path = backup.backup_path().to_owned();
+        assert_eq!(
+            fs::read(backup_path.join("Contents/01 Intro.wav"))?,
+            fs::read(&original)?
+        );
+        assert!(!backup_path.join("other.txt").exists());
+        if !hfs_plus {
+            assert_eq!(fs::read(backup_path.join("._PIONEER"))?, companion);
+        }
+        assert!(!root.join(".wavebox").exists());
+        backup.apply()?;
+
+        assert!(original_handle == same_file::Handle::from_path(&original)?);
+        assert_eq!(fs::read(other)?, b"keep");
+        let live_companion = root.join("._PIONEER");
+        if live_companion.exists() {
+            assert_ne!(fs::read(live_companion)?, companion);
+        }
+        assert_eq!(
+            DeviceLibrary::new(root.join(&database))?.get_playlists()?[0].name,
+            "Replacement"
+        );
+        assert_eq!(
+            OneLibrary::from_path(root.join(&modern))?.get_playlists()?[0].name,
+            "Replacement"
+        );
+        assert_eq!(backup_path.join(&legacy).exists(), has_legacy);
+        assert_eq!(backup_path.join(&modern).exists(), has_modern);
+        if has_legacy {
+            assert_eq!(
+                DeviceLibrary::new(backup_path.join(&database))?.get_playlists()?[0].name,
+                "Wavebox USB Test"
+            );
+        }
+        if has_modern {
+            assert_eq!(
+                OneLibrary::from_path(backup_path.join(&modern))?.get_playlists()?[0].name,
+                "Wavebox USB Test"
+            );
+        }
+        fs::write(root.join("Contents/Old notes.txt"), b"external addition")?;
+        assert_eq!(
+            preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus)?
+                .changes()
+                .unchanged,
+            1
+        );
+    }
+    Ok(())
+}

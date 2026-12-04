@@ -38,6 +38,7 @@ pub(super) struct Library {
     usb_sync_mode: bool,
     usb_selected: HashSet<i64>,
     pub sync_plan: Option<crate::CatalogSyncPlan>,
+    pub(super) usb_adoption: Option<usb::AdoptionReview>,
     pub exported: Option<PathBuf>,
     pub missing: Option<Vec<crate::MissingMediaTrack>>,
     pub device_review: Option<device::DeviceView>,
@@ -65,6 +66,7 @@ impl Library {
             usb_sync_mode: false,
             usb_selected: HashSet::new(),
             sync_plan: None,
+            usb_adoption: None,
             exported: None,
             missing: None,
             device_review: None,
@@ -81,6 +83,11 @@ impl Library {
         }
     }
 
+    pub(super) fn active_playlist(&self) -> Option<&CatalogPlaylist> {
+        let id = self.playlist_id()?;
+        self.playlists.iter().find(|playlist| playlist.id == id)
+    }
+
     fn open(&mut self, source: TrackSource) {
         self.source = source;
         self.import = None;
@@ -89,6 +96,7 @@ impl Library {
         self.device_review = None;
         self.usb_options = false;
         self.sync_plan = None;
+        self.usb_adoption = None;
         self.exported = None;
         self.message = None;
     }
@@ -107,6 +115,20 @@ pub(super) fn default_catalog_path() -> PathBuf {
     };
     data.unwrap_or_else(|| PathBuf::from("."))
         .join("Wavebox/catalog.sqlite")
+}
+
+fn load_playlist_rows(
+    catalog: &Path,
+    id: i64,
+    smart: bool,
+) -> crate::catalog::Result<Vec<TrackRow>> {
+    let tracks = if smart {
+        // Keep the base library available for live edits to metadata and preparation.
+        catalog_tracks(catalog)?
+    } else {
+        catalog_playlist_tracks(catalog, id)?
+    };
+    Ok(tracks.into_iter().map(TrackRow::from).collect())
 }
 
 fn playlist_label(path: &[String]) -> String {
@@ -284,13 +306,43 @@ impl PreviewDeck {
                 .map(|(_, parent)| parent.to_vec())
                 .unwrap_or_default()
         });
-        match catalog_playlist_tracks(&self.library.path, id) {
+        if playlist.smart_rules.is_some() {
+            let catalog = self.library.path.clone();
+            self.library.busy = true;
+            self.library.message = Some("Reading smart playlist…".into());
+            cx.spawn(async move |view, cx| {
+                let tracks = cx
+                    .background_executor()
+                    .spawn(async move { load_playlist_rows(&catalog, id, true) })
+                    .await;
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.busy = false;
+                    deck.show_playlist(id, label, native_parent, tracks, cx);
+                });
+            })
+            .detach();
+        } else {
+            let tracks = load_playlist_rows(&self.library.path, id, false);
+            self.show_playlist(id, label, native_parent, tracks, cx);
+        }
+        cx.notify();
+    }
+
+    fn show_playlist(
+        &mut self,
+        id: i64,
+        label: String,
+        native_parent: Option<Vec<String>>,
+        tracks: crate::catalog::Result<Vec<TrackRow>>,
+        cx: &mut Context<Self>,
+    ) {
+        match tracks {
             Ok(tracks) => {
                 self.library.open(TrackSource::Playlist(id));
                 if let Some(parent) = native_parent {
                     self.library.organizer.selected_folder = parent;
                 }
-                self.replace_tracks(label, tracks.into_iter().map(TrackRow::from).collect(), cx);
+                self.replace_tracks(label, tracks, cx);
             }
             Err(error) => self.library.message = Some(format!("Could not read playlist: {error}")),
         }

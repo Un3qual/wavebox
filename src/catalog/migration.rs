@@ -70,6 +70,7 @@ pub fn import_rekordbox_collection(
         imported.tracks.iter().map(|(_, track)| track),
     )?;
     let (collection_id, missing) = write_catalog(&path, |connection| {
+        super::metadata::ensure_source_metadata(connection)?;
         let source_id = import_source(connection, &imported.source)?;
         let collection_id = import_playlist_id(connection, source_id, &[])?;
         connection.batch_execute(

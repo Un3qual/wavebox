@@ -1,0 +1,266 @@
+use std::{collections::BTreeSet, path::Path};
+
+use diesel::{
+    RunQueryDsl, SqliteConnection,
+    connection::SimpleConnection,
+    sql_query,
+    sql_types::{BigInt, Integer, Nullable, Text},
+};
+
+use super::{
+    Result, invalid,
+    sqlite::{Id, update_catalog},
+};
+
+/// A batch edit. Absent fields keep their values. Empty text and zero stars
+/// clear that value for each selected track.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TrackMetadataEdit {
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    pub comment: Option<String>,
+    pub rating: Option<u8>,
+}
+
+impl TrackMetadataEdit {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// Update catalog metadata atomically without writing tags to the audio files.
+pub fn edit_catalog_metadata(
+    path: &Path,
+    track_ids: &[i64],
+    edit: &TrackMetadataEdit,
+) -> Result<usize> {
+    let track_ids: BTreeSet<_> = track_ids.iter().copied().collect();
+    if edit.is_empty() || track_ids.is_empty() {
+        return Ok(0);
+    }
+    for (name, value) in [
+        ("Title", &edit.title),
+        ("Artist", &edit.artist),
+        ("Album", &edit.album),
+        ("Genre", &edit.genre),
+        ("Comments", &edit.comment),
+    ] {
+        if value
+            .as_ref()
+            .is_some_and(|text| text.contains('\0') || text.encode_utf16().count() > 512)
+        {
+            return Err(invalid(format!("{name} exceeds the device library text limit")).into());
+        }
+    }
+    if edit.rating.is_some_and(|rating| rating > 5) {
+        return Err(invalid("Rating must be between 0 and 5 stars").into());
+    }
+    update_catalog(path, |connection| {
+        connection.batch_execute(
+            "CREATE TABLE IF NOT EXISTS track_metadata_edits (
+                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                title TEXT, artist TEXT, album TEXT, genre TEXT, comment TEXT,
+                rating INTEGER CHECK (rating BETWEEN 0 AND 5)
+             )",
+        )?;
+        for track_id in &track_ids {
+            sql_query(
+                "INSERT INTO track_metadata_edits (track_id, title, artist, album, genre, comment, rating)
+                 VALUES (?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT (track_id) DO UPDATE SET
+                   title = coalesce(excluded.title, track_metadata_edits.title),
+                   artist = coalesce(excluded.artist, track_metadata_edits.artist),
+                   album = coalesce(excluded.album, track_metadata_edits.album),
+                   genre = coalesce(excluded.genre, track_metadata_edits.genre),
+                   comment = coalesce(excluded.comment, track_metadata_edits.comment),
+                   rating = coalesce(excluded.rating, track_metadata_edits.rating)",
+            )
+            .bind::<BigInt, _>(track_id)
+            .bind::<Nullable<Text>, _>(edit.title.as_deref())
+            .bind::<Nullable<Text>, _>(edit.artist.as_deref())
+            .bind::<Nullable<Text>, _>(edit.album.as_deref())
+            .bind::<Nullable<Text>, _>(edit.genre.as_deref())
+            .bind::<Nullable<Text>, _>(edit.comment.as_deref())
+            .bind::<Nullable<Integer>, _>(edit.rating.map(i32::from))
+            .execute(connection)?;
+        }
+        Ok(track_ids.len())
+    })
+}
+
+pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Result<()> {
+    connection.batch_execute(
+        "CREATE TABLE IF NOT EXISTS track_source_metadata (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            genre TEXT, comment TEXT, rating INTEGER CHECK (rating BETWEEN 0 AND 5)
+         )",
+    )?;
+    Ok(())
+}
+
+pub(super) fn refresh_source_metadata(
+    connection: &mut SqliteConnection,
+    id: i64,
+    genre: Option<&str>,
+    comment: Option<&str>,
+    rating: Option<u8>,
+) -> Result<()> {
+    sql_query(
+        "INSERT INTO track_source_metadata (track_id, genre, comment, rating)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT (track_id) DO UPDATE SET
+           genre = excluded.genre, comment = excluded.comment, rating = excluded.rating",
+    )
+    .bind::<BigInt, _>(id)
+    .bind::<Nullable<Text>, _>(genre)
+    .bind::<Nullable<Text>, _>(comment)
+    .bind::<Nullable<Integer>, _>(rating.map(i32::from))
+    .execute(connection)?;
+    Ok(())
+}
+
+pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(String, String)> {
+    let mut has_table = |name: &str| {
+        sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?) AS id")
+            .bind::<Text, _>(name)
+            .get_result::<Id>(connection)
+            .map(|row| row.id != 0)
+    };
+    let source = has_table("track_source_metadata")?;
+    let edited = has_table("track_metadata_edits")?;
+    let mut joins = String::new();
+    if source {
+        joins.push_str(" LEFT JOIN track_source_metadata sm ON sm.track_id = t.id");
+    }
+    if edited {
+        joins.push_str(" LEFT JOIN track_metadata_edits me ON me.track_id = t.id");
+    }
+    let mut fields = Vec::new();
+    for (name, inherited, empty) in [
+        ("title", "t.title", "''"),
+        ("artist", "t.artist", "''"),
+        ("album", "t.album", "''"),
+        ("genre", if source { "sm.genre" } else { "NULL" }, "''"),
+        ("comment", if source { "sm.comment" } else { "NULL" }, "''"),
+        ("rating", if source { "sm.rating" } else { "NULL" }, "0"),
+    ] {
+        let effective = if edited {
+            format!("coalesce(me.{name}, {inherited})")
+        } else {
+            inherited.to_owned()
+        };
+        fields.push(format!("nullif({effective}, {empty}) AS {name}"));
+    }
+    Ok((fields.join(", "), joins))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use rbox::{DeviceLibrary, OneLibrary};
+
+    use super::*;
+    use crate::{
+        catalog_playlist_tracks, export_catalog_playlist, import_rekordbox_playlist,
+        preview_catalog_sync, sync_catalog_playlist,
+    };
+
+    #[test]
+    fn catalog_metadata_survives_reimport_and_exports_to_both_libraries() -> super::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let catalog = dir.path().join("wavebox.sqlite");
+        let xml = dir.path().join("collection.xml");
+        let audio = dir.path().join("One.wav");
+        let mut wav = hound::WavWriter::create(
+            &audio,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        for _ in 0..44_100 {
+            wav.write_sample(256_i16)?;
+        }
+        wav.finalize()?;
+        let uri = url::Url::from_file_path(&audio).map_err(|_| "fixture audio path is invalid")?;
+        let write_xml = |album: &str| {
+            fs::write(
+                &xml,
+                format!(
+                    r#"<DJ_PLAYLISTS>
+                <COLLECTION Entries="1"><TRACK TrackID="7" Name="From XML" Artist="Old artist" Album="{album}" Genre="Imported genre" Rating="102" Comments="Old note" Location="{uri}"/></COLLECTION>
+                <PLAYLISTS><NODE Type="0" Name="ROOT"><NODE Type="1" Name="Set" KeyType="0" Entries="1"><TRACK Key="7"/></NODE></NODE></PLAYLISTS>
+                </DJ_PLAYLISTS>"#
+                ),
+            )
+        };
+        write_xml("First album")?;
+        let playlist = import_rekordbox_playlist(&xml, &catalog, &["Set".into()])?.playlist_id;
+        let initial = &catalog_playlist_tracks(&catalog, playlist)?[0];
+        assert_eq!(initial.genre.as_deref(), Some("Imported genre"));
+        assert_eq!(initial.rating, Some(2));
+        let edit = TrackMetadataEdit {
+            artist: Some("New artist".into()),
+            genre: Some("House".into()),
+            comment: Some("Play early".into()),
+            rating: Some(4),
+            ..Default::default()
+        };
+        assert!(edit_catalog_metadata(&catalog, &[initial.id, i64::MAX], &edit).is_err());
+        assert_eq!(
+            catalog_playlist_tracks(&catalog, playlist)?[0].artist,
+            initial.artist
+        );
+        assert_eq!(
+            edit_catalog_metadata(&catalog, &[initial.id, initial.id], &edit)?,
+            1
+        );
+        write_xml("Updated album")?;
+        import_rekordbox_playlist(&xml, &catalog, &["Set".into()])?;
+        let edited = &catalog_playlist_tracks(&catalog, playlist)?[0];
+        assert_eq!(edited.artist.as_deref(), Some("New artist"));
+        assert_eq!(edited.album.as_deref(), Some("Updated album"));
+
+        let export = export_catalog_playlist(&catalog, playlist, dir.path(), false)?;
+        let databases = export.join("PIONEER/rekordbox");
+        let mut legacy = DeviceLibrary::new(&databases)?;
+        let modern = OneLibrary::from_path(databases.join("exportLibrary.db"))?;
+        for track in [
+            legacy.get_tracks()?.remove(0),
+            modern.get_tracks()?.remove(0),
+        ] {
+            assert_eq!(track.artist.as_deref(), Some("New artist"));
+            assert_eq!(track.album.as_deref(), Some("Updated album"));
+            assert_eq!(track.genre.as_deref(), Some("House"));
+            assert_eq!(track.rating, Some(4));
+            assert_eq!(track.commnt.as_deref(), Some("Play early"));
+        }
+        let empty_usb = dir.path().join("usb");
+        fs::create_dir(&empty_usb)?;
+        let stale = preview_catalog_sync(&catalog, playlist, &empty_usb, false)?;
+        edit_catalog_metadata(
+            &catalog,
+            &[edited.id],
+            &TrackMetadataEdit {
+                comment: Some(String::new()),
+                rating: Some(0),
+                ..Default::default()
+            },
+        )?;
+        let cleared = &catalog_playlist_tracks(&catalog, playlist)?[0];
+        assert_eq!(cleared.comment, None);
+        assert_eq!(cleared.rating, None);
+        assert!(
+            sync_catalog_playlist(stale)
+                .unwrap_err()
+                .to_string()
+                .contains("playlist changed since preview")
+        );
+        Ok(())
+    }
+}

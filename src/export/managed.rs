@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+pub(super) mod adoption;
 mod delta;
 mod player;
 pub(super) use delta::add_file;
@@ -16,6 +17,7 @@ pub(super) use delta::add_file;
 mod tests;
 
 const CONTENTS: &str = "Contents";
+const MANAGED_AUDIO: &str = "Wavebox";
 const STATE: &str = ".wavebox";
 const LOCK: &str = "lock-v1";
 const SIGNATURE: &[u8] = b"Wavebox managed export v1\n";
@@ -24,13 +26,16 @@ const TRANSACTION: &str = "transaction";
 const CLEANUP: &str = "cleanup";
 const CANDIDATE: &str = "candidate";
 const BACKUP: &str = "previous-library";
+const LIBRARY_SIDECAR_BACKUP: &str = "previous-library-appledouble";
 const AUDIO_BACKUP: &str = "previous-audio";
 const INTENT: &str = "intent.json";
 const COMMITTED: &str = "committed";
 const COMMIT_RECORD: &[u8] = b"committed\n";
 const NEXT: &str = "next.json";
 const TRANSACTION_OWNER: &str = "transaction-v1";
+const APPLEDOUBLE_HEADER: [u8; 8] = [0, 5, 0x16, 7, 0, 2, 0, 0];
 const TRANSACTION_FILES: &[&str] = &[
+    LIBRARY_SIDECAR_BACKUP,
     TRANSACTION_OWNER,
     "transaction-v1.pending",
     INTENT,
@@ -45,6 +50,7 @@ const TRANSACTION_FILES: &[&str] = &[
 enum Boundary {
     Staging,
     Journaled,
+    LibrarySidecarMove,
     FirstMove,
     AudioMove,
     Installed,
@@ -66,6 +72,13 @@ impl Layout {
             Self::HfsPlus => ".PIONEER",
         }
     }
+
+    fn sidecar_name(self) -> &'static str {
+        match self {
+            Self::Visible => "._PIONEER",
+            Self::HfsPlus => "._.PIONEER",
+        }
+    }
 }
 
 // Directories have no digest. Recording them also catches extra empty directories.
@@ -83,6 +96,13 @@ struct Inventory {
     player_edits: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    scoped_audio: bool,
+    // The first sync journals the original library without claiming it as a Wavebox export.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adoption_original_contents: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    adoption_library_sidecar: Option<[u8; 32]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,7 +143,18 @@ fn publish_with_checkpoint(
     let destination = Destination::open(root, true)?.ok_or("missing Wavebox state")?;
     destination.recover()?;
     let previous = destination.current()?;
-    publish(destination, previous, layout, None, build, checkpoint)
+    if previous.as_ref().is_some_and(Inventory::is_adoption) {
+        return Err("This Rekordbox USB needs an adoption preview".into());
+    }
+    publish(
+        destination,
+        previous,
+        layout,
+        None,
+        build,
+        checkpoint,
+        || Ok(()),
+    )
 }
 
 /// Read-only record of the destination that was open when a sync was previewed.
@@ -162,6 +193,12 @@ impl SyncTarget {
         let mut reviewed_library = None;
         let mut player_edits = false;
         if let Some(previous) = &previous {
+            if previous.is_adoption() {
+                return Err(conflict(
+                    &root,
+                    "Use Adopt Rekordbox USB to preview this device",
+                ));
+            }
             check_root_names(&root, &[STATE, CONTENTS, layout.name()])?;
             let library = root.join(layout.name());
             verify_audio(&root.join(CONTENTS), previous)?;
@@ -264,7 +301,14 @@ impl SyncTarget {
             Some(next_audio),
             build,
             checkpoint,
+            || Ok(()),
         )
+    }
+}
+
+impl Inventory {
+    fn is_adoption(&self) -> bool {
+        self.adoption_original_contents.is_some()
     }
 }
 
@@ -282,8 +326,16 @@ fn publish(
     next_audio: Option<Tree>,
     build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
     mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+    verify_approval: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let library_dir = layout.name();
+    if next_audio.is_none()
+        && previous
+            .as_ref()
+            .is_some_and(|current| current.scoped_audio)
+    {
+        return Err("Use catalog Sync for the adopted USB".into());
+    }
     verify_layout(&destination.root, previous.as_ref(), layout)?;
     verify_live(&destination.root, previous.as_ref())?;
     let transaction = destination.state.join(TRANSACTION);
@@ -294,6 +346,10 @@ fn publish(
     fs::create_dir(&candidate)?;
     let stage = (|| {
         build(&candidate)?;
+        let scoped_audio = previous
+            .as_ref()
+            .is_some_and(|inventory| inventory.scoped_audio);
+        let adoption = previous.as_ref().is_some_and(Inventory::is_adoption);
         let audio_ignores_sidecars = next_audio.is_some();
         let staged_audio =
             read_audio_tree(&candidate.join(CONTENTS), true, audio_ignores_sidecars)?
@@ -321,7 +377,10 @@ fn publish(
             staged_audio
         };
         let stage_library = candidate.join(library_dir);
-        if audio_ignores_sidecars && let Some(previous) = &previous {
+        if audio_ignores_sidecars
+            && !adoption
+            && let Some(previous) = &previous
+        {
             player::preserve(
                 &destination.root.join(library_dir),
                 &stage_library,
@@ -331,6 +390,7 @@ fn publish(
         let library = read_tree(&stage_library, true)?
             .ok_or_else(|| conflict(&candidate, "missing staged library"))?;
         if audio_ignores_sidecars
+            && !adoption
             && let Some(previous) = &previous
             && !player::verify_sidecars(&previous.library, &library)
         {
@@ -355,6 +415,9 @@ fn publish(
                 audio_ignores_sidecars,
                 player_edits: false,
                 generation: Some(generation_id),
+                scoped_audio,
+                adoption_original_contents: None,
+                adoption_library_sidecar: None,
             },
             incremental_audio,
         ))
@@ -367,7 +430,9 @@ fn publish(
         }
     };
     checkpoint(Boundary::Staging)?;
-    if let Err(error) = verify_live(&destination.root, previous.as_ref()) {
+    if let Err(error) =
+        verify_live(&destination.root, previous.as_ref()).and_then(|()| verify_approval())
+    {
         destination.retire(&transaction)?;
         return Err(error.into());
     }
@@ -376,11 +441,22 @@ fn publish(
         next,
         incremental_audio,
     };
+    let delta = intent.audio_delta()?;
     write_json(&transaction.join(NEXT), &intent.next)?;
     write_json(&transaction.join(INTENT), &intent)?;
     checkpoint(Boundary::Journaled)?;
     let live_audio = destination.root.join(CONTENTS);
     if intent.previous.is_some() {
+        if let Some(expected) = intent.adoption_sidecar() {
+            let sidecar = destination.root.join(layout.sidecar_name());
+            if read_appledouble(&sidecar, false)? != Some(expected) {
+                return Err(conflict(sidecar, "previous library AppleDouble file changed").into());
+            }
+            // Move the companion explicitly so a filesystem's primary-directory
+            // rename cannot orphan it or move it outside the journal's inventory.
+            move_tree(&sidecar, &transaction.join(LIBRARY_SIDECAR_BACKUP))?;
+            checkpoint(Boundary::LibrarySidecarMove)?;
+        }
         move_tree(
             &destination.root.join(library_dir),
             &transaction.join(BACKUP),
@@ -389,7 +465,11 @@ fn publish(
         move_tree(&candidate.join(CONTENTS), &live_audio)?;
     }
     checkpoint(Boundary::FirstMove)?;
-    if let Some(delta) = intent.audio_delta()? {
+    if let Some(delta) = delta {
+        if intent.original_contents_missing() && file_type(&live_audio)?.is_none() {
+            fs::create_dir(&live_audio)?;
+            sync_dir(&destination.root)?;
+        }
         delta.apply(
             &live_audio,
             &candidate.join(CONTENTS),
@@ -412,6 +492,19 @@ fn publish(
 }
 
 impl Intent {
+    fn adoption_sidecar(&self) -> Option<[u8; 32]> {
+        self.previous
+            .as_ref()
+            .and_then(|before| before.adoption_library_sidecar)
+    }
+
+    fn original_contents_missing(&self) -> bool {
+        self.previous
+            .as_ref()
+            .and_then(|before| before.adoption_original_contents)
+            == Some(false)
+    }
+
     fn audio_delta(&self) -> io::Result<Option<delta::AudioDelta<'_>>> {
         if !self.incremental_audio {
             return Ok(None);
@@ -420,6 +513,17 @@ impl Intent {
             .previous
             .as_ref()
             .ok_or_else(|| io::Error::other("incremental sync has no previous audio record"))?;
+        if self.next.scoped_audio
+            && previous
+                .audio
+                .keys()
+                .chain(self.next.audio.keys())
+                .any(|path| !path.starts_with(MANAGED_AUDIO))
+        {
+            return Err(io::Error::other(
+                "adoption journal contains audio outside Contents/Wavebox",
+            ));
+        }
         delta::AudioDelta::new(&previous.audio, &self.next.audio).map(Some)
     }
 }
@@ -444,23 +548,34 @@ pub(crate) fn history_generation(root: &Path, library: &str) -> io::Result<Optio
         return Ok(None);
     }
     Ok(read_json::<Inventory>(&state.join(CURRENT))?
-        .filter(|current| current.layout.name() == library)
+        .filter(|current| current.layout.name() == library && !current.is_adoption())
         .and_then(|current| current.generation))
 }
 
 impl Destination {
     fn open(root: PathBuf, create: bool) -> io::Result<Option<Self>> {
+        Self::open_with_initial(root, create, None)
+    }
+
+    fn open_with_initial(
+        root: PathBuf,
+        create: bool,
+        initial_inventory: Option<&Inventory>,
+    ) -> io::Result<Option<Self>> {
         check_root_names(&root, &[".wavebox", CONTENTS, "PIONEER", ".PIONEER"])?;
         let state = root.join(STATE);
         if file_type(&state)?.is_none() {
             if !create {
                 return Ok(None);
             }
-            verify_live(&root, None)?;
+            verify_live(&root, initial_inventory)?;
             let initial = tempfile::Builder::new()
                 .prefix(".wavebox-init-")
                 .tempdir_in(&root)?;
             write_record(&initial.path().join(LOCK), SIGNATURE)?;
+            if let Some(inventory) = initial_inventory {
+                write_json(&initial.path().join(CURRENT), inventory)?;
+            }
             match fs::rename(initial.path(), &state) {
                 Ok(()) => {
                     drop(initial.keep());
@@ -572,6 +687,7 @@ impl Destination {
             if committed
                 || file_type(&transaction.join(BACKUP))?.is_some()
                 || file_type(&transaction.join(AUDIO_BACKUP))?.is_some()
+                || file_type(&transaction.join(LIBRARY_SIDECAR_BACKUP))?.is_some()
             {
                 return Err(conflict(
                     &transaction,
@@ -583,10 +699,14 @@ impl Destination {
         };
         let current_matches =
             current == intent.previous || (committed && current.as_ref() == Some(&intent.next));
-        let consistent = intent.previous.as_ref().is_none_or(|previous| {
-            previous.layout == intent.next.layout
-                && (intent.incremental_audio || previous.audio == intent.next.audio)
-        });
+        let consistent = !intent.next.is_adoption()
+            && intent.next.adoption_library_sidecar.is_none()
+            && intent.previous.as_ref().is_none_or(|previous| {
+                previous.layout == intent.next.layout
+                    && previous.scoped_audio == intent.next.scoped_audio
+                    && (previous.is_adoption() || previous.adoption_library_sidecar.is_none())
+                    && (intent.incremental_audio || previous.audio == intent.next.audio)
+            });
         if !current_matches || !consistent {
             return Err(conflict(
                 &transaction,
@@ -622,6 +742,38 @@ impl Destination {
         };
         let live_library = read_tree(&library, false)?;
         let backup_inventory = read_tree(&backup, false)?;
+        let sidecar = self.root.join(intent.next.layout.sidecar_name());
+        let saved_sidecar = transaction.join(LIBRARY_SIDECAR_BACKUP);
+        let saved_digest = read_appledouble(&saved_sidecar, false)?;
+        let restore_sidecar = if let Some(expected) = intent.adoption_sidecar() {
+            // FAT can attach its own companion to the newly installed library.
+            // Moving that verified library back to staging moves its companion too.
+            match (read_appledouble(&sidecar, false)?, saved_digest) {
+                (Some(found), None) if found == expected && backup_inventory.is_none() => false,
+                (live, Some(found))
+                    if found == expected
+                        && (live.is_none()
+                            || (backup_inventory.is_some()
+                                && live_library.as_ref() == Some(&intent.next.library))) =>
+                {
+                    true
+                }
+                _ => {
+                    return Err(conflict(
+                        &sidecar,
+                        "cannot locate the previous library AppleDouble file",
+                    ));
+                }
+            }
+        } else {
+            if saved_digest.is_some() {
+                return Err(conflict(
+                    &saved_sidecar,
+                    "unexpected library AppleDouble backup",
+                ));
+            }
+            false
+        };
 
         if let Some(previous) = &intent.previous {
             if delta.is_none() && live_audio.as_ref() != Some(&previous.audio) {
@@ -647,12 +799,25 @@ impl Destination {
                     ));
                 }
             }
+            if restore_sidecar {
+                move_tree(&saved_sidecar, &sidecar)?;
+            }
             if let Some(delta) = delta {
+                let live = read_live_audio(&audio, previous)?
+                    .ok_or_else(|| conflict(&audio, "missing live audio"))?;
                 delta.rollback(
                     &audio,
+                    &live,
                     &candidate.join(CONTENTS),
                     &transaction.join(AUDIO_BACKUP),
                 )?;
+                if intent.original_contents_missing() && file_type(&audio)?.is_some() {
+                    match fs::remove_dir(&audio) {
+                        Ok(()) => sync_dir(&self.root)?,
+                        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                        Err(error) => return Err(error),
+                    }
+                }
             }
         } else {
             if backup_inventory.is_some() {
@@ -712,6 +877,17 @@ impl Destination {
                     .any(|(path, digest)| previous.library.get(path) != Some(digest))
                 {
                     return Err(conflict(&backup, "previous export library changed"));
+                }
+            }
+            let saved_sidecar = cleanup.join(LIBRARY_SIDECAR_BACKUP);
+            if let Some(found) = read_appledouble(&saved_sidecar, false)? {
+                let expected = read_json::<Intent>(&cleanup.join(INTENT))?
+                    .and_then(|intent| intent.adoption_sidecar());
+                if expected != Some(found) {
+                    return Err(conflict(
+                        &saved_sidecar,
+                        "previous library AppleDouble file changed",
+                    ));
                 }
             }
             let audio_backup = cleanup.join(AUDIO_BACKUP);
@@ -796,6 +972,13 @@ fn verify_backup(transaction: &Path, intent: &Intent) -> io::Result<()> {
     if read_tree(&path, false)?.as_ref() != expected {
         return Err(conflict(path, "previous export library changed"));
     }
+    let saved_sidecar = transaction.join(LIBRARY_SIDECAR_BACKUP);
+    if read_appledouble(&saved_sidecar, false)? != intent.adoption_sidecar() {
+        return Err(conflict(
+            saved_sidecar,
+            "previous library AppleDouble file changed",
+        ));
+    }
     let audio = transaction.join(AUDIO_BACKUP);
     match intent.audio_delta()? {
         Some(delta) => delta.verify_backup(&audio)?,
@@ -833,10 +1016,30 @@ fn check_state_names(directory: &Path, files: &[&str], directories: &[&str]) -> 
 fn has_appledouble_header(path: &Path) -> io::Result<bool> {
     let mut header = [0; 8];
     match File::open(path)?.read_exact(&mut header) {
-        Ok(()) => Ok(header == [0, 5, 0x16, 7, 0, 2, 0, 0]),
+        Ok(()) => Ok(header == APPLEDOUBLE_HEADER),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
         Err(error) => Err(error),
     }
+}
+
+fn read_appledouble(path: &Path, flush: bool) -> io::Result<Option<[u8; 32]>> {
+    let mut file = match file_type(path)? {
+        None => return Ok(None),
+        Some(kind) if kind.is_file() => File::open(path)?,
+        Some(_) => return Err(conflict(path, "expected a regular AppleDouble file")),
+    };
+    let mut header = [0; APPLEDOUBLE_HEADER.len()];
+    file.read_exact(&mut header)?;
+    if header != APPLEDOUBLE_HEADER {
+        return Err(conflict(path, "invalid AppleDouble header"));
+    }
+    let mut hash = Sha256::new();
+    hash.update(header);
+    io::copy(&mut file, &mut hash)?;
+    if flush {
+        file.sync_all()?;
+    }
+    Ok(Some(hash.finalize().into()))
 }
 
 fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {
@@ -846,6 +1049,15 @@ fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {
             let library = root.join(current.layout.name());
             let audio = root.join(CONTENTS);
             verify_tree(&library, &current.library, "managed library files differ")?;
+            if current.is_adoption() {
+                let sidecar = root.join(current.layout.sidecar_name());
+                if read_appledouble(&sidecar, false)? != current.adoption_library_sidecar {
+                    return Err(conflict(
+                        sidecar,
+                        "original library AppleDouble file changed",
+                    ));
+                }
+            }
             verify_audio(&audio, current)?;
         }
         None => check_root_names(root, &[STATE])?,
@@ -854,12 +1066,35 @@ fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {
 }
 
 fn verify_audio(path: &Path, inventory: &Inventory) -> io::Result<()> {
-    if read_audio_tree(path, false, inventory.audio_ignores_sidecars)?.as_ref()
-        != Some(&inventory.audio)
-    {
+    if read_live_audio(path, inventory)?.as_ref() != Some(&inventory.audio) {
         return Err(conflict(path, "managed audio files differ"));
     }
     Ok(())
+}
+
+fn read_live_audio(path: &Path, inventory: &Inventory) -> io::Result<Option<Tree>> {
+    if !inventory.scoped_audio {
+        return read_audio_tree(path, false, inventory.audio_ignores_sidecars);
+    }
+    let mut tree = Tree::new();
+    if let Some(kind) = file_type(path)? {
+        if !kind.is_dir() {
+            return Err(conflict(path, "expected an audio directory"));
+        }
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if name.eq_ignore_ascii_case(OsStr::new(MANAGED_AUDIO)) {
+                if name != MANAGED_AUDIO || !entry.file_type()?.is_dir() {
+                    return Err(conflict(entry.path(), "conflicting Wavebox audio path"));
+                }
+                let relative = Path::new(MANAGED_AUDIO);
+                read_entries(&entry.path(), relative, &mut tree, false, true)?;
+                tree.insert(relative.into(), None);
+            }
+        }
+    }
+    Ok(Some(tree))
 }
 
 fn verify_tree(path: &Path, expected: &Tree, message: &str) -> io::Result<()> {
