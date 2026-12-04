@@ -1,7 +1,8 @@
 use gpui::{Context, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{
-    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SURFACE, WELL, audio::EqBand, icon_button,
+    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL, audio::EqBand,
+    header_button, icon_button, style::ControlHint,
 };
 
 use super::{Fader, Side};
@@ -41,7 +42,7 @@ impl PreviewDeck {
                             .rounded_md()
                             .pt_2()
                             .child(div().text_xs().text_color(rgb(MUTED)).child("Master"))
-                            .child(div().h(px(132.0)).child(master.vertical()))
+                            .child(div().h(px(116.0)).child(master.vertical()))
                             .child(
                                 div()
                                     .font_family("Menlo")
@@ -54,12 +55,12 @@ impl PreviewDeck {
                     )
                     .child(self.render_mixer_channel(Side::B, cx)),
             )
+            .child(self.render_echo(cx))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .mt_1()
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .text_xs()
@@ -71,6 +72,89 @@ impl PreviewDeck {
                         cx,
                     )))
                     .child("B"),
+            )
+    }
+
+    fn render_echo(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = &self.performance.channels[Side::A as usize].transport;
+        let division = settings.echo_division();
+        let mix = settings.echo_mix();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .pt_1()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_size(px(11.0))
+            .text_color(rgb(MUTED))
+            .child("Echo")
+            .children(Side::ALL.into_iter().map(|side| {
+                let channel = &self.performance.channels[side as usize];
+                let enabled = channel.transport.echo_enabled();
+                let has_tempo = channel
+                    .loaded
+                    .as_ref()
+                    .and_then(|deck| deck.track.bpm)
+                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0);
+                let (id, hint) = match (side, has_tempo) {
+                    (Side::A, true) => ("echo-a", "Toggle Deck A echo"),
+                    (Side::A, false) => ("echo-a", "Deck A has no tempo for Echo"),
+                    (Side::B, true) => ("echo-b", "Toggle Deck B echo"),
+                    (Side::B, false) => ("echo-b", "Deck B has no tempo for Echo"),
+                };
+                header_button(id, side.label())
+                    .h_5()
+                    .w_5()
+                    .px_0()
+                    .text_size(px(11.0))
+                    .when(enabled, |button| {
+                        button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
+                    })
+                    .when(!has_tempo, |button| button.opacity(0.45))
+                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .when(has_tempo || enabled, |button| {
+                        button.on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.performance.channels[side as usize]
+                                .transport
+                                .set_echo_enabled(!enabled);
+                            cx.notify();
+                        }))
+                    })
+            }))
+            .child(
+                header_button("echo-length", division.label())
+                    .h_5()
+                    .w(px(24.0))
+                    .px_0()
+                    .text_size(px(11.0))
+                    .bg(rgb(WELL))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| ControlHint("Click to cycle echo length in beats"))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        for channel in &deck.performance.channels {
+                            channel.transport.set_echo_division(division.next());
+                        }
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .id("echo-wet-dry")
+                    .flex_1()
+                    .min_w_0()
+                    .tooltip(|_, cx| cx.new(|_| ControlHint("Echo wet/dry mix")).into())
+                    .child(self.mixer_slider(Fader::EchoMix, mix, cx)),
+            )
+            .child(
+                div()
+                    .w(px(27.0))
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_right()
+                    .child(format!("{:.0}%", mix * 100.0)),
             )
     }
 
@@ -164,7 +248,7 @@ impl PreviewDeck {
                             .flex_col()
                             .items_center()
                             .w(px(29.0))
-                            .child(div().h(px(60.0)).child(self.mixer_slider(
+                            .child(div().h(px(46.0)).child(self.mixer_slider(
                                 Fader::Gain(side),
                                 channel.gain,
                                 cx,
@@ -177,7 +261,7 @@ impl PreviewDeck {
                             .flex_col()
                             .items_center()
                             .w(px(39.0))
-                            .child(div().h(px(60.0)).child(channel.level.vertical()))
+                            .child(div().h(px(46.0)).child(channel.level.vertical()))
                             .child(
                                 div()
                                     .font_family("Menlo")

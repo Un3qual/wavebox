@@ -1,4 +1,5 @@
 mod beat_sync;
+mod echo;
 mod eq;
 mod filter;
 mod key_lock;
@@ -34,6 +35,7 @@ use super::waveform::Waveform;
 
 use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
+pub(super) use echo::EchoDivision;
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 use key_lock::{KeyLock, StretchInput, StretchRead};
@@ -571,6 +573,12 @@ impl Iterator for PlaybackSource {
             }
             if let Some(processor) = &mut self.processor {
                 processor.begin_frame();
+                let speed = if self.linear {
+                    self.step
+                } else {
+                    self.control.speed()
+                };
+                processor.echo_frame(self.phase, speed);
             }
         }
         self.started = true;
@@ -771,6 +779,48 @@ impl Transport {
 
     pub fn filter(&self) -> f32 {
         self.tone.as_ref().map_or(0.0, |tone| tone.filter())
+    }
+
+    pub fn set_echo_preparation(
+        &self,
+        preparation: Option<Arc<TrackPreparation>>,
+        fallback_bpm: Option<f64>,
+    ) {
+        if let Some(tone) = &self.tone {
+            tone.echo.set_preparation(preparation, fallback_bpm);
+        }
+    }
+
+    pub fn set_echo_enabled(&self, enabled: bool) {
+        if let Some(tone) = &self.tone {
+            tone.echo.set_enabled(enabled);
+        }
+    }
+
+    pub fn echo_enabled(&self) -> bool {
+        self.tone.as_ref().is_some_and(|tone| tone.echo.enabled())
+    }
+
+    pub fn set_echo_division(&self, division: EchoDivision) {
+        if let Some(tone) = &self.tone {
+            tone.echo.set_division(division);
+        }
+    }
+
+    pub fn echo_division(&self) -> EchoDivision {
+        self.tone
+            .as_ref()
+            .map_or(EchoDivision::One, |tone| tone.echo.division())
+    }
+
+    pub fn set_echo_mix(&self, mix: f32) {
+        if let Some(tone) = &self.tone {
+            tone.echo.set_mix(mix);
+        }
+    }
+
+    pub fn echo_mix(&self) -> f32 {
+        self.tone.as_ref().map_or(0.0, |tone| tone.echo.mix())
     }
 
     pub fn take_peak(&self) -> f32 {
@@ -1992,6 +2042,95 @@ mod tests {
         assert_eq!(b_deck.filter(), 0.0);
         assert_eq!((a_deck.frame(), b_deck.frame()), (18_000, 18_000));
         assert!(a_deck.is_playing() && b_deck.is_playing());
+    }
+
+    #[test]
+    fn echo_repeats_stereo_at_the_deck_tempo_and_clears_on_replacement() {
+        let rate = nz!(8_000);
+        let mut samples = vec![0.0; 16_000];
+        samples[0] = 0.8;
+        samples[1] = -0.4;
+        let audio = PreviewAudio::new(samples, nz!(2), rate);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_echo_preparation(None, Some(120.0));
+        deck.set_echo_division(EchoDivision::Half);
+        deck.set_echo_mix(0.25);
+        deck.set_echo_enabled(true);
+        deck.set_speed(1.25);
+        deck.start_player(&mixer, &audio);
+
+        // One half beat at an effective 150 BPM is exactly 1,600 frames.
+        let output: Vec<_> = mix.by_ref().take(6_402).collect();
+        let stereo = |frame: usize| &output[frame * 2..frame * 2 + 2];
+        assert_eq!(stereo(0), [0.6, -0.3]);
+        assert_eq!(stereo(1_599), [0.0, 0.0]);
+        assert_eq!(stereo(1_600), [0.2, -0.1]);
+        assert_eq!(stereo(1_601), [0.0, 0.0]);
+        assert!((stereo(3_200)[0] - 0.07).abs() < 1e-6);
+
+        deck.reset();
+        let silent = PreviewAudio::new(vec![0.0; 16_000], nz!(2), rate);
+        deck.start_player(&mixer, &silent);
+        assert!(mix.by_ref().take(6_402).all(|sample| sample == 0.0));
+    }
+
+    #[test]
+    fn echo_uses_the_current_grid_segment_and_discards_bypassed_audio() {
+        let rate = nz!(8_000);
+        let mut samples = vec![0.0; 24_000];
+        samples[0] = 1.0;
+        samples[8_500] = 1.0;
+        samples[12_000] = 1.0;
+        let audio = PreviewAudio::new(samples, nz!(1), rate);
+        let grid = [(0, 120.0), (1_000_000, 160.0)]
+            .into_iter()
+            .map(|(start_us, bpm)| crate::GridAnchor {
+                start_us,
+                bpm,
+                meter: "4/4".into(),
+                beat: 1,
+            })
+            .collect();
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_echo_preparation(
+            Some(Arc::new(TrackPreparation {
+                grid,
+                marks: Vec::new(),
+            })),
+            Some(120.0),
+        );
+        deck.set_echo_enabled(true);
+        deck.set_echo_mix(0.5);
+        deck.start_player(&mixer, &audio);
+
+        let output: Vec<_> = mix.by_ref().take(11_600).collect();
+        assert_eq!(output[4_000], 0.5);
+        assert_eq!(output[11_500], 0.5);
+        assert_eq!(output[11_499], 0.0);
+        assert_eq!(output[11_501], 0.0);
+
+        deck.set_echo_enabled(false);
+        assert_eq!(mix.by_ref().nth(400), Some(1.0));
+        deck.set_echo_enabled(true);
+        assert!(mix.by_ref().take(5_000).all(|sample| sample == 0.0));
+    }
+
+    #[test]
+    fn echo_bypasses_decks_without_tempo_or_enable() {
+        let rate = nz!(8_000);
+        let (mixer, mix) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.8; 4_000], nz!(1), rate);
+        let mut known_tempo = Transport::for_performance();
+        known_tempo.set_echo_preparation(None, Some(120.0));
+        known_tempo.set_echo_mix(1.0);
+        known_tempo.start_player(&mixer, &audio);
+        let mut unknown_tempo = Transport::for_performance();
+        unknown_tempo.set_echo_enabled(true);
+        unknown_tempo.set_echo_mix(1.0);
+        unknown_tempo.start_player(&mixer, &audio);
+        assert!(mix.take(4_000).all(|sample| sample == 1.6));
     }
 
     #[test]

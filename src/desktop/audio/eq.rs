@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::{
+    echo::{Echo, EchoControl},
     filter::DeckFilter,
     meter::{Peak, PeakCapture},
 };
@@ -42,6 +43,7 @@ impl EqBand {
 pub(super) struct DeckTone {
     db: [AtomicU32; 3],
     filter: AtomicU32,
+    pub(super) echo: EchoControl,
 }
 
 impl DeckTone {
@@ -127,6 +129,7 @@ pub(super) struct DeckProcessor {
     until_update: u32,
     active: bool,
     filter: DeckFilter,
+    echo: Echo,
 }
 
 impl DeckProcessor {
@@ -134,6 +137,7 @@ impl DeckProcessor {
         let db = EqBand::ALL.map(|band| control.get(band));
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
         Self {
+            echo: Echo::new(rate, channels),
             filter: DeckFilter::new(rate, channels, control.filter()),
             capture: PeakCapture::new(peak, rate, channels),
             control,
@@ -184,6 +188,10 @@ impl DeckProcessor {
         }
     }
 
+    pub fn echo_frame(&mut self, phase: f64, speed: f64) {
+        self.echo.begin_frame(&self.control.echo, phase, speed);
+    }
+
     pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
         let mut sample = f64::from(sample);
         if self.active {
@@ -196,6 +204,7 @@ impl DeckProcessor {
             }
         }
         let sample = self.filter.sample(channel, sample) as f32;
+        let sample = self.echo.sample(channel, sample);
         self.capture.push(sample);
         sample
     }

@@ -67,6 +67,7 @@ enum Fader {
     Gain(Side),
     Tempo(Side),
     Eq(Side, EqBand),
+    EchoMix,
     Crossfader,
 }
 
@@ -287,6 +288,11 @@ impl Performance {
                     .preparation
                     .as_ref()
                     .is_none_or(|old| old.grid != current.grid);
+                if updated[side] {
+                    channel
+                        .transport
+                        .set_echo_preparation(Some(current.clone()), track.track.bpm);
+                }
                 track.preparation = Some(current.clone());
             }
             if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
@@ -306,6 +312,12 @@ impl Performance {
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
             Fader::Crossfader => self.crossfader = value,
+            Fader::EchoMix => {
+                for channel in &self.channels {
+                    channel.transport.set_echo_mix(value);
+                }
+                return;
+            }
             Fader::Eq(side, band) => {
                 self.target = side;
                 let db = if value < 0.5 {
@@ -465,6 +477,9 @@ impl PreviewDeck {
         if let Some(prep) = &preparation {
             track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
         }
+        channel
+            .transport
+            .set_echo_preparation(preparation.clone(), track.bpm);
         channel.loaded = Some(LoadedTrack {
             track,
             audio,
@@ -1001,13 +1016,14 @@ impl PreviewDeck {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
         let eq = matches!(fader, Fader::Eq(_, _));
+        let compact = eq || fader == Fader::EchoMix;
         div()
             .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
-            .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if eq { 19.0 } else { 26.0 })).w_full())
+            .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if compact { 19.0 } else { 26.0 })).w_full())
             .child(canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let padding = if eq { px(4.0) } else { px(6.0) };
+                    let padding = if compact { px(4.0) } else { px(6.0) };
                     let center = bounds.center();
                     let left = bounds.left() + padding;
                     let top = bounds.top() + padding;
