@@ -1,6 +1,7 @@
 mod marks;
+mod meter;
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -12,7 +13,7 @@ use crate::{TrackPreparation, catalog_track_preparation};
 use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
-    audio::{PreviewAudio, Transport, WaveMotion},
+    audio::{EqBand, PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock, glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::paint_marks,
@@ -21,6 +22,7 @@ use super::{
 
 const TEMPO_RANGE: f32 = 0.08;
 const BEND_RANGE: f32 = 0.02;
+use meter::Level;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(super) enum Side {
@@ -44,6 +46,7 @@ impl Side {
 enum Fader {
     Gain(Side),
     Tempo(Side),
+    Eq(Side, EqBand),
     Crossfader,
 }
 
@@ -57,6 +60,7 @@ struct Channel {
     loaded: Option<LoadedTrack>,
     load: Option<PendingLoad>,
     transport: Transport,
+    level: Level,
     gain: f32,
     tempo: f32,
     vinyl: bool,
@@ -76,7 +80,8 @@ impl Default for Channel {
         Self {
             loaded: None,
             load: None,
-            transport: Transport::default(),
+            transport: Transport::for_performance(),
+            level: Level::default(),
             gain: 1.0,
             tempo: 0.0,
             vinyl: false,
@@ -92,6 +97,7 @@ pub(super) struct Performance {
     pub target: Side,
     channels: [Channel; 2],
     crossfader: f32,
+    master: Level,
     drag: Option<Fader>,
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
@@ -104,6 +110,7 @@ impl Default for Performance {
             target: Side::A,
             channels: std::array::from_fn(|_| Channel::default()),
             crossfader: 0.5,
+            master: Level::default(),
             drag: None,
             bending: None,
             output_error: None,
@@ -185,8 +192,11 @@ impl Performance {
 
     pub fn park(&mut self) {
         self.cancel_interaction();
+        self.master = Level::default();
         for channel in &mut self.channels {
             channel.transport.park();
+            channel.transport.reset_peak();
+            channel.level = Level::default();
         }
     }
 
@@ -195,9 +205,11 @@ impl Performance {
         self.output_error = Some(format!("Audio output unavailable: {error}"));
     }
 
-    pub fn tick(&mut self) -> bool {
-        let mut changed = false;
+    pub fn tick(&mut self, master_peak: f32) -> bool {
+        let now = Instant::now();
+        let mut changed = self.master.tick(master_peak, now);
         for channel in &mut self.channels {
+            changed |= channel.level.tick(channel.transport.take_peak(), now);
             if let Some(loaded) = &channel.loaded {
                 changed |= channel.transport.tick(loaded.audio.frames);
             }
@@ -246,6 +258,16 @@ impl Performance {
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
             Fader::Crossfader => self.crossfader = value,
+            Fader::Eq(side, band) => {
+                self.target = side;
+                let db = if value < 0.5 {
+                    (value - 0.5) * 48.0
+                } else {
+                    (value - 0.5) * 12.0
+                };
+                self.channels[side as usize].transport.set_eq(band, db);
+                return;
+            }
             Fader::Tempo(side) => {
                 self.target = side;
                 self.channels[side as usize].tempo = (value * 2.0 - 1.0) * TEMPO_RANGE;
@@ -382,6 +404,7 @@ impl PreviewDeck {
         }
         let channel = &mut self.performance.channels[side as usize];
         channel.transport.reset();
+        channel.level = Level::default();
         channel.selected_loop = 0;
         if let Some(prep) = &preparation {
             track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
@@ -532,18 +555,36 @@ impl PreviewDeck {
                     .h_10()
                     .flex()
                     .items_center()
-                    .justify_center()
-                    .gap_3()
+                    .justify_between()
+                    .px_4()
+                    .gap_4()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Crossfader"))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("A"))
-                    .child(div().w(px(210.0)).child(self.mixer_slider(
-                        Fader::Crossfader,
-                        self.performance.crossfader,
-                        cx,
-                    )))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("B")),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("Crossfader"))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("A"))
+                            .child(div().max_w(px(230.0)).flex_1().min_w_0().child(
+                                self.mixer_slider(
+                                    Fader::Crossfader,
+                                    self.performance.crossfader,
+                                    cx,
+                                ),
+                            ))
+                            .child(div().text_xs().text_color(rgb(MUTED)).child("B")),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .max_w(px(360.0))
+                            .min_w_0()
+                            .child(self.performance.master.render("Master", true)),
+                    ),
             )
             .when_some(self.performance.output_error.clone(), |panel, error| {
                 panel.child(
@@ -810,6 +851,8 @@ impl PreviewDeck {
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
+            .child(self.render_eq(side, channel, cx))
+            .child(channel.level.render("Channel", false))
             .child(self.render_performance_marks(side, loaded, cx))
             .when(channel.load.is_some(), |panel| {
                 panel.child(
@@ -828,6 +871,57 @@ impl PreviewDeck {
                         .child(error),
                 )
             })
+    }
+
+    fn render_eq(&self, side: Side, channel: &Channel, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .rounded_md()
+            .bg(rgb(WELL))
+            .px_2()
+            .pt_1()
+            .children(EqBand::ALL.into_iter().map(|band| {
+                let db = channel.transport.eq(band);
+                let value = 0.5 + if db < 0.0 { db / 48.0 } else { db / 12.0 };
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(rgb(MUTED)).child(band.label()))
+                            .child(
+                                div()
+                                    .font_family("Menlo")
+                                    .text_color(rgb(if db == 0.0 { MUTED } else { FOREGROUND }))
+                                    .child(if db == 0.0 {
+                                        "0".to_owned()
+                                    } else {
+                                        format!("{db:+.0}")
+                                    }),
+                            ),
+                    )
+                    .child(self.mixer_slider(Fader::Eq(side, band), value, cx))
+            }))
+            .child(
+                icon_button("reset-eq", Icon::Reset, "Reset EQ").on_click(cx.listener(
+                    move |deck, _, _, cx| {
+                        deck.performance.target = side;
+                        let transport = &deck.performance.channels[side as usize].transport;
+                        for band in EqBand::ALL {
+                            transport.set_eq(band, 0.0);
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
     }
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
@@ -867,6 +961,15 @@ impl PreviewDeck {
                         Bounds::new(point(left, y - px(1.0)), size(width, px(2.0))),
                         rgb(0x66666a),
                     ));
+                    if matches!(fader, Fader::Eq(_, _)) {
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(left + width / 2.0, y - px(4.0)),
+                                size(px(1.0), px(8.0)),
+                            ),
+                            rgb(MUTED),
+                        ));
+                    }
                     window.paint_quad(fill(
                         Bounds::new(
                             point(left + width * value - px(3.0), y - px(6.0)),

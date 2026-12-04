@@ -1,0 +1,248 @@
+use std::{
+    f64::consts::TAU,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+};
+
+use super::meter::{Peak, PeakCapture};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::desktop) enum EqBand {
+    Low,
+    Mid,
+    High,
+}
+
+impl EqBand {
+    pub const ALL: [Self; 3] = [Self::Low, Self::Mid, Self::High];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Mid => "Mid",
+            Self::High => "High",
+        }
+    }
+
+    fn frequency(self) -> f64 {
+        match self {
+            Self::Low => 250.0,
+            Self::Mid => 1_000.0,
+            Self::High => 4_000.0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct DeckEq {
+    db: [AtomicU32; 3],
+}
+
+impl DeckEq {
+    pub fn set(&self, band: EqBand, db: f32) {
+        self.db[band as usize].store(db.clamp(-24.0, 6.0).to_bits(), Ordering::Relaxed);
+    }
+
+    pub fn get(&self, band: EqBand) -> f32 {
+        f32::from_bits(self.db[band as usize].load(Ordering::Relaxed))
+    }
+}
+
+const UPDATE_FRAMES: u32 = 64;
+
+fn biquad(band: EqBand, db: f32, rate: u32) -> [f64; 5] {
+    // Keep the matching numerator and denominator at 0 dB. Interpolating
+    // from an identity with different poles can introduce a transient boost.
+    // Robert Bristow-Johnson's shelf and peaking filters, normalized by a0.
+    // https://www.w3.org/TR/audio-eq-cookbook/
+    let rate = f64::from(rate);
+    let radians = TAU * (band.frequency() / rate).min(0.45);
+    let (sin, cos) = radians.sin_cos();
+    let a = 10.0_f64.powf(f64::from(db) / 40.0);
+    let alpha = sin / std::f64::consts::SQRT_2;
+    let shelf = 2.0 * a.sqrt() * alpha;
+    let plus = a + 1.0;
+    let minus = a - 1.0;
+    let (numerator, denominator) = match band {
+        EqBand::Low => (
+            [
+                a * (plus - minus * cos + shelf),
+                2.0 * a * (minus - plus * cos),
+                a * (plus - minus * cos - shelf),
+            ],
+            [
+                plus + minus * cos + shelf,
+                -2.0 * (minus + plus * cos),
+                plus + minus * cos - shelf,
+            ],
+        ),
+        EqBand::Mid => (
+            [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
+            [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
+        ),
+        EqBand::High => (
+            [
+                a * (plus + minus * cos + shelf),
+                -2.0 * a * (minus + plus * cos),
+                a * (plus + minus * cos - shelf),
+            ],
+            [
+                plus - minus * cos + shelf,
+                2.0 * (minus - plus * cos),
+                plus - minus * cos - shelf,
+            ],
+        ),
+    };
+    let [b0, b1, b2] = numerator;
+    let [a0, a1, a2] = denominator;
+    [b0 / a0, b1 / a0, b2 / a0, a1 / a0, a2 / a0]
+}
+
+pub(super) struct DeckProcessor {
+    control: Arc<DeckEq>,
+    capture: PeakCapture,
+    rate: u32,
+    db: [f32; 3],
+    current: [[f64; 5]; 3],
+    target: [[f64; 5]; 3],
+    states: Vec<[[f64; 2]; 3]>,
+    ramp: u32,
+    until_update: u32,
+    active: bool,
+}
+
+impl DeckProcessor {
+    pub fn new(control: Arc<DeckEq>, peak: Arc<Peak>, rate: u32, channels: usize) -> Self {
+        let db = EqBand::ALL.map(|band| control.get(band));
+        let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
+        Self {
+            capture: PeakCapture::new(peak, rate, channels),
+            control,
+            rate,
+            db,
+            current,
+            target: current,
+            states: vec![[[0.0; 2]; 3]; channels],
+            ramp: 0,
+            until_update: UPDATE_FRAMES,
+            active: db != [0.0; 3],
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        self.until_update -= 1;
+        if self.until_update == 0 {
+            self.until_update = UPDATE_FRAMES;
+            let db = EqBand::ALL.map(|band| self.control.get(band));
+            if db != self.db {
+                self.db = db;
+                self.target = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], self.rate));
+                self.ramp = (self.rate / 100).max(1);
+                self.active = true;
+            }
+        }
+        if self.ramp > 0 {
+            let frames = f64::from(self.ramp);
+            for (current, target) in self.current.iter_mut().zip(self.target) {
+                for (coefficient, target) in current.iter_mut().zip(target) {
+                    *coefficient += (target - *coefficient) / frames;
+                }
+            }
+            self.ramp -= 1;
+            if self.ramp == 0 {
+                self.current = self.target;
+                self.active = self.db != [0.0; 3];
+                for (index, db) in self.db.into_iter().enumerate() {
+                    if db == 0.0 {
+                        for channel in &mut self.states {
+                            channel[index] = [0.0; 2];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
+        let mut sample = f64::from(sample);
+        if self.active {
+            for (coefficients, state) in self.current.iter().zip(&mut self.states[channel]) {
+                let [b0, b1, b2, a1, a2] = *coefficients;
+                let filtered = b0 * sample + state[0];
+                state[0] = b1 * sample - a1 * filtered + state[1];
+                state[1] = b2 * sample - a2 * filtered;
+                sample = filtered;
+            }
+        }
+        let sample = sample as f32;
+        self.capture.push(sample);
+        sample
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cutting_from_flat_does_not_create_a_transient_boost() {
+        for (rate, band, frequency) in [
+            (48_000, EqBand::Low, 2_000.0),
+            (384_000, EqBand::High, 16_000.0),
+        ] {
+            let control = Arc::new(DeckEq::default());
+            let mut eq = DeckProcessor::new(control.clone(), Arc::default(), rate, 1);
+            let mut peak = 0.0_f32;
+            for frame in 0..rate / 20 {
+                if frame == 256 {
+                    control.set(band, -24.0);
+                }
+                eq.begin_frame();
+                let signal =
+                    (TAU * f64::from(frame) * frequency / f64::from(rate)).sin() as f32 * 0.5;
+                peak = peak.max(eq.sample(0, signal).abs());
+            }
+            assert!(peak <= 0.52, "{rate} Hz transition peaked at {peak}");
+        }
+    }
+
+    #[test]
+    fn all_bands_cut_the_intended_frequencies_and_reset_to_transparent_stereo() {
+        let rate = 48_000;
+        for (band, frequency) in [
+            (EqBand::Low, 60.0),
+            (EqBand::Mid, 1_000.0),
+            (EqBand::High, 10_000.0),
+        ] {
+            let control = Arc::new(DeckEq::default());
+            let mut eq = DeckProcessor::new(control.clone(), Arc::default(), rate, 2);
+            control.set(band, -24.0);
+            let mut input_energy = 0.0_f32;
+            let mut output_energy = 0.0_f32;
+            for frame in 0..9_600 {
+                eq.begin_frame();
+                let signal =
+                    (TAU * f64::from(frame) * frequency / f64::from(rate)).sin() as f32 * 0.5;
+                let processed = eq.sample(0, signal);
+                assert_eq!(eq.sample(1, 0.0), 0.0);
+                if frame >= 4_800 {
+                    input_energy += signal * signal;
+                    output_energy += processed * processed;
+                }
+            }
+            assert!(output_energy / input_energy < 0.03);
+
+            control.set(band, 0.0);
+            for _ in 0..1_000 {
+                eq.begin_frame();
+                eq.sample(0, 0.0);
+                eq.sample(1, 0.0);
+            }
+            eq.begin_frame();
+            assert_eq!(eq.sample(0, -0.35), -0.35);
+            assert_eq!(eq.sample(1, 0.45), 0.45);
+        }
+    }
+}

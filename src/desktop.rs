@@ -329,9 +329,10 @@ impl PreviewDeck {
     }
 
     fn tick_audio(&mut self) -> bool {
+        let master_peak = self.output.take_master_peak();
         let Some(error) = self.output.take_error() else {
             return if self.performance.active {
-                self.performance.tick()
+                self.performance.tick(master_peak)
             } else {
                 self.loaded
                     .as_ref()

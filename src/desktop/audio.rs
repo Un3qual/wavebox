@@ -1,3 +1,6 @@
+mod eq;
+mod meter;
+
 use std::{
     error::Error,
     fs::File,
@@ -23,6 +26,10 @@ use crate::fixture::{SAMPLE_RATE, fixture_samples};
 
 use super::waveform::Waveform;
 
+pub(super) use eq::EqBand;
+use eq::{DeckEq, DeckProcessor};
+use meter::{Peak, metered_mixer};
+
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub(super) struct PreviewAudio {
@@ -45,7 +52,9 @@ impl PreviewAudio {
         let decoder = Decoder::try_from(File::open(path)?)?;
         let channels = decoder.channels();
         let sample_rate = decoder.sample_rate();
-        let mut samples: Vec<_> = decoder.collect();
+        let mut samples: Vec<_> = decoder
+            .map(|sample| if sample.is_finite() { sample } else { 0.0 })
+            .collect();
         let channels_per_frame = usize::from(channels.get());
         samples.truncate(samples.len() / channels_per_frame * channels_per_frame);
         if samples.is_empty() {
@@ -108,6 +117,7 @@ impl PreviewAudio {
                 0.0
             },
             fade: None,
+            processor: None,
             fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
             chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
             control,
@@ -246,6 +256,7 @@ struct PlaybackSource {
     step: f64,
     gain: f32,
     fade: Option<Fade>,
+    processor: Option<DeckProcessor>,
     fade_step: f32,
     chase_frames: f64,
     control: Arc<PlaybackControl>,
@@ -385,6 +396,9 @@ impl Iterator for PlaybackSource {
                 return None;
             }
             self.apply_loop_change();
+            if let Some(processor) = &mut self.processor {
+                processor.begin_frame();
+            }
         }
         let (end, repeat) = if self.linear {
             (self.end, self.repeat)
@@ -395,6 +409,9 @@ impl Iterator for PlaybackSource {
         if let Some(fade) = &self.fade {
             let from = self.sample(fade.phase, self.frames, None) * fade.gain;
             sample += (from - sample) * fade.remaining;
+        }
+        if let Some(processor) = &mut self.processor {
+            sample = processor.sample(self.channel, sample);
         }
         self.channel += 1;
         if self.channel == usize::from(self.channels.get()) {
@@ -442,7 +459,8 @@ pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
 pub(super) struct AudioOutput {
     #[cfg(test)]
     test_mixer: Option<Mixer>,
-    sink: Option<MixerDeviceSink>,
+    sink: Option<(MixerDeviceSink, Mixer)>,
+    peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
 }
 
@@ -474,19 +492,31 @@ impl AudioOutput {
                 .with_buffer_size(BufferSize::Fixed(256))
                 .open_stream()
                 .or_else(|_| builder()?.open_sink_or_fallback())?;
-            self.sink = Some(sink);
+            let config = sink.config();
+            let (mixer, measured) = metered_mixer(
+                config.channel_count(),
+                config.sample_rate(),
+                self.peak.clone(),
+            );
+            sink.mixer().add(measured);
+            self.sink = Some((sink, mixer));
             self.errors = Some(errors);
         }
         self.sink
             .as_ref()
-            .map(MixerDeviceSink::mixer)
+            .map(|(_, mixer)| mixer)
             .ok_or_else(|| "Audio output unavailable".into())
+    }
+
+    pub fn take_master_peak(&self) -> f32 {
+        self.peak.take()
     }
 
     pub fn take_error(&mut self) -> Option<String> {
         let error = self.errors.as_ref()?.try_recv().ok()?;
         self.errors = None;
         self.sink = None;
+        self.peak = Arc::default();
         Some(error)
     }
 }
@@ -504,6 +534,8 @@ pub(super) struct Transport {
     volume: f32,
     speed: f32,
     wave: Option<WaveDrag>,
+    eq: Option<Arc<DeckEq>>,
+    peak: Arc<Peak>,
 }
 
 impl Default for Transport {
@@ -515,11 +547,40 @@ impl Default for Transport {
             volume: 1.0,
             speed: 1.0,
             wave: None,
+            eq: None,
+            peak: Arc::default(),
         }
     }
 }
 
 impl Transport {
+    pub fn for_performance() -> Self {
+        Self {
+            eq: Some(Arc::new(DeckEq::default())),
+            ..Self::default()
+        }
+    }
+
+    pub fn set_eq(&self, band: EqBand, db: f32) {
+        if let Some(eq) = &self.eq {
+            eq.set(band, db);
+        }
+    }
+
+    pub fn eq(&self, band: EqBand) -> f32 {
+        self.eq.as_ref().map_or(0.0, |eq| eq.get(band))
+    }
+
+    pub fn take_peak(&self) -> f32 {
+        self.peak.take()
+    }
+
+    pub fn reset_peak(&mut self) {
+        if self.eq.is_some() {
+            self.peak = Arc::default();
+        }
+    }
+
     pub fn is_playing(&self) -> bool {
         if let Some(wave) = &self.wave {
             return wave.resume;
@@ -711,6 +772,7 @@ impl Transport {
     pub fn reset(&mut self) {
         self.stop_at(0);
         self.loop_frames = None;
+        self.reset_peak();
     }
 
     fn stop_at(&mut self, frame: usize) {
@@ -773,7 +835,16 @@ impl Transport {
     ) {
         let (player, source) = Player::new();
         player.set_volume(self.volume);
-        player.append(audio.source(self.anchor, self.loop_frames, control.clone()));
+        let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
+        playback.processor = self.eq.as_ref().map(|eq| {
+            DeckProcessor::new(
+                eq.clone(),
+                self.peak.clone(),
+                audio.sample_rate.get(),
+                usize::from(audio.channels.get()),
+            )
+        });
+        player.append(playback);
         // Rodio reads the queue's channel count and rate as soon as the mixer receives it.
         mixer.add(source);
         self.playback = Some((player, control));
@@ -1089,6 +1160,137 @@ mod tests {
             output.take(6).collect::<Vec<_>>(),
             [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
         );
+    }
+
+    #[test]
+    fn bass_swap_keeps_playing_and_meters_the_signal_at_both_taps() {
+        let rate = nz!(48_000);
+        let tone = |bass| {
+            PreviewAudio::new(
+                (0..96_000)
+                    .map(|frame| {
+                        let time = f64::from(frame) / f64::from(rate.get());
+                        let sine = |frequency: f64| {
+                            (time * frequency * std::f64::consts::TAU).sin() as f32
+                        };
+                        sine(bass) * 0.52 + sine(2_000.0) * 0.15
+                    })
+                    .collect(),
+                nz!(1),
+                rate,
+            )
+        };
+        let a = tone(60.0);
+        let b = tone(100.0);
+        let peak = Arc::new(meter::Peak::default());
+        let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
+        let mut a_deck = Transport::for_performance();
+        let mut b_deck = Transport::for_performance();
+        b_deck.set_volume(0.0);
+        a_deck.start_player(&mixer, &a);
+        b_deck.start_player(&mixer, &b);
+
+        assert_eq!(mix.by_ref().take(4_800).count(), 4_800);
+        assert!(a_deck.take_peak() > 0.6);
+        assert!(
+            b_deck.take_peak() > 0.6,
+            "meter reads the muted deck before its fader"
+        );
+        assert!(peak.take() < 0.7);
+        let frames = (a_deck.frame(), b_deck.frame());
+
+        a_deck.set_eq(EqBand::Low, -24.0);
+        b_deck.set_volume(1.0);
+        assert_eq!(mix.by_ref().take(4_800).count(), 4_800);
+        peak.take();
+        a_deck.take_peak();
+        let after: Vec<_> = mix.by_ref().take(4_800).collect();
+        assert!(a_deck.take_peak() < 0.23);
+        assert!(b_deck.take_peak() > 0.6);
+        assert!(peak.take() < 0.9);
+        let bass_energy = |frequency: f64| {
+            let project = |phase: f64| {
+                after
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &x)| {
+                        f64::from(x)
+                            * (i as f64 * frequency * std::f64::consts::TAU / 48_000.0 + phase)
+                                .sin()
+                    })
+                    .sum::<f64>()
+            };
+            project(0.0).hypot(project(std::f64::consts::FRAC_PI_2))
+        };
+        assert!(bass_energy(100.0) > 6.0 * bass_energy(60.0));
+        assert_eq!(
+            (a_deck.frame(), b_deck.frame()),
+            (frames.0 + 9_600, frames.1 + 9_600)
+        );
+    }
+
+    #[test]
+    fn resetting_a_deck_retires_peaks_from_the_old_playback_source() {
+        let mut deck = Transport::for_performance();
+        deck.set_eq(EqBand::Low, -8.0);
+        let mut retired = meter::PeakCapture::new(deck.peak.clone(), 48_000, 2);
+        retired.push(0.7);
+
+        deck.reset();
+        drop(retired);
+        assert_eq!(deck.take_peak(), 0.0);
+        assert_eq!(deck.eq(EqBand::Low), -8.0);
+    }
+
+    #[test]
+    fn nonfinite_float_wav_samples_are_silenced_before_reaching_the_deck() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("float.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 48_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for sample in [0.5, f32::NAN, f32::INFINITY, -0.5] {
+            writer.write_sample(sample).unwrap();
+        }
+        writer.finalize().unwrap();
+        assert_eq!(
+            &*PreviewAudio::from_file(&path).unwrap().samples,
+            &[0.5, 0.0, 0.0, -0.5]
+        );
+    }
+
+    #[test]
+    fn the_master_tap_survives_idle_and_reports_the_real_stereo_sum_before_clipping() {
+        let rate = nz!(48_000);
+        let peak = Arc::new(Peak::default());
+        let (output, mut samples) = rodio::mixer::mixer(nz!(2), rate);
+        let (mixer, measured) = metered_mixer(nz!(2), rate, peak.clone());
+        output.add(measured);
+        assert_eq!(samples.by_ref().take(384).sum::<f32>(), 0.0);
+
+        let audio = PreviewAudio::new(
+            (0..2_000).flat_map(|_| [0.35, -0.65]).collect(),
+            nz!(2),
+            rate,
+        );
+        let mut a = Transport::for_performance();
+        let mut b = Transport::for_performance();
+        a.start_player(&mixer, &audio);
+        b.start_player(&mixer, &audio);
+
+        let mixed: Vec<_> = samples.by_ref().take(768).collect();
+        assert!(mixed.chunks_exact(2).all(|frame| frame == [0.7, -1.3]));
+        assert_eq!(a.take_peak(), 0.65);
+        assert_eq!(b.take_peak(), 0.65);
+        assert_eq!(peak.take(), 1.3);
+        assert_eq!(peak.take(), 0.0);
     }
 
     #[test]
