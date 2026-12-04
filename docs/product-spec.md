@@ -31,6 +31,7 @@ The priority is local library management, set preparation, USB and SD export, an
 
 - Start with a headless exporter using `rbox`, then build a single GPUI preparation deck. Import local tracks and a Rekordbox XML playlist, preview the waveform, edit and persist cues, a loop, and a beatgrid, and produce Device Library and OneLibrary from one playlist snapshot.
 - Follow the approved brief for export safety, fixture inputs, tests, and sequencing. RX3 hardware playback and independent OneLibrary software verification are sufficient for this milestone. A modern player's hardware support is claimed after its physical playback check. [Approved detailed design](superpowers/specs/2026-12-03-wavebox-dual-format-export-design.md)
+- The first implementation plan covers the headless fixture and its compatibility checks. [Dual-format export fixture implementation plan](superpowers/plans/2026-12-03-dual-format-export-fixture.md)
 
 ### 2. Library migration and set preparation
 
