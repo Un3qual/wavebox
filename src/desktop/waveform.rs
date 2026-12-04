@@ -1,5 +1,52 @@
 use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, size};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct WaveRange {
+    pub start: f64,
+    pub span: f64,
+}
+
+impl Default for WaveRange {
+    fn default() -> Self {
+        Self {
+            start: 0.0,
+            span: 1.0,
+        }
+    }
+}
+
+impl WaveRange {
+    pub fn screen_fraction(self, track_fraction: f64) -> f64 {
+        (track_fraction - self.start) / self.span
+    }
+
+    pub fn follow(self, playhead: f64) -> Self {
+        Self {
+            start: self.start.clamp(playhead - self.span, playhead),
+            ..self
+        }
+    }
+
+    pub fn zoom(self, factor: f64, playhead: f64, min_span: f64) -> Self {
+        let span = (self.span * factor).clamp(min_span, 1.0);
+        if span == 1.0 {
+            return Self::default();
+        }
+        Self {
+            start: playhead - self.screen_fraction(playhead) * span,
+            span,
+        }
+    }
+
+    pub fn dragged(self, anchor: usize, frame: usize, frames: usize) -> Self {
+        let delta = (frame as f64 - anchor as f64) / frames as f64;
+        Self {
+            start: self.start + delta,
+            ..self
+        }
+    }
+}
+
 /// Peak envelopes at successively coarser resolutions, computed once at load.
 pub(super) struct Waveform {
     levels: Vec<Vec<f32>>,
@@ -96,11 +143,12 @@ pub(super) fn paint_columns(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     waveform: &Waveform,
-    timeline: Option<(f64, f64)>,
+    range: WaveRange,
+    overview: bool,
     color: impl Fn(f32) -> u32,
 ) {
     let columns = (f32::from(bounds.size.width) / 3.0).ceil() as usize;
-    let columns = if timeline.is_none() {
+    let columns = if overview {
         columns.min(waveform.overview.len())
     } else {
         columns
@@ -108,24 +156,34 @@ pub(super) fn paint_columns(
     if columns == 0 {
         return;
     }
-    let step = bounds.size.width / columns as f32;
+    let width = bounds.size.width;
+    let step = width / columns as f32;
+    let bar_width = (step * 0.7).max(px(1.0));
     let mid = bounds.top() + bounds.size.height / 2.0;
+    let origin = if overview {
+        bounds.left() - width * range.start as f32
+    } else {
+        bounds.left()
+    };
+    let bin = range.span / columns as f64;
     for column in 0..columns {
-        let amplitude = if let Some((start, end)) = timeline {
-            let bin = (end - start) / columns as f64;
-            let left = start + bin * column as f64;
-            waveform.peak(left, left + bin)
-        } else {
+        let x = origin + step * column as f32;
+        let left = x.max(bounds.left());
+        let right = (x + bar_width).min(bounds.right());
+        if right <= left {
+            continue;
+        }
+        let amplitude = if overview {
             waveform.overview_peak(column, columns)
+        } else {
+            let start = range.start + bin * column as f64;
+            waveform.peak(start, start + bin)
         };
         let height = bounds.size.height * (amplitude * 0.84);
         if height >= px(1.0) {
             window.paint_quad(fill(
-                Bounds::new(
-                    point(bounds.left() + step * column as f32, mid - height / 2.0),
-                    size((step * 0.7).max(px(1.0)), height),
-                ),
-                rgb(color(column as f32 / columns as f32)),
+                Bounds::new(point(left, mid - height / 2.0), size(right - left, height)),
+                rgb(color((x - bounds.left()) / width)),
             ));
         }
     }
@@ -134,6 +192,27 @@ pub(super) fn paint_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zoom_keeps_the_playhead_in_place_and_out_restores_the_overview() {
+        let overview = WaveRange::default();
+        let zoomed = overview.zoom(0.25, 0.75, 0.01);
+        assert_eq!(zoomed.span, 0.25);
+        assert_eq!(zoomed.screen_fraction(0.75), 0.75);
+        assert_eq!(zoomed.zoom(4.0, 0.75, 0.01), overview);
+        let closest = zoomed.zoom(0.001, 0.75, 0.01);
+        assert_eq!(closest.span, 0.01);
+        assert!((closest.follow(0.99).screen_fraction(0.99) - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn panning_moves_a_mark_with_the_pointer_and_keeps_the_playhead_still() {
+        let view = WaveRange::default().zoom(0.25, 0.5, 0.01);
+        let moved = view.dragged(500, 450, 1_000);
+        assert!((moved.screen_fraction(0.5) - 0.7).abs() < 1e-9);
+        assert!((moved.screen_fraction(0.45) - 0.5).abs() < 1e-9);
+        assert_eq!(moved.follow(0.45), moved);
+    }
 
     #[test]
     fn cached_ranges_match_a_direct_scan_at_every_resolution() {

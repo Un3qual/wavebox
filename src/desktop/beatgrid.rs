@@ -4,7 +4,7 @@ use crate::GridAnchor;
 
 use super::{
     LINE, MUTED,
-    waveform::{Waveform, paint_columns},
+    waveform::{WaveRange, Waveform, paint_columns},
 };
 
 const DISPLAY_US: f64 = 8_000_000.0;
@@ -17,8 +17,8 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
-    pub fn new(playhead_us: f64, track_us: f64, speed: f32) -> Self {
-        let span = DISPLAY_US * f64::from(speed);
+    pub fn new(playhead_us: f64, track_us: f64, speed: f32, scale: f64) -> Self {
+        let span = DISPLAY_US * f64::from(speed) * scale;
         Self {
             start: playhead_us - span / 2.0,
             span,
@@ -30,11 +30,11 @@ impl Timeline {
         ((track_us - self.start) / self.span) as f32
     }
 
-    pub fn track_range(self) -> (f64, f64) {
-        (
-            self.start / self.duration,
-            (self.start + self.span) / self.duration,
-        )
+    pub fn track_range(self) -> WaveRange {
+        WaveRange {
+            start: self.start / self.duration,
+            span: self.span / self.duration,
+        }
     }
 }
 
@@ -130,7 +130,8 @@ pub(super) fn paint_timeline(
         window,
         bounds,
         waveform,
-        Some(timeline.track_range()),
+        timeline.track_range(),
+        false,
         |_| color,
     );
     window.paint_quad(fill(
@@ -194,13 +195,15 @@ mod tests {
 
     #[test]
     fn matched_decks_space_beats_equally_at_different_source_tempos() {
-        let a = Timeline::new(10_000_000.0, 60_000_000.0, 1.0);
-        let b = Timeline::new(10_000_000.0, 60_000_000.0, 120.0 / 124.0);
+        let a = Timeline::new(10_000_000.0, 60_000_000.0, 1.0, 1.0);
+        let b = Timeline::new(10_000_000.0, 60_000_000.0, 120.0 / 124.0, 1.0);
         assert!(
             (a.fraction(10_500_000.0) - b.fraction(10_000_000.0 + 60_000_000.0 / 124.0)).abs()
                 < 1.0e-6
         );
-        let (start, end) = a.track_range();
-        assert!(((start + end) / 2.0 - 1.0 / 6.0).abs() < 1.0e-6);
+        assert!((a.track_range().screen_fraction(1.0 / 6.0) - 0.5).abs() < 1.0e-6);
+        let zoomed = Timeline::new(10_000_000.0, 60_000_000.0, 1.0, 0.25);
+        assert_eq!(zoomed.fraction(10_000_000.0), 0.5);
+        assert_eq!(zoomed.fraction(10_500_000.0), 0.75);
     }
 }

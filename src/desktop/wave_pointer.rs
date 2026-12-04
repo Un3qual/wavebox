@@ -1,11 +1,12 @@
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, WeakEntity, Window, px,
+    Pixels, ScrollWheelEvent, WeakEntity, Window, px,
 };
 
 use super::{
     LoadedTrack, PreviewDeck, Side,
     audio::{AudioOutput, PreviewAudio, Transport, WaveMotion},
+    waveform::WaveRange,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,25 +22,14 @@ pub(super) struct WaveDeckAudio<'a> {
 }
 
 #[derive(Clone, Copy)]
-struct Geometry {
-    bounds: Bounds<Pixels>,
-    range: (f64, f64),
-}
-
-impl Geometry {
-    fn track_frame(self, x: Pixels, frames: usize) -> f64 {
-        let fraction = f64::from((x - self.bounds.left()) / self.bounds.size.width);
-        (self.range.0 + fraction * (self.range.1 - self.range.0)) * frames as f64
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(super) struct WavePointer {
     deck: WaveDeck,
-    geometry: Geometry,
+    bounds: Bounds<Pixels>,
+    range: WaveRange,
     pressed_at: Pixels,
     last_x: Pixels,
-    scratch_frame: f64,
+    frame: f64,
+    anchor: usize,
     frames: usize,
     motion: WaveMotion,
     dragging: bool,
@@ -47,22 +37,16 @@ pub(super) struct WavePointer {
 }
 
 impl WavePointer {
-    fn seek_frame(self, x: Pixels) -> usize {
-        self.geometry
-            .track_frame(x, self.frames)
-            .round()
-            .clamp(0.0, self.frames as f64) as usize
-    }
-
-    fn drag_frame(&mut self, x: Pixels) -> usize {
-        if self.motion == WaveMotion::Scrub {
-            return self.seek_frame(x);
+    fn target(&mut self, x: Pixels) -> Option<usize> {
+        if !self.dragging && (x - self.pressed_at).abs() < px(3.0) {
+            return None;
         }
-        let at = self.geometry.track_frame(x, self.frames);
-        let last = self.geometry.track_frame(self.last_x, self.frames);
+        self.dragging = true;
+        let dx = f64::from((x - self.last_x) / self.bounds.size.width);
         self.last_x = x;
-        self.scratch_frame = (self.scratch_frame - (at - last)).clamp(0.0, self.frames as f64);
-        self.scratch_frame.round() as usize
+        self.frame =
+            (self.frame - dx * self.range.span * self.frames as f64).clamp(0.0, self.frames as f64);
+        Some(self.frame.round() as usize)
     }
 }
 
@@ -71,12 +55,12 @@ pub(super) fn bind_wave_pointer(
     entity: WeakEntity<PreviewDeck>,
     bounds: Bounds<Pixels>,
     deck: WaveDeck,
-    range: (f64, f64),
+    range: WaveRange,
     motion: WaveMotion,
 ) {
-    let geometry = Geometry { bounds, range };
     let press = entity.clone();
     let movement = entity.clone();
+    let wheel = entity.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
         if phase == DispatchPhase::Bubble
             && event.button == MouseButton::Left
@@ -84,17 +68,14 @@ pub(super) fn bind_wave_pointer(
             && bounds.size.width > px(0.0)
         {
             let _ = press.update(cx, |view, cx| {
-                view.press_wave(deck, geometry, event.position.x, motion, cx);
+                view.press_wave(deck, bounds, range, event.position.x, motion, cx);
             });
         }
     });
     window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture {
             let _ = movement.update(cx, |view, cx| {
-                if view
-                    .wave_pointer
-                    .is_some_and(|pointer| pointer.deck == deck)
-                {
+                if view.waveform_grabbed(deck) {
                     if event.dragging() {
                         view.drag_wave(event.position.x, cx);
                     } else if view.finish_wave() {
@@ -104,11 +85,24 @@ pub(super) fn bind_wave_pointer(
             });
         }
     });
+    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+        let delta = f64::from(f32::from(event.delta.pixel_delta(px(24.0)).y));
+        if phase == DispatchPhase::Bubble && delta != 0.0 && bounds.contains(&event.position) {
+            let factor = (-delta / 120.0).clamp(-1.0, 1.0).exp2();
+            let _ = wheel.update(cx, |view, cx| {
+                view.zoom_wave(deck, factor, cx);
+                cx.stop_propagation();
+            });
+        }
+    });
     window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
             let _ = entity.update(cx, |view, cx| {
-                if let Some(pointer) = view.wave_pointer.filter(|pointer| pointer.deck == deck) {
-                    view.release_wave(pointer, event.position.x, cx);
+                if view.waveform_grabbed(deck) {
+                    view.drag_wave(event.position.x, cx);
+                    if view.finish_wave() {
+                        cx.notify();
+                    }
                 }
             });
         }
@@ -134,10 +128,40 @@ impl PreviewDeck {
         Some((state, &mut self.output))
     }
 
+    pub(super) fn waveform_grabbed(&self, deck: WaveDeck) -> bool {
+        self.wave_pointer
+            .is_some_and(|pointer| pointer.deck == deck)
+    }
+
+    fn zoom_wave(&mut self, deck: WaveDeck, factor: f64, cx: &mut Context<Self>) {
+        if self.waveform_grabbed(deck) {
+            return;
+        }
+        match deck {
+            WaveDeck::Preview if !self.performance.active => {
+                let Some(loaded) = &self.loaded else { return };
+                let audio = &loaded.audio;
+                let playhead = self.transport.frame() as f64 / audio.frames as f64;
+                let duration = audio.duration_at(audio.frames).as_secs_f64();
+                let min_span = (0.5 / duration).min(1.0);
+                self.preview_wave = self
+                    .preview_wave
+                    .follow(playhead)
+                    .zoom(factor, playhead, min_span);
+            }
+            WaveDeck::Performance(side) if self.performance.active => {
+                self.performance.zoom_wave(side, factor);
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
     fn press_wave(
         &mut self,
         deck: WaveDeck,
-        geometry: Geometry,
+        bounds: Bounds<Pixels>,
+        range: WaveRange,
         x: Pixels,
         motion: WaveMotion,
         cx: &mut Context<Self>,
@@ -145,7 +169,7 @@ impl PreviewDeck {
         self.finish_wave();
         if let Some((state, output)) = self.wave_audio(deck) {
             let frame = state.transport.frame();
-            let acquired = motion == WaveMotion::Scratch && state.transport.is_playing();
+            let acquired = state.transport.is_playing();
             if acquired
                 && let Err(error) = state
                     .transport
@@ -157,10 +181,12 @@ impl PreviewDeck {
             }
             self.wave_pointer = Some(WavePointer {
                 deck,
-                geometry,
+                bounds,
+                range,
                 pressed_at: x,
                 last_x: x,
-                scratch_frame: frame as f64,
+                frame: frame as f64,
+                anchor: frame,
                 frames: state.audio.frames,
                 motion,
                 dragging: false,
@@ -178,85 +204,57 @@ impl PreviewDeck {
         let Some(mut pointer) = self.wave_pointer else {
             return;
         };
-        if !pointer.dragging && (x - pointer.pressed_at).abs() < px(3.0) {
+        let Some(frame) = pointer.target(x) else {
             return;
-        }
+        };
         let Some((state, output)) = self.wave_audio(pointer.deck) else {
             self.wave_pointer = None;
             return;
         };
-        let frame = pointer.drag_frame(x);
         if pointer.acquired {
             state.transport.move_wave(pointer.motion, frame);
-            self.wave_pointer = Some(WavePointer {
-                dragging: true,
-                ..pointer
-            });
         } else {
-            match state
-                .transport
-                .begin_wave(state.audio, output, pointer.motion, frame)
+            if let Err(error) =
+                state
+                    .transport
+                    .begin_wave(state.audio, output, pointer.motion, frame)
             {
-                Ok(()) => {
-                    *state.error = None;
-                    self.wave_pointer = Some(WavePointer {
-                        dragging: true,
-                        acquired: true,
-                        ..pointer
-                    });
-                }
-                Err(error) => {
-                    *state.error = Some(format!("Waveform audition failed: {error}"));
-                    self.wave_pointer = None;
-                }
+                *state.error = Some(format!("Waveform audition failed: {error}"));
+                self.wave_pointer = None;
+                cx.notify();
+                return;
             }
+            *state.error = None;
+            pointer.acquired = true;
             cx.notify();
         }
-    }
 
-    fn release_wave(&mut self, pointer: WavePointer, x: Pixels, cx: &mut Context<Self>) {
-        if pointer.dragging {
-            self.drag_wave(x, cx);
-            self.finish_wave();
-        } else {
-            self.wave_pointer = None;
-            if let Some((state, output)) = self.wave_audio(pointer.deck) {
-                let frame = pointer.seek_frame(pointer.pressed_at);
-                *state.error = state
-                    .transport
-                    .seek_frame(frame, state.audio, output)
-                    .err()
-                    .map(|error| format!("Seek failed: {error}"));
-            }
+        if pointer.deck == WaveDeck::Preview {
+            self.preview_wave = pointer.range.dragged(pointer.anchor, frame, pointer.frames);
         }
-        cx.notify();
+        self.wave_pointer = Some(pointer);
     }
 
     pub(super) fn finish_wave(&mut self) -> bool {
-        if let Some(pointer) = self.wave_pointer.take()
-            && pointer.acquired
+        let Some(pointer) = self.wave_pointer.take() else {
+            return false;
+        };
+        if pointer.acquired
             && let Some((state, _)) = self.wave_audio(pointer.deck)
         {
             state.transport.finish_wave();
-            return true;
         }
-        false
+        true
     }
 
     pub(super) fn clear_wave(&mut self, deck: WaveDeck) {
-        if self
-            .wave_pointer
-            .is_some_and(|pointer| pointer.deck == deck)
-        {
+        if self.waveform_grabbed(deck) {
             self.wave_pointer = None;
         }
     }
 
     pub(super) fn finish_wave_for(&mut self, deck: WaveDeck) {
-        if self
-            .wave_pointer
-            .is_some_and(|pointer| pointer.deck == deck)
-        {
+        if self.waveform_grabbed(deck) {
             self.finish_wave();
         }
     }
@@ -269,29 +267,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scrubbing_uses_the_pressed_view_and_scratch_tracks_relative_motion() {
-        let mut pointer = WavePointer {
-            deck: WaveDeck::Performance(Side::A),
-            geometry: Geometry {
+    fn both_wave_modes_follow_pointer_motion_without_a_jump_at_press() {
+        for motion in [WaveMotion::Scrub, WaveMotion::Scratch] {
+            let mut pointer = WavePointer {
+                deck: WaveDeck::Performance(Side::A),
                 bounds: Bounds::new(point(px(40.0), px(0.0)), size(px(800.0), px(48.0))),
-                range: (0.4, 0.6),
-            },
-            last_x: px(240.0),
-            scratch_frame: 5_030.0,
-            pressed_at: px(240.0),
-            frames: 10_000,
-            motion: WaveMotion::Scratch,
-            dragging: true,
-            acquired: true,
-        };
-        assert_eq!(pointer.seek_frame(px(240.0)), 4_500);
-        assert_eq!(pointer.seek_frame(px(440.0)), 5_000);
-        assert_eq!(pointer.drag_frame(px(240.0)), 5_030);
-        assert_eq!(pointer.drag_frame(px(440.0)), 4_530);
-        assert_eq!(pointer.drag_frame(px(40.0)), 5_530);
-        assert_eq!(pointer.drag_frame(px(-10_000.0)), 10_000);
-        assert_eq!(pointer.drag_frame(px(-9_980.0)), 9_950);
-        assert_eq!(pointer.drag_frame(px(10_000.0)), 0);
-        assert_eq!(pointer.drag_frame(px(9_980.0)), 50);
+                range: WaveRange {
+                    start: 0.4,
+                    span: 0.2,
+                },
+                last_x: px(240.0),
+                frame: 5_030.0,
+                anchor: 5_030,
+                pressed_at: px(240.0),
+                frames: 10_000,
+                motion,
+                dragging: false,
+                acquired: false,
+            };
+            assert_eq!(pointer.target(px(240.0)), None);
+            assert_eq!(pointer.target(px(242.0)), None);
+            assert_eq!(pointer.target(px(440.0)), Some(4_530));
+            assert_eq!(pointer.target(px(40.0)), Some(5_530));
+            assert_eq!(pointer.target(px(-10_000.0)), Some(10_000));
+            assert_eq!(pointer.target(px(-9_980.0)), Some(9_950));
+            assert_eq!(pointer.target(px(10_000.0)), Some(0));
+            assert_eq!(pointer.target(px(9_980.0)), Some(50));
+        }
     }
 }

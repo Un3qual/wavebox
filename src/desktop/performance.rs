@@ -56,6 +56,7 @@ struct Channel {
     gain: f32,
     tempo: f32,
     vinyl: bool,
+    wave_scale: f64,
     error: Option<String>,
 }
 
@@ -74,6 +75,7 @@ impl Default for Channel {
             gain: 1.0,
             tempo: 0.0,
             vinyl: false,
+            wave_scale: 1.0,
             error: None,
         }
     }
@@ -116,6 +118,11 @@ fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation
 }
 
 impl Performance {
+    pub fn zoom_wave(&mut self, side: Side, factor: f64) {
+        let scale = &mut self.channels[side as usize].wave_scale;
+        *scale = (*scale * factor).clamp(1.0 / 16.0, 4.0);
+    }
+
     pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
         let channel = &mut self.channels[side as usize];
         Some(WaveDeckAudio {
@@ -524,7 +531,12 @@ impl PreviewDeck {
             let audio = &loaded.audio;
             let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
             let duration = audio.duration_at(audio.frames).as_secs_f64() * 1_000_000.0;
-            let timeline = Timeline::new(center, duration, self.performance.speed(side));
+            let timeline = Timeline::new(
+                center,
+                duration,
+                self.performance.speed(side),
+                channel.wave_scale,
+            );
             let motion = if channel.vinyl {
                 WaveMotion::Scratch
             } else {
@@ -539,26 +551,32 @@ impl PreviewDeck {
             };
 
             lane = lane.child(
-                surface.cursor_ew_resize().child(
-                    canvas(
-                        |_, _, _| (),
-                        move |bounds, _, window, _| {
-                            let grid = preparation
-                                .as_ref()
-                                .map_or(&[][..], |prep| prep.grid.as_slice());
-                            paint_timeline(window, bounds, timeline, &peaks, grid, color);
-                            bind_wave_pointer(
-                                window,
-                                entity,
-                                bounds,
-                                WaveDeck::Performance(side),
-                                timeline.track_range(),
-                                motion,
-                            );
-                        },
+                surface
+                    .cursor_grab()
+                    .when(
+                        self.waveform_grabbed(WaveDeck::Performance(side)),
+                        |surface| surface.cursor_grabbing(),
                     )
-                    .size_full(),
-                ),
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, _, window, _| {
+                                let grid = preparation
+                                    .as_ref()
+                                    .map_or(&[][..], |prep| prep.grid.as_slice());
+                                paint_timeline(window, bounds, timeline, &peaks, grid, color);
+                                bind_wave_pointer(
+                                    window,
+                                    entity,
+                                    bounds,
+                                    WaveDeck::Performance(side),
+                                    timeline.track_range(),
+                                    motion,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
             );
         } else {
             lane = lane.child(
@@ -836,6 +854,18 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_zoom_is_local_to_the_hovered_deck_and_clamped() {
+        let mut performance = Performance::default();
+        performance.zoom_wave(Side::B, 0.5);
+        assert_eq!(performance.channels[0].wave_scale, 1.0);
+        assert_eq!(performance.channels[1].wave_scale, 0.5);
+        performance.zoom_wave(Side::B, 0.001);
+        assert_eq!(performance.channels[1].wave_scale, 1.0 / 16.0);
+        performance.zoom_wave(Side::B, 1_000.0);
+        assert_eq!(performance.channels[1].wave_scale, 4.0);
+    }
 
     #[test]
     fn preparation_updates_the_loaded_and_pending_deck_for_the_same_track() {

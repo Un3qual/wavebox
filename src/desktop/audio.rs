@@ -803,6 +803,27 @@ mod tests {
     }
 
     #[test]
+    fn stationary_wave_grab_resumes_from_the_held_frame() {
+        for motion in [WaveMotion::Scrub, WaveMotion::Scratch] {
+            let rate = nz!(48_000);
+            let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
+            let audio = PreviewAudio::new(vec![0.2; 10_000], nz!(1), rate);
+            let mut deck = Transport::default();
+            deck.start_player(&mixer, &audio);
+            assert_eq!(output.by_ref().take(500).count(), 500);
+            let anchor = deck.frame();
+
+            deck.begin_wave_on(&audio, motion, anchor, None);
+            assert_eq!(output.by_ref().nth(1_000), Some(0.0));
+            assert_eq!(deck.frame(), anchor);
+            deck.finish_wave();
+            assert_eq!(deck.frame(), anchor);
+            assert_eq!(output.by_ref().take(100).count(), 100);
+            assert_eq!(deck.frame(), anchor + 100);
+        }
+    }
+
+    #[test]
     fn a_large_scratch_reads_near_the_new_target_within_one_audio_buffer() {
         let audio = PreviewAudio::new(
             (0..240_000)

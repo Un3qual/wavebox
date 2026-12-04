@@ -14,7 +14,8 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time:
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, MouseButton,
     Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, rgb, size, uniform_list,
+    WindowOptions, actions, canvas, div, fill, point, prelude::*, px, relative, rgb, size,
+    uniform_list,
 };
 
 use crate::{
@@ -28,7 +29,7 @@ use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use text_field::TextField;
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
-use waveform::{Waveform, paint_columns};
+use waveform::{WaveRange, Waveform, paint_columns};
 
 const BACKGROUND: u32 = 0x141719;
 const SURFACE: u32 = 0x191e21;
@@ -221,6 +222,7 @@ struct PreviewDeck {
     load: Option<Task<()>>,
     transport: Transport,
     wave_pointer: Option<WavePointer>,
+    preview_wave: WaveRange,
     output: AudioOutput,
     performance: Performance,
     table_focus: FocusHandle,
@@ -260,6 +262,7 @@ impl PreviewDeck {
             load: None,
             transport: Transport::default(),
             wave_pointer: None,
+            preview_wave: WaveRange::default(),
             output: AudioOutput::default(),
             performance: Performance::default(),
             table_focus: cx.focus_handle(),
@@ -460,6 +463,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         self.clear_wave(WaveDeck::Preview);
+        self.preview_wave = WaveRange::default();
         self.transport.reset();
         self.loaded = Some(LoadedTrack {
             track,
@@ -470,7 +474,13 @@ impl PreviewDeck {
         self.reset_editor(notice, cx);
     }
 
-    fn waveform(&self, loaded: &LoadedTrack, played: f32, cx: &Context<Self>) -> impl IntoElement {
+    fn waveform(
+        &self,
+        loaded: &LoadedTrack,
+        range: WaveRange,
+        played: f64,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let entity = cx.weak_entity();
         let waveform = loaded.audio.waveform.clone();
         let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
@@ -480,21 +490,24 @@ impl PreviewDeck {
             .min_h(px(98.0))
             .w_full()
             .bg(rgb(SURFACE))
-            .cursor_ew_resize()
+            .cursor_grab()
+            .when(self.waveform_grabbed(WaveDeck::Preview), |surface| {
+                surface.cursor_grabbing()
+            })
             .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_waveform(bounds, &waveform, played, window);
+                        paint_waveform(bounds, &waveform, range, played, window);
                         if let Some(preparation) = preparation.as_deref() {
-                            paint_preparation(bounds, preparation, duration_us, window);
+                            paint_preparation(bounds, preparation, duration_us, range, window);
                         }
                         bind_wave_pointer(
                             window,
                             entity,
                             bounds,
                             WaveDeck::Preview,
-                            (0.0, 1.0),
+                            range,
                             WaveMotion::Scrub,
                         );
                     },
@@ -577,18 +590,38 @@ impl PreviewDeck {
             let audio = &loaded.audio;
             let frame = self.transport.frame();
             let playing = self.transport.is_playing();
+            let played = frame as f64 / audio.frames as f64;
+            let range = self.preview_wave.follow(played);
+            let duration = audio.duration_at(audio.frames).as_secs_f64();
             deck = deck
-                .child(self.waveform(loaded, frame as f32 / audio.frames as f32, cx))
+                .child(self.waveform(loaded, range, played, cx))
                 .child(
                     div()
-                        .flex()
-                        .justify_between()
+                        .relative()
+                        .h_4()
                         .font_family("Menlo")
                         .text_xs()
                         .text_color(rgb(MUTED))
-                        .children(
-                            (0..=4).map(|i| clock(audio.duration_at(audio.frames * i / 4), false)),
-                        ),
+                        .children((0..=4).filter_map(|i| {
+                            let x = f64::from(i) / 4.0;
+                            let position = range.start + x * range.span;
+                            if !(-1e-9..=1.0 + 1e-9).contains(&position) {
+                                return None;
+                            }
+                            let time = Duration::from_secs_f64(position.clamp(0.0, 1.0) * duration);
+                            let label = clock(time, range.span * duration < 8.0);
+                            Some(div().absolute().top_0().child(label).map(|label| {
+                                match i {
+                                    0 => label.left_0(),
+                                    4 => label.right_0(),
+                                    _ => label
+                                        .left(relative(x as f32))
+                                        .w(px(88.0))
+                                        .ml(px(-44.0))
+                                        .text_center(),
+                                }
+                            }))
+                        })),
                 )
                 .child(
                     div()
@@ -1025,14 +1058,20 @@ fn deck_button(id: &'static str, label: &'static str) -> gpui::Stateful<gpui::Di
         .child(label)
 }
 
-fn paint_waveform(bounds: Bounds<Pixels>, waveform: &Waveform, played: f32, window: &mut Window) {
+fn paint_waveform(
+    bounds: Bounds<Pixels>,
+    waveform: &Waveform,
+    range: WaveRange,
+    played: f64,
+    window: &mut Window,
+) {
     let width = bounds.size.width;
     let height = bounds.size.height;
     let mid = bounds.origin.y + height / 2.0;
     for index in 1..8 {
-        let x = bounds.origin.x + width * (index as f32 / 8.0);
+        let x = bounds.left() + width * (index as f32 / 8.0);
         window.paint_quad(fill(
-            Bounds::new(point(x, bounds.origin.y), size(px(1.0), height)),
+            Bounds::new(point(x, bounds.top()), size(px(1.0), height)),
             rgb(LINE),
         ));
     }
@@ -1041,11 +1080,19 @@ fn paint_waveform(bounds: Bounds<Pixels>, waveform: &Waveform, played: f32, wind
         rgb(LINE),
     ));
 
-    paint_columns(window, bounds, waveform, None, |fraction| {
-        if fraction < played { ACCENT } else { 0x819398 }
-    });
+    let played = range.screen_fraction(played).clamp(0.0, 1.0) as f32;
+    paint_columns(
+        window,
+        bounds,
+        waveform,
+        range,
+        range.span == 1.0,
+        |fraction| {
+            if fraction < played { ACCENT } else { 0x819398 }
+        },
+    );
 
-    let playhead = bounds.origin.x + (width * played).min(width - px(1.0));
+    let playhead = bounds.left() + (width * played).min(width - px(1.0));
     window.paint_quad(fill(
         Bounds::new(point(playhead, bounds.origin.y), size(px(1.0), height)),
         rgb(ACCENT),

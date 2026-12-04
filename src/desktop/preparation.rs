@@ -160,22 +160,28 @@ pub(super) fn paint_preparation(
     bounds: Bounds<Pixels>,
     preparation: &TrackPreparation,
     duration_us: u128,
+    range: super::WaveRange,
     window: &mut Window,
 ) {
     if duration_us == 0 || bounds.size.width <= px(2.0) {
         return;
     }
-    let x_at = |time: i64| {
-        let fraction = (time.max(0) as f64 / duration_us as f64).min(1.0) as f32;
-        bounds.left() + (bounds.size.width * fraction).min(bounds.size.width - px(2.0))
+    let at = |time: i64| range.screen_fraction(time as f64 / duration_us as f64);
+    let x_at = |fraction: f64| {
+        bounds.left()
+            + (bounds.size.width * fraction.clamp(0.0, 1.0) as f32).min(bounds.size.width - px(2.0))
     };
     for anchor in &preparation.grid {
-        if anchor.start_us < 0 || anchor.start_us as u128 > duration_us {
+        let fraction = at(anchor.start_us);
+        if anchor.start_us < 0
+            || anchor.start_us as u128 > duration_us
+            || !(0.0..=1.0).contains(&fraction)
+        {
             continue;
         }
         window.paint_quad(fill(
             Bounds::new(
-                point(x_at(anchor.start_us), bounds.top()),
+                point(x_at(fraction), bounds.top()),
                 size(px(1.0), bounds.size.height),
             ),
             rgba(0x83bbc05e),
@@ -185,9 +191,14 @@ pub(super) fn paint_preparation(
         if mark.start_us as u128 > duration_us {
             continue;
         }
-        let x = x_at(mark.start_us);
+        let start = at(mark.start_us);
+        let x = x_at(start);
         let color = if mark.slot.is_some() { ACCENT } else { MUTED };
         if let Some(end) = mark.end_us {
+            let end = range.screen_fraction((end as f64 / duration_us as f64).min(1.0));
+            if end < 0.0 || start > 1.0 {
+                continue;
+            }
             window.paint_quad(fill(
                 Bounds::new(
                     point(x, bounds.bottom() - px(6.0)),
@@ -195,7 +206,7 @@ pub(super) fn paint_preparation(
                 ),
                 rgb(0xdac188),
             ));
-        } else {
+        } else if (0.0..=1.0).contains(&start) {
             window.paint_quad(fill(
                 Bounds::new(point(x, bounds.top()), size(px(2.0), px(16.0))),
                 rgb(color),
