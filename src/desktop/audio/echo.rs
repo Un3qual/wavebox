@@ -49,7 +49,15 @@ impl EchoTempo {
     }
 }
 
-pub(super) struct EchoControl {
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(in crate::desktop) enum EffectKind {
+    #[default]
+    Echo,
+    Reverb,
+}
+
+pub(super) struct EffectControl {
+    kind: AtomicU8,
     enabled: AtomicBool,
     division: AtomicU8,
     mix: AtomicU32,
@@ -57,9 +65,10 @@ pub(super) struct EchoControl {
     tempo_revision: AtomicUsize,
 }
 
-impl Default for EchoControl {
+impl Default for EffectControl {
     fn default() -> Self {
         Self {
+            kind: AtomicU8::new(EffectKind::default() as u8),
             enabled: AtomicBool::new(false),
             division: AtomicU8::new(EchoDivision::One as u8),
             mix: AtomicU32::new(0.35_f32.to_bits()),
@@ -69,7 +78,19 @@ impl Default for EchoControl {
     }
 }
 
-impl EchoControl {
+impl EffectControl {
+    pub fn kind(&self) -> EffectKind {
+        if self.kind.load(Ordering::Relaxed) == EffectKind::Reverb as u8 {
+            EffectKind::Reverb
+        } else {
+            EffectKind::Echo
+        }
+    }
+
+    pub fn set_kind(&self, kind: EffectKind) {
+        self.kind.store(kind as u8, Ordering::Relaxed);
+    }
+
     pub fn enabled(&self) -> bool {
         self.enabled.load(Ordering::Relaxed)
     }
@@ -110,6 +131,19 @@ impl EchoControl {
 const FEEDBACK: f32 = 0.35;
 const MAX_DELAY_SECONDS: usize = 6;
 const MAX_BUFFER_SAMPLES: usize = MAX_DELAY_SECONDS * 192_000 * 2;
+const ECHO_OUT_MIX: f32 = 0.65;
+const ECHO_OUT_REPEATS: usize = 8;
+
+struct EchoOut {
+    tap: usize,
+    elapsed: usize,
+}
+
+impl EchoOut {
+    fn finished(&self) -> bool {
+        self.elapsed >= self.tap * ECHO_OUT_REPEATS
+    }
+}
 
 pub(super) struct Echo {
     rate: u32,
@@ -123,6 +157,9 @@ pub(super) struct Echo {
     tempo_revision: usize,
     mix: f32,
     target_mix: f32,
+    out: Option<EchoOut>,
+    dry_gain: f32,
+    out_fade_frames: usize,
     previous_tap: usize,
     tap: usize,
     target_tap: usize,
@@ -146,6 +183,9 @@ impl Echo {
             tempo_revision: 0,
             mix: 0.0,
             target_mix: 0.0,
+            out: None,
+            dry_gain: 1.0,
+            out_fade_frames: (rate as usize / 20).max(1),
             previous_tap: 0,
             tap: 0,
             target_tap: 0,
@@ -155,10 +195,17 @@ impl Echo {
         }
     }
 
-    fn update(&mut self, control: &EchoControl, phase: f64, speed: f64) {
+    fn update(&mut self, control: &EffectControl, phase: f64, speed: f64, echo_out: bool) {
+        if !echo_out {
+            self.out = None;
+        }
         let mix = control.mix();
-        if !control.enabled() || mix == 0.0 {
+        if !echo_out && (!control.enabled() || control.kind() != EffectKind::Echo || mix == 0.0) {
             self.target_mix = 0.0;
+            return;
+        }
+        if let Some(out) = &self.out {
+            self.target_mix = if out.finished() { 0.0 } else { ECHO_OUT_MIX };
             return;
         }
 
@@ -171,7 +218,25 @@ impl Echo {
         }
         let rate = f64::from(self.rate);
         let time_us = (phase * 1_000_000.0 / rate).round() as i64;
-        let delay = self.tempo.bpm_at(time_us).and_then(|bpm| {
+        let bpm = self.tempo.bpm_at(time_us);
+        if echo_out {
+            let bpm = bpm
+                .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+                .unwrap_or(120.0);
+            let speed = if speed.is_finite() && speed > 0.0 {
+                speed
+            } else {
+                1.0
+            };
+            let tap = (30.0 * rate / (bpm * speed)).round() as usize;
+            let tap = tap.clamp(1, self.capacity - 1);
+            self.out = Some(EchoOut { tap, elapsed: 0 });
+            self.target_tap = tap;
+            self.target_mix = ECHO_OUT_MIX;
+            return;
+        }
+
+        let delay = bpm.and_then(|bpm| {
             let frames = (60.0 * rate * control.division().beats() / (bpm * speed)).round();
             (1.0..self.capacity as f64)
                 .contains(&frames)
@@ -185,9 +250,9 @@ impl Echo {
         }
     }
 
-    pub fn begin_frame(&mut self, control: &EchoControl, phase: f64, speed: f64) {
-        if self.until_update == 0 {
-            self.update(control, phase, speed);
+    pub fn begin_frame(&mut self, control: &EffectControl, phase: f64, speed: f64, echo_out: bool) {
+        if self.until_update == 0 || echo_out != self.out.is_some() {
+            self.update(control, phase, speed, echo_out);
             self.until_update = 64;
         }
         self.until_update -= 1;
@@ -195,6 +260,19 @@ impl Echo {
             self.mix += (self.target_mix - self.mix).clamp(-self.ramp_step, self.ramp_step);
         } else {
             self.mix = self.target_mix;
+        }
+        let dry_gain = if let Some(out) = &mut self.out {
+            let fade = self.out_fade_frames.min(out.tap);
+            let remaining = out.tap.saturating_sub(out.elapsed);
+            out.elapsed = (out.elapsed + 1).min(out.tap * ECHO_OUT_REPEATS);
+            remaining.min(fade) as f32 / fade as f32
+        } else {
+            1.0 - self.mix
+        };
+        if self.initialized {
+            self.dry_gain += (dry_gain - self.dry_gain).clamp(-self.ramp_step, self.ramp_step);
+        } else {
+            self.dry_gain = dry_gain;
             self.initialized = true;
         }
         if self.mix == 0.0 {
@@ -213,6 +291,10 @@ impl Echo {
         }
     }
 
+    pub fn echo_out_finished(&self) -> bool {
+        self.out.as_ref().is_some_and(EchoOut::finished)
+    }
+
     fn read(&self, channel: usize, delay: usize) -> f32 {
         if delay > self.valid {
             return 0.0;
@@ -223,18 +305,23 @@ impl Echo {
 
     pub fn sample(&mut self, channel: usize, dry: f32) -> f32 {
         if self.mix == 0.0 {
-            return dry;
+            return dry * self.dry_gain;
         }
         let mut delayed = self.read(channel, self.tap);
         if self.transition < 1.0 {
             let previous = self.read(channel, self.previous_tap);
             delayed = previous + (delayed - previous) * self.transition;
         }
-        self.buffer[self.write * self.channels + channel] = dry + delayed * FEEDBACK;
+        let input = if self.out.is_some() {
+            dry * self.dry_gain
+        } else {
+            dry
+        };
+        self.buffer[self.write * self.channels + channel] = input + delayed * FEEDBACK;
         if channel + 1 == self.channels {
             self.write = (self.write + 1) % self.capacity;
             self.valid = (self.valid + 1).min(self.capacity - 1);
         }
-        dry * (1.0 - self.mix) + delayed * self.mix
+        dry * self.dry_gain + delayed * self.mix
     }
 }

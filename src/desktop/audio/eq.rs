@@ -7,9 +7,10 @@ use std::{
 };
 
 use super::{
-    echo::{Echo, EchoControl},
+    echo::{Echo, EffectControl, EffectKind},
     filter::DeckFilter,
     meter::{Peak, PeakCapture},
+    reverb::Reverb,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -43,7 +44,7 @@ impl EqBand {
 pub(super) struct DeckTone {
     db: [AtomicU32; 3],
     filter: AtomicU32,
-    pub(super) echo: EchoControl,
+    pub(super) effects: EffectControl,
 }
 
 impl DeckTone {
@@ -130,6 +131,7 @@ pub(super) struct DeckProcessor {
     active: bool,
     filter: DeckFilter,
     echo: Echo,
+    reverb: Reverb,
 }
 
 impl DeckProcessor {
@@ -138,6 +140,7 @@ impl DeckProcessor {
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
         Self {
             echo: Echo::new(rate, channels),
+            reverb: Reverb::new(rate, channels),
             filter: DeckFilter::new(rate, channels, control.filter()),
             capture: PeakCapture::new(peak, rate, channels),
             control,
@@ -188,8 +191,19 @@ impl DeckProcessor {
         }
     }
 
-    pub fn echo_frame(&mut self, phase: f64, speed: f64) {
-        self.echo.begin_frame(&self.control.echo, phase, speed);
+    pub fn effects_frame(&mut self, phase: f64, speed: f64, echo_out: bool) {
+        let control = &self.control.effects;
+        let reverb_mix = if !echo_out && control.enabled() && control.kind() == EffectKind::Reverb {
+            control.mix()
+        } else {
+            0.0
+        };
+        self.reverb.begin_frame(reverb_mix);
+        self.echo.begin_frame(control, phase, speed, echo_out);
+    }
+
+    pub fn echo_out_finished(&self) -> bool {
+        self.echo.echo_out_finished()
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
@@ -204,6 +218,7 @@ impl DeckProcessor {
             }
         }
         let sample = self.filter.sample(channel, sample) as f32;
+        let sample = self.reverb.sample(channel, sample);
         let sample = self.echo.sample(channel, sample);
         self.capture.push(sample);
         sample

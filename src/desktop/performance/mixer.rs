@@ -1,8 +1,10 @@
 use gpui::{Context, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{
-    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL, audio::EqBand,
-    header_button, icon_button, style::ControlHint,
+    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL,
+    audio::{EffectKind, EqBand},
+    header_button, icon_button,
+    style::ControlHint,
 };
 
 use super::{Fader, Side};
@@ -55,7 +57,8 @@ impl PreviewDeck {
                     )
                     .child(self.render_mixer_channel(Side::B, cx)),
             )
-            .child(self.render_echo(cx))
+            .child(self.render_effects(cx))
+            .child(self.render_echo_out(cx))
             .child(
                 div()
                     .flex()
@@ -75,10 +78,15 @@ impl PreviewDeck {
             )
     }
 
-    fn render_echo(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_effects(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.performance.channels[Side::A as usize].transport;
+        let kind = settings.effect_kind();
         let division = settings.echo_division();
-        let mix = settings.echo_mix();
+        let mix = settings.effect_mix();
+        let (label, next_kind) = match kind {
+            EffectKind::Echo => ("Echo", EffectKind::Reverb),
+            EffectKind::Reverb => ("Reverb", EffectKind::Echo),
+        };
         div()
             .flex()
             .items_center()
@@ -88,20 +96,45 @@ impl PreviewDeck {
             .border_color(rgb(LINE))
             .text_size(px(11.0))
             .text_color(rgb(MUTED))
-            .child("Echo")
+            .child(
+                header_button("effect-kind", label)
+                    .h_5()
+                    .w(px(48.0))
+                    .px_0()
+                    .text_size(px(11.0))
+                    .bg(rgb(WELL))
+                    .tooltip(|_, cx| {
+                        cx.new(|_| ControlHint("Switch between Echo and Reverb"))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        for channel in &deck.performance.channels {
+                            channel.transport.set_effect_kind(next_kind);
+                        }
+                        cx.notify();
+                    })),
+            )
             .children(Side::ALL.into_iter().map(|side| {
                 let channel = &self.performance.channels[side as usize];
-                let enabled = channel.transport.echo_enabled();
-                let has_tempo = channel
-                    .loaded
-                    .as_ref()
-                    .and_then(|deck| deck.track.bpm)
-                    .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0);
-                let (id, hint) = match (side, has_tempo) {
-                    (Side::A, true) => ("echo-a", "Toggle Deck A echo"),
-                    (Side::A, false) => ("echo-a", "Deck A has no tempo for Echo"),
-                    (Side::B, true) => ("echo-b", "Toggle Deck B echo"),
-                    (Side::B, false) => ("echo-b", "Deck B has no tempo for Echo"),
+                let enabled = channel.transport.effect_enabled();
+                let available = channel.loaded.as_ref().is_some_and(|deck| {
+                    kind == EffectKind::Reverb
+                        || deck
+                            .track
+                            .bpm
+                            .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0)
+                });
+                let (id, hint) = match (side, available, kind) {
+                    (Side::A, true, _) => ("effect-a", "Toggle effect on Deck A"),
+                    (Side::B, true, _) => ("effect-b", "Toggle effect on Deck B"),
+                    (Side::A, false, EffectKind::Echo) => ("effect-a", "Echo needs Deck A tempo"),
+                    (Side::B, false, EffectKind::Echo) => ("effect-b", "Echo needs Deck B tempo"),
+                    (Side::A, false, EffectKind::Reverb) => {
+                        ("effect-a", "Load Deck A to apply Reverb")
+                    }
+                    (Side::B, false, EffectKind::Reverb) => {
+                        ("effect-b", "Load Deck B to apply Reverb")
+                    }
                 };
                 header_button(id, side.label())
                     .h_5()
@@ -111,42 +144,44 @@ impl PreviewDeck {
                     .when(enabled, |button| {
                         button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
                     })
-                    .when(!has_tempo, |button| button.opacity(0.45))
+                    .when(!available, |button| button.opacity(0.45))
                     .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
-                    .when(has_tempo || enabled, |button| {
+                    .when(available || enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.channels[side as usize]
                                 .transport
-                                .set_echo_enabled(!enabled);
+                                .set_effect_enabled(!enabled);
                             cx.notify();
                         }))
                     })
             }))
-            .child(
-                header_button("echo-length", division.label())
-                    .h_5()
-                    .w(px(24.0))
-                    .px_0()
-                    .text_size(px(11.0))
-                    .bg(rgb(WELL))
-                    .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Click to cycle echo length in beats"))
-                            .into()
-                    })
-                    .on_click(cx.listener(move |deck, _, _, cx| {
-                        for channel in &deck.performance.channels {
-                            channel.transport.set_echo_division(division.next());
-                        }
-                        cx.notify();
-                    })),
-            )
+            .when(kind == EffectKind::Echo, |row| {
+                row.child(
+                    header_button("echo-length", division.label())
+                        .h_5()
+                        .w(px(24.0))
+                        .px_0()
+                        .text_size(px(11.0))
+                        .bg(rgb(WELL))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| ControlHint("Click to cycle echo length in beats"))
+                                .into()
+                        })
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            for channel in &deck.performance.channels {
+                                channel.transport.set_echo_division(division.next());
+                            }
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 div()
-                    .id("echo-wet-dry")
+                    .id("effect-wet-dry")
                     .flex_1()
                     .min_w_0()
-                    .tooltip(|_, cx| cx.new(|_| ControlHint("Echo wet/dry mix")).into())
-                    .child(self.mixer_slider(Fader::EchoMix, mix, cx)),
+                    .tooltip(|_, cx| cx.new(|_| ControlHint("Effect wet/dry mix")).into())
+                    .child(self.mixer_slider(Fader::EffectMix, mix, cx)),
             )
             .child(
                 div()
@@ -156,6 +191,46 @@ impl PreviewDeck {
                     .text_right()
                     .child(format!("{:.0}%", mix * 100.0)),
             )
+    }
+
+    fn render_echo_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .gap_1()
+            .children(Side::ALL.into_iter().map(|side| {
+                let transport = &self.performance.channels[side as usize].transport;
+                let active = transport.echo_out_active();
+                let playing = transport.is_playing();
+                let (id, label) = match side {
+                    Side::A => ("echo-out-a", "Echo Out A"),
+                    Side::B => ("echo-out-b", "Echo Out B"),
+                };
+                let hint = if active {
+                    "Restore deck audio"
+                } else if playing {
+                    "Fade deck audio into a half-beat echo"
+                } else {
+                    "Start playback to use Echo Out"
+                };
+                header_button(id, label)
+                    .h_5()
+                    .flex_1()
+                    .justify_center()
+                    .text_size(px(11.0))
+                    .when(active, |button| {
+                        button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
+                    })
+                    .when(!playing, |button| button.opacity(0.45))
+                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .when(playing, |button| {
+                        button.on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.performance.channels[side as usize]
+                                .transport
+                                .toggle_echo_out();
+                            cx.notify();
+                        }))
+                    })
+            }))
     }
 
     fn render_mixer_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {

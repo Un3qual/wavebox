@@ -5,6 +5,7 @@ mod filter;
 mod key_lock;
 mod meter;
 pub(super) mod recording;
+mod reverb;
 
 use std::{
     error::Error,
@@ -36,7 +37,7 @@ use super::waveform::Waveform;
 
 use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
-pub(super) use echo::EchoDivision;
+pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 use key_lock::{KeyLock, StretchInput, StretchRead};
@@ -210,6 +211,7 @@ struct PlaybackControl {
     loop_bounds: AtomicU64,
     loop_revision: AtomicUsize,
     loop_exit: AtomicUsize,
+    echo_out: AtomicBool,
 }
 
 impl PlaybackControl {
@@ -228,6 +230,7 @@ impl PlaybackControl {
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
             loop_revision: AtomicUsize::new(0),
             loop_exit: AtomicUsize::new(NO_LOOP_EXIT),
+            echo_out: AtomicBool::new(false),
         }
     }
 
@@ -627,7 +630,11 @@ impl PlaybackSource {
             self.control.publish_slip_position(None);
         }
         // A slipped reverse remains silent at the beginning until release.
-        !reverse || !self.linear || self.phase >= 0.0 || self.slip_phase.is_some()
+        !reverse
+            || !self.linear
+            || self.phase >= 0.0
+            || self.slip_phase.is_some()
+            || self.control.echo_out.load(Ordering::Relaxed)
     }
 
     fn advance_beat_follower(&mut self, exit: usize, resumed: bool) {
@@ -683,7 +690,19 @@ impl Iterator for PlaybackSource {
                 } else {
                     self.control.speed()
                 };
-                processor.echo_frame(self.phase, speed);
+                let echo_out = self.control.echo_out.load(Ordering::Relaxed);
+                processor.effects_frame(self.phase, speed, echo_out);
+                if echo_out
+                    && self.linear
+                    && processor.echo_out_finished()
+                    && if self.reverse {
+                        self.phase < 0.0 && self.slip_phase.is_none()
+                    } else {
+                        self.phase >= self.frames as f64
+                    }
+                {
+                    return None;
+                }
             }
         }
         self.started = true;
@@ -944,46 +963,81 @@ impl Transport {
         self.tone.as_ref().map_or(0.0, |tone| tone.filter())
     }
 
+    pub fn effect_kind(&self) -> EffectKind {
+        self.tone
+            .as_ref()
+            .map_or(EffectKind::default(), |tone| tone.effects.kind())
+    }
+
+    pub fn set_effect_kind(&self, kind: EffectKind) {
+        if let Some(tone) = &self.tone {
+            tone.effects.set_kind(kind);
+        }
+    }
+
+    pub fn toggle_echo_out(&self) {
+        if self.tone.is_some()
+            && self.is_playing()
+            && let Some((_, control)) = &self.playback
+        {
+            control.echo_out.fetch_xor(true, Ordering::Relaxed);
+        }
+    }
+
+    fn cancel_echo_out(&self) {
+        if let Some((_, control)) = &self.playback {
+            control.echo_out.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn echo_out_active(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|(_, control)| control.echo_out.load(Ordering::Relaxed))
+    }
+
     pub fn set_echo_preparation(
         &self,
         preparation: Option<Arc<TrackPreparation>>,
         fallback_bpm: Option<f64>,
     ) {
         if let Some(tone) = &self.tone {
-            tone.echo.set_preparation(preparation, fallback_bpm);
+            tone.effects.set_preparation(preparation, fallback_bpm);
         }
     }
 
-    pub fn set_echo_enabled(&self, enabled: bool) {
+    pub fn set_effect_enabled(&self, enabled: bool) {
         if let Some(tone) = &self.tone {
-            tone.echo.set_enabled(enabled);
+            tone.effects.set_enabled(enabled);
         }
     }
 
-    pub fn echo_enabled(&self) -> bool {
-        self.tone.as_ref().is_some_and(|tone| tone.echo.enabled())
+    pub fn effect_enabled(&self) -> bool {
+        self.tone
+            .as_ref()
+            .is_some_and(|tone| tone.effects.enabled())
     }
 
     pub fn set_echo_division(&self, division: EchoDivision) {
         if let Some(tone) = &self.tone {
-            tone.echo.set_division(division);
+            tone.effects.set_division(division);
         }
     }
 
     pub fn echo_division(&self) -> EchoDivision {
         self.tone
             .as_ref()
-            .map_or(EchoDivision::One, |tone| tone.echo.division())
+            .map_or(EchoDivision::One, |tone| tone.effects.division())
     }
 
-    pub fn set_echo_mix(&self, mix: f32) {
+    pub fn set_effect_mix(&self, mix: f32) {
         if let Some(tone) = &self.tone {
-            tone.echo.set_mix(mix);
+            tone.effects.set_mix(mix);
         }
     }
 
-    pub fn echo_mix(&self) -> f32 {
-        self.tone.as_ref().map_or(0.0, |tone| tone.echo.mix())
+    pub fn effect_mix(&self) -> f32 {
+        self.tone.as_ref().map_or(0.0, |tone| tone.effects.mix())
     }
 
     pub fn take_peak(&self) -> f32 {
@@ -1166,6 +1220,7 @@ impl Transport {
         if frame >= audio.frames {
             return Err("Cue is outside the track".into());
         }
+        self.cancel_echo_out();
         self.play_from(Some(frame), None, SEEK, audio, output)
     }
 
@@ -1175,6 +1230,7 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
+        self.cancel_echo_out();
         self.play_from(Some(range.start), Some(range), RESUME, audio, output)
     }
 
@@ -1323,7 +1379,7 @@ impl Transport {
             }
             return false;
         }
-        if player.empty() || control.finished(frames) {
+        if player.empty() || (control.finished(frames) && !self.echo_out_active()) {
             let end = if self.reverse { 0 } else { frames };
             self.stop_at(self.loop_frames().map_or(end, |range| range.start));
         }
@@ -2522,8 +2578,8 @@ mod tests {
         let mut deck = Transport::for_performance();
         deck.set_echo_preparation(None, Some(120.0));
         deck.set_echo_division(EchoDivision::Half);
-        deck.set_echo_mix(0.25);
-        deck.set_echo_enabled(true);
+        deck.set_effect_mix(0.25);
+        deck.set_effect_enabled(true);
         deck.set_speed(1.25);
         deck.start_player(&mixer, &audio);
 
@@ -2568,8 +2624,8 @@ mod tests {
             })),
             Some(120.0),
         );
-        deck.set_echo_enabled(true);
-        deck.set_echo_mix(0.5);
+        deck.set_effect_enabled(true);
+        deck.set_effect_mix(0.5);
         deck.start_player(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(11_600).collect();
@@ -2578,9 +2634,9 @@ mod tests {
         assert_eq!(output[11_499], 0.0);
         assert_eq!(output[11_501], 0.0);
 
-        deck.set_echo_enabled(false);
+        deck.set_effect_enabled(false);
         assert_eq!(mix.by_ref().nth(400), Some(1.0));
-        deck.set_echo_enabled(true);
+        deck.set_effect_enabled(true);
         assert!(mix.by_ref().take(5_000).all(|sample| sample == 0.0));
     }
 
@@ -2591,13 +2647,116 @@ mod tests {
         let audio = PreviewAudio::new(vec![0.8; 4_000], nz!(1), rate);
         let mut known_tempo = Transport::for_performance();
         known_tempo.set_echo_preparation(None, Some(120.0));
-        known_tempo.set_echo_mix(1.0);
+        known_tempo.set_effect_mix(1.0);
         known_tempo.start_player(&mixer, &audio);
         let mut unknown_tempo = Transport::for_performance();
-        unknown_tempo.set_echo_enabled(true);
-        unknown_tempo.set_echo_mix(1.0);
+        unknown_tempo.set_effect_enabled(true);
+        unknown_tempo.set_effect_mix(1.0);
         unknown_tempo.start_player(&mixer, &audio);
         assert!(mix.take(4_000).all(|sample| sample == 1.6));
+    }
+
+    #[test]
+    fn reverb_produces_a_decaying_stereo_tail_and_bypasses_cleanly() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let mut input = vec![0.0; 24_000];
+        input[0] = 0.8;
+        input[1] = -0.4;
+        input[16_000] = 0.8;
+        let audio = PreviewAudio::new(input, nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_effect_kind(EffectKind::Reverb);
+        deck.set_effect_enabled(true);
+        deck.set_effect_mix(1.0);
+        deck.start_player(&mixer, &audio);
+
+        let output = mix.by_ref().take(12_000).collect::<Vec<_>>();
+        assert_eq!(&output[..2], &[0.0, 0.0]);
+        assert!(output[400..4_000].iter().any(|sample| sample.abs() > 0.025));
+        assert!(
+            output[400..4_000]
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .any(|sample| *sample < -0.01)
+        );
+        assert!(output[10_000..].iter().all(|sample| sample.abs() < 0.003));
+
+        deck.set_effect_enabled(false);
+        assert_eq!(mix.by_ref().nth(4_000), Some(0.8));
+        deck.set_effect_enabled(true);
+        assert!(mix.by_ref().take(4_000).all(|sample| sample == 0.0));
+    }
+
+    #[test]
+    fn echo_out_keeps_a_loop_running_and_restores_dry_on_cancel_and_pause() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.4; 8_000], nz!(1), rate);
+        let mut deck = Transport::for_performance();
+        let range = LoopFrames { start: 0, end: 720 };
+        deck.loop_frames = Some(range);
+        deck.set_echo_preparation(None, Some(120.0));
+        deck.start_player(&mixer, &audio);
+        assert_eq!(mix.by_ref().nth(199), Some(0.4));
+
+        deck.toggle_echo_out();
+        let released = mix.by_ref().take(4_002).collect::<Vec<_>>();
+        assert_eq!(released[50], 0.4);
+        assert!(released[1_995] < 0.01);
+        assert!((released[2_000] - 0.26).abs() < 1e-5);
+        assert!((released[4_000] - 0.091).abs() < 1e-5);
+        assert_eq!(deck.loop_frames(), Some(range));
+        assert_eq!(deck.frame(), 602);
+        assert!(deck.is_playing());
+
+        deck.toggle_echo_out();
+        assert_eq!(mix.by_ref().nth(600), Some(0.4));
+        deck.toggle_echo_out();
+        mix.by_ref().take(2_400).for_each(drop);
+        deck.park();
+        assert!(!deck.echo_out_active());
+        deck.start_player(&mixer, &audio);
+        assert_eq!(mix.by_ref().nth(119), Some(0.4));
+    }
+
+    #[test]
+    fn firing_a_hot_cue_releases_echo_out_without_restarting_the_deck() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let mut output = AudioOutput::with_test_mixer(mixer.clone());
+        let audio = PreviewAudio::new(vec![0.4; 8_000], nz!(1), rate);
+        let mut deck = Transport::for_performance();
+        deck.start_player(&mixer, &audio);
+        deck.toggle_echo_out();
+        assert!(mix.by_ref().nth(2_200).unwrap() < 0.3);
+        let control = deck.playback.as_ref().unwrap().1.clone();
+
+        deck.launch(500, &audio, &mut output).unwrap();
+        assert!(!deck.echo_out_active());
+        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().1));
+        assert_eq!(mix.by_ref().nth(599), Some(0.4));
+        assert_eq!(deck.frame(), 1_100);
+    }
+
+    #[test]
+    fn echo_out_tail_remains_audible_across_the_end_of_the_track() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.4; 1_200], nz!(1), rate);
+        let mut deck = Transport::for_performance();
+        deck.start_player(&mixer, &audio);
+        mix.by_ref().take(200).for_each(drop);
+        deck.toggle_echo_out();
+        mix.by_ref().take(1_100).for_each(drop);
+        deck.tick(audio.frames);
+        assert!(deck.echo_out_active());
+        assert!((mix.by_ref().nth(900).unwrap() - 0.26).abs() < 1e-5);
+        assert!(mix.by_ref().take(16_000).all(|sample| sample.is_finite()));
+        deck.tick(audio.frames);
+        assert!(!deck.is_playing());
+        assert!(!deck.echo_out_active());
     }
 
     #[test]
