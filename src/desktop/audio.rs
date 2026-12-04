@@ -1,5 +1,6 @@
 mod beat_sync;
 mod eq;
+mod key_lock;
 mod meter;
 
 use std::{
@@ -9,7 +10,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -34,12 +35,14 @@ use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 pub(super) use eq::EqBand;
 use eq::{DeckEq, DeckProcessor};
+use key_lock::{KeyLock, StretchInput, StretchRead};
 use meter::{Peak, metered_mixer};
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub(super) struct PreviewAudio {
     samples: Arc<[f32]>,
+    attacks: Arc<[usize]>,
     channels: rodio::ChannelCount,
     pub frames: usize,
     pub sample_rate: NonZeroU32,
@@ -78,6 +81,7 @@ impl PreviewAudio {
             sample_rate.get() as usize,
         ));
         Self {
+            attacks: key_lock::attacks(&samples, channel_count, sample_rate.get()),
             samples: samples.into(),
             channels,
             frames,
@@ -113,6 +117,7 @@ impl PreviewAudio {
             channel: 0,
             started: false,
             linear: true,
+            looping: looping.is_some(),
             frames: self.frames,
             end,
             repeat: looping.map(|range| range.start),
@@ -129,6 +134,8 @@ impl PreviewAudio {
             chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
             control,
             beat_follower: BeatFollower::default(),
+            key_lock: KeyLock::new(self.sample_rate.get(), self.attacks.clone()),
+            key_read: None,
         }
     }
 }
@@ -182,6 +189,7 @@ struct PlaybackControl {
     seek_epoch: AtomicUsize,
     speed: AtomicU32,
     follow_speed: AtomicU32,
+    key_lock: AtomicBool,
     sync_inbox: SyncInbox,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
@@ -196,6 +204,7 @@ impl PlaybackControl {
             seek_epoch: AtomicUsize::new(0),
             speed: AtomicU32::new(speed.to_bits()),
             follow_speed: AtomicU32::new(0),
+            key_lock: AtomicBool::new(false),
             sync_inbox: SyncInbox::default(),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
@@ -286,6 +295,10 @@ impl PlaybackControl {
         self.speed.store(speed.to_bits(), Ordering::Relaxed);
     }
 
+    fn set_key_lock(&self, enabled: bool) {
+        self.key_lock.store(enabled, Ordering::Relaxed);
+    }
+
     fn speed(&self) -> f64 {
         f64::from(f32::from_bits(self.speed.load(Ordering::Relaxed)))
     }
@@ -299,6 +312,7 @@ struct PlaybackSource {
     channel: usize,
     started: bool,
     linear: bool,
+    looping: bool,
     frames: usize,
     end: usize,
     repeat: Option<usize>,
@@ -311,12 +325,16 @@ struct PlaybackSource {
     chase_frames: f64,
     control: Arc<PlaybackControl>,
     beat_follower: BeatFollower,
+    key_lock: KeyLock,
+    key_read: Option<StretchRead>,
 }
 
 struct Fade {
     phase: f64,
     gain: f32,
     remaining: f32,
+    key_read: Option<StretchRead>,
+    bounds: (usize, Option<usize>),
 }
 
 impl PlaybackSource {
@@ -340,12 +358,49 @@ impl PlaybackSource {
         first + (second - first) * fraction
     }
 
-    fn jump(&mut self, phase: f64) {
+    fn stretched_sample(
+        &self,
+        phase: f64,
+        end: usize,
+        repeat: Option<usize>,
+        read: Option<StretchRead>,
+    ) -> f32 {
+        let direct = self.sample(phase, end, repeat);
+        let Some(read) = read else {
+            return direct;
+        };
+        let current = self.sample(read.current, end, repeat);
+        let stretched = if read.overlap < 1.0 {
+            let previous = self.sample(read.previous, end, repeat);
+            previous + (current - previous) * read.overlap
+        } else {
+            current
+        };
+        direct + (stretched - direct) * read.mix
+    }
+
+    fn fade_current(&mut self) {
+        let key_read = self.key_read.take();
         self.fade = Some(Fade {
             phase: self.phase,
             gain: self.gain,
             remaining: 1.0,
+            key_read,
+            bounds: if key_read.is_some() && self.looping {
+                (self.end, self.repeat)
+            } else {
+                (self.frames, None)
+            },
         });
+        self.key_lock.reset();
+    }
+
+    fn jump(&mut self, phase: f64) {
+        self.fade_current();
+        self.relocate(phase);
+    }
+
+    fn relocate(&mut self, phase: f64) {
         self.phase = phase;
         self.control.seek_epoch.fetch_add(1, Ordering::Relaxed);
     }
@@ -353,6 +408,9 @@ impl PlaybackSource {
     fn apply_loop_change(&mut self, bounds: u64) {
         if bounds == self.applied_loop {
             return;
+        }
+        if self.key_read.is_some() && self.fade.is_none() {
+            self.fade_current();
         }
         self.applied_loop = bounds;
         if bounds == 0 {
@@ -365,7 +423,7 @@ impl PlaybackSource {
         self.end = (bounds as u32) as usize;
         if self.linear && (self.phase < start as f64 || self.phase >= self.end as f64) {
             if self.fade.is_some() {
-                self.phase = start as f64;
+                self.relocate(start as f64);
             } else {
                 self.jump(start as f64);
             }
@@ -495,6 +553,7 @@ impl Iterator for PlaybackSource {
                         command & COMMAND_MASK == RESUME,
                     ) {
                         if self.fade.is_some() || !self.started {
+                            self.key_lock.reset();
                             self.phase = position;
                         } else {
                             self.jump(position);
@@ -506,23 +565,36 @@ impl Iterator for PlaybackSource {
                 }
                 // Latch the exit for the entire stereo frame, including
                 // interpolation across Loop Out at fractional speeds.
-                if self.linear && self.repeat.is_some() && self.loop_exit_reached(exit) {
-                    self.linear = false;
-                }
+                self.looping =
+                    self.linear && self.repeat.is_some() && !self.loop_exit_reached(exit);
             }
             if let Some(processor) = &mut self.processor {
                 processor.begin_frame();
             }
         }
         self.started = true;
-        let (end, repeat) = if self.linear {
+        let (end, repeat) = if self.looping {
             (self.end, self.repeat)
         } else {
             (self.frames, None)
         };
-        let mut sample = self.sample(self.phase, end, repeat) * self.gain;
+        if self.channel == 0 {
+            self.key_read = self.key_lock.advance(
+                self.linear && self.control.key_lock.load(Ordering::Relaxed),
+                StretchInput {
+                    samples: &self.samples,
+                    channels: usize::from(self.channels.get()),
+                    position: self.phase,
+                    speed: self.step,
+                    bounds: repeat.unwrap_or(0)..end,
+                },
+            );
+        }
+        let mut sample = self.stretched_sample(self.phase, end, repeat, self.key_read) * self.gain;
         if let Some(fade) = &self.fade {
-            let from = self.sample(fade.phase, self.frames, None) * fade.gain;
+            let from =
+                self.stretched_sample(fade.phase, fade.bounds.0, fade.bounds.1, fade.key_read)
+                    * fade.gain;
             sample += (from - sample) * fade.remaining;
         }
         if let Some(processor) = &mut self.processor {
@@ -649,6 +721,7 @@ pub(super) struct Transport {
     volume: f32,
     speed: f32,
     beat_link: Option<BeatLink>,
+    key_lock: bool,
     wave: Option<WaveDrag>,
     eq: Option<Arc<DeckEq>>,
     peak: Arc<Peak>,
@@ -663,6 +736,7 @@ impl Default for Transport {
             volume: 1.0,
             speed: 1.0,
             beat_link: None,
+            key_lock: false,
             wave: None,
             eq: None,
             peak: Arc::default(),
@@ -1027,6 +1101,17 @@ impl Transport {
         (speed != 0.0).then_some(speed.is_sign_negative())
     }
 
+    pub fn key_locked(&self) -> bool {
+        self.key_lock
+    }
+
+    pub fn set_key_lock(&mut self, enabled: bool) {
+        self.key_lock = enabled;
+        if let Some((_, control)) = &self.playback {
+            control.set_key_lock(enabled);
+        }
+    }
+
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
         if let Some((_, control)) = &self.playback {
@@ -1052,6 +1137,7 @@ impl Transport {
     ) {
         let (player, source) = Player::new();
         player.set_volume(self.volume);
+        control.set_key_lock(self.key_lock);
         if let Some(link) = &self.beat_link {
             control.sync_inbox.send(Some(link.clone()));
         }
@@ -1075,8 +1161,212 @@ impl Transport {
 mod tests {
     use super::*;
 
+    fn tone_level(samples: impl Iterator<Item = f32>, rate: u32, hz: f64) -> f64 {
+        let (cos, sin, count) =
+            samples
+                .enumerate()
+                .fold((0.0, 0.0, 0), |(cos, sin, count), (i, sample)| {
+                    let radians = std::f64::consts::TAU * hz * i as f64 / f64::from(rate);
+                    let (s, c) = radians.sin_cos();
+                    (
+                        cos + f64::from(sample) * c,
+                        sin + f64::from(sample) * s,
+                        count + 1,
+                    )
+                });
+        2.0 * cos.hypot(sin) / f64::from(count)
+    }
+
+    #[test]
+    fn key_lock_keeps_pitch_and_stereo_at_a_synced_tempo() {
+        let rate = nz!(48_000);
+        let tempo = 120.0 / 124.0;
+        let frames = rate.get() * 3;
+        let samples = (0..frames)
+            .flat_map(|frame| {
+                let time = frame as f32 / rate.get() as f32;
+                let tone = |hz: f32| (std::f32::consts::TAU * hz * time).sin();
+                let value = 0.3 * tone(440.0) + 0.2 * tone(220.0);
+                [value, -value * 0.5]
+            })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(2), rate);
+        let control = Arc::new(PlaybackControl::new(2_000, tempo));
+        control.set_key_lock(true);
+        let mut source = audio.source(2_000, None, control.clone());
+        let output = source.by_ref().skip(4_800).take(96_000).collect::<Vec<_>>();
+        let left = || output.iter().step_by(2).copied();
+        assert!(tone_level(left(), rate.get(), 440.0) > 0.22);
+        assert!(tone_level(left(), rate.get(), 220.0) > 0.16);
+        assert!(tone_level(left(), rate.get(), 440.0 * f64::from(tempo)) < 0.08);
+        assert!(
+            output
+                .chunks_exact(2)
+                .all(|pair| (pair[0] * 0.5 + pair[1]).abs() < 0.000_01)
+        );
+        assert_eq!(
+            control.frame(),
+            2_000 + (50_400.0 * f64::from(tempo)) as usize
+        );
+    }
+
+    #[test]
+    fn key_lock_keeps_sub_bass_and_tones_between_dense_attacks() {
+        let rate = nz!(48_000);
+        for (hz, tempo, impulsive) in [(30.0, 0.92, false), (110.0, 0.96, true)] {
+            let samples = (0..144_000)
+                .map(|frame| {
+                    let phase = std::f64::consts::TAU * hz * frame as f64 / 48_000.0;
+                    let click = if impulsive && frame % 2_304 == 0 {
+                        0.6
+                    } else {
+                        0.0
+                    };
+                    0.3 * phase.sin() as f32 + click
+                })
+                .collect();
+            let audio = PreviewAudio::new(samples, nz!(1), rate);
+            let control = Arc::new(PlaybackControl::new(4_800, tempo));
+            control.set_key_lock(true);
+            let output = audio
+                .source(4_800, None, control)
+                .skip(4_800)
+                .take(96_000)
+                .collect::<Vec<_>>();
+            let original = tone_level(output.iter().copied(), rate.get(), hz);
+            let shifted = tone_level(output.iter().copied(), rate.get(), hz * f64::from(tempo));
+            assert!(
+                original > 0.15 && original > shifted * 1.5,
+                "{hz} Hz at {tempo}: {original} vs {shifted}"
+            );
+        }
+    }
+
+    #[test]
+    fn key_lock_matches_a_sustained_surround_center_channel() {
+        let rate = nz!(48_000);
+        let samples = (0..96_000)
+            .flat_map(|frame| {
+                let tone = (std::f32::consts::TAU * 220.0 * frame as f32 / 48_000.0).sin();
+                [0.0, 0.0, 0.3 * tone]
+            })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(3), rate);
+        let control = Arc::new(PlaybackControl::new(0, 1.08));
+        control.set_key_lock(true);
+        let samples = audio.source(0, None, control).skip(7_200).take(144_000);
+        assert!(tone_level(samples.skip(2).step_by(3), rate.get(), 220.0) > 0.22);
+    }
+
+    #[test]
+    fn key_lock_leaves_sharp_attacks_on_the_transport_clock() {
+        let rate = nz!(48_000);
+        let spacing = 24_800;
+        let samples = (0..spacing * 7)
+            .map(|frame| if (frame % spacing) < 18 { 0.8 } else { 0.0 })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(1), rate);
+        let tempo = 120.0 / 124.0;
+        let control = Arc::new(PlaybackControl::new(0, tempo));
+        control.set_key_lock(true);
+        let output = audio
+            .source(0, None, control)
+            .take(144_000)
+            .collect::<Vec<_>>();
+        let onsets = output
+            .windows(2)
+            .enumerate()
+            .filter_map(|(index, pair)| (pair[0] < 0.35 && pair[1] >= 0.35).then_some(index + 1))
+            .collect::<Vec<_>>();
+        assert_eq!(onsets.len(), 5, "{onsets:?}");
+        for (index, actual) in onsets.into_iter().enumerate() {
+            let expected =
+                ((index + 1) as f64 * spacing as f64 / f64::from(tempo)).round() as usize;
+            assert!(actual.abs_diff(expected) <= 2, "{actual} vs {expected}");
+        }
+    }
+
+    #[test]
+    fn toggling_key_lock_keeps_the_live_source_and_the_other_deck_playing() {
+        let rate = nz!(48_000);
+        let tone = |hz: f32| {
+            PreviewAudio::new(
+                (0..96_000)
+                    .map(|frame| {
+                        0.25 * (std::f32::consts::TAU * hz * frame as f32 / 48_000.0).sin()
+                    })
+                    .collect(),
+                nz!(1),
+                rate,
+            )
+        };
+        let (mixer, mut mixed) = rodio::mixer::mixer(nz!(1), rate);
+        let mut master = Transport::default();
+        let mut follower = Transport::default();
+        master.start_player(&mixer, &tone(110.0));
+        follower.set_speed(0.94);
+        follower.start_player(&mixer, &tone(440.0));
+        let control = follower.playback.as_ref().unwrap().1.clone();
+
+        let mut previous = mixed.by_ref().nth(4_799).unwrap();
+        for enabled in [true, false] {
+            follower.set_key_lock(enabled);
+            for sample in mixed.by_ref().take(12_000) {
+                assert!(
+                    (sample - previous).abs() < 0.06,
+                    "{sample} after {previous}"
+                );
+                previous = sample;
+            }
+            assert!(Arc::ptr_eq(
+                &control,
+                &follower.playback.as_ref().unwrap().1
+            ));
+        }
+        assert_eq!(master.frame(), 28_800);
+        assert!((follower.frame() as f64 - 28_800.0 * 0.94).abs() < 2.0);
+        assert!(master.is_playing() && follower.is_playing());
+    }
+
+    #[test]
+    fn key_lock_fades_to_the_direct_read_when_a_loop_starts_at_the_playhead() {
+        let rate = nz!(48_000);
+        let samples = (0..96_000)
+            .map(|frame| {
+                let phase = std::f32::consts::TAU * 440.0 * frame as f32 / 48_000.0;
+                0.3 * phase.sin()
+            })
+            .collect();
+        let audio = PreviewAudio::new(samples, nz!(1), rate);
+        let control = Arc::new(PlaybackControl::new(2_000, 0.94));
+        control.set_key_lock(true);
+        let mut source = audio.source(2_000, None, control.clone());
+        let previous = (0..9_600)
+            .find_map(|_| {
+                let value = source.next().unwrap();
+                let direct = source.sample(source.phase, audio.frames, None);
+                (source.key_read.is_some_and(|read| read.mix > 0.99)
+                    && (value - direct).abs() > 0.25)
+                    .then_some(value)
+            })
+            .expect("direct and stretched phases are different");
+
+        assert!(control.set_loop(LoopFrames::new(control.frame(), 48_000, audio.frames)));
+        let first = source.next().unwrap();
+        assert!((first - previous).abs() < 0.04, "{first} after {previous}");
+    }
+
     #[test]
     fn beat_sync_holds_phase_through_tempo_change_loop_and_jump() {
+        check_live_beat_sync(false);
+    }
+
+    #[test]
+    fn key_lock_preserves_pitch_through_beat_sync_loop_and_exit() {
+        check_live_beat_sync(true);
+    }
+
+    fn check_live_beat_sync(key_locked: bool) {
         use crate::{GridAnchor, TrackPreparation};
 
         let rate = nz!(8_000);
@@ -1089,7 +1379,15 @@ mod tests {
                     } else {
                         0.0
                     };
-                    if left { [click, 0.0] } else { [0.0, click] }
+                    if left {
+                        [click, 0.0]
+                    } else if key_locked {
+                        let phase =
+                            std::f32::consts::TAU * 440.0 * frame as f32 / rate.get() as f32;
+                        [0.0, click + 0.13 * phase.sin()]
+                    } else {
+                        [0.0, click]
+                    }
                 })
                 .collect();
             let preparation = Arc::new(TrackPreparation {
@@ -1117,6 +1415,7 @@ mod tests {
 
         let link = master.beat_link(&a, a_grid, b_grid).unwrap();
         follower.set_beat_sync(Some(link), 120.0 / 124.0);
+        follower.set_key_lock(key_locked);
 
         let assert_aligned = |frames: usize, mixed: &mut dyn Iterator<Item = f32>| {
             let samples = mixed.take(frames * 2).collect::<Vec<_>>();
@@ -1141,6 +1440,28 @@ mod tests {
                 left.iter().zip(&right).all(|(a, b)| a.abs_diff(*b) <= 10),
                 "{left:?} vs {right:?}"
             );
+            if key_locked {
+                // A loop or jump restarts the tone at a new phase. Measure
+                // sustained pitch within each pair of drum hits.
+                let mono = samples
+                    .iter()
+                    .skip(1)
+                    .step_by(2)
+                    .copied()
+                    .collect::<Vec<_>>();
+                for beats in right.windows(2) {
+                    let note = &mono[beats[0] + 256..beats[1] - 256];
+                    let crossings = note
+                        .windows(2)
+                        .enumerate()
+                        .filter(|(_, pair)| pair[0] <= 0.0 && pair[1] > 0.0)
+                        .map(|(i, pair)| i as f64 - f64::from(pair[0] / (pair[1] - pair[0])))
+                        .collect::<Vec<_>>();
+                    let span = crossings.last().unwrap() - crossings[0];
+                    let measured = (crossings.len() - 1) as f64 * f64::from(rate.get()) / span;
+                    assert!((measured - 440.0).abs() < 1.5, "measured {measured} Hz");
+                }
+            }
         };
         assert_aligned(9_600, &mut mixed);
 
@@ -1167,7 +1488,9 @@ mod tests {
             .beat_jump(target, Some(shifted), &b, &mut output)
             .unwrap();
         assert_aligned(12_400, &mut mixed);
-        follower.exit_loop();
+        assert!(follower.queue_loop_exit(shifted.end));
+        assert_aligned(20_000, &mut mixed);
+        assert_eq!(follower.loop_frames(), None);
         follower.set_beat_sync(None, ratio);
         master.set_speed(0.98);
         let before = follower.frame();

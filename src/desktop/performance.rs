@@ -791,6 +791,7 @@ impl PreviewDeck {
         };
         let playing = channel.transport.is_playing();
         let following = self.performance.following(side);
+        let key_locked = channel.transport.key_locked();
         let speed = self.performance.speed(side);
         let tempo = if following {
             speed - 1.0
@@ -872,29 +873,57 @@ impl PreviewDeck {
                     .flex()
                     .items_center()
                     .gap_1()
-                    .when(following, |row| row.opacity(0.6))
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
+                            .when(following, |label| label.opacity(0.6))
                             .child(format!("Tempo {:+.2}%", tempo * 100.0)),
                     )
-                    .child(div().flex_1().min_w_0().child(self.mixer_slider(
-                        Fader::Tempo(side),
-                        ((tempo / channel.tempo_range + 1.0) / 2.0).clamp(0.0, 1.0),
-                        cx,
-                    )))
                     .child(
-                        icon_button("reset-tempo", Icon::Reset, "Reset tempo").on_click(
-                            cx.listener(move |deck, _, _, cx| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .when(following, |slider| slider.opacity(0.6))
+                            .child(self.mixer_slider(
+                                Fader::Tempo(side),
+                                ((tempo / channel.tempo_range + 1.0) / 2.0).clamp(0.0, 1.0),
+                                cx,
+                            )),
+                    )
+                    .child(
+                        icon_button("reset-tempo", Icon::Reset, "Reset tempo")
+                            .when(following, |button| button.opacity(0.6).cursor_default())
+                            .on_click(cx.listener(move |deck, _, _, cx| {
                                 if deck.performance.active {
                                     deck.performance.reset_tempo(side);
                                     cx.notify();
                                 }
-                            }),
-                        ),
+                            })),
                     )
-                    .child(div().text_xs().px_1().text_color(rgb(MUTED)).child("Bend"))
+                    .child(
+                        header_button("key-lock", "Key Lock")
+                            .h_6()
+                            .px_1()
+                            .text_xs()
+                            .when(key_locked, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(move |deck, _, window, cx| {
+                                deck.table_focus.focus(window);
+                                deck.performance.target = side;
+                                let transport =
+                                    &mut deck.performance.channels[side as usize].transport;
+                                transport.set_key_lock(!transport.key_locked());
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .px_1()
+                            .text_color(rgb(MUTED))
+                            .when(following, |label| label.opacity(0.6))
+                            .child("Bend"),
+                    )
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
@@ -979,6 +1008,9 @@ impl PreviewDeck {
         };
         icon_button(id, glyph, label)
             .w_6()
+            .when(self.performance.following(side), |button| {
+                button.opacity(0.6).cursor_default()
+            })
             .when(
                 self.performance.bending == Some((side, direction)),
                 |button| button.bg(rgb(SELECTED)),
