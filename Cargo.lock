@@ -490,6 +490,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "beat-grid"
+version = "0.1.0"
+
+[[package]]
 name = "bindgen"
 version = "0.71.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6546,6 +6550,7 @@ name = "wavebox"
 version = "0.1.0"
 dependencies = [
  "baken-export",
+ "beat-grid",
  "diesel",
  "gpui",
  "hound",
@@ -6556,6 +6561,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "symphonia 0.5.5",
  "tempfile",
  "url",
 ]

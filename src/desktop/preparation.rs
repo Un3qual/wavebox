@@ -1,4 +1,6 @@
-use std::{sync::Arc, time::Duration};
+use std::{fs::File, path::Path, sync::Arc, time::Duration};
+
+use rodio::{Decoder, Source};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, point,
@@ -11,7 +13,7 @@ use crate::{
 };
 
 use super::{
-    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, TextField, TrackId, WARNING, clock,
+    ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, TextField, TrackId, WARNING, clock,
     header_button, loops::LoopEditor,
 };
 
@@ -45,6 +47,7 @@ pub(super) struct Editor {
     cue: CueTarget,
     anchor: usize,
     pub(super) saving: bool,
+    analyzing: bool,
     generation: u64,
     pub(super) loops: LoopEditor,
     notice: Option<String>,
@@ -59,6 +62,7 @@ impl Editor {
             cue: CueTarget::Hot(0),
             anchor: 0,
             saving: false,
+            analyzing: false,
             generation: 0,
             loops: LoopEditor::default(),
             notice: None,
@@ -278,7 +282,7 @@ impl PreviewDeck {
             .unwrap_or(120.0);
         self.editor
             .tempo
-            .update(cx, |field, cx| field.set_text(value.to_string(), cx));
+            .update(cx, |field, cx| field.set_text(format!("{value:.4}"), cx));
     }
 
     pub(super) fn playhead_us(&self) -> Option<i64> {
@@ -475,8 +479,53 @@ impl PreviewDeck {
             self.change_downbeat(false, cx);
             return;
         };
+        if self.editor.tempo.read(cx).text == format!("{:.4}", anchor.bpm) {
+            return;
+        }
         anchor.bpm = bpm;
         self.save_preparation(edited, SelectAfterSave::Grid(self.editor.anchor), cx);
+    }
+
+    fn analyze_grid(&mut self, cx: &mut Context<Self>) {
+        if self.editor.analyzing || self.preparation().is_none_or(|prep| !prep.grid.is_empty()) {
+            return;
+        }
+        let Some(loaded) = &self.loaded else { return };
+        let (TrackId::Catalog(id), Media::Local(media)) = (loaded.track.id, &loaded.track.media)
+        else {
+            return;
+        };
+        let catalog = self.library.path.clone();
+        let media = media.clone();
+        self.editor.analyzing = true;
+        self.editor.notice = None;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { analyze_and_save_grid(&catalog, id, &media) })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.editor.analyzing = false;
+                let is_loaded = deck
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));
+                match result {
+                    Ok(preparation) => {
+                        deck.show_saved_preparation(id, preparation);
+                        if is_loaded {
+                            deck.reset_anchor(cx);
+                            deck.editor.notice = Some("Beatgrid saved. Review beat 1.".into());
+                        }
+                    }
+                    Err(error) if is_loaded => deck.editor.notice = Some(error.to_string()),
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(super) fn preparation_notice(&mut self, notice: &str, cx: &mut Context<Self>) {
@@ -864,6 +913,19 @@ impl PreviewDeck {
                             .text_color(rgb(MUTED))
                             .child(summary),
                     )
+                    .when(prep.grid.is_empty(), |row| {
+                        row.child(
+                            header_button(
+                                "analyze-grid",
+                                if self.editor.analyzing {
+                                    "Analyzing…"
+                                } else {
+                                    "Analyze BPM"
+                                },
+                            )
+                            .on_click(self.edit_click(cx, |deck, cx| deck.analyze_grid(cx))),
+                        )
+                    })
                     .child(div().text_xs().text_color(rgb(MUTED)).child("BPM"))
                     .child(div().w(px(86.0)).child(self.editor.tempo.clone()))
                     .child(
@@ -894,6 +956,34 @@ impl PreviewDeck {
                     }),
             )
     }
+}
+
+fn analyze_and_save_grid(
+    catalog: &Path,
+    id: i64,
+    media: &Path,
+) -> Result<TrackPreparation, Box<dyn std::error::Error + Send + Sync>> {
+    if !catalog_track_preparation(catalog, id)?.grid.is_empty() {
+        return Err("This track already has a beatgrid.".into());
+    }
+    let decoder = Decoder::try_from(File::open(media)?)?;
+    let channels = usize::from(decoder.channels().get());
+    let rate = decoder.sample_rate().get();
+    let estimate = beat_grid::detect_pulse(decoder, channels, rate)?;
+    let anchors = [GridAnchor {
+        start_us: (estimate.grid.first_beat * 1_000_000.0).round() as i64,
+        bpm: estimate.grid.bpm,
+        meter: "4/4".into(),
+        beat: 1,
+    }];
+    save_track_preparation(
+        catalog,
+        id,
+        PreparationEdit::Grid {
+            before: &[],
+            after: &anchors,
+        },
+    )
 }
 
 #[cfg(test)]

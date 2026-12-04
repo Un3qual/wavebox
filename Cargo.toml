@@ -6,8 +6,11 @@ license = "GPL-3.0-only"
 publish = false
 default-run = "wavebox-export-fixture"
 
+[workspace]
+members = ["crates/beat-grid"]
+
 [features]
-desktop = ["dep:gpui", "dep:rodio"]
+desktop = ["dep:gpui", "rodio/playback"]
 
 [[bin]]
 name = "wavebox"
@@ -17,17 +20,19 @@ required-features = ["desktop"]
 [dependencies]
 # This release has a hardware-tested DeviceSQL writer and no SQLite dependency.
 baken-export = "=4.3.0"
+beat-grid = { path = "crates/beat-grid" }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 hound = "3.5"
 rbox = { version = "=0.3.2", default-features = false, features = ["device-library", "one-library", "anlz", "bundled-vendored-openssl"] }
 rodio = { version = "=0.22.2", default-features = false, features = [
-    "playback", "wav", "mp3", "flac", "mp4", "symphonia-alac", "symphonia-aiff",
-], optional = true }
+    "wav", "mp3", "flac", "mp4", "symphonia-alac", "symphonia-aiff",
+] }
 roxmltree = "0.20"
 same-file = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
+symphonia = { version = "=0.5.5", default-features = false }
 tempfile = "3.27"
 url = "2.5"
