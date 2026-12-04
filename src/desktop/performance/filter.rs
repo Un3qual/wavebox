@@ -129,9 +129,6 @@ impl PreviewDeck {
 
         div()
             .flex_none()
-            .pl_2()
-            .border_l_1()
-            .border_color(rgb(LINE))
             .flex()
             .flex_col()
             .items_center()

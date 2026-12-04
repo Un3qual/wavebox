@@ -255,6 +255,8 @@ struct PreviewDeck {
     error: Option<String>,
 }
 
+const TRACK_NUMBER_WIDTH: f32 = 36.0;
+
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
         let search =
@@ -546,181 +548,157 @@ impl PreviewDeck {
 
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let loaded = self.loaded.as_ref();
-        let title = loaded.map_or("Preview deck", |loaded| &loaded.track.title);
+        let title = loaded.map_or("Preview", |loaded| &loaded.track.title);
         let details = loaded
-            .map(|loaded| {
+            .into_iter()
+            .flat_map(|loaded| {
                 [
                     loaded.track.artist.as_deref(),
                     loaded.track.album.as_deref(),
                 ]
             })
-            .into_iter()
-            .flatten()
             .flatten()
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let mut deck = div()
+        let header = div().flex().items_center().gap_2().child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(title.to_owned()),
+                )
+                .when(!details.is_empty(), |column| {
+                    column.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(details),
+                    )
+                }),
+        );
+        let deck = div()
             .flex_none()
-            .h(px(244.0))
+            .h(px(194.0))
             .flex()
             .flex_col()
-            .px_6()
-            .py_3()
-            .gap_2()
-            .mx_3()
-            .rounded_xl()
-            .overflow_hidden()
-            .bg(glass())
-            .border_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(24.0))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .pr_3()
-                            .min_w_0()
-                            .truncate()
-                            .child(title.to_owned()),
-                    )
-                    .when(!details.is_empty(), |bar| {
-                        bar.child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(details),
-                        )
-                    })
-                    .when(loaded.is_some(), |bar| {
-                        bar.child(
-                            icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
-                                .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
-                                .ml_auto()
-                                .flex_none()
-                                .on_click(cx.listener(|deck, _, _, cx| {
-                                    deck.editor.open = !deck.editor.open;
-                                    cx.notify();
-                                })),
-                        )
-                    }),
-            );
-        if let Some(loaded) = loaded {
-            let audio = &loaded.audio;
-            let frame = self.transport.frame();
-            let playing = self.transport.is_playing();
-            let played = frame as f64 / audio.frames as f64;
-            let range = self.preview_wave.follow(played);
-            let duration = audio.duration_at(audio.frames).as_secs_f64();
-            deck = deck
-                .child(self.waveform(loaded, range, played, cx))
-                .child(
-                    div()
-                        .relative()
-                        .h_4()
-                        .font_family("Menlo")
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .children((0..=4).filter_map(|i| {
-                            let x = f64::from(i) / 4.0;
-                            let position = range.start + x * range.span;
-                            if !(-1e-9..=1.0 + 1e-9).contains(&position) {
-                                return None;
-                            }
-                            let time = Duration::from_secs_f64(position.clamp(0.0, 1.0) * duration);
-                            let label = clock(time, range.span * duration < 8.0);
-                            Some(div().absolute().top_0().child(label).map(|label| {
-                                match i {
-                                    0 => label.left_0(),
-                                    4 => label.right_0(),
-                                    _ => label
-                                        .left(relative(x as f32))
-                                        .w(px(88.0))
-                                        .ml(px(-44.0))
-                                        .text_center(),
-                                }
-                            }))
-                        })),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(
-                            play_button("play-pause", playing)
-                                .on_click(cx.listener(|deck, _, _, cx| deck.toggle(cx))),
-                        )
-                        .child(
-                            icon_button("to-start", Icon::Start, "Go to start")
-                                .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
-                        )
-                        .when(self.transport.loop_frames().is_some(), |bar| {
-                            bar.child(
-                                icon_button("stop-preview-loop", Icon::ExitLoop, "Exit loop")
-                                    .text_color(rgb(ACCENT))
-                                    .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
-                            )
-                        })
-                        .child(
-                            div()
-                                .font_family("Menlo")
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(format!(
-                                    "{} / {}",
-                                    clock(audio.duration_at(frame), true),
-                                    clock(audio.duration_at(audio.frames), false)
-                                )),
-                        )
-                        .when(self.load.is_some(), |bar| {
-                            bar.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(rgb(MUTED))
-                                    .child("Loading track…"),
-                            )
-                        })
-                        .when_some(self.error.clone(), |bar, error| {
-                            bar.child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_sm()
-                                    .text_color(rgb(WARNING))
-                                    .child(error),
-                            )
-                        }),
-                );
-        } else {
-            deck = deck.child(
+            .px_3()
+            .py_2()
+            .gap_1();
+        let Some(loaded) = loaded else {
+            let message = self.error.as_deref().unwrap_or(if self.load.is_some() {
+                "Loading track…"
+            } else {
+                "Load a track to preview it"
+            });
+            return deck.child(header.h_8()).child(
                 div()
                     .flex_1()
                     .min_h_0()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(rgb(SURFACE))
+                    .bg(rgb(WELL))
                     .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
                     .text_sm()
                     .px_4()
-                    .child(if let Some(error) = &self.error {
-                        div().truncate().child(error.clone())
-                    } else if self.load.is_some() {
-                        div().child("Loading track…")
-                    } else {
-                        div().child("Load a track to preview it")
-                    }),
+                    .child(div().truncate().child(message.to_owned())),
             );
-        }
-        deck
+        };
+        let audio = &loaded.audio;
+        let frame = self.transport.frame();
+        let playing = self.transport.is_playing();
+        let played = frame as f64 / audio.frames as f64;
+        let range = self.preview_wave.follow(played);
+        let duration = audio.duration_at(audio.frames).as_secs_f64();
+        let header = header
+            .child(
+                div()
+                    .flex_none()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(format!(
+                        "{} / {}",
+                        clock(audio.duration_at(frame), true),
+                        clock(audio.duration_at(audio.frames), false)
+                    )),
+            )
+            .child(
+                play_button("play-pause", playing)
+                    .on_click(cx.listener(|deck, _, _, cx| deck.toggle(cx))),
+            )
+            .child(
+                icon_button("to-start", Icon::Start, "Go to start")
+                    .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
+            )
+            .when(self.transport.loop_frames().is_some(), |bar| {
+                bar.child(
+                    icon_button("stop-preview-loop", Icon::ExitLoop, "Exit loop")
+                        .text_color(rgb(ACCENT))
+                        .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
+                )
+            })
+            .child(
+                icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
+                    .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.editor.open = !deck.editor.open;
+                        cx.notify();
+                    })),
+            );
+
+        deck.child(header)
+            .child(self.waveform(loaded, range, played, cx))
+            .child(
+                div()
+                    .relative()
+                    .h_4()
+                    .font_family("Menlo")
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .children((0..=4).filter_map(|i| {
+                        let x = f64::from(i) / 4.0;
+                        let position = range.start + x * range.span;
+                        if !(-1e-9..=1.0 + 1e-9).contains(&position) {
+                            return None;
+                        }
+                        let time = Duration::from_secs_f64(position.clamp(0.0, 1.0) * duration);
+                        let label = clock(time, range.span * duration < 8.0);
+                        Some(div().absolute().top_0().child(label).map(|label| {
+                            match i {
+                                0 => label.left_0(),
+                                4 => label.right_0(),
+                                _ => label
+                                    .left(relative(x as f32))
+                                    .w(px(88.0))
+                                    .ml(px(-44.0))
+                                    .text_center(),
+                            }
+                        }))
+                    })),
+            )
+            .when_some(
+                self.error
+                    .as_deref()
+                    .or(self.load.is_some().then_some("Loading track…")),
+                |panel, message| {
+                    panel.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(WARNING))
+                            .child(message.to_owned()),
+                    )
+                },
+            )
     }
 
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -736,9 +714,9 @@ impl PreviewDeck {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .px_4()
-                    .h(px(54.0))
+                    .gap_2()
+                    .px_3()
+                    .h(px(41.0))
                     .flex_none()
                     .child(
                         div()
@@ -789,21 +767,21 @@ impl PreviewDeck {
                 div()
                     .flex()
                     .items_center()
-                    .h_7()
-                    .px_4()
+                    .h_6()
+                    .px_3()
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .bg(rgb(SURFACE))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(div().w(px(36.0)).child("#"))
+                    .child(div().w(px(TRACK_NUMBER_WIDTH)).flex_none().child("#"))
                     .child(track_columns(
                         "Title".into(),
                         "Artist".into(),
                         "Album".into(),
                     ))
-                    .child(div().w(px(58.0)).child("BPM"))
-                    .child(div().w(px(84.0)).child("Status")),
+                    .child(div().w(px(48.0)).child("BPM"))
+                    .child(div().w(px(78.0)).child("Status")),
             );
         let mut rows = div()
             .flex_1()
@@ -852,8 +830,8 @@ impl PreviewDeck {
         table.child(
             div()
                 .flex_none()
-                .h_7()
-                .px_4()
+                .h_6()
+                .px_3()
                 .flex()
                 .items_center()
                 .border_t_1()
@@ -903,8 +881,9 @@ impl PreviewDeck {
             .flex()
             .w_full()
             .items_center()
-            .h_9()
-            .px_4()
+            .h_7()
+            .text_sm()
+            .px_3()
             .border_b_1()
             .border_color(rgb(LINE))
             .cursor_pointer()
@@ -912,7 +891,9 @@ impl PreviewDeck {
             .hover(|row| row.bg(rgb(if selected { SELECTED } else { HOVER })))
             .child(
                 div()
-                    .w(px(36.0))
+                    .w(px(TRACK_NUMBER_WIDTH))
+                    .flex_none()
+                    .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child((index + 1).to_string()),
@@ -924,14 +905,15 @@ impl PreviewDeck {
             ))
             .child(
                 div()
-                    .w(px(58.0))
+                    .w(px(48.0))
+                    .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child(track.bpm.map(|bpm| bpm.to_string()).unwrap_or_default()),
             )
             .child(
                 div()
-                    .w(px(84.0))
+                    .w(px(78.0))
                     .text_xs()
                     .text_color(rgb(if loaded { ACCENT } else { WARNING }))
                     .child(status),
@@ -963,10 +945,17 @@ fn track_columns(
         .min_w_0()
         .flex()
         .items_center()
-        .child(div().w_2_5().min_w_0().pr_3().truncate().child(title))
         .child(
             div()
-                .w_1_3()
+                .w(relative(0.46))
+                .min_w_0()
+                .pr_3()
+                .truncate()
+                .child(title),
+        )
+        .child(
+            div()
+                .w(relative(0.26))
                 .min_w_0()
                 .pr_3()
                 .truncate()
@@ -985,7 +974,12 @@ fn track_columns(
 }
 
 impl Render for PreviewDeck {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let waveform_height = if window.viewport_size().height < px(600.0) {
+            px(36.0)
+        } else {
+            px(43.0)
+        };
         div()
             .size_full()
             .flex()
@@ -1052,11 +1046,20 @@ impl Render for PreviewDeck {
             }))
             .child(self.render_mode_bar(cx))
             .when(self.performance.active, |view| {
-                view.child(self.render_performance(cx))
+                view.child(self.render_performance(waveform_height, cx))
             })
             .when(!self.performance.active, |view| {
-                view.child(self.render_deck(cx))
-                    .when(self.editor.open, |view| view.child(self.render_editor(cx)))
+                view.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .flex_col()
+                        .bg(glass())
+                        .child(self.render_deck(cx))
+                        .when(self.editor.open, |workspace| {
+                            workspace.child(self.render_editor(cx))
+                        }),
+                )
             })
             .when_some(self.library.message.clone(), |view, message| {
                 view.child(
@@ -1073,11 +1076,8 @@ impl Render for PreviewDeck {
                 div()
                     .flex_1()
                     .min_h_0()
-                    .mt_3()
-                    .mx_3()
-                    .rounded_t_xl()
                     .overflow_hidden()
-                    .border_1()
+                    .border_t_1()
                     .border_color(rgb(LINE))
                     .flex()
                     .child(self.library_panel(cx))

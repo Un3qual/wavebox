@@ -40,9 +40,8 @@ impl Level {
         before != (self.db, self.clipping)
     }
 
-    pub fn render(&self, label: &'static str, show_clip: bool) -> impl IntoElement {
-        let fraction = ((self.db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
-        let level = if self.db <= FLOOR_DB {
+    pub fn reading(&self) -> String {
+        if self.db <= FLOOR_DB {
             "−∞ dB".to_owned()
         } else {
             let db = self.db.round() as i32;
@@ -51,47 +50,39 @@ impl Level {
             } else {
                 format!("{db} dB")
             }
-        };
+        }
+    }
+
+    pub fn vertical(&self) -> impl IntoElement {
+        let fraction = ((self.db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
         div()
-            .flex()
-            .w_full()
-            .min_w_0()
-            .items_center()
-            .gap_2()
+            .relative()
+            .w(px(6.0))
+            .h_full()
+            .overflow_hidden()
+            .rounded_sm()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(WELL))
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(relative(fraction))
+                    .bg(rgb(ACCENT)),
+            )
+    }
+
+    pub fn clip_indicator(&self) -> impl IntoElement {
+        div()
+            .px_1()
+            .rounded_sm()
             .text_xs()
-            .child(div().flex_none().text_color(rgb(MUTED)).child(label))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h(px(7.0))
-                    .overflow_hidden()
-                    .rounded_full()
-                    .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(WELL))
-                    .child(div().w(relative(fraction)).h_full().bg(rgb(ACCENT))),
-            )
-            .child(
-                div()
-                    .w(px(47.0))
-                    .flex_none()
-                    .text_right()
-                    .font_family("Menlo")
-                    .text_color(rgb(MUTED))
-                    .child(level),
-            )
-            .when(show_clip, |row| {
-                row.child(
-                    div()
-                        .flex_none()
-                        .px_1p5()
-                        .rounded_sm()
-                        .bg(rgb(if self.clipping { ACCENT } else { SELECTED }))
-                        .text_color(rgb(if self.clipping { WELL } else { MUTED }))
-                        .child("CLIP"),
-                )
-            })
+            .bg(rgb(if self.clipping { ACCENT } else { SELECTED }))
+            .text_color(rgb(if self.clipping { WELL } else { MUTED }))
+            .child("CLIP")
     }
 }
 

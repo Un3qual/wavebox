@@ -630,17 +630,13 @@ impl PreviewDeck {
     pub(super) fn render_editor(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
             .flex_none()
-            .px_6()
+            .px_3()
             .py_2()
             .gap_1()
             .flex()
             .flex_col()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .mx_3()
-            .mt_2()
-            .rounded_lg()
-            .bg(super::glass());
+            .border_t_1()
+            .border_color(rgb(LINE));
         let Some(prep) = self.preparation() else {
             return panel.child(
                 div().h_8().text_sm().text_color(rgb(MUTED)).child(
@@ -658,6 +654,7 @@ impl PreviewDeck {
             .gap_2()
             .child(
                 header_button("prepare-cues", "Cues")
+                    .h_7()
                     .when(self.editor.tab == Tab::Cues, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
@@ -668,6 +665,7 @@ impl PreviewDeck {
             )
             .child(
                 header_button("prepare-loops", "Loops")
+                    .h_7()
                     .when(self.editor.tab == Tab::Loops, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
@@ -678,6 +676,7 @@ impl PreviewDeck {
             )
             .child(
                 header_button("prepare-grid", "Beatgrid")
+                    .h_7()
                     .when(self.editor.tab == Tab::Beatgrid, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })

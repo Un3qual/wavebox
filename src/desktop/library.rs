@@ -268,7 +268,7 @@ impl PreviewDeck {
         };
 
         div()
-            .w(px(214.0))
+            .w(px(184.0))
             .flex_none()
             .min_h_0()
             .flex()
@@ -278,8 +278,8 @@ impl PreviewDeck {
             .border_color(rgb(LINE))
             .child(
                 div()
-                    .h(px(54.0))
-                    .px_4()
+                    .h(px(41.0))
+                    .px_3()
                     .flex()
                     .items_center()
                     .gap_2()
@@ -302,6 +302,9 @@ impl PreviewDeck {
                 } else {
                     super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox XML")
                         .w_full()
+                        .px_1()
+                        .h_7()
+                        .text_xs()
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx)))
                 },
             ))
@@ -315,9 +318,10 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .items_center()
         .justify_between()
         .gap_3()
-        .px_3()
-        .h_8()
-        .rounded_md()
+        .px_2()
+        .h_7()
+        .text_sm()
+        .rounded_sm()
         .border_b_1()
         .border_color(rgb(LINE))
         .cursor_pointer()

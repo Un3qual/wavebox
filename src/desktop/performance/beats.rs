@@ -177,10 +177,10 @@ impl PreviewDeck {
         let ready = has_grid && channel.load.is_none();
         let active = channel.transport.loop_frames().is_some();
         let exit_pending = channel.transport.loop_exit_pending();
-        let mut row = div().flex().items_center().gap_1();
+        let mut counts = div().flex().items_center().gap_1();
         if has_grid {
             for (count, label) in BEAT_COUNTS {
-                row = row.child(
+                counts = counts.child(
                     header_button(label, label)
                         .h_6()
                         .w(px(20.0))
@@ -198,8 +198,28 @@ impl PreviewDeck {
                 );
             }
         } else {
-            row = row.child(div().text_xs().text_color(rgb(MUTED)).child("No beatgrid"));
+            counts = counts.child(div().text_xs().text_color(rgb(MUTED)).child("No beatgrid"));
         }
+        let quantize = header_button("quantize", "Quantize")
+            .h_6()
+            .px_1()
+            .text_xs()
+            .when(channel.quantize, |button| button.bg(rgb(SELECTED)))
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                deck.table_focus.focus(window);
+                deck.performance.target = side;
+                let channel = &mut deck.performance.channels[side as usize];
+                channel.quantize = !channel.quantize;
+                if !channel.quantize {
+                    channel.transport.cancel_loop_exit();
+                }
+                cx.notify();
+            }));
+        let mut commands = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(div().text_xs().text_color(rgb(MUTED)).child("Jump"));
         for (id, icon, label, action) in [
             (
                 "beat-back",
@@ -220,7 +240,11 @@ impl PreviewDeck {
                 BeatAction::Loop,
             ),
         ] {
-            row = row.child(
+            if matches!(action, BeatAction::Loop) {
+                commands =
+                    commands.child(div().ml_2().text_xs().text_color(rgb(MUTED)).child("Loop"));
+            }
+            commands = commands.child(
                 loop_button(
                     id,
                     icon,
@@ -234,7 +258,7 @@ impl PreviewDeck {
                 .w_6(),
             );
         }
-        row.child(
+        let commands = commands.child(
             loop_button(
                 "perf-exit-loop",
                 Icon::ExitLoop,
@@ -254,24 +278,21 @@ impl PreviewDeck {
             .when(exit_pending, |button| {
                 button.border_1().border_color(rgb(MUTED))
             }),
-        )
-        .child(
-            header_button("quantize", "Quantize")
-                .h_6()
-                .px_1()
-                .text_xs()
-                .when(channel.quantize, |button| button.bg(rgb(SELECTED)))
-                .on_click(cx.listener(move |deck, _, window, cx| {
-                    deck.table_focus.focus(window);
-                    deck.performance.target = side;
-                    let channel = &mut deck.performance.channels[side as usize];
-                    channel.quantize = !channel.quantize;
-                    if !channel.quantize {
-                        channel.transport.cancel_loop_exit();
-                    }
-                    cx.notify();
-                })),
-        )
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(counts)
+                    .child(quantize),
+            )
+            .child(commands)
     }
 }
 

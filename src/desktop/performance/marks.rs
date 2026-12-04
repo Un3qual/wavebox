@@ -270,7 +270,7 @@ impl PreviewDeck {
                     .gap_1()
                     .child(
                         div()
-                            .pr_1()
+                            .flex_none()
                             .text_xs()
                             .text_color(rgb(MUTED))
                             .child("Hot cues"),
@@ -293,7 +293,10 @@ impl PreviewDeck {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .size(px(26.0))
+                            .flex_1()
+                            .min_w_0()
+                            .max_w(px(40.0))
+                            .h_7()
                             .rounded_sm()
                             .border_1()
                             .border_color(rgb(if is_loop { LOOP_COLOR } else { LINE }))
@@ -372,7 +375,7 @@ pub(super) fn loop_button(
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let button = icon_button(id, glyph, label).h_6();
+    let button = icon_button(id, glyph, label).h_6().w_6();
     if enabled {
         button.on_click(handler)
     } else {

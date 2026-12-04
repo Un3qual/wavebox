@@ -2,6 +2,7 @@ mod beats;
 mod filter;
 mod marks;
 mod meter;
+mod mixer;
 mod sync;
 
 use std::{sync::Arc, time::Instant};
@@ -20,6 +21,7 @@ use super::{
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock, glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::paint_marks,
+    style::ControlHint,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
 };
 
@@ -42,6 +44,13 @@ impl Side {
         match self {
             Self::A => Self::B,
             Self::B => Self::A,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::A => "A",
+            Self::B => "B",
         }
     }
 
@@ -513,7 +522,7 @@ impl PreviewDeck {
         };
         div()
             .flex_none()
-            .h(px(52.0))
+            .h(px(44.0))
             .flex()
             .items_center()
             .px_4()
@@ -570,26 +579,26 @@ impl PreviewDeck {
             ))
     }
 
-    pub(super) fn render_performance(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_performance(
+        &self,
+        waveform_height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .mx_3()
-            .rounded_xl()
-            .overflow_hidden()
             .bg(glass())
-            .border_1()
-            .border_color(rgb(LINE))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .px_4()
-                    .py_2()
+                    .px_3()
+                    .py_1p5()
                     .gap_1()
-                    .child(self.render_wave_lane(Side::A, cx))
-                    .child(self.render_wave_lane(Side::B, cx)),
+                    .bg(rgb(WELL))
+                    .child(self.render_wave_lane(Side::A, waveform_height, cx))
+                    .child(self.render_wave_lane(Side::B, waveform_height, cx)),
             )
             .child(
                 div()
@@ -597,49 +606,13 @@ impl PreviewDeck {
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .child(self.render_channel(Side::A, cx))
-                    .child(div().w(px(1.0)).bg(rgb(LINE)))
+                    .child(self.render_mixer(cx))
                     .child(self.render_channel(Side::B, cx)),
-            )
-            .child(
-                div()
-                    .h_10()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_4()
-                    .gap_4()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Crossfader"))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("A"))
-                            .child(div().max_w(px(230.0)).flex_1().min_w_0().child(
-                                self.mixer_slider(
-                                    Fader::Crossfader,
-                                    self.performance.crossfader,
-                                    cx,
-                                ),
-                            ))
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("B")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .max_w(px(360.0))
-                            .min_w_0()
-                            .child(self.performance.master.render("Master", true)),
-                    ),
             )
             .when_some(self.performance.output_error.clone(), |panel, error| {
                 panel.child(
                     div()
-                        .px_4()
+                        .px_3()
                         .pb_1()
                         .text_xs()
                         .text_color(rgb(WARNING))
@@ -648,27 +621,33 @@ impl PreviewDeck {
             })
     }
 
-    fn render_wave_lane(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_wave_lane(
+        &self,
+        side: Side,
+        height: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let mut lane = div().flex().items_center().h(px(48.0)).gap_2().child(
+        let mut lane = div().flex().items_center().h(height).gap_2().child(
             div()
-                .w_5()
+                .w_4()
                 .text_xs()
-                .text_color(rgb(MUTED))
-                .child(match side {
-                    Side::A => "A",
-                    Side::B => "B",
-                }),
+                .text_center()
+                .font_family("Menlo")
+                .text_color(rgb(if self.performance.target == side {
+                    ACCENT
+                } else {
+                    MUTED
+                }))
+                .child(side.label()),
         );
         let surface = div()
             .h_full()
             .flex_1()
             .min_w_0()
-            .rounded_md()
+            .rounded_sm()
             .overflow_hidden()
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(WELL));
+            .bg(rgb(0x17171a));
         if let Some(loaded) = &channel.loaded {
             let audio = &loaded.audio;
             let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
@@ -736,19 +715,7 @@ impl PreviewDeck {
                     ),
             );
         } else {
-            lane = lane.child(
-                surface
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(if channel.load.is_some() {
-                        "Loading track…"
-                    } else {
-                        "Load a track"
-                    }),
-            );
+            lane = lane.child(surface);
         }
         lane
     }
@@ -756,14 +723,24 @@ impl PreviewDeck {
     fn render_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let target = self.performance.target == side;
-        let mut title = div()
+        let loaded = channel.loaded.as_ref();
+        let title = loaded.map_or("No track loaded", |loaded| &loaded.track.title);
+        let artist = loaded
+            .and_then(|loaded| loaded.track.artist.as_deref())
+            .filter(|artist| !artist.is_empty());
+        let title = div()
             .flex()
             .items_center()
             .gap_2()
             .child(
-                header_button("choose-deck", side.deck())
+                header_button("choose-deck", side.label())
+                    .size(px(26.0))
                     .px_0()
+                    .font_family("Menlo")
+                    .text_xs()
                     .text_color(rgb(if target { ACCENT } else { MUTED }))
+                    .when(target, |button| button.bg(rgb(SELECTED)))
+                    .tooltip(move |_, cx| cx.new(|_| ControlHint(side.deck())).into())
                     .on_click(cx.listener(move |deck, _, window, cx| {
                         deck.performance.target = side;
                         deck.table_focus.focus(window);
@@ -771,12 +748,27 @@ impl PreviewDeck {
                     })),
             )
             .child(
-                div().min_w_0().flex_1().truncate().text_sm().child(
-                    channel
-                        .loaded
-                        .as_ref()
-                        .map_or("".into(), |loaded| loaded.track.title.clone()),
-                ),
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .truncate()
+                            .child(title.to_owned()),
+                    )
+                    .when_some(artist, |column, artist| {
+                        column.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(artist.to_owned()),
+                        )
+                    }),
             );
         let panel = div()
             .id(side.deck())
@@ -785,20 +777,24 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .gap_1()
-            .px_4()
+            .px_3()
             .py_2();
-        let Some(loaded) = &channel.loaded else {
-            return panel
-                .child(title)
-                .when_some(channel.error.clone(), |panel, error| {
+        let Some(loaded) = loaded else {
+            return panel.child(title.h(px(36.0))).when_some(
+                channel
+                    .error
+                    .as_deref()
+                    .or(channel.load.is_some().then_some("Loading track…")),
+                |panel, status| {
                     panel.child(
                         div()
-                            .text_xs()
-                            .text_color(rgb(WARNING))
                             .truncate()
-                            .child(error),
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(status.to_owned()),
                     )
-                });
+                },
+            );
         };
         let playing = channel.transport.is_playing();
         let following = self.performance.following(side);
@@ -818,20 +814,29 @@ impl PreviewDeck {
             .and_then(|prep| bpm_at(&prep.grid, position.as_micros() as i64))
             .or(loaded.track.bpm)
             .map(|bpm| bpm * f64::from(speed));
-        title = title.child(self.render_sync_controls(side, cx)).child(
+        let title = title.h(px(36.0)).child(
             div()
-                .text_sm()
+                .flex_none()
+                .flex()
+                .items_baseline()
+                .gap_1()
                 .font_family("Menlo")
-                .text_color(rgb(ACCENT))
-                .child(bpm.map_or_else(|| "— BPM".to_owned(), |bpm| format!("{bpm:.2} BPM"))),
+                .child(
+                    div()
+                        .text_base()
+                        .text_color(rgb(ACCENT))
+                        .child(bpm.map_or_else(|| "—".to_owned(), |bpm| format!("{bpm:.2}"))),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child("BPM")),
         );
+
         panel
             .child(title)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .child(
                         play_button("play-deck", playing)
                             .when(!can_play, |button| button.opacity(0.5))
@@ -842,26 +847,15 @@ impl PreviewDeck {
                             ),
                     )
                     .child(
-                        icon_button("start-deck", Icon::Start, "Go to start").on_click(
-                            cx.listener(move |deck, _, _, cx| deck.seek_performance(side, 0.0, cx)),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .font_family("Menlo")
-                            .text_color(rgb(MUTED))
-                            .child(format!(
-                                "{} / {}",
-                                clock(position, true),
-                                clock(audio.duration_at(audio.frames), false)
-                            )),
+                        icon_button("start-deck", Icon::Start, "Go to start")
+                            .w_7()
+                            .on_click(cx.listener(move |deck, _, _, cx| {
+                                deck.seek_performance(side, 0.0, cx)
+                            })),
                     )
                     .child(
                         icon_button("vinyl-mode", Icon::Disc, "Vinyl mode")
+                            .w_7()
                             .when(channel.vinyl, |button| {
                                 button.bg(rgb(SELECTED)).border_1().border_color(rgb(MUTED))
                             })
@@ -872,12 +866,20 @@ impl PreviewDeck {
                                 cx.notify();
                             })),
                     )
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Gain"))
-                    .child(div().w(px(64.0)).child(self.mixer_slider(
-                        Fader::Gain(side),
-                        channel.gain,
-                        cx,
-                    ))),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_right()
+                            .text_xs()
+                            .font_family("Menlo")
+                            .child(format!(
+                                "{} / {}",
+                                clock(position, true),
+                                clock(audio.duration_at(audio.frames), false)
+                            )),
+                    ),
             )
             .child(
                 div()
@@ -904,6 +906,8 @@ impl PreviewDeck {
                     )
                     .child(
                         icon_button("reset-tempo", Icon::Reset, "Reset tempo")
+                            .w_6()
+                            .h_6()
                             .when(following, |button| button.opacity(0.6).cursor_default())
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 if deck.performance.active {
@@ -911,7 +915,14 @@ impl PreviewDeck {
                                     cx.notify();
                                 }
                             })),
-                    )
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(self.render_sync_controls(side, cx))
                     .child(
                         header_button("key-lock", "Key Lock")
                             .h_6()
@@ -927,90 +938,36 @@ impl PreviewDeck {
                                 cx.notify();
                             })),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .px_1()
-                            .text_color(rgb(MUTED))
-                            .when(following, |label| label.opacity(0.6))
-                            .child("Bend"),
-                    )
+                    .child(div().flex_1())
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx)),
             )
-            .child(self.render_eq(side, channel, cx))
-            .child(channel.level.render("Channel", false))
-            .child(self.render_beat_controls(side, loaded, cx))
-            .child(self.render_performance_marks(side, loaded, cx))
-            .when(channel.load.is_some(), |panel| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Loading new track…"),
-                )
-            })
-            .when_some(channel.error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(WARNING))
-                        .truncate()
-                        .child(error),
-                )
-            })
-    }
-
-    fn render_eq(&self, side: Side, channel: &Channel, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .rounded_md()
-            .bg(rgb(WELL))
-            .px_2()
-            .pt_1()
-            .children(EqBand::ALL.into_iter().map(|band| {
-                let db = channel.transport.eq(band);
-                let value = 0.5 + if db < 0.0 { db / 48.0 } else { db / 12.0 };
+            .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(div().text_color(rgb(MUTED)).child(band.label()))
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_color(rgb(if db == 0.0 { MUTED } else { FOREGROUND }))
-                                    .child(if db == 0.0 {
-                                        "0".to_owned()
-                                    } else {
-                                        format!("{db:+.0}")
-                                    }),
-                            ),
-                    )
-                    .child(self.mixer_slider(Fader::Eq(side, band), value, cx))
-            }))
-            .child(
-                icon_button("reset-eq", Icon::Reset, "Reset EQ").on_click(cx.listener(
-                    move |deck, _, _, cx| {
-                        deck.performance.target = side;
-                        let transport = &deck.performance.channels[side as usize].transport;
-                        for band in EqBand::ALL {
-                            transport.set_eq(band, 0.0);
-                        }
-                        cx.notify();
-                    },
-                )),
+                    .gap_1()
+                    .pt_1()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(self.render_beat_controls(side, loaded, cx))
+                    .child(self.render_performance_marks(side, loaded, cx)),
             )
-            .child(self.render_filter(side, channel.transport.filter(), cx))
+            .when_some(
+                channel
+                    .error
+                    .as_deref()
+                    .or(channel.load.is_some().then_some("Loading new track…")),
+                |panel, status| {
+                    panel.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(WARNING))
+                            .child(status.to_owned()),
+                    )
+                },
+            )
     }
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1020,6 +977,7 @@ impl PreviewDeck {
         };
         icon_button(id, glyph, label)
             .w_6()
+            .h_6()
             .when(self.performance.following(side), |button| {
                 button.opacity(0.6).cursor_default()
             })
@@ -1041,34 +999,48 @@ impl PreviewDeck {
 
     fn mixer_slider(&self, fader: Fader, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
-        div().cursor_ew_resize().h(px(26.0)).w_full().child(
-            canvas(
+        let vertical = matches!(fader, Fader::Gain(_));
+        let eq = matches!(fader, Fader::Eq(_, _));
+        div()
+            .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
+            .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if eq { 19.0 } else { 26.0 })).w_full())
+            .child(canvas(
                 |_, _, _| (),
                 move |bounds, _, window, _| {
-                    let left = bounds.left() + px(6.0);
-                    let width = (bounds.size.width - px(12.0)).max(px(1.0));
-                    let position = move |x: Pixels| (x - left) / width;
-                    let y = bounds.top() + bounds.size.height / 2.0;
-                    window.paint_quad(fill(
-                        Bounds::new(point(left, y - px(1.0)), size(width, px(2.0))),
-                        rgb(0x66666a),
-                    ));
-                    if matches!(fader, Fader::Eq(_, _)) {
-                        window.paint_quad(fill(
+                    let padding = if eq { px(4.0) } else { px(6.0) };
+                    let center = bounds.center();
+                    let left = bounds.left() + padding;
+                    let top = bounds.top() + padding;
+                    let width = (bounds.size.width - padding * 2.0).max(px(1.0));
+                    let height = (bounds.size.height - padding * 2.0).max(px(1.0));
+                    let position = move |pointer: gpui::Point<Pixels>| {
+                        if vertical { 1.0 - (pointer.y - top) / height } else { (pointer.x - left) / width }
+                    };
+                    let (track, thumb) = if vertical {
+                        (
+                            Bounds::new(point(center.x - px(1.0), top), size(px(2.0), height)),
                             Bounds::new(
-                                point(left + width / 2.0, y - px(4.0)),
-                                size(px(1.0), px(8.0)),
+                                point(center.x - px(7.0), top + height * (1.0 - value) - px(3.0)),
+                                size(px(14.0), px(6.0)),
                             ),
+                        )
+                    } else {
+                        (
+                            Bounds::new(point(left, center.y - px(1.0)), size(width, px(2.0))),
+                            Bounds::new(
+                                point(left + width * value - px(2.0), center.y - px(5.0)),
+                                size(px(4.0), px(10.0)),
+                            ),
+                        )
+                    };
+                    window.paint_quad(fill(track, rgb(0x66666a)));
+                    if eq {
+                        window.paint_quad(fill(
+                            Bounds::new(point(left + width / 2.0, center.y - px(3.0)), size(px(1.0), px(6.0))),
                             rgb(MUTED),
                         ));
                     }
-                    window.paint_quad(fill(
-                        Bounds::new(
-                            point(left + width * value - px(3.0), y - px(6.0)),
-                            size(px(6.0), px(12.0)),
-                        ),
-                        rgb(FOREGROUND),
-                    ));
+                    window.paint_quad(fill(thumb, rgb(FOREGROUND)).corner_radii(px(1.0)));
                     let on_press = entity.clone();
                     let on_move = entity.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
@@ -1082,7 +1054,7 @@ impl PreviewDeck {
                                 {
                                     deck.performance.drag = Some(MixerDrag::Slider(fader));
                                     deck.performance
-                                        .set_fader(fader, position(event.position.x));
+                                        .set_fader(fader, position(event.position));
                                     cx.notify();
                                 }
                             });
@@ -1093,7 +1065,7 @@ impl PreviewDeck {
                             let _ = on_move.update(cx, |deck, cx| {
                                 if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
                                     deck.performance
-                                        .set_fader(fader, position(event.position.x));
+                                        .set_fader(fader, position(event.position));
                                     cx.notify();
                                 }
                             });
@@ -1104,7 +1076,7 @@ impl PreviewDeck {
                             let _ = entity.update(cx, |deck, cx| {
                                 if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
                                     deck.performance
-                                        .set_fader(fader, position(event.position.x));
+                                        .set_fader(fader, position(event.position));
                                     deck.performance.drag = None;
                                     cx.notify();
                                 }
