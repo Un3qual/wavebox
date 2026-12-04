@@ -12,6 +12,13 @@ const CHANNELS: u16 = 2;
 const BIT_DEPTH: u16 = 16;
 const DURATION_SECS: u32 = 8;
 
+/// Which playlist order and cue position to export for the USB fixture.
+#[derive(Clone, Copy)]
+pub enum FixtureRevision {
+    Original,
+    Edited,
+}
+
 /// Generate a USB test export with a visible `PIONEER` directory for FAT or exFAT.
 pub fn export_fixture(parent: &Path) -> Result<PathBuf, Box<dyn Error>> {
     export_fixture_with_library_dir(parent, "PIONEER")
@@ -27,38 +34,50 @@ fn export_fixture_with_library_dir(
     library_dir: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {
     write_fresh_export(parent, |root| {
-        let contents = root.join("Contents");
-        fs::create_dir(&contents)?;
-        let mut tracks = Vec::new();
-        for (id, title, file_name, tone_hz) in [
-            (103, "Finale", "03 Finale.wav", 330),
-            (101, "Intro", "01 Intro.wav", 220),
-            (102, "Élan", "02 Élan.wav", 110),
-        ] {
-            let path = contents.join(file_name);
-            write_wav(&path, tone_hz)?;
-            tracks.push(PreparedTrack {
-                id,
-                title,
-                file_name,
-                file_size: fs::metadata(path)?.len().try_into()?,
-                duration_secs: DURATION_SECS.try_into()?,
-                sample_rate: SAMPLE_RATE.into(),
-                bit_depth: BIT_DEPTH.into(),
-                bitrate: i64::from(SAMPLE_RATE) * i64::from(BIT_DEPTH) * i64::from(CHANNELS)
-                    / 1_000,
-                tone_hz,
-                preparation: Preparation {
-                    bpm: 120,
-                    downbeat_ms: 500,
-                    hot_cue_ms: 1_000,
-                    memory_cue_ms: 1_500,
-                    saved_loop_ms: 2_000..4_000,
-                },
-            });
-        }
-        write_libraries(root, library_dir, "Wavebox USB Test", &tracks)
+        write_fixture(root, library_dir, FixtureRevision::Original)
     })
+}
+
+fn write_fixture(
+    root: &Path,
+    library_dir: &str,
+    revision: FixtureRevision,
+) -> Result<(), Box<dyn Error>> {
+    let contents = root.join("Contents");
+    fs::create_dir(&contents)?;
+    let mut sources = [
+        (103, "Finale", "03 Finale.wav", 330, 1_000),
+        (101, "Intro", "01 Intro.wav", 220, 1_000),
+        (102, "Élan", "02 Élan.wav", 110, 1_000),
+    ];
+    if let FixtureRevision::Edited = revision {
+        sources[1].4 = 1_250;
+        sources.rotate_left(1);
+    }
+    let mut tracks = Vec::new();
+    for (id, title, file_name, tone_hz, hot_cue_ms) in sources {
+        let path = contents.join(file_name);
+        write_wav(&path, tone_hz)?;
+        tracks.push(PreparedTrack {
+            id,
+            title,
+            file_name,
+            file_size: fs::metadata(path)?.len().try_into()?,
+            duration_secs: DURATION_SECS.try_into()?,
+            sample_rate: SAMPLE_RATE.into(),
+            bit_depth: BIT_DEPTH.into(),
+            bitrate: i64::from(SAMPLE_RATE) * i64::from(BIT_DEPTH) * i64::from(CHANNELS) / 1_000,
+            tone_hz,
+            preparation: Preparation {
+                bpm: 120,
+                downbeat_ms: 500,
+                hot_cue_ms,
+                memory_cue_ms: 1_500,
+                saved_loop_ms: 2_000..4_000,
+            },
+        });
+    }
+    write_libraries(root, library_dir, "Wavebox USB Test", &tracks)
 }
 
 fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
@@ -77,4 +96,67 @@ fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
         wav.write_sample(sample)?;
     }
     wav.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz};
+
+    #[test]
+    fn fixture_revisions_change_order_and_cue() -> Result<(), Box<dyn Error>> {
+        let original = tempfile::tempdir()?;
+        let edited = tempfile::tempdir()?;
+        for (root, revision, order, cue) in [
+            (
+                original.path(),
+                FixtureRevision::Original,
+                ["Finale", "Intro", "Élan"],
+                1_000,
+            ),
+            (
+                edited.path(),
+                FixtureRevision::Edited,
+                ["Intro", "Élan", "Finale"],
+                1_250,
+            ),
+        ] {
+            write_fixture(root, "PIONEER", revision)?;
+            let db_dir = root.join("PIONEER/rekordbox");
+            let mut legacy = DeviceLibrary::new(&db_dir)?;
+            let modern = OneLibrary::from_path(db_dir.join("exportLibrary.db"))?;
+            let legacy_id = legacy.get_playlists()?[0].id;
+            let legacy_tracks = legacy.get_playlist_contents(legacy_id)?;
+            let modern_tracks = modern.get_playlist_contents(modern.get_playlists()?[0].id)?;
+            assert_eq!(
+                legacy_tracks
+                    .iter()
+                    .map(|t| t.title.as_str())
+                    .collect::<Vec<_>>(),
+                order
+            );
+            assert_eq!(
+                modern_tracks
+                    .iter()
+                    .map(|t| t.title.as_deref().unwrap())
+                    .collect::<Vec<_>>(),
+                order
+            );
+            let intro = legacy_tracks
+                .iter()
+                .find(|track| track.title == "Intro")
+                .unwrap();
+            let mut analysis = Anlz::load(root.join(intro.analysis_path.trim_start_matches('/')))?;
+            assert_eq!(analysis.get_hot_cues()?.unwrap().cues[0].time, cue);
+        }
+        for entry in fs::read_dir(original.path().join("Contents"))? {
+            let entry = entry?;
+            assert_eq!(
+                fs::read(entry.path())?,
+                fs::read(edited.path().join("Contents").join(entry.file_name()))?
+            );
+        }
+        assert_eq!(fs::read_dir(edited.path().join("Contents"))?.count(), 3);
+        Ok(())
+    }
 }
