@@ -2,7 +2,7 @@
 
 ## Generate the fixture
 
-Run `cargo run --locked --bin wavebox-export-fixture -- /private/tmp`. The command prints a new directory containing `Contents` and `PIONEER`. Use an existing parent directory with space for the fixture. Each run creates a separate export.
+Run `cargo run --locked --bin wavebox-export-fixture -- /private/tmp`. The command prints a new `wavebox-export-*` directory containing `Contents` and `PIONEER`. Use an existing parent directory with space for the fixture. Each run creates a separate export and gives it the final name only after the write completes. A `.wavebox-staging-*` directory left by an interrupted process is incomplete.
 
 The `Wavebox USB Test` playlist contains these tracks in order.
 

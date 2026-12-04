@@ -321,17 +321,44 @@ fn band_columns(peaks: &[u8], tone_hz: u16) -> Vec<Waveform3BandColumn> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::export::write_fresh_export;
+    use crate::export::{write_fresh_export, write_libraries};
 
     #[test]
     fn rejects_unrepresentable_preparation() -> Result<(), Box<dyn Error>> {
         let parent = tempfile::tempdir()?;
-        let result = write_fresh_export(parent.path(), |_| {
-            validate_loop("Intro", 8_000, &(2_000..8_001))
+        let source = crate::export_fixture(parent.path())?;
+        let track = PreparedTrack {
+            id: 101,
+            title: "Intro",
+            file_name: "01 Intro.wav",
+            file_size: 1_411_244,
+            duration_secs: 8,
+            sample_rate: 44_100,
+            bit_depth: 16,
+            bitrate: 1_411,
+            tone_hz: 220,
+            preparation: Preparation {
+                bpm: 120,
+                downbeat_ms: 500,
+                hot_cue_ms: 1_000,
+                memory_cue_ms: 1_500,
+                saved_loop_ms: 2_000..8_001,
+            },
+        };
+        let result = write_fresh_export(parent.path(), |root| {
+            fs::create_dir(root.join("Contents"))?;
+            fs::copy(
+                source.join("Contents/01 Intro.wav"),
+                root.join("Contents/01 Intro.wav"),
+            )?;
+            write_libraries(root, "Invalid prep", &[track])
         });
         let error = result.unwrap_err().to_string();
         assert!(error.contains("Intro") && error.contains("loop end"));
-        assert_eq!(std::fs::read_dir(parent.path())?.count(), 0);
+        let entries = fs::read_dir(source.parent().unwrap())?
+            .map(|entry| entry.map(|entry| entry.path()))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(entries, [source]);
         Ok(())
     }
 }

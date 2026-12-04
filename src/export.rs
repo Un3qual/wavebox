@@ -1,5 +1,6 @@
 use std::error::Error;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use rbox::DeviceLibrary;
@@ -42,12 +43,32 @@ pub(crate) fn write_fresh_export(
     parent: &Path,
     write: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
 ) -> Result<PathBuf, Box<dyn Error>> {
+    const STAGING_PREFIX: &str = ".wavebox-staging-";
     let parent = parent.canonicalize()?;
-    let output = tempfile::Builder::new()
-        .prefix("wavebox-export-")
-        .tempdir_in(parent)?;
-    write(output.path())?;
-    Ok(output.keep())
+    let staging = tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .tempdir_in(&parent)?;
+    write(staging.path())?;
+
+    let suffix = staging
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix(STAGING_PREFIX))
+        .ok_or("invalid fixture staging name")?;
+    let output = parent.join(format!("wavebox-export-{suffix}"));
+    match output.symlink_metadata() {
+        Ok(_) => {
+            return Err(
+                io::Error::new(io::ErrorKind::AlreadyExists, output.display().to_string()).into(),
+            );
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+        Err(_) => {}
+    }
+    fs::rename(staging.path(), &output)?;
+    drop(staging.keep());
+    Ok(output)
 }
 
 pub(crate) fn write_libraries(
@@ -113,6 +134,33 @@ pub(crate) fn write_libraries(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn publishes_the_export_name_only_after_writing() -> Result<(), Box<dyn Error>> {
+        let parent = tempfile::tempdir()?;
+        let output = write_fresh_export(parent.path(), |staging| {
+            for entry in fs::read_dir(parent.path())? {
+                assert!(
+                    !entry?
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("wavebox-export-")
+                );
+            }
+            fs::write(staging.join("completed"), "fixture")?;
+            Ok(())
+        })?;
+        assert!(
+            output
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("wavebox-export-")
+        );
+        assert_eq!(fs::read_to_string(output.join("completed"))?, "fixture");
+        assert_eq!(fs::read_dir(parent.path())?.count(), 1);
+        Ok(())
+    }
 
     #[test]
     fn failure_leaves_no_output_child() -> Result<(), Box<dyn Error>> {
