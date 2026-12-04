@@ -1,0 +1,244 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+use diesel::{Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_query};
+use serde_json::Value;
+use tempfile::TempDir;
+
+const XML: &str = include_str!("fixtures/rekordbox-playlist.xml");
+
+struct Fixture {
+    directory: TempDir,
+    xml: PathBuf,
+    audio: PathBuf,
+    catalog: PathBuf,
+    original: String,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let xml = root.join("source.xml");
+        let audio = root.join("Élan %20.wav");
+        let catalog = root.join("catalog.sqlite");
+        let location = url::Url::from_directory_path(root).unwrap();
+        let original = XML.replace("@MEDIA@", location.path().trim_matches('/'));
+        fs::write(&xml, &original).unwrap();
+        let mut writer = hound::WavWriter::create(
+            &audio,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )
+        .unwrap();
+        writer.write_sample(1_i16).unwrap();
+        writer.finalize().unwrap();
+        Self {
+            directory,
+            xml,
+            audio,
+            catalog,
+            original,
+        }
+    }
+
+    fn import(&self) -> Output {
+        self.import_path(&self.xml, &["Test & Sets", "A/B"])
+    }
+
+    fn import_path(&self, xml: &Path, playlist: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_wavebox-import-playlist"))
+            .arg(xml)
+            .arg(&self.catalog)
+            .args(playlist)
+            .output()
+            .unwrap()
+    }
+
+    fn connect(&self) -> SqliteConnection {
+        SqliteConnection::establish(self.catalog.to_str().unwrap()).unwrap()
+    }
+}
+
+#[derive(QueryableByName, Debug, PartialEq, Eq)]
+struct TextValue {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    value: String,
+}
+
+fn rows(fixture: &Fixture, query: &str) -> Vec<String> {
+    sql_query(query)
+        .load::<TextValue>(&mut fixture.connect())
+        .unwrap()
+        .into_iter()
+        .map(|row| row.value)
+        .collect()
+}
+
+fn entries(fixture: &Fixture) -> Vec<String> {
+    rows(fixture, "SELECT p.id || ':' || e.position || ':' || t.id || ':' || t.external_key AS value
+        FROM playlist_entries e JOIN playlists p ON p.id=e.playlist_id JOIN tracks t ON t.id=e.track_id
+        ORDER BY p.id, e.position")
+}
+
+fn marks(fixture: &Fixture) -> Vec<String> {
+    rows(
+        fixture,
+        "SELECT kind || ':' || ifnull(slot,'memory') || ':' || start_us || ':' ||
+        ifnull(end_us,'-') || ':' || name AS value FROM position_marks ORDER BY track_id, ordinal",
+    )
+}
+
+fn grids(fixture: &Fixture) -> Vec<String> {
+    rows(
+        fixture,
+        "SELECT start_us || ':' || bpm || ':' || meter || ':' || beat AS value
+        FROM grid_anchors ORDER BY track_id, ordinal",
+    )
+}
+
+fn succeeded(output: Output) -> Value {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn reopens_ordered_metadata_cues_loops_and_grid() {
+    let fixture = Fixture::new();
+    let audio = fs::read(&fixture.audio).unwrap();
+    let report = succeeded(fixture.import());
+    assert_eq!(report["entries"], 3);
+    assert_eq!(report["tracks"], 2);
+    assert!(
+        report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|warning| { warning["track_key"] == "7" && warning["kind"] == "missing_media" })
+    );
+
+    let playlist = entries(&fixture);
+    assert_eq!(
+        playlist
+            .iter()
+            .map(|entry| entry.rsplit(':').next().unwrap())
+            .collect::<Vec<_>>(),
+        ["42", "7", "42"]
+    );
+    assert_eq!(playlist[0].split(':').nth(2), playlist[2].split(':').nth(2));
+    assert_eq!(
+        rows(
+            &fixture,
+            "SELECT title || ':' || artist || ':' || album AS value FROM tracks WHERE external_key='42'"
+        ),
+        ["Élan & Friends:Mina:Night Set"]
+    );
+    assert_eq!(
+        marks(&fixture),
+        [
+            "cue:0:1250000:-:First",
+            "cue:memory:2250000:-:Memory",
+            "loop:memory:3000000:4500000:Saved",
+            "loop:7:5000000:6500000:Hot loop"
+        ]
+    );
+    assert_eq!(
+        grids(&fixture),
+        ["25000:120.0:4/4:1", "5250000:124.5:3/4:2"]
+    );
+    assert_eq!(fs::read_to_string(&fixture.xml).unwrap(), fixture.original);
+    assert_eq!(fs::read(&fixture.audio).unwrap(), audio);
+}
+
+#[test]
+fn reruns_keep_ids_and_refresh_only_the_selected_import() {
+    let fixture = Fixture::new();
+    succeeded(fixture.import());
+    succeeded(fixture.import_path(&fixture.xml, &["Other", "A/B"]));
+    let second_source = fixture.directory.path().join("different.xml");
+    fs::write(&second_source, &fixture.original).unwrap();
+    succeeded(fixture.import_path(&second_source, &["Test & Sets", "A/B"]));
+    let previous = entries(&fixture);
+    assert_ne!(previous[0].split(':').nth(2), previous[5].split(':').nth(2));
+    let previous_marks = marks(&fixture);
+    succeeded(fixture.import());
+    assert_eq!(entries(&fixture), previous);
+    assert_eq!(marks(&fixture), previous_marks);
+
+    let edited = fixture
+        .original
+        .replace("Start=\"1.250\"", "Start=\"1.5\"")
+        .replace(
+            "<TRACK Key=\"42\"/><TRACK Key=\"7\"/>",
+            "<TRACK Key=\"7\"/><TRACK Key=\"42\"/>",
+        );
+    fs::write(&fixture.xml, edited).unwrap();
+    succeeded(fixture.import());
+    let updated = entries(&fixture);
+    assert_eq!(updated[0].rsplit(':').next(), Some("7"));
+    assert_eq!(updated[1].split(':').nth(2), previous[0].split(':').nth(2));
+    assert_eq!(updated[3..], previous[3..]);
+    assert_eq!(marks(&fixture)[0], "cue:0:1500000:-:First");
+    assert_eq!(marks(&fixture)[4..], previous_marks[4..]);
+}
+
+#[test]
+fn rejects_unrelated_databases_and_rolls_back_failed_refreshes() {
+    let fixture = Fixture::new();
+    sql_query("CREATE TABLE unrelated(name TEXT)")
+        .execute(&mut fixture.connect())
+        .unwrap();
+    assert!(!fixture.import().status.success());
+    let tables = rows(
+        &fixture,
+        "SELECT name AS value FROM sqlite_schema WHERE type='table'",
+    );
+    assert_eq!(tables, ["unrelated"]);
+
+    let fixture = Fixture::new();
+    succeeded(fixture.import());
+    let previous = (entries(&fixture), marks(&fixture), grids(&fixture));
+    fs::write(&fixture.xml, "<truncated>").unwrap();
+    assert!(!fixture.import().status.success());
+    assert_eq!(
+        (entries(&fixture), marks(&fixture), grids(&fixture)),
+        previous
+    );
+
+    fs::write(
+        &fixture.xml,
+        fixture.original.replace("Night Set", "Changed"),
+    )
+    .unwrap();
+    sql_query(
+        "CREATE TRIGGER fail_refresh BEFORE INSERT ON grid_anchors
+        BEGIN SELECT RAISE(ABORT, 'test rollback'); END",
+    )
+    .execute(&mut fixture.connect())
+    .unwrap();
+    let failed = fixture.import();
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("test rollback"));
+    assert_eq!(
+        (entries(&fixture), marks(&fixture), grids(&fixture)),
+        previous
+    );
+    assert_eq!(
+        rows(
+            &fixture,
+            "SELECT album AS value FROM tracks WHERE external_key='42'"
+        ),
+        ["Night Set"]
+    );
+}

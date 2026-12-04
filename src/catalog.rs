@@ -1,8 +1,9 @@
 mod rekordbox_xml;
+mod sqlite;
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -54,4 +55,30 @@ pub struct ImportWarning {
     pub track_key: String,
     pub kind: &'static str,
     pub detail: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ImportReport {
+    pub playlist_id: i64,
+    pub path: Vec<String>,
+    pub entries: usize,
+    pub tracks: usize,
+    pub warnings: Vec<ImportWarning>,
+}
+
+/// Import one playlist from a read-only Rekordbox XML export into a Wavebox catalog.
+pub fn import_rekordbox_playlist(
+    xml_path: &Path,
+    catalog_path: &Path,
+    playlist_path: &[String],
+) -> Result<ImportReport> {
+    let imported = rekordbox_xml::read_playlist(xml_path, playlist_path)?;
+    let playlist_id = sqlite::write_playlist(catalog_path, &imported)?;
+    Ok(ImportReport {
+        playlist_id,
+        path: imported.path,
+        entries: imported.entry_keys.len(),
+        tracks: imported.tracks.len(),
+        warnings: imported.warnings,
+    })
 }
