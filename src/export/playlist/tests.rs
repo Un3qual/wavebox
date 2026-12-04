@@ -91,3 +91,137 @@ fn exported_catalog_uses_saved_preparation_and_preserves_repeated_entries() -> R
     assert_eq!(fs::read_dir(parent)?.count(), 1);
     Ok(())
 }
+
+fn sync_wave(path: &Path, sample: i16) -> Result<()> {
+    let mut wave = hound::WavWriter::create(
+        path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: 44_100,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for index in 0..22_050 {
+        wave.write_sample(if index % 100 < 50 { sample } else { -sample })?;
+    }
+    wave.finalize()?;
+    Ok(())
+}
+
+#[test]
+fn managed_catalog_sync_keeps_unchanged_file_and_updates_both_libraries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let volume = dir.path().join("volume");
+    fs::create_dir(&volume)?;
+    let unrelated = volume.join("outside.txt");
+    fs::write(&unrelated, "keep")?;
+    let catalog = dir.path().join("catalog.sqlite");
+    let [keep, change, remove, add] =
+        ["keep.wav", "change.wav", "remove.wav", "add.wav"].map(|name| dir.path().join(name));
+    for (index, path) in [&keep, &change, &remove, &add].into_iter().enumerate() {
+        sync_wave(path, 1_000 + index as i16)?;
+    }
+    let first = crate::create_native_playlist(&catalog, "Original")?;
+    crate::add_local_audio(&catalog, first, &[keep.clone(), change.clone(), remove])?;
+    let layout = true;
+    let preview = preview_catalog_sync(&catalog, first, &volume, layout)?;
+    assert_eq!(preview.playlist_name(), "Original");
+    assert_eq!(preview.destination(), volume.canonicalize()?);
+    assert_eq!(preview.changes().added, 3);
+    assert_eq!(fs::read_dir(&volume)?.count(), 1);
+    sync_catalog_playlist(preview)?;
+
+    let databases = volume.join(".PIONEER/rekordbox");
+    let first_legacy = open_legacy_tracks(&databases)?;
+    let path_for = |index: usize| volume.join(first_legacy[index].trim_start_matches('/'));
+    let keep_handle = same_file::Handle::from_path(path_for(0))?;
+    let stale = preview_catalog_sync(&catalog, first, &volume, layout)?;
+    assert_eq!(stale.changes().unchanged, 3);
+    assert_eq!(stale.changes().bytes_to_copy, 0);
+    sync_wave(&change, 3_001)?;
+    let second = crate::create_native_playlist(&catalog, "Edited")?;
+    crate::add_local_audio(&catalog, second, &[change.clone(), keep, add])?;
+    let update = preview_catalog_sync(&catalog, second, &volume, layout)?;
+    assert_eq!(
+        *update.changes(),
+        CatalogSyncChanges {
+            added: 1,
+            changed: 1,
+            removed: 1,
+            unchanged: 1,
+            bytes_to_copy: 2 * fs::metadata(&change)?.len()
+        }
+    );
+    sync_catalog_playlist(update)?;
+
+    let legacy = open_legacy_tracks(&databases)?;
+    let modern = OneLibrary::from_path(databases.join("exportLibrary.db"))?;
+    let playlists = modern.get_playlists()?;
+    assert_eq!(playlists[0].name, "Edited");
+    let rows = modern.get_playlist_contents(playlists[0].id)?;
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.title.as_deref())
+            .collect::<Vec<_>>(),
+        [Some("change"), Some("keep"), Some("add")]
+    );
+    assert_eq!(
+        rows.iter().map(|row| row.path.as_str()).collect::<Vec<_>>(),
+        legacy
+    );
+    assert!(keep_handle == same_file::Handle::from_path(path_for(0))?);
+    assert_eq!(fs::read(path_for(1))?, fs::read(&change)?);
+    assert!(!path_for(2).exists());
+    assert_eq!(fs::read_to_string(&unrelated)?, "keep");
+    assert!(
+        sync_catalog_playlist(stale)
+            .unwrap_err()
+            .to_string()
+            .contains("since preview")
+    );
+    Ok(())
+}
+
+#[test]
+fn managed_sync_rejects_changed_sources_and_refuses_unowned_libraries() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let volume = dir.path().join("volume");
+    let unmanaged = volume.join("PIONEER");
+    fs::create_dir_all(&unmanaged)?;
+    fs::write(unmanaged.join("outside.txt"), "keep")?;
+    let catalog = dir.path().join("catalog.sqlite");
+    let media = dir.path().join("track.wav");
+    sync_wave(&media, 800)?;
+    let id = crate::create_native_playlist(&catalog, "Practice")?;
+    crate::add_local_audio(&catalog, id, std::slice::from_ref(&media))?;
+    assert!(preview_catalog_sync(&catalog, id, &volume, false).is_err());
+    assert!(!volume.join(".wavebox").exists());
+    assert_eq!(fs::read_to_string(unmanaged.join("outside.txt"))?, "keep");
+
+    let fresh = dir.path().join("fresh");
+    fs::create_dir(&fresh)?;
+    let plan = preview_catalog_sync(&catalog, id, &fresh, false)?;
+    sync_wave(&media, 1600)?;
+    let error = sync_catalog_playlist(plan).unwrap_err();
+    assert!(
+        error.to_string().contains("differs from the sync preview"),
+        "{error}"
+    );
+    assert!(!fresh.join("PIONEER").exists());
+    assert!(!fresh.join("Contents").exists());
+    let replacement = preview_catalog_sync(&catalog, id, &fresh, false)?;
+    sync_catalog_playlist(replacement)?;
+    assert!(fresh.join("PIONEER/rekordbox/export.pdb").is_file());
+    Ok(())
+}
+
+fn open_legacy_tracks(databases: &Path) -> Result<Vec<String>> {
+    let mut library = DeviceLibrary::new(databases)?;
+    let playlists = library.get_playlists()?;
+    Ok(library
+        .get_playlist_contents(playlists[0].id)?
+        .into_iter()
+        .map(|track| track.path)
+        .collect())
+}

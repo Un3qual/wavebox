@@ -80,20 +80,33 @@ pub fn catalog_playlists(path: &Path) -> Result<Vec<CatalogPlaylist>> {
     }
 
     let mut connection = open_read_only(path)?;
-    let rows = sql_query(
-        "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
-         JOIN sources s ON s.id = p.source_id ORDER BY p.id",
-    )
-    .load::<Row>(&mut connection)?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(CatalogPlaylist {
-                id: row.id,
-                path: serde_json::from_str(&row.path_json)?,
-                source: row.source,
+    connection.transaction(|connection| {
+        let has_collection_order = sql_query(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'rekordbox_playlist_order') AS id",
+        )
+        .get_result::<Id>(connection)?
+        .id != 0;
+        let query = if has_collection_order {
+            "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
+             JOIN sources s ON s.id = p.source_id
+             LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
+             LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
+             ORDER BY coalesce(c.id, p.id), o.position IS NULL, o.position, p.id"
+        } else {
+            "SELECT p.id, p.path_json, s.xml_path AS source FROM playlists p
+             JOIN sources s ON s.id = p.source_id ORDER BY p.id"
+        };
+        let rows = sql_query(query).load::<Row>(connection)?;
+        rows.into_iter()
+            .map(|row| {
+                Ok(CatalogPlaylist {
+                    id: row.id,
+                    path: serde_json::from_str(&row.path_json)?,
+                    source: row.source,
+                })
             })
-        })
-        .collect()
+            .collect()
+    })
 }
 
 #[derive(Debug, QueryableByName)]
@@ -164,11 +177,19 @@ fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
 }
 
 pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
+    let path = checked_catalog_destination(path, &imported.source, imported.tracks.values())?;
+    write_catalog(&path, |connection| refresh_playlist(connection, imported))
+}
+
+pub(super) fn checked_catalog_destination<'a>(
+    path: &Path,
+    source: &'a Path,
+    tracks: impl IntoIterator<Item = &'a ImportedTrack>,
+) -> Result<std::path::PathBuf> {
     let path = catalog_destination(path)?;
-    for input in std::iter::once(imported.source.as_path()).chain(
-        imported
-            .tracks
-            .values()
+    for input in std::iter::once(source).chain(
+        tracks
+            .into_iter()
             .filter_map(|track| track.local_path.as_deref()),
     ) {
         if path == input || same_file::is_same_file(&path, input).unwrap_or(false) {
@@ -179,7 +200,7 @@ pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i
             .into());
         }
     }
-    write_catalog(&path, |connection| refresh_playlist(connection, imported))
+    Ok(path)
 }
 
 pub(super) fn write_catalog<T>(
@@ -241,29 +262,51 @@ pub(super) fn insert_playlist_entry(
     Ok(())
 }
 
-fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
-    let source = imported
-        .source
+pub(super) fn import_source(connection: &mut SqliteConnection, source: &Path) -> Result<i64> {
+    let source = source
         .to_str()
         .ok_or_else(|| invalid("The XML path is not valid UTF-8"))?;
-    let source_id = sql_query(
+    Ok(sql_query(
         "INSERT INTO sources (xml_path) VALUES (?)
          ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
     )
     .bind::<Text, _>(source)
     .get_result::<Id>(connection)?
-    .id;
-    let path = serde_json::to_string(&imported.path)?;
-    let playlist_id = sql_query(
+    .id)
+}
+
+pub(super) fn import_playlist_id(
+    connection: &mut SqliteConnection,
+    source_id: i64,
+    path: &[String],
+) -> Result<i64> {
+    let path = serde_json::to_string(path)?;
+    Ok(sql_query(
         "INSERT INTO playlists (source_id, path_json) VALUES (?, ?)
          ON CONFLICT (source_id, path_json) DO UPDATE SET path_json = excluded.path_json RETURNING id",
-    ).bind::<BigInt, _>(source_id).bind::<Text, _>(path).get_result::<Id>(connection)?.id;
+    ).bind::<BigInt, _>(source_id).bind::<Text, _>(path).get_result::<Id>(connection)?.id)
+}
+
+pub(super) fn replace_playlist_entries(
+    connection: &mut SqliteConnection,
+    playlist_id: i64,
+    tracks: impl IntoIterator<Item = i64>,
+) -> Result<()> {
     sql_query("DELETE FROM playlist_entries WHERE playlist_id = ?")
         .bind::<BigInt, _>(playlist_id)
         .execute(connection)?;
+    for (position, track_id) in tracks.into_iter().enumerate() {
+        insert_playlist_entry(connection, playlist_id, position, track_id)?;
+    }
+    Ok(())
+}
 
+fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
+    let source_id = import_source(connection, &imported.source)?;
+    let playlist_id = import_playlist_id(connection, source_id, &imported.path)?;
     let mut track_ids = HashMap::new();
-    for (position, key) in imported.entry_keys.iter().enumerate() {
+    let mut entries = Vec::with_capacity(imported.entry_keys.len());
+    for key in &imported.entry_keys {
         let track_id = match track_ids.entry(key) {
             std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
             std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(refresh_track(
@@ -273,12 +316,13 @@ fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport
                 &imported.tracks[key],
             )?),
         };
-        insert_playlist_entry(connection, playlist_id, position, track_id)?;
+        entries.push(track_id);
     }
+    replace_playlist_entries(connection, playlist_id, entries)?;
     Ok(playlist_id)
 }
 
-fn refresh_track(
+pub(super) fn refresh_track(
     connection: &mut SqliteConnection,
     source_id: i64,
     key: &str,
@@ -289,8 +333,11 @@ fn refresh_track(
         "INSERT INTO tracks (source_id, external_key, title, artist, album, location, local_path)
          VALUES (?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (source_id, external_key) DO UPDATE SET title = excluded.title,
-         artist = excluded.artist, album = excluded.album, location = excluded.location,
-         local_path = excluded.local_path RETURNING id",
+         artist = excluded.artist, album = excluded.album,
+         local_path = CASE WHEN tracks.location = excluded.location
+                           THEN coalesce(tracks.local_path, excluded.local_path)
+                           ELSE excluded.local_path END,
+         location = excluded.location RETURNING id",
     )
     .bind::<BigInt, _>(source_id)
     .bind::<Text, _>(key)

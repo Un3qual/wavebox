@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
+mod delta;
+pub(super) use delta::add_file;
+
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +23,7 @@ const TRANSACTION: &str = "transaction";
 const CLEANUP: &str = "cleanup";
 const CANDIDATE: &str = "candidate";
 const BACKUP: &str = "previous-library";
+const AUDIO_BACKUP: &str = "previous-audio";
 const INTENT: &str = "intent.json";
 const COMMITTED: &str = "committed";
 const COMMIT_RECORD: &[u8] = b"committed\n";
@@ -41,6 +45,7 @@ enum Boundary {
     Staging,
     Journaled,
     FirstMove,
+    AudioMove,
     Installed,
     Committed,
     Recorded,
@@ -63,7 +68,7 @@ impl Layout {
 }
 
 // Directories have no digest. Recording them also catches extra empty directories.
-type Tree = BTreeMap<PathBuf, Option<[u8; 32]>>;
+pub(super) type Tree = BTreeMap<PathBuf, Option<[u8; 32]>>;
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -71,6 +76,8 @@ struct Inventory {
     layout: Layout,
     audio: Tree,
     library: Tree,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    audio_ignores_sidecars: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -78,6 +85,8 @@ struct Inventory {
 struct Intent {
     previous: Option<Inventory>,
     next: Inventory,
+    #[serde(default)]
+    incremental_audio: bool,
 }
 
 struct Destination {
@@ -98,7 +107,7 @@ fn publish_with_checkpoint(
     destination: &Path,
     library_dir: &str,
     build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
-    mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+    checkpoint: impl FnMut(Boundary) -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let layout = match library_dir {
         "PIONEER" => Layout::Visible,
@@ -108,42 +117,187 @@ fn publish_with_checkpoint(
     let root = destination.canonicalize()?;
     let destination = Destination::open(root, true)?.ok_or("missing Wavebox state")?;
     destination.recover()?;
-    let transaction = destination.state.join(TRANSACTION);
     let previous = destination.current()?;
-    if previous
-        .as_ref()
-        .is_some_and(|current| current.layout != layout)
-    {
-        return Err(conflict(library_dir, "managed layout differs").into());
+    publish(destination, previous, layout, None, build, checkpoint)
+}
+
+/// Read-only record of the destination that was open when a sync was previewed.
+pub(super) struct SyncTarget {
+    root: PathBuf,
+    handle: same_file::Handle,
+    layout: Layout,
+    previous: Option<Inventory>,
+}
+
+impl SyncTarget {
+    pub(super) fn inspect(path: &Path, hfs_plus: bool) -> io::Result<Self> {
+        let root = path.canonicalize()?;
+        let handle = same_file::Handle::from_path(&root)?;
+        let layout = if hfs_plus {
+            Layout::HfsPlus
+        } else {
+            Layout::Visible
+        };
+        let previous = if let Some(destination) = Destination::open(root.clone(), false)? {
+            for name in [TRANSACTION, CLEANUP] {
+                if file_type(&destination.state.join(name))?.is_some() {
+                    return Err(conflict(
+                        &root,
+                        "recover the unfinished Wavebox sync before previewing another",
+                    ));
+                }
+            }
+            destination.current()?
+        } else {
+            None
+        };
+        verify_layout(&root, previous.as_ref(), layout)?;
+        verify_live(&root, previous.as_ref())?;
+        if let Some(previous) = &previous
+            && !previous.audio_ignores_sidecars
+            && read_audio_tree(&root.join(CONTENTS), false, true)?.as_ref() != Some(&previous.audio)
+        {
+            return Err(conflict(
+                &root,
+                "this older fixture export cannot be converted to managed catalog sync; choose a fresh destination",
+            ));
+        }
+        Ok(Self {
+            root,
+            handle,
+            layout,
+            previous,
+        })
     }
+
+    pub(super) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    pub(super) fn library_dir(&self) -> &'static str {
+        self.layout.name()
+    }
+
+    pub(super) fn previous_audio(&self) -> Option<&Tree> {
+        self.previous.as_ref().map(|inventory| &inventory.audio)
+    }
+
+    pub(super) fn publish(
+        self,
+        next_audio: Tree,
+        build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.publish_with_checkpoint(next_audio, build, |_| Ok(()))
+    }
+
+    fn publish_with_checkpoint(
+        self,
+        next_audio: Tree,
+        build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+        checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+    ) -> Result<(), Box<dyn Error>> {
+        if same_file::Handle::from_path(&self.root)? != self.handle {
+            return Err(conflict(&self.root, "the sync destination changed since preview").into());
+        }
+        let destination = Destination::open(self.root.clone(), self.previous.is_none())?
+            .ok_or_else(|| conflict(&self.root, "the Wavebox sync changed since preview"))?;
+        if same_file::Handle::from_path(&self.root)? != self.handle
+            || destination.current()? != self.previous
+            || file_type(&destination.state.join(TRANSACTION))?.is_some()
+            || file_type(&destination.state.join(CLEANUP))?.is_some()
+        {
+            return Err(conflict(&self.root, "the Wavebox sync changed since preview").into());
+        }
+        publish(
+            destination,
+            self.previous,
+            self.layout,
+            Some(next_audio),
+            build,
+            checkpoint,
+        )
+    }
+}
+
+fn verify_layout(root: &Path, previous: Option<&Inventory>, layout: Layout) -> io::Result<()> {
+    if previous.is_some_and(|current| current.layout != layout) {
+        return Err(conflict(root.join(layout.name()), "managed layout differs"));
+    }
+    Ok(())
+}
+
+fn publish(
+    destination: Destination,
+    previous: Option<Inventory>,
+    layout: Layout,
+    next_audio: Option<Tree>,
+    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
+    let library_dir = layout.name();
+    verify_layout(&destination.root, previous.as_ref(), layout)?;
     verify_live(&destination.root, previous.as_ref())?;
+    let transaction = destination.state.join(TRANSACTION);
     fs::create_dir(&transaction)?;
     sync_dir(&destination.state)?;
     write_record(&transaction.join(TRANSACTION_OWNER), SIGNATURE)?;
     let candidate = transaction.join(CANDIDATE);
     fs::create_dir(&candidate)?;
-    if let Err(error) = build(&candidate) {
-        destination.retire(&transaction)?;
-        return Err(error);
-    }
-    let next = Inventory {
-        layout,
-        audio: read_tree(&candidate.join(CONTENTS), true)?
-            .ok_or_else(|| conflict(&candidate, "missing staged audio"))?,
-        library: read_tree(&candidate.join(library_dir), true)?
-            .ok_or_else(|| conflict(&candidate, "missing staged library"))?,
+    let stage = (|| {
+        build(&candidate)?;
+        let audio_ignores_sidecars = next_audio.is_some();
+        let staged_audio =
+            read_audio_tree(&candidate.join(CONTENTS), true, audio_ignores_sidecars)?
+                .ok_or_else(|| conflict(&candidate, "missing staged audio"))?;
+        let incremental_audio = next_audio.is_some() && previous.is_some();
+        let audio = if let Some(audio) = next_audio {
+            let matches = if let Some(previous) = &previous {
+                delta::AudioDelta::new(&previous.audio, &audio)?.staged() == staged_audio
+            } else {
+                audio == staged_audio
+            };
+            if !matches {
+                return Err(
+                    conflict(&candidate, "staged audio differs from the sync preview").into(),
+                );
+            }
+            audio
+        } else {
+            if previous
+                .as_ref()
+                .is_some_and(|current| current.audio != staged_audio)
+            {
+                return Err(conflict(&destination.root, "managed fixture audio differs").into());
+            }
+            staged_audio
+        };
+        let library = read_tree(&candidate.join(library_dir), true)?
+            .ok_or_else(|| conflict(&candidate, "missing staged library"))?;
+        sync_dir(&candidate)?;
+        Ok::<_, Box<dyn Error>>((
+            Inventory {
+                layout,
+                audio,
+                library,
+                audio_ignores_sidecars,
+            },
+            incremental_audio,
+        ))
+    })();
+    let (next, incremental_audio) = match stage {
+        Ok(staged) => staged,
+        Err(error) => {
+            destination.retire(&transaction)?;
+            return Err(error);
+        }
     };
-    sync_dir(&candidate)?;
     checkpoint(Boundary::Staging)?;
-    if previous
-        .as_ref()
-        .is_some_and(|current| current.audio != next.audio)
-    {
-        destination.retire(&transaction)?;
-        return Err(conflict(&destination.root, "managed fixture audio differs").into());
-    }
     verify_live(&destination.root, previous.as_ref())?;
-    let intent = Intent { previous, next };
+    let intent = Intent {
+        previous,
+        next,
+        incremental_audio,
+    };
     write_json(&transaction.join(NEXT), &intent.next)?;
     write_json(&transaction.join(INTENT), &intent)?;
     checkpoint(Boundary::Journaled)?;
@@ -157,11 +311,15 @@ fn publish_with_checkpoint(
         move_tree(&candidate.join(CONTENTS), &live_audio)?;
     }
     checkpoint(Boundary::FirstMove)?;
-    verify_tree(
-        &live_audio,
-        &intent.next.audio,
-        "managed audio files differ",
-    )?;
+    if let Some(delta) = intent.audio_delta()? {
+        delta.apply(
+            &live_audio,
+            &candidate.join(CONTENTS),
+            &transaction.join(AUDIO_BACKUP),
+            || checkpoint(Boundary::AudioMove),
+        )?;
+    }
+    verify_audio(&live_audio, &intent.next)?;
     move_tree(
         &candidate.join(library_dir),
         &destination.root.join(library_dir),
@@ -173,6 +331,19 @@ fn publish_with_checkpoint(
     checkpoint(Boundary::Committed)?;
     destination.finish_commit(&transaction, &intent, checkpoint)?;
     Ok(())
+}
+
+impl Intent {
+    fn audio_delta(&self) -> io::Result<Option<delta::AudioDelta<'_>>> {
+        if !self.incremental_audio {
+            return Ok(None);
+        }
+        let previous = self
+            .previous
+            .as_ref()
+            .ok_or_else(|| io::Error::other("incremental sync has no previous audio record"))?;
+        delta::AudioDelta::new(&previous.audio, &self.next.audio).map(Some)
+    }
 }
 
 /// Restore a complete export if a managed USB update was interrupted.
@@ -284,7 +455,11 @@ impl Destination {
         if !kind.is_dir() {
             return Err(conflict(&transaction, "unexpected export transaction type"));
         }
-        check_state_names(&transaction, TRANSACTION_FILES, &[CANDIDATE, BACKUP])?;
+        check_state_names(
+            &transaction,
+            TRANSACTION_FILES,
+            &[CANDIDATE, BACKUP, AUDIO_BACKUP],
+        )?;
         if !has_transaction_owner(&transaction)? {
             verify_live(&self.root, current.as_ref())?;
             check_state_names(&transaction, &["transaction-v1.pending"], &[])?;
@@ -301,7 +476,10 @@ impl Destination {
             Some(_) => return Err(conflict(&transaction, "invalid export commit record")),
         };
         let Some(intent) = read_json::<Intent>(&transaction.join(INTENT))? else {
-            if committed || file_type(&transaction.join(BACKUP))?.is_some() {
+            if committed
+                || file_type(&transaction.join(BACKUP))?.is_some()
+                || file_type(&transaction.join(AUDIO_BACKUP))?.is_some()
+            {
                 return Err(conflict(
                     &transaction,
                     "missing journal for a published change",
@@ -313,7 +491,8 @@ impl Destination {
         let current_matches =
             current == intent.previous || (committed && current.as_ref() == Some(&intent.next));
         let consistent = intent.previous.as_ref().is_none_or(|previous| {
-            previous.layout == intent.next.layout && previous.audio == intent.next.audio
+            previous.layout == intent.next.layout
+                && (intent.incremental_audio || previous.audio == intent.next.audio)
         });
         if !current_matches || !consistent {
             return Err(conflict(
@@ -342,12 +521,17 @@ impl Destination {
         let audio = self.root.join(CONTENTS);
         let library = self.root.join(library_dir);
         let backup = transaction.join(BACKUP);
-        let live_audio = read_tree(&audio, false)?;
+        let delta = intent.audio_delta()?;
+        let live_audio = if delta.is_none() {
+            read_audio_tree(&audio, false, intent.next.audio_ignores_sidecars)?
+        } else {
+            None
+        };
         let live_library = read_tree(&library, false)?;
         let backup_inventory = read_tree(&backup, false)?;
 
         if let Some(previous) = &intent.previous {
-            if live_audio.as_ref() != Some(&previous.audio) {
+            if delta.is_none() && live_audio.as_ref() != Some(&previous.audio) {
                 return Err(conflict(&audio, "managed audio changed during the update"));
             }
             match backup_inventory {
@@ -369,6 +553,13 @@ impl Destination {
                         "cannot locate the previous export library",
                     ));
                 }
+            }
+            if let Some(delta) = delta {
+                delta.rollback(
+                    &audio,
+                    &candidate.join(CONTENTS),
+                    &transaction.join(AUDIO_BACKUP),
+                )?;
             }
         } else {
             if backup_inventory.is_some() {
@@ -411,7 +602,11 @@ impl Destination {
     fn clean_archive(&self) -> io::Result<()> {
         let cleanup = self.state.join(CLEANUP);
         if has_transaction_owner(&cleanup)? {
-            check_state_names(&cleanup, TRANSACTION_FILES, &[CANDIDATE, BACKUP])?;
+            check_state_names(
+                &cleanup,
+                TRANSACTION_FILES,
+                &[CANDIDATE, BACKUP, AUDIO_BACKUP],
+            )?;
             let backup = cleanup.join(BACKUP);
             if let Some(remaining) = read_tree(&backup, false)? {
                 let previous = read_json::<Intent>(&cleanup.join(INTENT))?
@@ -425,6 +620,16 @@ impl Destination {
                 {
                     return Err(conflict(&backup, "previous export library changed"));
                 }
+            }
+            let audio_backup = cleanup.join(AUDIO_BACKUP);
+            if let Some(remaining) = read_audio_tree(&audio_backup, false, true)? {
+                let intent = read_json::<Intent>(&cleanup.join(INTENT))?.ok_or_else(|| {
+                    conflict(&audio_backup, "missing ownership record for cleanup audio")
+                })?;
+                let delta = intent
+                    .audio_delta()?
+                    .ok_or_else(|| conflict(&audio_backup, "unexpected cleanup audio"))?;
+                delta.verify_cleanup(&audio_backup, &remaining)?;
             }
             let entries = fs::read_dir(&cleanup)?.collect::<io::Result<Vec<_>>>()?;
             for entry in entries {
@@ -498,6 +703,14 @@ fn verify_backup(transaction: &Path, intent: &Intent) -> io::Result<()> {
     if read_tree(&path, false)?.as_ref() != expected {
         return Err(conflict(path, "previous export library changed"));
     }
+    let audio = transaction.join(AUDIO_BACKUP);
+    match intent.audio_delta()? {
+        Some(delta) => delta.verify_backup(&audio)?,
+        None if file_type(&audio)?.is_some() => {
+            return Err(conflict(audio, "unexpected audio backup"));
+        }
+        None => {}
+    }
     Ok(())
 }
 
@@ -540,9 +753,18 @@ fn verify_live(root: &Path, inventory: Option<&Inventory>) -> io::Result<()> {
             let library = root.join(current.layout.name());
             let audio = root.join(CONTENTS);
             verify_tree(&library, &current.library, "managed library files differ")?;
-            verify_tree(&audio, &current.audio, "managed audio files differ")?;
+            verify_audio(&audio, current)?;
         }
         None => check_root_names(root, &[STATE])?,
+    }
+    Ok(())
+}
+
+fn verify_audio(path: &Path, inventory: &Inventory) -> io::Result<()> {
+    if read_audio_tree(path, false, inventory.audio_ignores_sidecars)?.as_ref()
+        != Some(&inventory.audio)
+    {
+        return Err(conflict(path, "managed audio files differ"));
     }
     Ok(())
 }
@@ -583,7 +805,16 @@ fn check_root_names(root: &Path, allowed: &[&str]) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+fn digest_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 fn read_tree(path: &Path, flush: bool) -> io::Result<Option<Tree>> {
+    read_audio_tree(path, flush, false)
+}
+
+fn read_audio_tree(path: &Path, flush: bool, ignore_sidecars: bool) -> io::Result<Option<Tree>> {
     let Some(kind) = file_type(path)? else {
         return Ok(None);
     };
@@ -591,17 +822,34 @@ fn read_tree(path: &Path, flush: bool) -> io::Result<Option<Tree>> {
         return Err(conflict(path, "expected a directory"));
     }
     let mut tree = Tree::new();
-    read_entries(path, Path::new(""), &mut tree, flush)?;
+    read_entries(path, Path::new(""), &mut tree, flush, ignore_sidecars)?;
     Ok(Some(tree))
 }
 
-fn read_entries(directory: &Path, relative: &Path, tree: &mut Tree, flush: bool) -> io::Result<()> {
+fn read_entries(
+    directory: &Path,
+    relative: &Path,
+    tree: &mut Tree,
+    flush: bool,
+    ignore_sidecars: bool,
+) -> io::Result<()> {
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let kind = entry.file_type()?;
-        let relative = relative.join(entry.file_name());
+        let name = entry.file_name();
+        if ignore_sidecars
+            && kind.is_file()
+            && let Some(primary) = name.to_str().and_then(|name| name.strip_prefix("._"))
+            && !matches!(primary, "" | "." | "..")
+            && file_type(&directory.join(primary))?
+                .is_some_and(|kind| kind.is_dir() || kind.is_file())
+            && has_appledouble_header(&entry.path())?
+        {
+            continue;
+        }
+        let relative = relative.join(name);
         if kind.is_dir() {
-            read_entries(&entry.path(), &relative, tree, flush)?;
+            read_entries(&entry.path(), &relative, tree, flush, ignore_sidecars)?;
             tree.insert(relative, None);
         } else if kind.is_file() {
             let mut file = File::open(entry.path())?;

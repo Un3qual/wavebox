@@ -16,7 +16,10 @@ use analysis::write_analysis;
 pub(crate) mod managed;
 mod onelibrary;
 mod playlist;
-pub use playlist::export_catalog_playlist;
+pub use playlist::{
+    CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, preview_catalog_sync,
+    sync_catalog_playlist,
+};
 
 const LIBRARY_ID: i64 = 4_262_010;
 const MY_TAG_LIBRARY_ID: u32 = 4_262_011;
@@ -130,6 +133,7 @@ pub(crate) fn write_libraries(
         EXPORT_DATE,
         rows,
         &(0..tracks.len()).collect::<Vec<_>>(),
+        None,
     )
 }
 
@@ -140,6 +144,7 @@ fn write_device_libraries(
     export_date: &str,
     tracks: Vec<LibraryTrack>,
     order: &[usize],
+    reused_audio_root: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let database_dir = root.join(library_dir).join("rekordbox");
     fs::create_dir_all(&database_dir)?;
@@ -248,7 +253,14 @@ fn write_device_libraries(
     DeviceSqlConnection::create_with_options(DatabaseKind::Extended, &ext_options)?
         .save_as(database_dir.join("exportExt.pdb"))?;
     drop(modern);
-    verify_export(root, &database_dir, playlist_name, &legacy.tracks, order)
+    verify_export(
+        root,
+        &database_dir,
+        playlist_name,
+        &legacy.tracks,
+        order,
+        reused_audio_root,
+    )
 }
 
 fn verify_export(
@@ -257,6 +269,7 @@ fn verify_export(
     playlist_name: &str,
     tracks: &[TrackRow],
     order: &[usize],
+    reused_audio_root: Option<&Path>,
 ) -> Result<(), Box<dyn Error>> {
     let mut legacy = DeviceLibrary::new(database_dir)?;
     let modern = OneLibrary::from_path(database_dir.join("exportLibrary.db"))?;
@@ -292,7 +305,10 @@ fn verify_export(
             .into());
         }
         let audio = root.join(track.file_path.trim_start_matches('/'));
-        if !audio.is_file() {
+        if !audio.is_file()
+            && !reused_audio_root
+                .is_some_and(|live| live.join(track.file_path.trim_start_matches('/')).is_file())
+        {
             return Err(
                 io::Error::new(io::ErrorKind::NotFound, audio.display().to_string()).into(),
             );

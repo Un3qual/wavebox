@@ -440,3 +440,103 @@ fn recovery_preserves_ambiguous_live_and_backup_files() -> Result<(), Box<dyn Er
     );
     Ok(())
 }
+
+fn incremental_intended_audio() -> super::Tree {
+    let mut audio = super::Tree::new();
+    audio.insert("album".into(), None);
+    audio.insert(
+        "album/new.wav".into(),
+        Some(super::digest_bytes(b"new audio")),
+    );
+    audio.insert(
+        "track.wav".into(),
+        Some(super::digest_bytes(b"changed audio")),
+    );
+    audio
+}
+
+#[test]
+fn incremental_audio_recovers_at_each_move_boundary() -> Result<(), Box<dyn Error>> {
+    for (stop, occurrence) in [
+        (Stop::Staging, 1),
+        (Stop::Journaled, 1),
+        (Stop::FirstMove, 1),
+        (Stop::AudioMove, 1),
+        (Stop::AudioMove, 2),
+        (Stop::AudioMove, 3),
+        (Stop::Installed, 1),
+        (Stop::Committed, 1),
+        (Stop::Recorded, 1),
+        (Stop::Retired, 1),
+    ] {
+        let volume = tempfile::tempdir()?;
+        let root = volume.path();
+        publish(root, "PIONEER", "original")?;
+        fs::write(root.join("unrelated.txt"), "keep")?;
+        let next = incremental_intended_audio();
+        let target = super::SyncTarget::inspect(root, false)?;
+        let mut checkpoints = 0;
+        let error = target
+            .publish_with_checkpoint(
+                next,
+                |candidate| {
+                    fs::create_dir_all(candidate.join("Contents/album"))?;
+                    fs::write(candidate.join("Contents/album/new.wav"), "new audio")?;
+                    fs::write(candidate.join("Contents/track.wav"), "changed audio")?;
+                    fs::create_dir(candidate.join("PIONEER"))?;
+                    fs::write(candidate.join("PIONEER/legacy"), "edited")?;
+                    fs::write(candidate.join("PIONEER/modern"), "edited")?;
+                    Ok(())
+                },
+                |boundary| {
+                    if boundary == stop {
+                        checkpoints += 1;
+                        if checkpoints == occurrence {
+                            return Err(io::Error::other("interrupted"));
+                        }
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("interrupted"), "{error}");
+        recover_managed_export(root)?;
+        recover_managed_export(root)?;
+        let committed = matches!(stop, Stop::Committed | Stop::Recorded | Stop::Retired);
+        assert_eq!(
+            fs::read_to_string(root.join("PIONEER/legacy"))?,
+            if committed { "edited" } else { "original" }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("PIONEER/modern"))?,
+            if committed { "edited" } else { "original" }
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("Contents/track.wav"))?,
+            if committed {
+                "changed audio"
+            } else {
+                "unchanged audio"
+            }
+        );
+        assert_eq!(root.join("Contents/album/new.wav").exists(), committed);
+        assert_eq!(fs::read_to_string(root.join("unrelated.txt"))?, "keep");
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_audio_inventory_ignores_only_valid_companion_sidecars() -> io::Result<()> {
+    let volume = tempfile::tempdir()?;
+    let root = volume.path();
+    fs::write(root.join("track.wav"), "music")?;
+    fs::write(root.join("._track.wav"), [0, 5, 0x16, 7, 0, 2, 0, 0])?;
+    fs::write(root.join("._orphan.wav"), [0, 5, 0x16, 7, 0, 2, 0, 0])?;
+    fs::write(root.join("second.wav"), "music")?;
+    fs::write(root.join("._second.wav"), "ordinary file")?;
+    let tree = super::read_audio_tree(root, false, true)?.unwrap();
+    assert!(!tree.contains_key(Path::new("._track.wav")));
+    assert!(tree.contains_key(Path::new("._orphan.wav")));
+    assert!(tree.contains_key(Path::new("._second.wav")));
+    Ok(())
+}

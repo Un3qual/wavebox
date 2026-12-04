@@ -1,0 +1,203 @@
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    fs,
+    path::{Path, PathBuf},
+};
+
+use sha2::{Digest, Sha256};
+
+use super::super::managed::{SyncTarget, Tree, add_file};
+use super::{
+    ExportPlaylist, Result, SourceTrack, copy_media, invalid, probe_audio, read_media,
+    transfer_path,
+};
+
+/// Audio changes for a managed sync. Both libraries are rebuilt from the selected playlist.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogSyncChanges {
+    pub added: usize,
+    pub changed: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub bytes_to_copy: u64,
+}
+
+/// A read-only preview tied to the selected catalog snapshot and destination.
+pub struct CatalogSyncPlan {
+    target: SyncTarget,
+    catalog: PathBuf,
+    playlist_id: i64,
+    playlist: ExportPlaylist,
+    audio: BTreeMap<String, SyncAudio>,
+    inventory: Tree,
+    changes: CatalogSyncChanges,
+}
+
+struct SyncAudio {
+    digest: [u8; 32],
+    unchanged: bool,
+}
+
+impl CatalogSyncPlan {
+    pub fn playlist_name(&self) -> &str {
+        &self.playlist.name
+    }
+
+    pub fn destination(&self) -> &Path {
+        self.target.path()
+    }
+
+    pub fn changes(&self) -> &CatalogSyncChanges {
+        &self.changes
+    }
+}
+
+/// Inspect one playlist and a destination without changing either. Existing
+/// device libraries can only be updated when their ownership inventory matches.
+pub fn preview_catalog_sync(
+    catalog: &Path,
+    playlist_id: i64,
+    destination: &Path,
+    hfs_plus: bool,
+) -> Result<CatalogSyncPlan> {
+    let catalog = catalog.canonicalize()?;
+    let target = SyncTarget::inspect(destination, hfs_plus)?;
+    let playlist = ExportPlaylist::load(&catalog, playlist_id)?;
+    let previous = target.previous_audio();
+    let mut inventory = Tree::new();
+    let mut changes = CatalogSyncChanges::default();
+    // Keeping these existing directories allows unchanged files to stay in place.
+    if let Some(previous) = previous {
+        inventory.extend(
+            previous
+                .iter()
+                .filter(|(_, digest)| digest.is_none())
+                .map(|(path, _)| (path.clone(), None)),
+        );
+    }
+    let mut audio = BTreeMap::new();
+    for source in &playlist.sources {
+        let path = managed_path(source);
+        let Entry::Vacant(entry) = audio.entry(path.clone()) else {
+            continue;
+        };
+        let relative = media_path(&path)?;
+        // Verify the header before offering the sync. Measurement and export
+        // still happen in staging, before any live content moves.
+        probe_audio(&source.path, source.format)
+            .map_err(|error| invalid(format!("{}: {error}", source.title())))?;
+        let (digest, size) = digest_media(&source.path)?;
+        let old = previous.and_then(|tree| tree.get(relative));
+        let unchanged = old == Some(&Some(digest));
+        match old {
+            None => changes.added += 1,
+            Some(Some(_)) if unchanged => changes.unchanged += 1,
+            Some(Some(_)) => changes.changed += 1,
+            Some(None) => {
+                return Err(invalid(format!(
+                    "Managed audio path conflicts with a directory: {path}"
+                ))
+                .into());
+            }
+        }
+        if !unchanged {
+            changes.bytes_to_copy += size;
+        }
+        add_file(&mut inventory, relative, digest);
+        entry.insert(SyncAudio { digest, unchanged });
+    }
+    if let Some(previous) = previous {
+        changes.removed = previous
+            .iter()
+            .filter(|(path, digest)| digest.is_some() && !inventory.contains_key(*path))
+            .count();
+    }
+    Ok(CatalogSyncPlan {
+        target,
+        catalog,
+        playlist_id,
+        playlist,
+        audio,
+        inventory,
+        changes,
+    })
+}
+
+/// Publish the approved preview. A changed catalog, source file, or destination
+/// requires a new preview. Unchanged audio is read for waveform analysis in place.
+pub fn sync_catalog_playlist(plan: CatalogSyncPlan) -> Result<()> {
+    let CatalogSyncPlan {
+        target,
+        catalog,
+        playlist_id,
+        playlist,
+        audio,
+        inventory,
+        ..
+    } = plan;
+    if !playlist.matches(&ExportPlaylist::load(&catalog, playlist_id)?) {
+        return Err("The playlist changed since preview. Preview the sync again.".into());
+    }
+    let destination = target.path().to_path_buf();
+    let library_dir = target.library_dir();
+    target
+        .publish(inventory, |stage| {
+            fs::create_dir(stage.join("Contents"))?;
+            let mut verified = BTreeMap::<String, PathBuf>::new();
+            playlist.build(stage, library_dir, Some(&destination), |source| {
+                let path = managed_path(source);
+                let file = match verified.entry(path.clone()) {
+                    Entry::Occupied(entry) => entry.get().clone(),
+                    Entry::Vacant(entry) => {
+                        let expected = audio.get(&path).ok_or("Missing sync audio plan")?;
+                        let relative = transfer_path(&path)?;
+                        let file = if expected.unchanged {
+                            if digest_media(&source.path)?.0 != expected.digest {
+                                return Err(
+                                    "Audio source changed since preview. Preview the sync again."
+                                        .into(),
+                                );
+                            }
+                            destination.join(relative)
+                        } else {
+                            let file = stage.join(relative);
+                            // The managed publisher compares the staged digests to the preview before moving files.
+                            copy_media(&source.path, &file)?;
+                            file
+                        };
+                        entry.insert(file).clone()
+                    }
+                };
+                Ok((path, file))
+            })
+        })
+        .map_err(|error| std::io::Error::other(error.to_string()).into())
+}
+
+fn digest_media(path: &Path) -> Result<([u8; 32], u64)> {
+    let mut hash = Sha256::new();
+    let size = read_media(path, &mut hash)?;
+    Ok((hash.finalize().into(), size))
+}
+
+fn media_path(path: &str) -> Result<&Path> {
+    Ok(transfer_path(path)?.strip_prefix("Contents")?)
+}
+
+fn managed_path(source: &SourceTrack) -> String {
+    // Stable device paths are independent of playlist order and tag edits.
+    // Use 160 bits of the canonical path's digest and a short bucket directory
+    // so even a large library stays within the legacy filename budget.
+    let key = format!("{:x}", Sha256::digest(source.track.location.as_bytes()));
+    let extension = source
+        .path
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or_default();
+    format!(
+        "/Contents/Wavebox/{}/{}.{}",
+        &key[..2],
+        &key[2..40],
+        extension.to_ascii_lowercase()
+    )
+}

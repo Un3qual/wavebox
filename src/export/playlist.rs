@@ -30,6 +30,9 @@ use crate::{CatalogTrack, MarkKind, TrackPreparation, catalog::export_snapshot};
 
 use super::{LibraryTrack, track_analysis_path, write_device_libraries, write_fresh_export};
 
+mod sync;
+pub use sync::{CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, sync_catalog_playlist};
+
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 /// Stage and verify Device Library and OneLibrary for one saved playlist, then
@@ -43,30 +46,63 @@ pub fn export_catalog_playlist(
     output_parent: &Path,
     hfs_plus: bool,
 ) -> Result<PathBuf> {
-    let snapshot = export_snapshot(catalog, playlist_id)?;
-    if snapshot.entries.is_empty() {
-        return Err("Choose a playlist with at least one track".into());
-    }
-    validate_text(&snapshot.name, "Playlist name")?;
-    let sources = snapshot
-        .tracks
-        .into_iter()
-        .map(|(track, preparation)| SourceTrack::new(track, preparation))
-        .collect::<Result<Vec<_>>>()?;
+    let playlist = ExportPlaylist::load(catalog, playlist_id)?;
     let library_dir = if hfs_plus { ".PIONEER" } else { "PIONEER" };
-    let date = baken_export::build::today();
     write_fresh_export(output_parent, |root| {
         let mut layout = Layout::default();
-        let mut slots = AnlzSlots::default();
         let mut audio_paths = HashMap::new();
-        let mut tracks = Vec::with_capacity(sources.len());
-        for (index, source) in sources.into_iter().enumerate() {
+        playlist.build(root, library_dir, None, |source| {
+            let path = copy_audio(root, source, &mut layout, &mut audio_paths)?;
+            let file = root.join(transfer_path(&path)?);
+            Ok((path, file))
+        })
+    })
+    .map_err(|error| io::Error::other(error.to_string()).into())
+}
+
+struct ExportPlaylist {
+    name: String,
+    sources: Vec<SourceTrack>,
+    order: Vec<usize>,
+}
+
+impl ExportPlaylist {
+    fn load(catalog: &Path, playlist_id: i64) -> Result<Self> {
+        let snapshot = export_snapshot(catalog, playlist_id)?;
+        if snapshot.entries.is_empty() {
+            return Err("Choose a playlist with at least one track".into());
+        }
+        validate_text(&snapshot.name, "Playlist name")?;
+        let sources = snapshot
+            .tracks
+            .into_iter()
+            .map(|(track, preparation)| SourceTrack::new(track, preparation))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Self {
+            name: snapshot.name,
+            sources,
+            order: snapshot.entries,
+        })
+    }
+
+    fn build(
+        self,
+        root: &Path,
+        library_dir: &str,
+        reused_audio_root: Option<&Path>,
+        mut locate_audio: impl FnMut(&SourceTrack) -> Result<(String, PathBuf)>,
+    ) -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let date = baken_export::build::today();
+        let mut slots = AnlzSlots::default();
+        let mut tracks = Vec::with_capacity(self.sources.len());
+        for (index, source) in self.sources.into_iter().enumerate() {
             let title = source.title().to_owned();
             let row = (|| {
-                let audio_path = copy_audio(root, &source, &mut layout, &mut audio_paths)?;
+                let (audio_path, audio_file) = locate_audio(&source)?;
                 let analysis_path = track_analysis_path(library_dir, &audio_path, &mut slots)?;
                 source.stage(
                     root,
+                    &audio_file,
                     audio_path,
                     analysis_path,
                     &date,
@@ -79,13 +115,32 @@ pub fn export_catalog_playlist(
         write_device_libraries(
             root,
             library_dir,
-            &snapshot.name,
+            &self.name,
             &date,
             tracks,
-            &snapshot.entries,
+            &self.order,
+            reused_audio_root,
         )
-    })
-    .map_err(|error| io::Error::other(error.to_string()).into())
+    }
+
+    fn matches(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.order == other.order
+            && self.sources.len() == other.sources.len()
+            && self
+                .sources
+                .iter()
+                .zip(&other.sources)
+                .all(|(left, right)| {
+                    left.id == right.id
+                        && left.path == right.path
+                        && left.format == right.format
+                        && left.track.name == right.track.name
+                        && left.track.artist == right.track.artist
+                        && left.track.album == right.track.album
+                        && left.preparation == right.preparation
+                })
+    }
 }
 
 struct SourceTrack {
@@ -181,16 +236,16 @@ impl SourceTrack {
     fn stage(
         mut self,
         root: &Path,
+        staged_audio: &Path,
         audio_path: String,
         analysis_path: String,
         date: &str,
         device_id: u32,
     ) -> Result<LibraryTrack> {
-        let staged_audio = root.join(transfer_path(&audio_path)?);
-        let (format, bit_depth) = probe_audio(&staged_audio, self.format)?;
-        let measured = generate::measure(&staged_audio)?;
+        let (format, bit_depth) = probe_audio(staged_audio, self.format)?;
+        let measured = generate::measure(staged_audio)?;
         let duration = measured.duration_ms();
-        let file_size = u32::try_from(fs::metadata(&staged_audio)?.len())?;
+        let file_size = u32::try_from(fs::metadata(staged_audio)?.len())?;
         if duration <= 0.0 || duration.round() > f64::from(u16::MAX) * 1_000.0 {
             return Err("Audio duration is outside the Device Library range".into());
         }
@@ -201,7 +256,7 @@ impl SourceTrack {
         self.track.average_bpm = self.track.tempos.first().map_or(0.0, |anchor| anchor.bpm);
         self.track.cues = export_cues(&self.preparation, duration)?;
         let mpeg = if format == FileType::MP3 {
-            let mpeg = rewrite::mp3_audio(&staged_audio)?;
+            let mpeg = rewrite::mp3_audio(staged_audio)?;
             (mpeg.frames != 0).then_some(mpeg)
         } else {
             None
@@ -260,25 +315,35 @@ fn copy_audio(
     }
     let path = layout.assign(&source.track);
     let destination = root.join(transfer_path(&path)?);
+    copy_media(&source.path, &destination)?;
+    paths.insert(source.path.clone(), path.clone());
+    Ok(path)
+}
+
+fn copy_media(source: &Path, destination: &Path) -> Result<()> {
     fs::create_dir_all(destination.parent().ok_or("Missing audio directory")?)?;
-    let mut input = File::open(&source.path)?;
+    let mut output = File::create_new(destination)?;
+    read_media(source, &mut output)?;
+    Ok(())
+}
+
+fn read_media(source: &Path, output: &mut impl io::Write) -> Result<u64> {
+    let mut input = File::open(source)?;
     let metadata = input.metadata()?;
     if !metadata.is_file() || u32::try_from(metadata.len()).is_err() {
         return Err(
             "Audio source is not a regular file within the Device Library size limit".into(),
         );
     }
-    let mut output = File::create_new(destination)?;
-    let copied = io::copy(&mut input, &mut output)?;
+    let copied = io::copy(&mut input, output)?;
     let after = input.metadata()?;
     if copied != metadata.len()
         || after.len() != copied
         || after.modified()? != metadata.modified()?
     {
-        return Err("The audio source changed while it was being copied".into());
+        return Err("The audio source changed while it was being read".into());
     }
-    paths.insert(source.path.clone(), path.clone());
-    Ok(path)
+    Ok(copied)
 }
 
 fn probe_audio(path: &Path, format: FileType) -> Result<(FileType, u16)> {

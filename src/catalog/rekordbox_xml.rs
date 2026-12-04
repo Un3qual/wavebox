@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,7 @@ use url::Url;
 use super::{
     GridAnchor, ImportWarning, ImportedTrack, MarkKind, PlaylistImport, PositionMark, Result,
     invalid,
+    migration::{CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS},
 };
 
 type XmlNode<'a> = Node<'a, 'a>;
@@ -46,26 +47,41 @@ fn playlist_root<'a>(document: &'a Document<'_>) -> Result<XmlNode<'a>> {
     )
 }
 
-pub(super) fn playlist_paths(path: &Path) -> Result<Vec<Vec<String>>> {
-    fn collect(node: XmlNode<'_>, path: &mut Vec<String>, playlists: &mut Vec<Vec<String>>) {
-        for child in children(node, "NODE") {
-            let Some(name) = child.attribute("Name") else {
-                continue;
-            };
-            path.push(name.to_owned());
-            match child.attribute("Type") {
-                Some("0") => collect(child, path, playlists),
-                Some("1") => playlists.push(path.clone()),
-                _ => {}
+fn playlist_nodes(root: XmlNode<'_>) -> impl Iterator<Item = (Vec<String>, XmlNode<'_>)> {
+    root.descendants()
+        .filter(move |node| {
+            *node != root && node.has_tag_name("NODE") && node.attribute("Type") == Some("1")
+        })
+        .filter_map(move |node| {
+            let mut path = vec![node.attribute("Name")?.to_owned()];
+            for folder in node
+                .ancestors()
+                .skip(1)
+                .take_while(|folder| *folder != root)
+            {
+                if !folder.has_tag_name("NODE") || folder.attribute("Type") != Some("0") {
+                    return None;
+                }
+                path.push(folder.attribute("Name")?.to_owned());
             }
-            path.pop();
-        }
-    }
+            path.reverse();
+            Some((path, node))
+        })
+}
+
+pub(super) fn playlist_paths(path: &Path) -> Result<Vec<Vec<String>>> {
     let text = fs::read_to_string(path)?;
     let document = read_document(&text, path)?;
-    let mut playlists = Vec::new();
-    collect(playlist_root(&document)?, &mut Vec::new(), &mut playlists);
-    Ok(playlists)
+    if children(document.root_element(), "PLAYLISTS")
+        .next()
+        .is_none()
+    {
+        required_child(document.root_element(), "COLLECTION")?;
+        return Ok(Vec::new());
+    }
+    Ok(playlist_nodes(playlist_root(&document)?)
+        .map(|(path, _)| path)
+        .collect())
 }
 
 fn track_index<'a>(
@@ -91,57 +107,20 @@ pub(super) fn read_playlist(path: &Path, playlist_path: &[String]) -> Result<Pla
     let collection = required_child(document.root_element(), "COLLECTION")?;
     let node = select_playlist(playlist_root(&document)?, playlist_path)?;
     let by_id = track_index(collection, "TrackID");
-    let by_location;
-    let by_key = match node.attribute("KeyType") {
-        Some("0") => &by_id,
-        Some("1") => {
-            by_location = track_index(collection, "Location");
-            &by_location
-        }
-        _ => {
-            return Err(invalid(format!(
-                "Playlist {playlist_path:?} has an unsupported KeyType"
-            ))
-            .into());
-        }
+    let by_location = if node.attribute("KeyType") == Some("1") {
+        track_index(collection, "Location")
+    } else {
+        HashMap::new()
     };
-
+    let entries = resolve_entries(node, playlist_path, &by_id, &by_location)?;
     let mut imported = PlaylistImport {
         source,
         path: playlist_path.to_vec(),
-        entry_keys: Vec::new(),
+        entry_keys: Vec::with_capacity(entries.len()),
         tracks: HashMap::new(),
         warnings: Vec::new(),
     };
-    for entry in children(node, "TRACK") {
-        let key = entry
-            .attribute("Key")
-            .ok_or_else(|| invalid(format!("A track in playlist {playlist_path:?} has no Key")))?;
-        let track = match by_key.get(key) {
-            Some(Some(track)) => *track,
-            Some(None) => {
-                return Err(invalid(format!(
-                    "Playlist {playlist_path:?} has an ambiguous track reference {key:?}"
-                ))
-                .into());
-            }
-            None => {
-                return Err(invalid(format!(
-                    "Playlist {playlist_path:?} refers to missing track {key:?}"
-                ))
-                .into());
-            }
-        };
-        let id = track
-            .attribute("TrackID")
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| invalid(format!("Track at {key:?} has no TrackID")))?;
-        if matches!(by_id.get(id), Some(None)) {
-            return Err(invalid(format!(
-                "Playlist {playlist_path:?} has duplicate TrackID {id}"
-            ))
-            .into());
-        }
+    for (id, track) in entries {
         if !imported.tracks.contains_key(id) {
             let track = import_track(track, id, &mut imported.warnings)?;
             imported.tracks.insert(id.to_owned(), track);
@@ -149,6 +128,104 @@ pub(super) fn read_playlist(path: &Path, playlist_path: &[String]) -> Result<Pla
         imported.entry_keys.push(id.to_owned());
     }
     Ok(imported)
+}
+
+pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
+    let source = path.canonicalize()?;
+    let text = fs::read_to_string(&source)?;
+    let document = read_document(&text, &source)?;
+    let collection = required_child(document.root_element(), "COLLECTION")?;
+    let by_id = track_index(collection, "TrackID");
+    let mut imported = CollectionImport {
+        source,
+        tracks: Vec::with_capacity(by_id.len()),
+        playlists: Vec::new(),
+        warnings: Vec::new(),
+        omitted_warnings: 0,
+    };
+    for node in children(collection, "TRACK") {
+        let id = node
+            .attribute("TrackID")
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| invalid("A track in the collection has no TrackID"))?;
+        if matches!(by_id.get(id), Some(None)) {
+            return Err(invalid(format!("Collection has duplicate TrackID {id}")).into());
+        }
+        let mut warnings = Vec::new();
+        let track = import_track(node, id, &mut warnings)?;
+        warnings.retain(|warning| !matches!(warning.kind, "missing_media" | "unavailable_media"));
+        let remaining = MAX_MIGRATION_WARNINGS - imported.warnings.len();
+        imported.omitted_warnings += warnings.len().saturating_sub(remaining);
+        imported
+            .warnings
+            .extend(warnings.into_iter().take(remaining));
+        imported.tracks.push((id.to_owned(), track));
+    }
+    if children(document.root_element(), "PLAYLISTS")
+        .next()
+        .is_some()
+    {
+        let by_location = track_index(collection, "Location");
+        let mut paths = HashSet::new();
+        for (path, node) in playlist_nodes(playlist_root(&document)?) {
+            if !paths.insert(path.clone()) {
+                return Err(
+                    invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into(),
+                );
+            }
+            let entries = resolve_entries(node, &path, &by_id, &by_location)?;
+            imported.playlists.push(CollectionPlaylist {
+                path,
+                entry_keys: entries.into_iter().map(|(id, _)| id.to_owned()).collect(),
+            });
+        }
+    }
+    Ok(imported)
+}
+
+fn resolve_entries<'a>(
+    node: XmlNode<'a>,
+    path: &[String],
+    by_id: &HashMap<&'a str, Option<XmlNode<'a>>>,
+    by_location: &HashMap<&'a str, Option<XmlNode<'a>>>,
+) -> Result<Vec<(&'a str, XmlNode<'a>)>> {
+    let by_key = match node.attribute("KeyType") {
+        Some("0") => by_id,
+        Some("1") => by_location,
+        _ => return Err(invalid(format!("Playlist {path:?} has an unsupported KeyType")).into()),
+    };
+    children(node, "TRACK")
+        .map(|entry| {
+            let key = entry
+                .attribute("Key")
+                .ok_or_else(|| invalid(format!("A track in playlist {path:?} has no Key")))?;
+            let track = match by_key.get(key) {
+                Some(Some(track)) => *track,
+                Some(None) => {
+                    return Err(invalid(format!(
+                        "Playlist {path:?} has an ambiguous track reference {key:?}"
+                    ))
+                    .into());
+                }
+                None => {
+                    return Err(invalid(format!(
+                        "Playlist {path:?} refers to missing track {key:?}"
+                    ))
+                    .into());
+                }
+            };
+            let id = track
+                .attribute("TrackID")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid(format!("Track at {key:?} has no TrackID")))?;
+            if matches!(by_id.get(id), Some(None)) {
+                return Err(
+                    invalid(format!("Playlist {path:?} has duplicate TrackID {id}")).into(),
+                );
+            }
+            Ok((id, track))
+        })
+        .collect()
 }
 
 fn select_playlist<'a>(mut node: XmlNode<'a>, path: &[String]) -> Result<XmlNode<'a>> {
@@ -211,7 +288,7 @@ fn import_track(
     Ok(imported)
 }
 
-fn local_file_path(location: &str) -> Option<PathBuf> {
+pub(super) fn local_file_path(location: &str) -> Option<PathBuf> {
     let (scheme, rest) = location.split_once("://")?;
     if !scheme.eq_ignore_ascii_case("file")
         || !rest.contains('/')

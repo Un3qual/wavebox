@@ -1,4 +1,5 @@
 mod export_snapshot;
+mod migration;
 mod native;
 mod preparation;
 mod rekordbox_xml;
@@ -127,6 +128,10 @@ pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
 }
 
+pub use migration::{
+    CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
+    import_rekordbox_collection, relink_missing_media,
+};
 pub use native::{
     LocalImportReport, PlaylistMove, add_local_audio, create_native_playlist, move_playlist_entry,
 };
