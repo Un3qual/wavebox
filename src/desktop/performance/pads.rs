@@ -24,6 +24,7 @@ pub(in crate::desktop) enum PadMode {
     Slicer,
     KeyShift,
     PadFx,
+    Keyboard,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -129,6 +130,7 @@ pub(super) enum PadAction {
     Reloop,
     Exit,
     KeyShift(Option<i8>),
+    Keyboard(i8),
 }
 
 #[derive(Clone, Copy)]
@@ -146,18 +148,23 @@ impl Assignment {
                 PadAction::Reloop => channel.transport.can_reloop(),
                 PadAction::Exit => channel.transport.loop_frames().is_some(),
                 PadAction::KeyShift(_) => true,
+                PadAction::Keyboard(_) => channel.keyboard_hot_cue(loaded).is_some(),
             }
     }
 
     fn key_shift_selected(self, channel: &Channel) -> bool {
-        matches!(self.action, PadAction::KeyShift(shift) if channel.transport.key_shift() == shift)
+        match self.action {
+            PadAction::KeyShift(shift) => channel.transport.key_shift() == shift,
+            PadAction::Keyboard(shift) => channel.transport.key_shift() == Some(shift),
+            _ => false,
+        }
     }
 }
 
 impl PadMode {
     fn layout(self) -> Option<Layout> {
         match self {
-            Self::HotCues | Self::Slicer | Self::KeyShift | Self::PadFx => None,
+            Self::HotCues | Self::Slicer | Self::KeyShift | Self::PadFx | Self::Keyboard => None,
             Self::BeatJump => Some(Layout::Jump),
             Self::BeatLoop => Some(Layout::Loop),
         }
@@ -199,6 +206,14 @@ impl PadMode {
                 (PadAction::Exit, "Exit", "Exit the active loop"),
             ]
             .get(slot)?,
+            Self::Keyboard => {
+                let label = *["−3", "−2", "−1", "0", "+1", "+2", "+3", "+4"].get(slot)?;
+                (
+                    PadAction::Keyboard(slot as i8 - 3),
+                    label,
+                    "Retrigger the selected hot cue at this pitch",
+                )
+            }
             Self::KeyShift => {
                 let (shift, label, hint) = *[
                     (
@@ -374,6 +389,7 @@ impl PreviewDeck {
                 self.performance.set_key_shift(side, shift);
                 cx.notify();
             }
+            PadAction::Keyboard(shift) => self.trigger_keyboard_note(side, shift, cx),
         }
     }
 
@@ -408,6 +424,7 @@ impl PreviewDeck {
                     ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
                     ("pad-mode-slicer", "Slicer", PadMode::Slicer),
                     ("pad-mode-key-shift", "Key Shift", PadMode::KeyShift),
+                    ("pad-mode-keyboard", "Keyboard", PadMode::Keyboard),
                     ("pad-mode-fx", "Pad FX", PadMode::PadFx),
                 ]
                 .map(|(id, label, choice)| {
@@ -606,6 +623,48 @@ mod tests {
         assert_eq!(PadMode::BeatLoop.action(6), Some(PadAction::Reloop));
         assert_eq!(PadMode::BeatLoop.action(7), Some(PadAction::Exit));
         assert_eq!(PadMode::BeatLoop.action(8), None);
+    }
+
+    #[test]
+    fn keyboard_notes_refer_to_the_selected_hot_cue_at_distinct_pitches() {
+        use crate::desktop::{TrackRow, audio::PreviewAudio};
+        use crate::fixture::FIXTURE_TRACKS;
+        use crate::{PositionMark, TrackPreparation};
+        use std::sync::Arc;
+
+        let mut performance = Performance {
+            active: true,
+            ..Performance::default()
+        };
+        let mode = serde_json::from_str::<PadMode>(r#""keyboard""#).unwrap();
+        assert!(performance.set_pad_mode(Side::A, mode));
+        assert_eq!(performance.pad_action(Side::A, 0), None);
+        let prep = TrackPreparation {
+            marks: vec![
+                PositionMark::hot_cue(1, 100_000),
+                PositionMark::hot_cue(5, 250_000),
+            ],
+            ..Default::default()
+        };
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::fixture(FIXTURE_TRACKS[0]),
+            PreviewAudio::fixture(110),
+            Some(Arc::new(prep)),
+        ));
+        assert_eq!(
+            performance.pad_action(Side::A, 0),
+            Some(PadAction::Keyboard(-3))
+        );
+        let channel = &mut performance.channels[0];
+        let loaded = channel.loaded.as_ref().unwrap();
+        assert_eq!(channel.keyboard_hot_cue(loaded), Some(1));
+        channel.keyboard_cue = Some(5);
+        assert_eq!(channel.keyboard_hot_cue(loaded), Some(5));
+        assert_eq!(
+            performance.pad_action(Side::A, 7),
+            Some(PadAction::Keyboard(4))
+        );
     }
 
     #[test]

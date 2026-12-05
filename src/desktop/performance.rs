@@ -144,6 +144,7 @@ struct Channel {
     wave_colors: WaveColors,
     selected_loop: usize,
     pad_mode: pads::PadMode,
+    keyboard_cue: Option<usize>,
     slice_hold: Option<pads::SlicerHold>,
     manual_loop_in: Option<usize>,
     recalled_memory_cue: Option<usize>,
@@ -186,6 +187,7 @@ impl Channel {
             wave_colors: WaveColors::default(),
             selected_loop: 0,
             pad_mode: pads::PadMode::default(),
+            keyboard_cue: None,
             slice_hold: None,
             manual_loop_in: None,
             recalled_memory_cue: None,
@@ -512,6 +514,7 @@ impl Performance {
         channel.slice_hold = None;
         channel.level = Level::default();
         channel.selected_loop = 0;
+        channel.keyboard_cue = None;
         channel.manual_loop_in = None;
         channel.recalled_memory_cue = None;
         if let Some(prep) = &preparation {
