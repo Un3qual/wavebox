@@ -193,7 +193,7 @@ impl PreviewDeck {
                 acquired,
             });
             if let WaveDeck::Performance(side) = deck {
-                self.performance.target = side;
+                self.performance.select_deck(side);
                 self.performance.release_bend();
             }
             cx.notify();

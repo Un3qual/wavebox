@@ -1,3 +1,4 @@
+mod artwork;
 mod audio;
 mod beatgrid;
 mod browser;
@@ -208,6 +209,7 @@ struct TrackRow {
     rating: Option<i32>,
     color: Option<TrackColor>,
     my_tags: Vec<String>,
+    artwork: Option<artwork::CoverSlot>,
     bpm: Option<f64>,
     key: Option<MusicalKey>,
     date_added: Option<String>,
@@ -257,6 +259,7 @@ impl From<CatalogTrack> for TrackRow {
             rating: track.rating,
             color,
             my_tags,
+            artwork: None,
             bpm: track.bpm,
             key: track.key_code.and_then(MusicalKey::from_code),
             date_added: track.date_added,
@@ -277,6 +280,7 @@ impl TrackRow {
             rating: None,
             color: None,
             my_tags: Vec::new(),
+            artwork: None,
             bpm: Some(120.0),
             key: None,
             date_added: None,
@@ -814,6 +818,7 @@ impl PreviewDeck {
         notice: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        track.artwork = self.request_track_artwork(track.id, cx);
         self.clear_wave(WaveDeck::Preview);
         self.preview_wave = WaveRange::default();
         self.transport.reset();
@@ -895,29 +900,37 @@ impl PreviewDeck {
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let header = div().flex().items_center().gap_2().child(
-            div()
-                .min_w_0()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_base()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(title.to_owned()),
-                )
-                .when(!details.is_empty(), |column| {
-                    column.child(
+        let header = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .when_some(
+                loaded.and_then(|loaded| loaded.track.artwork()),
+                |header, cover| header.child(artwork::artwork_thumbnail(cover, 30.0)),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
                         div()
+                            .text_base()
+                            .font_weight(FontWeight::SEMIBOLD)
                             .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(details),
+                            .child(title.to_owned()),
                     )
-                }),
-        );
+                    .when(!details.is_empty(), |column| {
+                        column.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(details),
+                        )
+                    }),
+            );
         let deck = div()
             .flex_none()
             .h(px(194.0))
@@ -1331,27 +1344,18 @@ impl PreviewDeck {
                         )
                     })
                     .when(self.performance.active, |toolbar| {
-                        toolbar
-                            .child(
-                                icon_label("load-deck-a", Icon::Load, "A")
-                                    .when(self.performance.target == Side::A, |button| {
-                                        button.bg(rgb(SELECTED))
-                                    })
-                                    .on_click(cx.listener(|deck, _, window, cx| {
-                                        deck.table_focus.focus(window);
-                                        deck.load_performance(Side::A, cx);
-                                    })),
-                            )
-                            .child(
-                                icon_label("load-deck-b", Icon::Load, "B")
-                                    .when(self.performance.target == Side::B, |button| {
-                                        button.bg(rgb(SELECTED))
-                                    })
-                                    .on_click(cx.listener(|deck, _, window, cx| {
-                                        deck.table_focus.focus(window);
-                                        deck.load_performance(Side::B, cx);
-                                    })),
-                            )
+                        toolbar.children(self.performance.shown_decks().map(|side| {
+                            let id = ["load-deck-a", "load-deck-b", "load-deck-c", "load-deck-d"]
+                                [side as usize];
+                            icon_label(id, Icon::Load, side.label())
+                                .when(self.performance.target == side, |button| {
+                                    button.bg(rgb(SELECTED))
+                                })
+                                .on_click(cx.listener(move |deck, _, window, cx| {
+                                    deck.table_focus.focus(window);
+                                    deck.load_performance(side, cx);
+                                }))
+                        }))
                     }),
             )
             .when(self.filters.open, |table| {
@@ -1502,9 +1506,9 @@ impl PreviewDeck {
             .as_ref()
             .is_some_and(|loaded| loaded.track.id == track.id)
         {
-            "Loaded"
+            "Loaded".into()
         } else {
-            ""
+            String::new()
         };
         let loaded = !assignment.is_empty();
         let status = match (&track.media, loaded) {
@@ -1515,9 +1519,9 @@ impl PreviewDeck {
                     ..
                 },
                 _,
-            ) => "Missing file",
-            (Media::Unavailable { .. }, _) => "Unavailable",
-            _ => "",
+            ) => "Missing file".into(),
+            (Media::Unavailable { .. }, _) => "Unavailable".into(),
+            _ => String::new(),
         };
         div()
             .id(gpui::SharedString::from(format!(

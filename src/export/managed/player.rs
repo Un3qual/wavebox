@@ -13,8 +13,16 @@ use sha2::{Digest, Sha256};
 
 use super::{Tree, conflict, file_type};
 
+pub(super) mod onelibrary;
+
 const STANDARD: &str = "rekordbox/export.pdb";
 const EXTENDED: &str = "rekordbox/exportExt.pdb";
+
+#[derive(Default)]
+pub(super) struct Changes {
+    pub(super) legacy: bool,
+    pub(super) one_library: bool,
+}
 
 // These are ancillary paths observed on the RX3 and macOS. Keep their exact
 // bytes in the staged library, and refuse other new paths inside the library.
@@ -47,8 +55,13 @@ fn sidecar(path: &Path, digest: &Option<[u8; 32]>) -> bool {
 }
 
 /// Validate changes before a catalog sync can accept a new exact live snapshot.
-pub(super) fn changed(root: &Path, expected: &Tree, live: &Tree) -> io::Result<bool> {
-    let mut requires_review = false;
+pub(super) fn changed(
+    root: &Path,
+    expected: &Tree,
+    live: &Tree,
+    modern_baseline: Option<&onelibrary::Baseline>,
+) -> io::Result<Changes> {
+    let mut changes = Changes::default();
     for (path, old) in expected {
         if live.contains_key(path) || sidecar(path, old) {
             continue;
@@ -63,13 +76,25 @@ pub(super) fn changed(root: &Path, expected: &Tree, live: &Tree) -> io::Result<b
         if sidecar(path, found) && old.is_none_or(|old| old.is_some() == found.is_some()) {
             continue;
         }
-        if let (Some(Some(digest)), Some(_)) = (old, found) {
+        if let (Some(Some(digest)), Some(live_digest)) = (old, found) {
             let file = root.join(path);
             if path == Path::new(EXTENDED) && extended_header_update(&file, digest)? {
                 continue;
             }
             if path == Path::new(STANDARD) {
-                requires_review = true;
+                changes.legacy = true;
+                continue;
+            }
+            if path == Path::new(onelibrary::DATABASE) {
+                let baseline = modern_baseline.ok_or_else(|| {
+                    conflict(
+                        &file,
+                        "OneLibrary changed without a recorded playback baseline",
+                    )
+                })?;
+                changes.one_library = baseline
+                    .check(root, live_digest)
+                    .map_err(|error| conflict(file, error))?;
                 continue;
             }
             if path.starts_with("USBANLZ")
@@ -79,16 +104,20 @@ pub(super) fn changed(root: &Path, expected: &Tree, live: &Tree) -> io::Result<b
                 )
             {
                 validate_analysis(&file).map_err(|error| conflict(file, error))?;
-                requires_review = true;
+                changes.legacy = true;
                 continue;
             }
         }
         return Err(conflict(root.join(path), "managed library files differ"));
     }
-    if requires_review {
-        verify_tracks(root).map_err(|error| conflict(root, error))?;
+    if changes.legacy {
+        let modern = live
+            .get(Path::new(onelibrary::DATABASE))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| conflict(root, "OneLibrary is missing"))?;
+        verify_tracks(root, modern).map_err(|error| conflict(root, error))?;
     }
-    Ok(requires_review)
+    Ok(changes)
 }
 
 fn validate_analysis(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -127,16 +156,18 @@ fn validate_analysis(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn verify_tracks(root: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn verify_tracks(root: &Path, modern_digest: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
     let mut library = DeviceLibrary::from_paths(root.join(STANDARD), None)?;
-    let modern = OneLibrary::from_path(root.join("rekordbox/exportLibrary.db"))?;
+    let modern_tracks = onelibrary::with_verified_copy(root, modern_digest, |path| {
+        Ok(OneLibrary::from_path(path)?.get_tracks()?)
+    })?;
     let files = |tracks: Vec<Track>| {
         tracks
             .into_iter()
             .map(|track| (track.path, track.analysis_data_path))
             .collect::<BTreeSet<_>>()
     };
-    if files(library.get_tracks()?) != files(modern.get_tracks()?) {
+    if files(library.get_tracks()?) != files(modern_tracks) {
         return Err("legacy library audio and analysis references changed".into());
     }
     Ok(())

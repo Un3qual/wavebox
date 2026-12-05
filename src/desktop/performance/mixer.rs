@@ -10,8 +10,17 @@ use crate::desktop::{
 use super::{Fader, Side};
 
 impl PreviewDeck {
-    pub(super) fn render_mixer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_mixer(
+        &self,
+        [left, right]: [Side; 2],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let master = &self.performance.master;
+        let (left_bus, right_bus) = if self.performance.layout.four() {
+            ("A + C", "B + D")
+        } else {
+            ("A", "B")
+        };
         div()
             .w(relative(0.26))
             .min_w(px(224.0))
@@ -31,7 +40,7 @@ impl PreviewDeck {
                 div()
                     .flex()
                     .gap_1()
-                    .child(self.render_mixer_channel(Side::A, cx))
+                    .child(self.render_mixer_channel(left, cx))
                     .child(
                         div()
                             .w(px(42.0))
@@ -55,10 +64,10 @@ impl PreviewDeck {
                             )
                             .child(master.clip_indicator()),
                     )
-                    .child(self.render_mixer_channel(Side::B, cx)),
+                    .child(self.render_mixer_channel(right, cx)),
             )
-            .child(self.render_effects(cx))
-            .child(self.render_gain_and_echo_out(cx))
+            .child(self.render_effects([left, right], cx))
+            .child(self.render_gain_and_echo_out([left, right], cx))
             .child(
                 div()
                     .flex()
@@ -68,17 +77,17 @@ impl PreviewDeck {
                     .border_color(rgb(LINE))
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child("A")
+                    .child(left_bus)
                     .child(div().flex_1().min_w_0().child(self.mixer_slider(
                         Fader::Crossfader,
                         self.performance.crossfader,
                         cx,
                     )))
-                    .child("B"),
+                    .child(right_bus),
             )
     }
 
-    fn render_effects(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_effects(&self, pair: [Side; 2], cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.performance.channels[Side::A as usize].transport;
         let kind = settings.effect_kind();
         let division = settings.echo_division();
@@ -114,7 +123,7 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
-            .children(Side::ALL.into_iter().map(|side| {
+            .children(pair.into_iter().map(|side| {
                 let channel = &self.performance.channels[side as usize];
                 let enabled = channel.transport.effect_enabled();
                 let available = channel.loaded.as_ref().is_some_and(|deck| {
@@ -124,17 +133,11 @@ impl PreviewDeck {
                             .bpm
                             .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0)
                 });
-                let (id, hint) = match (side, available, kind) {
-                    (Side::A, true, _) => ("effect-a", "Toggle effect on Deck A"),
-                    (Side::B, true, _) => ("effect-b", "Toggle effect on Deck B"),
-                    (Side::A, false, EffectKind::Echo) => ("effect-a", "Echo needs Deck A tempo"),
-                    (Side::B, false, EffectKind::Echo) => ("effect-b", "Echo needs Deck B tempo"),
-                    (Side::A, false, EffectKind::Reverb) => {
-                        ("effect-a", "Load Deck A to apply Reverb")
-                    }
-                    (Side::B, false, EffectKind::Reverb) => {
-                        ("effect-b", "Load Deck B to apply Reverb")
-                    }
+                let id = ["effect-a", "effect-b", "effect-c", "effect-d"][side as usize];
+                let hint = match (available, kind) {
+                    (true, _) => "Toggle FX on this deck",
+                    (false, EffectKind::Echo) => "Echo needs a deck tempo",
+                    (false, EffectKind::Reverb) => "Load a track to apply Reverb",
                 };
                 header_button(id, side.label())
                     .h_5()
@@ -193,7 +196,11 @@ impl PreviewDeck {
             )
     }
 
-    fn render_gain_and_echo_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_gain_and_echo_out(
+        &self,
+        pair: [Side; 2],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         div()
             .flex()
             .gap_1()
@@ -217,13 +224,15 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
-            .children(Side::ALL.into_iter().map(|side| {
+            .children(pair.into_iter().map(|side| {
                 let transport = &self.performance.channels[side as usize].transport;
                 let active = transport.echo_out_active();
                 let playing = transport.is_playing();
                 let (id, label) = match side {
                     Side::A => ("echo-out-a", "Echo Out A"),
                     Side::B => ("echo-out-b", "Echo Out B"),
+                    Side::C => ("echo-out-c", "Echo Out C"),
+                    Side::D => ("echo-out-d", "Echo Out D"),
                 };
                 let hint = if active {
                     "Restore deck audio"

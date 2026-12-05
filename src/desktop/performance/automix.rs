@@ -100,6 +100,9 @@ enum Step {
 
 impl Performance {
     fn start_automix(&mut self, queue: Vec<i64>) -> Result<(), &'static str> {
+        if self.layout.four() {
+            return Err("Switch to two decks to start Automix");
+        }
         if queue.is_empty() {
             return Err("Add tracks to Set queue to start Automix");
         }
@@ -171,8 +174,8 @@ impl Performance {
 
     fn move_mix(&mut self, side: Side, progress: f32) -> bool {
         let position = match side {
-            Side::A => 1.0 - progress,
-            Side::B => progress,
+            Side::A | Side::C => 1.0 - progress,
+            Side::B | Side::D => progress,
         };
         if position == self.crossfader {
             return false;
@@ -370,6 +373,7 @@ impl PreviewDeck {
                         ready.track,
                         ready.audio,
                         ready.preparation,
+                        cx,
                     ) {
                         Ok(())
                     } else {

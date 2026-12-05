@@ -13,7 +13,7 @@ use gpui::{Context, IntoElement, PathPromptOptions, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    LINE, MUTED, PreviewDeck, TrackId, TrackRow,
+    LINE, MUTED, PreviewDeck, Side, TrackId, TrackRow,
     audio::recording::{Block, Progress, capture},
     clock, header_button,
 };
@@ -54,7 +54,7 @@ struct Session {
     finish: Option<Sender<Vec<SetTrack>>>,
     result: Receiver<Result<SavedSet>>,
     tracks: Vec<SetTrack>,
-    seen: [Option<TrackId>; 2],
+    seen: [Option<TrackId>; Side::ALL.len()],
     clock_second: u64,
 }
 
@@ -66,7 +66,11 @@ impl Session {
         }
     }
 
-    fn observe_tracks(&mut self, tracks: [Option<&TrackRow>; 2], elapsed: Duration) -> bool {
+    fn observe_tracks(
+        &mut self,
+        tracks: [Option<&TrackRow>; Side::ALL.len()],
+        elapsed: Duration,
+    ) -> bool {
         let mut changed = false;
         for (index, track) in tracks.into_iter().enumerate() {
             let Some(track) = track.filter(|track| self.seen[index] != Some(track.id)) else {
@@ -76,7 +80,7 @@ impl Session {
             self.tracks.push(SetTrack {
                 at_ms: elapsed.as_millis() as u64,
                 time: clock(elapsed, true),
-                deck: ['A', 'B'][index],
+                deck: char::from(b'A' + index as u8),
                 track_id: match track.id {
                     TrackId::Catalog(id) => Some(id),
                     TrackId::Fixture(_) => None,
@@ -271,7 +275,7 @@ impl PreviewDeck {
             finish: Some(finish),
             result,
             tracks: Vec::new(),
-            seen: [None; 2],
+            seen: [None; Side::ALL.len()],
             clock_second: 0,
         });
         self.recording.message = None;

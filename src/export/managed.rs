@@ -95,6 +95,10 @@ struct Inventory {
     audio_ignores_sidecars: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     player_edits: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    one_library_player_edits: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    one_library_v1: Option<player::onelibrary::Baseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     generation: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -166,6 +170,7 @@ pub(super) struct SyncTarget {
     previous: Option<Inventory>,
     reviewed_library: Option<Tree>,
     player_edits: bool,
+    one_library_player_edits: bool,
 }
 
 impl SyncTarget {
@@ -193,6 +198,7 @@ impl SyncTarget {
         verify_layout(&root, previous.as_ref(), layout)?;
         let mut reviewed_library = None;
         let mut player_edits = false;
+        let mut one_library_player_edits = false;
         if let Some(previous) = &previous {
             if previous.is_adoption() {
                 return Err(conflict(
@@ -206,8 +212,16 @@ impl SyncTarget {
             let live = read_tree(&library, false)?
                 .ok_or_else(|| conflict(&library, "managed library is missing"))?;
             player_edits = previous.player_edits;
+            one_library_player_edits = previous.one_library_player_edits;
             if live != previous.library {
-                player_edits |= player::changed(&library, &previous.library, &live)?;
+                let changes = player::changed(
+                    &library,
+                    &previous.library,
+                    &live,
+                    previous.one_library_v1.as_ref(),
+                )?;
+                player_edits |= changes.legacy;
+                one_library_player_edits |= changes.one_library;
                 reviewed_library = Some(live);
             }
             if !previous.audio_ignores_sidecars
@@ -229,6 +243,7 @@ impl SyncTarget {
             previous,
             reviewed_library,
             player_edits,
+            one_library_player_edits,
         })
     }
 
@@ -241,7 +256,17 @@ impl SyncTarget {
     }
 
     pub(super) fn has_player_edits(&self) -> bool {
+        self.player_edits || self.one_library_player_edits
+    }
+
+    pub(super) fn edited_formats(&self) -> impl Iterator<Item = crate::UsbLibraryFormat> {
         self.player_edits
+            .then_some(crate::UsbLibraryFormat::DeviceLibrary)
+            .into_iter()
+            .chain(
+                self.one_library_player_edits
+                    .then_some(crate::UsbLibraryFormat::OneLibrary),
+            )
     }
 
     pub(super) fn verify_player_snapshot(&self) -> io::Result<()> {
@@ -290,6 +315,7 @@ impl SyncTarget {
         {
             previous.library = library;
             previous.player_edits = self.player_edits;
+            previous.one_library_player_edits = self.one_library_player_edits;
             // Adopt only the exact approved snapshot under the writer lock. It
             // becomes the complete previous generation if publication rolls back.
             verify_live(&self.root, Some(previous))?;
@@ -397,6 +423,15 @@ fn publish(
         {
             return Err(conflict(&stage_library, "player files changed during staging").into());
         }
+        let one_library_v1 = if audio_ignores_sidecars {
+            library
+                .get(Path::new(player::onelibrary::DATABASE))
+                .and_then(Option::as_ref)
+                .map(|digest| player::onelibrary::Baseline::record(&stage_library, digest))
+                .transpose()?
+        } else {
+            None
+        };
         let generation = tempfile::Builder::new()
             .rand_bytes(16)
             .tempdir_in(&candidate)?;
@@ -415,6 +450,8 @@ fn publish(
                 library,
                 audio_ignores_sidecars,
                 player_edits: false,
+                one_library_player_edits: false,
+                one_library_v1,
                 generation: Some(generation_id),
                 scoped_audio,
                 adoption_original_contents: None,

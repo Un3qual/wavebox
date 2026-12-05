@@ -140,7 +140,10 @@ impl PreviewDeck {
         create_empty: bool,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active || slot >= HOT_SLOTS.len() {
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || slot >= HOT_SLOTS.len()
+        {
             return;
         }
         let channel = &self.performance.channels[side as usize];
@@ -151,7 +154,7 @@ impl PreviewDeck {
         if !create_empty && !matches!(pad, HotPad::Assigned(_)) {
             return;
         }
-        self.performance.target = side;
+        self.performance.select_deck(side);
         let mark = match pad {
             HotPad::Empty => {
                 self.set_performance_hot_cue(side, slot, cx);

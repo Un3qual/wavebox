@@ -5,6 +5,7 @@ mod duplicates;
 mod local;
 mod m3u;
 mod migration;
+mod palette;
 mod queue;
 mod usb;
 
@@ -42,6 +43,7 @@ pub(super) struct Library {
     playlist_search: Entity<TextField>,
     pub(super) name: Entity<TextField>,
     pub(super) organizer: local::Organizer,
+    palette: palette::PlaylistPalette,
     queue: queue::SetQueue,
     queue_focus: FocusHandle,
     usb_options: bool,
@@ -81,6 +83,7 @@ impl Library {
             playlist_search,
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
             organizer: local::Organizer::default(),
+            palette: palette::PlaylistPalette::default(),
             queue: queue::SetQueue::default(),
             queue_focus: cx.focus_handle(),
             usb_options: false,
@@ -652,6 +655,9 @@ impl PreviewDeck {
                             )
                         }),
                 )
+            })
+            .when(show_search, |sidebar| {
+                sidebar.child(self.playlist_palette_panel(cx))
             })
             .child(content)
             .when(

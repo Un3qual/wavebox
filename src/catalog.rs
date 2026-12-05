@@ -1,3 +1,4 @@
+mod artwork;
 mod backup;
 mod cue_bank;
 mod cue_color;
@@ -10,6 +11,8 @@ mod metadata;
 mod migration;
 mod my_tags;
 mod native;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod palette;
 mod preparation;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod rehearsal;
@@ -74,6 +77,9 @@ impl MarkKind {
 
 pub(crate) const HOT_CUE_COUNT: usize = 8;
 
+pub use artwork::{
+    ArtworkEdit, ArtworkFormat, ArtworkImage, catalog_track_artwork, edit_track_artwork,
+};
 pub use backup::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 pub use cue_bank::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,

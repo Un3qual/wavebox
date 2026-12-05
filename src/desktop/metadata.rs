@@ -43,6 +43,7 @@ pub(super) struct MetadataEditor {
     tags: BTreeMap<String, usize>,
     common_color: Option<Option<TrackColor>>,
     color: Option<Option<TrackColor>>,
+    pub(super) artwork: super::artwork::ArtworkEditor,
     ids: Vec<i64>,
     saving: bool,
     error: Option<String>,
@@ -61,6 +62,7 @@ impl MetadataEditor {
             tags: BTreeMap::new(),
             common_color: None,
             color: None,
+            artwork: super::artwork::ArtworkEditor::default(),
             ids: Vec::new(),
             saving: false,
             error: None,
@@ -72,8 +74,16 @@ impl MetadataEditor {
     }
 
     pub fn close(&mut self) {
-        if !self.saving {
+        if !self.saving && !self.artwork.busy {
             self.ids.clear();
+            self.artwork = Default::default();
+        }
+    }
+
+    pub(super) fn artwork_target(&self) -> Option<i64> {
+        match self.ids.as_slice() {
+            [id] => Some(*id),
+            _ => None,
         }
     }
 
@@ -202,6 +212,7 @@ impl PreviewDeck {
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.metadata.common_color = common_color;
         self.metadata.color = None;
+        self.open_artwork_editor(cx);
         self.metadata.error = None;
         cx.notify();
     }
@@ -223,7 +234,7 @@ impl PreviewDeck {
     }
 
     fn save_metadata(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.library.busy || !self.metadata.is_open() {
+        if self.library.busy || self.metadata.artwork.busy || !self.metadata.is_open() {
             return;
         }
         let edit = match self.metadata.edit(cx) {
@@ -312,7 +323,8 @@ impl PreviewDeck {
         let enabled = (editor.enabled.iter().any(|enabled| *enabled)
             || editor.tag_action.is_some()
             || editor.color.is_some())
-            && !editor.saving;
+            && !editor.saving
+            && !editor.artwork.busy;
         div()
             .flex_none()
             .flex()
@@ -407,6 +419,9 @@ impl PreviewDeck {
                     }))
             }))
             .child(self.classification_controls(cx))
+            .when(editor.artwork_target().is_some(), |panel| {
+                panel.child(self.artwork_controls(cx))
+            })
             .when_some(editor.error.as_ref(), |panel, error| {
                 panel.child(
                     div()

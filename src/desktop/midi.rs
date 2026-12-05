@@ -21,8 +21,7 @@ mod app {
         native::Input,
     };
     use crate::desktop::{
-        LINE, MUTED, PreviewDeck, SELECTED, Side, WARNING, WELL, header_button,
-        preparation::HOT_SLOTS,
+        LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL, header_button, preparation::HOT_SLOTS,
     };
 
     pub(in crate::desktop) struct Midi {
@@ -283,11 +282,10 @@ mod app {
                                     )
                                 }),
                         )
-                        .children([Side::A, Side::B].map(|side| {
-                            let (id, label) = match side {
-                                Side::A => ("midi-deck-a", "Deck A"),
-                                Side::B => ("midi-deck-b", "Deck B"),
-                            };
+                        .children(self.performance.shown_decks().map(|side| {
+                            let id = ["midi-deck-a", "midi-deck-b", "midi-deck-c", "midi-deck-d"]
+                                [side as usize];
+                            let label = side.deck();
                             div()
                                 .id(id)
                                 .flex()

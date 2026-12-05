@@ -184,7 +184,7 @@ impl CatalogSyncPlan {
             .collect()
     }
 
-    /// This sync will rebuild a Device Library that has imported player edits.
+    /// This sync will rebuild a USB library that has imported player edits.
     pub fn has_player_edits(&self) -> bool {
         self.target.has_player_edits()
     }
@@ -372,7 +372,11 @@ fn verify_transfer_space(destination: &Path, audio: u64) -> Result<Option<u64>> 
 
 fn verify_player_import(target: &SyncTarget, catalog: &Path) -> Result<()> {
     if target.has_player_edits() {
-        crate::inspect_usb_device(target.path(), catalog)?.require_imported()?;
+        for format in target.edited_formats() {
+            crate::inspect_usb_device_format(target.path(), catalog, format)
+                .and_then(|review| review.require_imported())
+                .map_err(|error| invalid(format!("{}: {error}", format.label())))?;
+        }
         target.verify_player_snapshot()?;
     }
     Ok(())

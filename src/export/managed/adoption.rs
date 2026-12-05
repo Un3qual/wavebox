@@ -110,6 +110,7 @@ impl OriginalUsb {
             previous: None,
             reviewed_library: None,
             player_edits: false,
+            one_library_player_edits: false,
         };
         let original = Self {
             root,
@@ -254,6 +255,8 @@ impl VerifiedBackup {
             library: self.original.library.clone(),
             audio_ignores_sidecars: true,
             player_edits: false,
+            one_library_player_edits: false,
+            one_library_v1: None,
             generation: None,
             scoped_audio: true,
             adoption_original_contents: Some(self.original.contents.is_some()),

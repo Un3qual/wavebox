@@ -213,23 +213,24 @@ impl PreviewDeck {
                                 }))
                             }),
                     )
-                    .child(self.queue_load_button(
-                        "set-queue-load-a",
-                        if self.performance.active {
-                            "Load A"
-                        } else {
-                            "Load"
-                        },
-                        Side::A,
-                        cx,
-                    ))
-                    .when(self.performance.active, |header| {
+                    .when(!self.performance.active, |header| {
                         header.child(self.queue_load_button(
-                            "set-queue-load-b",
-                            "Load B",
-                            Side::B,
+                            "set-queue-load-a",
+                            "Load",
+                            Side::A,
                             cx,
                         ))
+                    })
+                    .when(self.performance.active, |header| {
+                        header.children(self.performance.shown_decks().map(|side| {
+                            let (id, label) = [
+                                ("set-queue-load-a", "Load A"),
+                                ("set-queue-load-b", "Load B"),
+                                ("set-queue-load-c", "Load C"),
+                                ("set-queue-load-d", "Load D"),
+                            ][side as usize];
+                            self.queue_load_button(id, label, side, cx)
+                        }))
                     })
                     .child(
                         queue_button("set-queue-save", "Save playlist…")

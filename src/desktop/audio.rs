@@ -831,6 +831,20 @@ impl AudioOutput {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn with_test_recording(
+        channels: rodio::ChannelCount,
+        rate: rodio::SampleRate,
+    ) -> (Self, impl Iterator<Item = f32>) {
+        let (mixer, mut measured) = metered_mixer(channels, rate, Arc::default());
+        let output = Self {
+            test_mixer: Some(mixer),
+            record_port: Some(measured.recording_port()),
+            ..Self::default()
+        };
+        (output, measured)
+    }
+
     fn mixer(&mut self) -> AudioResult<&Mixer> {
         #[cfg(test)]
         if let Some(mixer) = &self.test_mixer {

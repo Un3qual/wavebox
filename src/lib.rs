@@ -6,6 +6,9 @@ mod fixture;
 mod harmonic;
 
 pub use catalog::{
+    ArtworkEdit, ArtworkFormat, ArtworkImage, catalog_track_artwork, edit_track_artwork,
+};
+pub use catalog::{
     CatalogDuplicateReview, DuplicateGroup, DuplicateMergeReport, DuplicateTrack,
     catalog_duplicate_tracks, merge_catalog_duplicates,
 };

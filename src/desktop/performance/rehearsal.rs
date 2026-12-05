@@ -74,7 +74,7 @@ impl Performance {
     }
 
     fn rehearsal_positions(&self) -> Option<[i64; 2]> {
-        let [exit, entry] = Side::ALL.map(|side| self.rehearsal_point(side));
+        let [exit, entry] = Side::MAIN.map(|side| self.rehearsal_point(side));
         Some([exit?.time_us, entry?.time_us])
     }
 
@@ -86,10 +86,11 @@ impl Performance {
     }
 
     fn rehearsal_catalog_pair(&self) -> Option<[i64; 2]> {
-        let [a, b] = self
-            .channels
-            .each_ref()
-            .map(|channel| channel.rehearsal_track().map(|loaded| loaded.track.id));
+        let [a, b] = Side::MAIN.map(|side| {
+            self.channels[side as usize]
+                .rehearsal_track()
+                .map(|loaded| loaded.track.id)
+        });
         match (a?, b?) {
             (TrackId::Catalog(a), TrackId::Catalog(b)) => Some([a, b]),
             _ => None,
@@ -97,7 +98,7 @@ impl Performance {
     }
 
     fn rehearsal_ready(&self) -> bool {
-        self.channels.iter().all(|channel| {
+        self.channels[..Side::MAIN.len()].iter().all(|channel| {
             channel.rehearsal_track().is_some()
                 && !channel.transport.is_playing()
                 && !channel.transport.reversing()
@@ -138,7 +139,7 @@ impl Performance {
         let Some(entry) = &self.rehearsal.entry else {
             return false;
         };
-        let [outgoing, incoming] = &self.channels;
+        let [outgoing, incoming, ..] = &self.channels;
         // The source frame tracks Deck A through tempo changes during the preroll.
         let frame = outgoing.transport.frame();
         let outgoing_finished = outgoing
@@ -148,7 +149,7 @@ impl Performance {
         if outgoing_finished
             || !outgoing.transport.is_playing()
             || incoming.transport.is_playing()
-            || self.channels.iter().any(|channel| {
+            || self.channels[..Side::MAIN.len()].iter().any(|channel| {
                 channel.rehearsal_track().is_none()
                     || channel.transport.reversing()
                     || channel.transport.is_synced()
@@ -272,6 +273,7 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
+            .child(self.render_deck_layout_controls(cx))
             .child(self.render_sampler_toggle(cx))
             .child(
                 header_button("rehearsal-toggle", "Rehearsal")
@@ -284,11 +286,11 @@ impl PreviewDeck {
                     })),
             )
             .when(rehearsal.open, |row| {
-                row.children(Side::ALL.map(|side| {
-                    let (id, name) = match side {
-                        Side::A => ("rehearsal-exit", "Set A exit"),
-                        Side::B => ("rehearsal-entry", "Set B entry"),
-                    };
+                row.children(Side::MAIN.map(|side| {
+                    let (id, name) = [
+                        ("rehearsal-exit", "Set A exit"),
+                        ("rehearsal-entry", "Set B entry"),
+                    ][side as usize];
                     let label = performance.rehearsal_point(side).map_or_else(
                         || name.into(),
                         |point| {
@@ -333,7 +335,7 @@ impl PreviewDeck {
                     waiting || (ready && has_points && performance.rehearsal_ready()),
                     |deck, cx| {
                         if !deck.performance.cancel_rehearsal() {
-                            for side in Side::ALL {
+                            for side in Side::MAIN {
                                 deck.finish_wave_for(WaveDeck::Performance(side));
                             }
                             if let Err(error) = deck.performance.start_rehearsal(&mut deck.output) {

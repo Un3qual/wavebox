@@ -157,7 +157,7 @@ fn button(id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
 }
 
 pub(super) fn header_button(
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: impl Into<gpui::SharedString>,
 ) -> Stateful<Div> {
     button(id, false).px_3().child(label.into())

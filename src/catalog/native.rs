@@ -15,7 +15,7 @@ use symphonia::{
         formats::FormatOptions,
         io::MediaSourceStream,
         meta::{Metadata, MetadataOptions, StandardTagKey, Value},
-        probe::Hint,
+        probe::{Hint, ProbeResult},
     },
     default::{get_codecs, get_probe},
 };
@@ -351,17 +351,7 @@ impl LocalTrack {
         let path = path.canonicalize().ok()?;
         path.to_str()?;
         let location = url::Url::from_file_path(&path).ok()?;
-        let source = MediaSourceStream::new(Box::new(File::open(&path).ok()?), Default::default());
-        let mut hint = Hint::new();
-        hint.with_extension(&extension);
-        let mut reader = get_probe()
-            .format(
-                &hint,
-                source,
-                &FormatOptions::default(),
-                &MetadataOptions::default(),
-            )
-            .ok()?;
+        let mut reader = probe_container(&path, &MetadataOptions::default()).ok()?;
         let audio = reader
             .format
             .tracks()
@@ -488,6 +478,15 @@ pub(super) fn create_local_playlist_from_audio(
 
 pub(super) fn can_decode_audio(path: &Path) -> bool {
     LocalTrack::probe(path.to_owned()).is_some()
+}
+
+pub(super) fn probe_container(path: &Path, metadata: &MetadataOptions) -> Result<ProbeResult> {
+    let mut hint = Hint::new();
+    if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
+        hint.with_extension(&extension.to_ascii_lowercase());
+    }
+    let source = MediaSourceStream::new(Box::new(File::open(path)?), Default::default());
+    Ok(get_probe().format(&hint, source, &FormatOptions::default(), metadata)?)
 }
 
 fn collect_tracks(paths: &[PathBuf], skipped: &mut usize) -> Vec<LocalTrack> {

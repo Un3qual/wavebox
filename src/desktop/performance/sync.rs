@@ -18,7 +18,7 @@ fn grid_bpm(channel: &Channel) -> Option<f64> {
 
 impl Performance {
     fn sync_ratio(&self, side: Side) -> Option<f32> {
-        let master = self.sync_master.filter(|&master| master != side)?;
+        let master = self.sync_master.filter(|&master| master == side.other())?;
         let lead = grid_bpm(&self.channels[master as usize])?;
         let follow = grid_bpm(&self.channels[side as usize])?;
         Some((lead / follow) as f32 * self.manual_speed(master))

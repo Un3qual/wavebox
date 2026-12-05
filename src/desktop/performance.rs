@@ -1,5 +1,6 @@
 mod automix;
 mod beats;
+mod decks;
 mod filter;
 mod marks;
 mod meter;
@@ -21,6 +22,7 @@ use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_tr
 use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
+    artwork::{Cover, artwork_thumbnail},
     audio::{EqBand, PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
@@ -33,6 +35,7 @@ use super::{
 
 const TEMPO_RANGE: f32 = 0.08;
 const BEND_RANGE: f32 = 0.02;
+use decks::DeckLayout;
 use filter::FilterDrag;
 use meter::Level;
 
@@ -41,29 +44,45 @@ pub(super) enum Side {
     #[default]
     A,
     B,
+    C,
+    D,
 }
 
 impl Side {
-    const ALL: [Self; 2] = [Self::A, Self::B];
+    const MAIN: [Self; 2] = [Self::A, Self::B];
+    const EXTRA: [Self; 2] = [Self::C, Self::D];
+    pub(super) const ALL: [Self; 4] = [Self::A, Self::B, Self::C, Self::D];
 
     fn other(self) -> Self {
         match self {
             Self::A => Self::B,
             Self::B => Self::A,
+            Self::C => Self::D,
+            Self::D => Self::C,
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::A => "A",
             Self::B => "B",
+            Self::C => "C",
+            Self::D => "D",
         }
     }
 
-    fn deck(self) -> &'static str {
+    pub(super) fn deck(self) -> &'static str {
         match self {
             Self::A => "Deck A",
             Self::B => "Deck B",
+            Self::C => "Deck C",
+            Self::D => "Deck D",
+        }
+    }
+    fn crossfader_gain(self, crossfader: f32) -> f32 {
+        match self {
+            Self::A | Self::C => 1.0 - crossfader,
+            Self::B | Self::D => crossfader,
         }
     }
 }
@@ -162,7 +181,8 @@ impl Channel {
 pub(super) struct Performance {
     pub active: bool,
     pub target: Side,
-    channels: [Channel; 2],
+    channels: [Channel; Side::ALL.len()],
+    layout: DeckLayout,
     crossfader: f32,
     auto_gain: bool,
     master: Level,
@@ -182,6 +202,7 @@ impl Default for Performance {
             active: false,
             target: Side::A,
             channels: std::array::from_fn(|_| Channel::default()),
+            layout: DeckLayout::default(),
             crossfader: 0.5,
             auto_gain: false,
             master: Level::default(),
@@ -199,11 +220,6 @@ impl Default for Performance {
     }
 }
 
-fn mix_gains(channel: [f32; 2], crossfader: f32) -> [f32; 2] {
-    let position = crossfader.clamp(0.0, 1.0);
-    [channel[0] * (1.0 - position), channel[1] * position]
-}
-
 fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation> {
     preparation.grid.sort_by_key(|anchor| anchor.start_us);
     Arc::new(preparation)
@@ -216,6 +232,9 @@ impl Performance {
     }
 
     pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
+        if !self.layout.enables(side) {
+            return None;
+        }
         self.handoff_automix();
         self.cancel_rehearsal();
         let channel = &mut self.channels[side as usize];
@@ -262,13 +281,10 @@ impl Performance {
     }
 
     fn update_volumes(&mut self) {
-        let channels = [self.channels[0].gain, self.channels[1].gain];
-        for (channel, volume) in self
-            .channels
-            .iter_mut()
-            .zip(mix_gains(channels, self.crossfader))
-        {
-            channel.transport.set_volume(volume);
+        for (side, channel) in Side::ALL.into_iter().zip(&mut self.channels) {
+            channel
+                .transport
+                .set_volume(channel.gain * side.crossfader_gain(self.crossfader));
         }
     }
 
@@ -311,18 +327,19 @@ impl Performance {
         changed | self.release_stopped_master() | self.sampler.tick()
     }
 
-    pub(super) fn recording_tracks(&self) -> [Option<&TrackRow>; 2] {
-        let gains = mix_gains(
-            [self.channels[0].gain, self.channels[1].gain],
-            self.crossfader,
-        );
-        std::array::from_fn(|i| {
-            let channel = &self.channels[i];
+    pub(super) fn recording_tracks(&self) -> [Option<&TrackRow>; Side::ALL.len()] {
+        Side::ALL.map(|side| {
+            let channel = &self.channels[side as usize];
             channel
                 .loaded
                 .as_ref()
                 .filter(|_| {
-                    channel.transport.is_playing() && channel.recorded_peak * gains[i] > 0.0001
+                    self.layout.enables(side)
+                        && channel.transport.is_playing()
+                        && channel.recorded_peak
+                            * channel.gain
+                            * side.crossfader_gain(self.crossfader)
+                            > 0.0001
                 })
                 .map(|loaded| &loaded.track)
         })
@@ -366,18 +383,26 @@ impl Performance {
         true
     }
 
-    pub fn row_status(&self, track: TrackId) -> &'static str {
-        let assigned = Side::ALL.map(|side| {
-            self.channels[side as usize]
-                .loaded
-                .as_ref()
-                .is_some_and(|loaded| loaded.track.id == track)
-        });
-        match assigned {
-            [true, true] => "A + B",
-            [true, false] => "Deck A",
-            [false, true] => "Deck B",
-            [false, false] => "",
+    pub fn row_status(&self, track: TrackId) -> String {
+        let assigned = self
+            .available_decks()
+            .iter()
+            .copied()
+            .filter(|&side| {
+                self.channels[side as usize]
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.track.id == track)
+            })
+            .collect::<Vec<_>>();
+        match assigned.as_slice() {
+            [] => String::new(),
+            [side] => side.deck().into(),
+            _ => assigned
+                .into_iter()
+                .map(Side::label)
+                .collect::<Vec<_>>()
+                .join(" + "),
         }
     }
 
@@ -431,9 +456,21 @@ impl Performance {
         }
     }
 
+    pub(super) fn show_track_artwork(&mut self, id: TrackId, cover: Option<Cover>) {
+        for loaded in self
+            .channels
+            .iter_mut()
+            .filter_map(|channel| channel.loaded.as_mut())
+        {
+            if loaded.track.id == id {
+                loaded.track.show_artwork(cover.clone());
+            }
+        }
+    }
+
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
         let mut sorted = None;
-        let mut updated = [false; 2];
+        let mut updated = [false; Side::ALL.len()];
         for (side, channel) in self.channels.iter_mut().enumerate() {
             if let Some(track) = channel
                 .loaded
@@ -493,7 +530,9 @@ impl Performance {
                 return;
             }
             Fader::Tempo(side) => {
-                self.target = side;
+                if self.layout.pair().contains(&side) {
+                    self.target = side;
+                }
                 if !self.following(side) {
                     let channel = &mut self.channels[side as usize];
                     channel.tempo = (value * 2.0 - 1.0) * channel.tempo_range;
@@ -570,11 +609,11 @@ impl PreviewDeck {
         point: Option<CueBankPoint>,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active {
+        if !self.performance.active || !self.performance.layout.enables(side) {
             return;
         }
         let recall = point.map(|point| (point, self.cue_banks.playback_generation));
-        self.performance.target = side;
+        self.performance.select_deck(side);
         let Some(track) = track else {
             cx.notify();
             return;
@@ -589,7 +628,7 @@ impl PreviewDeck {
         match &track.media {
             Media::Fixture(tone) => {
                 let audio = PreviewAudio::fixture(*tone);
-                self.accept_performance(side, track, audio, None);
+                self.accept_performance(side, track, audio, None, cx);
             }
             Media::Unavailable { reason, location } => {
                 channel.error = Some(format!("{reason} · {location}"));
@@ -639,14 +678,14 @@ impl PreviewDeck {
                                 |current| Ok(Some(current)),
                             ) {
                                 Ok(prep) => {
-                                    if deck.accept_performance(side, track, audio, prep)
+                                    if deck.accept_performance(side, track, audio, prep, cx)
                                         && let Some((point, _)) = recall
                                     {
                                         deck.launch_performance_bank_point(side, point);
                                     }
                                 }
                                 Err(error) => {
-                                    if deck.accept_performance(side, track, audio, None) {
+                                    if deck.accept_performance(side, track, audio, None, cx) {
                                         deck.performance.channels[side as usize].error =
                                             Some(format!("Could not read beatgrid: {error}"));
                                     }
@@ -725,10 +764,12 @@ impl PreviewDeck {
         mut track: TrackRow,
         audio: PreviewAudio,
         preparation: Option<Arc<TrackPreparation>>,
+        cx: &mut Context<Self>,
     ) -> bool {
         if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
             track.update_metadata_from(updated);
         }
+        track.artwork = self.request_track_artwork(track.id, cx);
         if self
             .performance
             .replace_track(side, track, audio, preparation)
@@ -742,11 +783,11 @@ impl PreviewDeck {
     }
 
     pub(super) fn toggle_performance(&mut self, side: Side, cx: &mut Context<Self>) {
-        if !self.performance.active {
+        if !self.performance.active || !self.performance.layout.enables(side) {
             return;
         }
         self.performance.handoff_automix();
-        self.performance.target = side;
+        self.performance.select_deck(side);
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if channel.load.is_some() && !channel.transport.is_playing() {
@@ -783,8 +824,9 @@ impl PreviewDeck {
             Action::HotCue(side, slot) => {
                 return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
             }
-            Action::Gain(side) => Fader::Gain(side),
-            Action::Tempo(side) => Fader::Tempo(side),
+            Action::Gain(side) if self.performance.layout.enables(side) => Fader::Gain(side),
+            Action::Tempo(side) if self.performance.layout.enables(side) => Fader::Tempo(side),
+            Action::Gain(_) | Action::Tempo(_) => return,
             Action::Crossfader => Fader::Crossfader,
         };
         self.performance.set_fader(fader, value);
@@ -792,11 +834,11 @@ impl PreviewDeck {
     }
 
     fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
-        if !self.performance.active {
+        if !self.performance.active || !self.performance.layout.enables(side) {
             return;
         }
         self.performance.handoff_automix();
-        self.performance.target = side;
+        self.performance.select_deck(side);
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if let Some(loaded) = &channel.loaded {
@@ -882,6 +924,13 @@ impl PreviewDeck {
         waveform_height: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let [left, right] = self.performance.shown_decks();
+        let lane_height = if self.performance.layout.four() {
+            waveform_height.min(px(24.0))
+        } else {
+            waveform_height
+        };
+        let compact = lane_height < px(30.0);
         let panel = div()
             .flex_none()
             .flex()
@@ -895,17 +944,22 @@ impl PreviewDeck {
                     .py_1p5()
                     .gap_1()
                     .bg(rgb(WELL))
-                    .child(self.render_wave_lane(Side::A, waveform_height, cx))
-                    .child(self.render_wave_lane(Side::B, waveform_height, cx)),
+                    .child(self.render_wave_lane(Side::A, lane_height, cx))
+                    .child(self.render_wave_lane(Side::B, lane_height, cx))
+                    .when(self.performance.layout.four(), |lanes| {
+                        lanes
+                            .child(self.render_wave_lane(Side::C, lane_height, cx))
+                            .child(self.render_wave_lane(Side::D, lane_height, cx))
+                    }),
             )
             .child(
                 div()
                     .flex()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(self.render_channel(Side::A, waveform_height < px(30.0), cx))
-                    .child(self.render_mixer(cx))
-                    .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
+                    .child(self.render_channel(left, compact, cx))
+                    .child(self.render_mixer([left, right], cx))
+                    .child(self.render_channel(right, compact, cx)),
             )
             .child(self.render_automix_status())
             .child(self.render_rehearsal(cx))
@@ -980,6 +1034,8 @@ impl PreviewDeck {
             let color = match side {
                 Side::A => 0xe3e3e5,
                 Side::B => 0x9c9ca3,
+                Side::C => 0xbacfd9,
+                Side::D => 0xd2bdd8,
             };
 
             lane = lane.child(
@@ -1057,6 +1113,10 @@ impl PreviewDeck {
                         deck.table_focus.focus(window);
                         cx.notify();
                     })),
+            )
+            .when_some(
+                loaded.and_then(|loaded| loaded.track.artwork()),
+                |title, cover| title.child(artwork_thumbnail(cover, 24.0)),
             )
             .child(
                 div()
@@ -1606,9 +1666,10 @@ mod tests {
 
     #[test]
     fn crossfader_applies_each_channel_gain_at_both_ends_and_center() {
-        assert_eq!(mix_gains([1.0, 0.75], 0.0), [1.0, 0.0]);
-        assert_eq!(mix_gains([1.0, 0.75], 0.5), [0.5, 0.375]);
-        assert_eq!(mix_gains([1.0, 0.75], 1.0), [0.0, 0.75]);
+        let gains = |fader| Side::MAIN.map(|side| side.crossfader_gain(fader));
+        assert_eq!(gains(0.0), [1.0, 0.0]);
+        assert_eq!(gains(0.5), [0.5, 0.5]);
+        assert_eq!(gains(1.0), [0.0, 1.0]);
     }
 
     #[test]
