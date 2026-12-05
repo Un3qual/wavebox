@@ -1,0 +1,43 @@
+name: Windows desktop
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-x64:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Install native Rust toolchain
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.95.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { throw 'Rust installation failed.' }
+          rustup override set 1.95.0-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain selection failed.' }
+      - name: Test and build Wavebox
+        shell: pwsh
+        run: .\scripts\check-windows.ps1
+      - name: Package portable preview
+        shell: pwsh
+        run: |
+          $package = Join-Path $env:RUNNER_TEMP 'Wavebox-windows-x64'
+          New-Item -ItemType Directory -Path $package | Out-Null
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\wavebox.exe' (Join-Path $package 'Wavebox.exe')
+          Copy-Item 'LICENSE' (Join-Path $package 'LICENSE.txt')
+          Copy-Item 'docs\testing\windows.md' (Join-Path $package 'Windows verification.md')
+          Set-Content -Path (Join-Path $package 'Source revision.txt') -Value $env:GITHUB_SHA
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Wavebox-windows-x64
+          path: ${{ runner.temp }}/Wavebox-windows-x64/
+          if-no-files-found: error

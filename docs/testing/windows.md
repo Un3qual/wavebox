@@ -1,6 +1,11 @@
 # Windows desktop verification
 
-Run from an x64 Developer PowerShell on a native Windows host.
+The **Windows desktop** GitHub Actions workflow runs the locked x64 test
+suite and release build on Windows Server 2022. A successful run provides a
+**Wavebox-windows-x64** artifact. Extract it and open `Wavebox.exe` for the
+manual checks below. The artifact also contains the license and source revision.
+
+For a local build, run from an x64 Developer PowerShell on a native Windows host.
 Install the MSVC C++ tools and Windows SDK through Visual Studio, a
 native x64 Rust toolchain, and Perl. The release build uses the SDK’s
 `fxc.exe` for GPUI and the bundled OneLibrary build uses Perl for OpenSSL.
@@ -22,7 +27,7 @@ export it to a fresh folder. Verify that the transfer contains
 Record the Windows version, Rust toolchain, audio hardware and any
 display scaling used for the run.
 
-The current checkout has been tested on macOS. The Windows run is pending
-access to a native Windows host.
+This workflow has not yet run on a Windows host. The artifact is an unsigned
+portable preview. A native UI and audio smoke test is still required.
 
 [Windows Rust requirements](https://doc.rust-lang.org/stable/rustc/platform-support/windows-msvc.html) · [GPUI build source](https://docs.rs/crate/gpui/0.2.2/source/build.rs) · [OpenSSL Windows notes](https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md)
