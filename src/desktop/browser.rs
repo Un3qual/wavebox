@@ -259,7 +259,10 @@ impl Browser {
                     .iter()
                     .any(|condition| condition.field == field)
             });
-        if filtered || self.sort.is_some_and(|(sorted, _)| sorted == column) {
+        if filtered
+            || self.sort.is_some_and(|(sorted, _)| sorted == column)
+            || (self.related_rank.is_some() && matches!(column, SortColumn::Bpm | SortColumn::Key))
+        {
             self.refresh();
         }
     }
@@ -308,6 +311,10 @@ impl Browser {
                 if smart
                     .as_ref()
                     .is_some_and(|matcher| !matcher.matches(&values))
+                    || self
+                        .related_rank
+                        .as_ref()
+                        .is_some_and(|rank| rank.score(track) == 0)
                 {
                     return None;
                 }

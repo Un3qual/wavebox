@@ -207,14 +207,14 @@ pub use migration::{
     RekordboxMigrationReport, RelinkReport, catalog_missing_media, import_rekordbox_collection,
     import_rekordbox_database, relink_missing_media,
 };
-#[cfg(feature = "desktop")]
-pub(crate) use native::{add_local_audio_with_ids, import_audio_sources};
 pub use native::{
     LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,
     append_catalog_tracks, catalog_native_folders, create_native_folder, create_native_playlist,
     create_native_playlist_in, move_playlist_entries, move_playlist_entry,
     organize_native_playlist, remove_playlist_entries,
 };
+#[cfg(feature = "desktop")]
+pub(crate) use native::{add_local_audio_with_ids, import_audio_sources};
 #[cfg(feature = "desktop")]
 pub(crate) use preparation::{AnalysisLocked, ensure_analysis_unlocked as check_analysis_lock};
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};

@@ -22,6 +22,8 @@ struct SavedCriteria {
     genre: bool,
     tolerance: u8,
     ranked: bool,
+    #[serde(default)]
+    saved_only: bool,
 }
 
 pub(in crate::desktop) struct RelatedRank {
@@ -167,8 +169,9 @@ impl RelatedTracks {
         self.key = criteria.key && self.reference.key.is_some();
         self.genre = criteria.genre && self.reference.genre.is_some();
         self.tolerance = criteria.tolerance.clamp(1, 50);
-        self.ranked = criteria.ranked;
-        self.saved_only = !self.ranked && !self.tempo && !self.key && !self.genre;
+        self.ranked = criteria.ranked && !criteria.saved_only;
+        self.saved_only =
+            !self.ranked && (criteria.saved_only || (!self.tempo && !self.key && !self.genre));
     }
 
     fn criteria(&self) -> SavedCriteria {
@@ -178,6 +181,7 @@ impl RelatedTracks {
             genre: self.genre,
             tolerance: self.tolerance,
             ranked: self.ranked,
+            saved_only: self.saved_only,
         }
     }
 
@@ -281,7 +285,7 @@ impl RelatedTracks {
             self.tempo = reference.bpm.is_some();
             self.key = reference.key.is_some();
             self.genre = !self.tempo && !self.key && reference.genre.is_some();
-            if !self.tempo && !self.key && !self.genre {
+            if !self.ranked && !self.tempo && !self.key && !self.genre {
                 self.saved_only = true;
             }
         }
@@ -831,6 +835,29 @@ mod tests {
     use crate::desktop::Browser;
 
     #[test]
+    fn ranked_and_saved_modes_stay_distinct_when_reference_or_preferences_change() {
+        let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
+        track.id = TrackId::Catalog(12);
+        let mut matches = RelatedTracks::new(
+            Reference::from_track(&track, None).unwrap(),
+            TrackSource::AllTracks,
+            None,
+        );
+        matches.saved_only = true;
+        let settings = matches.criteria();
+        matches.saved_only = false;
+        matches.use_saved_criteria(settings);
+        assert!(matches.saved_only && !matches.ranked);
+
+        matches.saved_only = false;
+        matches.ranked = true;
+        track.bpm = None;
+        matches.set_reference(Reference::from_track(&track, None).unwrap());
+        assert!(matches.ranking().is_some());
+        assert!(matches.saved_filter().is_none());
+    }
+
+    #[test]
     fn ranked_suggestions_use_half_tempo_and_key_inside_the_selected_playlist() {
         let [mut anchor, mut same, mut other] =
             crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
@@ -854,6 +881,10 @@ mod tests {
             related.ranking(),
         );
         assert_eq!(browser.matches, [2, 1]);
+        browser.tracks[2].bpm = Some(100.0);
+        browser.tracks[2].key = None;
+        browser.refresh_metadata(crate::desktop::SortColumn::Bpm);
+        assert_eq!(browser.matches, [1, 2]);
         browser.filter_related(
             related.reference_id(),
             related.rules(),

@@ -316,6 +316,7 @@ impl PreviewDeck {
         }
         self.performance.refresh_track_metadata(&rows);
         self.browser.refresh();
+        self.refresh_collection_categories();
     }
 
     pub(super) fn metadata_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

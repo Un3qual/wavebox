@@ -106,16 +106,8 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 Some("PreviewDeck && !PreferencesWorkspace"),
             ),
             KeyBinding::new("cmd-enter", AuditionTrack, Some("TrackTable")),
-            KeyBinding::new(
-                "cmd-shift-m",
-                ToggleMixerPanel,
-                Some("PerformanceWorkspace"),
-            ),
-            KeyBinding::new(
-                "cmd-shift-w",
-                ToggleWaveformPanel,
-                Some("PerformanceWorkspace"),
-            ),
+            KeyBinding::new("cmd-shift-m", ToggleMixerPanel, Some("BoothWorkspace")),
+            KeyBinding::new("cmd-shift-w", ToggleWaveformPanel, Some("BoothWorkspace")),
             KeyBinding::new("cmd-,", OpenPreferences, Some("PreviewDeck")),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
@@ -1861,6 +1853,8 @@ impl Render for PreviewDeck {
             .text_color(rgb(FOREGROUND))
             .key_context(if self.preferences.open {
                 "PreviewDeck PreferencesWorkspace"
+            } else if self.performance.active && !self.performance.dual_player_active() {
+                "PreviewDeck PerformanceWorkspace BoothWorkspace"
             } else if self.performance.active {
                 "PreviewDeck PerformanceWorkspace"
             } else {
