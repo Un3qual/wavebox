@@ -7,6 +7,9 @@ pub(super) struct BeatEffects {
     ramp_step: f32,
     trans_gain: f32,
     flanger_mix: f32,
+    phaser_mix: f32,
+    phaser_coefficient: f32,
+    phaser_states: Vec<[f32; 4]>,
     delay: f64,
     delay_line: Vec<f32>,
     delay_capacity: usize,
@@ -26,6 +29,9 @@ impl BeatEffects {
             ramp_step: (rate as f32 * 0.005).max(1.0).recip(),
             trans_gain: 1.0,
             flanger_mix: 0.0,
+            phaser_mix: 0.0,
+            phaser_coefficient: 0.0,
+            phaser_states: vec![[0.0; 4]; channels],
             delay: 1.0,
             delay_line: vec![0.0; delay_capacity * channels],
             delay_capacity,
@@ -37,9 +43,14 @@ impl BeatEffects {
     }
 
     pub fn begin_frame(&mut self, control: &EffectControl, source_frame: f64, echo_out: bool) {
-        let (mut trans_gain, mut flanger_mix) = (1.0, 0.0);
+        let (mut trans_gain, mut flanger_mix, mut phaser_mix) = (1.0, 0.0, 0.0);
         let kind = control.kind();
-        if !echo_out && control.enabled() && matches!(kind, EffectKind::Trans | EffectKind::Flanger)
+        if !echo_out
+            && control.enabled()
+            && matches!(
+                kind,
+                EffectKind::Trans | EffectKind::Flanger | EffectKind::Phaser
+            )
         {
             control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
             let source_us = source_frame * 1_000_000.0 / self.rate;
@@ -52,27 +63,50 @@ impl BeatEffects {
                         self.delay = (self.rate * (0.001 + sweep * 0.007)).max(1.0);
                         flanger_mix = control.mix() * 0.5;
                     }
+                    EffectKind::Phaser => {
+                        let sweep = 1.0 - (2.0 * cycle - 1.0).abs();
+                        let tuned = (0.025 + sweep * 0.55) * (48_000.0 / self.rate);
+                        let g = tuned.min(4.0) as f32;
+                        self.phaser_coefficient = (g - 1.0) / (g + 1.0);
+                        phaser_mix = control.mix() * 0.5;
+                    }
                     _ => {}
                 }
             }
         }
+        let previous_phaser_mix = self.phaser_mix;
         if self.initialized {
             self.trans_gain +=
                 (trans_gain - self.trans_gain).clamp(-self.ramp_step, self.ramp_step);
             self.flanger_mix +=
                 (flanger_mix - self.flanger_mix).clamp(-self.ramp_step, self.ramp_step);
+            self.phaser_mix +=
+                (phaser_mix - self.phaser_mix).clamp(-self.ramp_step, self.ramp_step);
         } else {
             self.initialized = true;
             self.trans_gain = trans_gain;
             self.flanger_mix = flanger_mix;
+            self.phaser_mix = phaser_mix;
         }
         if self.flanger_mix == 0.0 {
             self.delay_valid = 0;
         }
+        if previous_phaser_mix != 0.0 && self.phaser_mix == 0.0 {
+            self.phaser_states.fill([0.0; 4]);
+        }
     }
 
     pub fn sample(&mut self, channel: usize, dry: f32) -> f32 {
-        let dry = dry * self.trans_gain;
+        let mut dry = dry * self.trans_gain;
+        if self.phaser_mix != 0.0 {
+            let mut wet = dry;
+            for state in &mut self.phaser_states[channel] {
+                let next = *state + self.phaser_coefficient * wet;
+                *state = wet - self.phaser_coefficient * next;
+                wet = next;
+            }
+            dry += (wet - dry) * self.phaser_mix;
+        }
         if self.flanger_mix == 0.0 {
             return dry;
         }
@@ -95,5 +129,60 @@ impl BeatEffects {
         }
         let frame = (self.delay_write + self.delay_capacity - delay) % self.delay_capacity;
         self.delay_line[frame * self.channels + channel]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::audio::echo::EchoDivision;
+    use crate::{GridAnchor, TrackPreparation};
+    use std::sync::Arc;
+
+    #[test]
+    fn phaser_moves_its_response_with_grid_phase_and_division_and_bypasses_without_tempo() {
+        let rate = 8_000;
+        let control = EffectControl::default();
+        control.set_enabled(true);
+        control.set_kind(EffectKind::Phaser);
+        control.set_mix(1.0);
+        let impulse = |source_frame| {
+            let mut effects = BeatEffects::new(rate, 2);
+            let mut output = Vec::new();
+            for frame in 0..64 {
+                effects.begin_frame(&control, source_frame, false);
+                output.push(effects.sample(0, if frame == 0 { 0.5 } else { 0.0 }));
+                assert_eq!(effects.sample(1, 0.0), 0.0);
+            }
+            output
+        };
+        let bypass = impulse(1_000.0);
+        assert_eq!(bypass[0], 0.5);
+        assert!(bypass[1..].iter().all(|&sample| sample == 0.0));
+        control.set_preparation(
+            Some(Arc::new(TrackPreparation {
+                grid: vec![GridAnchor {
+                    start_us: 125_000,
+                    bpm: 120.0,
+                    meter: "4/4".into(),
+                    beat: 1,
+                }],
+                ..TrackPreparation::default()
+            })),
+            Some(86.0),
+        );
+        control.set_division(EchoDivision::Half);
+        let at_anchor = impulse(1_000.0);
+        let halfway = impulse(2_000.0);
+        assert_ne!(at_anchor, bypass);
+        assert_ne!(at_anchor, halfway);
+        assert_eq!(at_anchor, impulse(3_000.0));
+        assert!(
+            halfway
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= 0.5)
+        );
+        control.set_division(EchoDivision::One);
+        assert_ne!(halfway, impulse(2_000.0));
     }
 }

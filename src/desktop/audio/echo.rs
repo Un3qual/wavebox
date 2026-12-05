@@ -74,15 +74,17 @@ pub(in crate::desktop) enum EffectKind {
     PingPong,
     Trans,
     Flanger,
+    Phaser,
 }
 
 impl EffectKind {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Echo,
         Self::Reverb,
         Self::PingPong,
         Self::Trans,
         Self::Flanger,
+        Self::Phaser,
     ];
 
     pub fn label(self) -> &'static str {
@@ -92,6 +94,7 @@ impl EffectKind {
             Self::PingPong => "Ping-Pong",
             Self::Trans => "Trans",
             Self::Flanger => "Flanger",
+            Self::Phaser => "Phaser",
         }
     }
 

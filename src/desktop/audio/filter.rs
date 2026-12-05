@@ -1,3 +1,6 @@
+mod color_effects;
+pub(super) use color_effects::ExtraColor;
+
 use std::f64::consts::{PI, SQRT_2};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -5,6 +8,16 @@ pub(in crate::desktop) enum ColorKind {
     #[default]
     Filter,
     Crush,
+    Noise,
+    DubEcho,
+}
+
+impl ColorKind {
+    pub(super) const ALL: [Self; 4] = [Self::Filter, Self::Crush, Self::Noise, Self::DubEcho];
+
+    pub(in crate::desktop) fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
 }
 
 pub(super) struct DeckFilter {

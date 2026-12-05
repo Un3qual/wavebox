@@ -77,11 +77,16 @@ plays through the selected deck’s stereo pair.
 
 ## Beat FX
 
-Cycle the mixer’s effect selector to **Trans** for rhythmic gating or
-**Flanger** for a swept short delay. Choose the effect length in beats,
-enable the desired decks, and adjust the shared wet/dry slider. Both
-effects follow the loaded track’s beatgrid and playback speed. For a
-track with BPM alone, beat phase starts at the beginning of the file.
+Cycle the mixer’s effect selector to **Trans** for rhythmic gating,
+**Flanger** for a swept short delay, or **Phaser** for a swept phase
+effect. Choose the effect length in beats, enable the desired decks, and
+adjust the shared wet/dry slider. These effects follow the loaded track’s
+beatgrid and playback speed. For a track with BPM alone, beat phase starts
+at the beginning of the file.
+
+Cycle a mixer channel’s color effect to **Noise** or **Dub Echo**. Turn
+the Color control left for a darker tone or right for a brighter tone.
+Center bypasses the effect.
 
 ## Slicer
 

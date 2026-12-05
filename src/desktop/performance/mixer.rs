@@ -232,10 +232,7 @@ impl PreviewDeck {
                     .px_0()
                     .text_size(px(11.0))
                     .bg(rgb(WELL))
-                    .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Cycle Echo, Reverb, Ping-Pong, Trans, and Flanger"))
-                            .into()
-                    })
+                    .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Beat FX")).into())
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         for channel in &deck.performance.channels {
                             channel.transport.set_effect_kind(kind.next());

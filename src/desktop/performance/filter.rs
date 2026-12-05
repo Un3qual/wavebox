@@ -48,20 +48,30 @@ impl PreviewDeck {
         let color = self.performance.channels[side as usize]
             .transport
             .color_kind();
-        let (label, left, right, next, hint) = match color {
+        let (label, left, right, hint) = match color {
             ColorKind::Filter => (
                 "Filter",
                 "LP",
                 "HP",
-                ColorKind::Crush,
                 "Drag left for low-pass, right for high-pass. Double-click to bypass.",
             ),
             ColorKind::Crush => (
                 "Crush",
                 "Rate",
                 "Bits",
-                ColorKind::Filter,
                 "Drag left to lower the sample rate, right to reduce bit depth. Double-click to bypass.",
+            ),
+            ColorKind::Noise => (
+                "Noise",
+                "Dark",
+                "Hi",
+                "Drag left for dark noise or right for bright noise. Double-click to bypass.",
+            ),
+            ColorKind::DubEcho => (
+                "Dub Echo",
+                "Dark",
+                "Hi",
+                "Drag left for darker echo or right for brighter echo. Double-click to bypass.",
             ),
         };
         let entity = cx.weak_entity();
@@ -152,14 +162,11 @@ impl PreviewDeck {
                     .h(px(16.0))
                     .px_2()
                     .text_xs()
-                    .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Switch between Filter and Crush"))
-                            .into()
-                    })
+                    .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Sound Color FX")).into())
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         deck.performance.channels[side as usize]
                             .transport
-                            .set_color_kind(next);
+                            .set_color_kind(color.next());
                         cx.notify();
                     })),
             )

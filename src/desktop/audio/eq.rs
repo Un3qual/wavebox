@@ -9,7 +9,7 @@ use std::{
 use super::{
     beat_effects::BeatEffects,
     echo::{Echo, EffectControl, EffectKind},
-    filter::{ColorKind, Crush, DeckFilter},
+    filter::{ColorKind, Crush, DeckFilter, ExtraColor},
     meter::{Peak, PeakCapture},
     reverb::Reverb,
 };
@@ -86,19 +86,13 @@ impl DeckTone {
     }
 
     pub fn color_kind(&self) -> ColorKind {
-        if self.color_kind.load(Ordering::Relaxed) == ColorKind::Crush as u8 {
-            ColorKind::Crush
-        } else {
-            ColorKind::Filter
-        }
+        ColorKind::ALL[self.color_kind.load(Ordering::Relaxed) as usize]
     }
 
-    fn color_positions(&self) -> [f32; 2] {
-        let position = self.filter();
-        match self.color_kind() {
-            ColorKind::Filter => [position, 0.0],
-            ColorKind::Crush => [0.0, position],
-        }
+    fn color_positions(&self) -> [f32; ColorKind::ALL.len()] {
+        let mut positions = [0.0; ColorKind::ALL.len()];
+        positions[self.color_kind() as usize] = self.filter();
+        positions
     }
 
     pub fn set_auto_gain(&self, gain: f32) {
@@ -176,6 +170,7 @@ pub(super) struct DeckProcessor {
     active: bool,
     filter: DeckFilter,
     crush: Crush,
+    extra_color: ExtraColor,
     echo: Echo,
     beat_effects: BeatEffects,
     reverb: Reverb,
@@ -186,13 +181,14 @@ impl DeckProcessor {
         let db = EqBand::ALL.map(|band| control.get(band));
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
         let auto_gain = control.auto_gain();
-        let [filter, crush] = control.color_positions();
+        let [filter, crush, noise, dub] = control.color_positions();
         Self {
             echo: Echo::new(rate, channels),
             beat_effects: BeatEffects::new(rate, channels),
             reverb: Reverb::new(rate, channels),
             filter: DeckFilter::new(rate, channels, filter),
             crush: Crush::new(rate, channels, crush),
+            extra_color: ExtraColor::new(rate, channels, [noise, dub]),
             capture: PeakCapture::new(peak, rate, channels),
             control,
             rate,
@@ -213,9 +209,10 @@ impl DeckProcessor {
         self.until_update -= 1;
         if self.until_update == 0 {
             self.until_update = UPDATE_FRAMES;
-            let [filter, crush] = self.control.color_positions();
+            let [filter, crush, noise, dub] = self.control.color_positions();
             self.filter.set_position(filter);
             self.crush.set_position(crush);
+            self.extra_color.set_positions([noise, dub]);
             let gain = self.control.auto_gain();
             if gain != self.auto_gain_target {
                 self.auto_gain_target = gain;
@@ -238,6 +235,7 @@ impl DeckProcessor {
         }
         self.filter.begin_frame();
         self.crush.begin_frame();
+        self.extra_color.begin_frame();
         if self.ramp > 0 {
             let frames = f64::from(self.ramp);
             for (current, target) in self.current.iter_mut().zip(self.target) {
@@ -289,6 +287,7 @@ impl DeckProcessor {
         }
         let sample = self.filter.sample(channel, sample);
         let sample = self.crush.sample(channel, sample) as f32;
+        let sample = self.extra_color.sample(channel, sample);
         let sample = self.reverb.sample(channel, sample);
         let sample = self.beat_effects.sample(channel, sample);
         let sample = self.echo.sample(channel, sample);
@@ -301,6 +300,93 @@ impl DeckProcessor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noise_adds_bipolar_stereo_texture_and_returns_to_dry_at_center() {
+        let render = |position| {
+            let tone = Arc::new(DeckTone::default());
+            tone.set_color_kind(ColorKind::Noise);
+            tone.set_filter(position);
+            let mut processor = DeckProcessor::new(tone.clone(), Arc::default(), 8_000, 2);
+            let mut frames = Vec::new();
+            for _ in 0..2_048 {
+                processor.begin_frame();
+                frames.push([
+                    processor.sample(0, 0.0, false),
+                    processor.sample(1, 0.0, false),
+                ]);
+            }
+            tone.set_filter(0.0);
+            for _ in 0..240 {
+                processor.begin_frame();
+                processor.sample(0, 0.125, false);
+                processor.sample(1, -0.25, false);
+            }
+            assert_eq!(
+                [
+                    processor.sample(0, 0.125, false),
+                    processor.sample(1, -0.25, false)
+                ],
+                [0.125, -0.25]
+            );
+            frames
+        };
+        let dark = render(-1.0);
+        let bright = render(1.0);
+        assert!(
+            bright
+                .iter()
+                .any(|frame| frame[0].abs() > 0.06 && frame[0] != frame[1])
+        );
+        assert!(bright.iter().flatten().all(|sample| sample.abs() < 0.3));
+        let roughness = |pcm: &[[f32; 2]]| {
+            let power: f32 = pcm.iter().map(|frame| frame[0].powi(2)).sum();
+            let delta: f32 = pcm
+                .windows(2)
+                .map(|pair| (pair[1][0] - pair[0][0]).powi(2))
+                .sum();
+            delta / power
+        };
+        assert!(roughness(&bright) > roughness(&dark) * 1.8);
+    }
+
+    #[test]
+    fn dub_echo_repeats_transients_without_crossing_channels_or_resurrecting_its_tail() {
+        let rate = 8_000;
+        let tone = Arc::new(DeckTone::default());
+        tone.set_color_kind(ColorKind::DubEcho);
+        tone.set_filter(1.0);
+        let mut processor = DeckProcessor::new(tone.clone(), Arc::default(), rate, 2);
+        let tap = rate as usize * 18 / 100;
+        let mut repeats = Vec::new();
+        for frame in 0..=tap * 2 {
+            processor.begin_frame();
+            let dry = if frame == 0 { 0.5 } else { 0.0 };
+            let left = processor.sample(0, dry, false);
+            let right = processor.sample(1, 0.0, false);
+            assert_eq!(right, 0.0);
+            if frame > 0 && frame < tap {
+                assert_eq!(left, 0.0);
+            }
+            if frame == tap || frame == tap * 2 {
+                repeats.push(left);
+            }
+        }
+        assert!(repeats[0] > 0.15 && repeats[1] > 0.06 && repeats[1] < repeats[0]);
+        for position in [0.0, 1.0] {
+            tone.set_filter(position);
+            for _ in 0..240 {
+                processor.begin_frame();
+                processor.sample(0, 0.0, false);
+                processor.sample(1, 0.0, false);
+            }
+        }
+        for _ in 0..tap {
+            processor.begin_frame();
+            assert_eq!(processor.sample(0, 0.0, false), 0.0);
+            assert_eq!(processor.sample(1, 0.0, false), 0.0);
+        }
+    }
 
     #[test]
     fn filter_directions_attenuate_opposite_bands_and_bypass_preserves_stereo() {
