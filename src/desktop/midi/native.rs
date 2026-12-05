@@ -479,7 +479,7 @@ mod tests {
             panic!("CoreMIDI packet did not learn the active pad");
         };
         mapper.bindings.bind(binding);
-        mapper.clear_pressed();
+        mapper.cancel_inputs(&mut Vec::new());
 
         let routed: Vec<_> = received
             .into_iter()

@@ -720,7 +720,7 @@ impl PreviewDeck {
             if self.performance.active {
                 #[cfg(target_os = "macos")]
                 {
-                    self.midi.pause();
+                    self.pause_midi(cx);
                     self.midi.stop_feedback();
                 }
                 self.stop_recording();
@@ -976,6 +976,9 @@ impl PreviewDeck {
         }
         let fader = match action {
             Action::Play(side) => return self.toggle_performance(side, cx),
+            Action::DeckCue(_) | Action::JogTouch(_) => return,
+            Action::Load(side) => return self.load_performance(side, cx),
+            Action::Browse(_) => return self.move_selection(value as isize, false, cx),
             Action::HotCue(side, slot) => {
                 return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
             }
@@ -998,8 +1001,27 @@ impl PreviewDeck {
             Action::ActivePad(side, slot) => {
                 return self.trigger_performance_pad(side, usize::from(slot), cx);
             }
+            Action::JogPlatter(side, _) => {
+                let channel = &mut self.performance.channels[side as usize];
+                if self.midi.jogging[side as usize]
+                    && channel.load.is_none()
+                    && let Some(loaded) = &channel.loaded
+                {
+                    let frame = midi_jog_frame(
+                        channel.transport.frame(),
+                        loaded.audio.frames,
+                        loaded.audio.sample_rate.get(),
+                        value as isize,
+                        channel.transport.is_playing(),
+                    );
+                    channel.transport.move_wave(WaveMotion::Scratch, frame);
+                    cx.notify();
+                }
+                return;
+            }
             Action::Jog(side, _) => {
-                if self.performance.channels[side as usize].load.is_none()
+                if !self.midi.jogging[side as usize]
+                    && self.performance.channels[side as usize].load.is_none()
                     && !self.waveform_grabbed(WaveDeck::Performance(side))
                     && self.performance.channels[side as usize].loaded.is_some()
                 {
@@ -1025,6 +1047,67 @@ impl PreviewDeck {
             self.performance.set_fader(fader, value);
             cx.notify();
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_midi_hold(
+        &mut self,
+        action: super::midi::Action,
+        pressed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        use super::midi::Action;
+
+        match action {
+            Action::DeckCue(side) if pressed => self.press_deck_cue(side, cx),
+            Action::DeckCue(side) => self.release_deck_cue(side, cx),
+            Action::JogTouch(side) if pressed => self.press_midi_jog(side, cx),
+            Action::JogTouch(side) => {
+                if self.release_midi_jog(side) {
+                    cx.notify();
+                }
+            }
+            _ => (),
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn press_midi_jog(&mut self, side: Side, cx: &mut Context<Self>) {
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || self.waveform_grabbed(WaveDeck::Performance(side))
+            || self.performance.channels[side as usize].load.is_some()
+            || self.performance.channels[side as usize].loaded.is_none()
+        {
+            return;
+        }
+        self.performance.select_deck(side);
+        self.performance.release_bend();
+        if let Some(state) = self.performance.wave_audio(side) {
+            let frame = state.transport.frame();
+            let result = state.transport.begin_wave(
+                state.audio,
+                &mut self.output,
+                WaveMotion::Scratch,
+                frame,
+            );
+            self.midi.jogging[side as usize] = result.is_ok();
+            *state.error = result
+                .err()
+                .map(|error| format!("Jog audition failed: {error}"));
+            cx.notify();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(super) fn release_midi_jog(&mut self, side: Side) -> bool {
+        if !std::mem::take(&mut self.midi.jogging[side as usize]) {
+            return false;
+        }
+        self.performance.channels[side as usize]
+            .transport
+            .finish_wave();
+        true
     }
 
     fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {

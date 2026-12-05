@@ -168,6 +168,10 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         self.finish_wave();
+        #[cfg(target_os = "macos")]
+        if let WaveDeck::Performance(side) = deck {
+            self.release_midi_jog(side);
+        }
         if let Some((state, output)) = self.wave_audio(deck) {
             let frame = state.transport.frame();
             let acquired = state.transport.is_playing();
@@ -249,12 +253,20 @@ impl PreviewDeck {
     }
 
     pub(super) fn clear_wave(&mut self, deck: WaveDeck) {
+        #[cfg(target_os = "macos")]
+        if let WaveDeck::Performance(side) = deck {
+            self.midi.jogging[side as usize] = false;
+        }
         if self.waveform_grabbed(deck) {
             self.wave_pointer = None;
         }
     }
 
     pub(super) fn finish_wave_for(&mut self, deck: WaveDeck) {
+        #[cfg(target_os = "macos")]
+        if let WaveDeck::Performance(side) = deck {
+            self.release_midi_jog(side);
+        }
         if matches!(deck, WaveDeck::Performance(_)) {
             self.performance.cancel_rehearsal();
         }

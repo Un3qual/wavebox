@@ -3,10 +3,11 @@
 mod tests;
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{self, Read},
     path::Path,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -20,11 +21,16 @@ use crate::desktop::{
 #[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum Action {
     Play(Side),
+    DeckCue(Side),
+    Load(Side),
     HotCue(Side, u8),
     Gain(Side),
     Tempo(Side),
     Crossfader,
     Jog(Side, RelativeCc),
+    JogTouch(Side),
+    JogPlatter(Side, RelativeCc),
+    Browse(RelativeCc),
     MemoryCue(Side, MemoryStep),
     ManualLoop(Side, ManualLoopAction),
     ExitLoop(Side),
@@ -39,10 +45,14 @@ impl Action {
     pub(in crate::desktop) fn side(self) -> Option<Side> {
         match self {
             Self::Play(side)
+            | Self::DeckCue(side)
+            | Self::Load(side)
             | Self::HotCue(side, _)
             | Self::Gain(side)
             | Self::Tempo(side)
             | Self::Jog(side, _)
+            | Self::JogTouch(side)
+            | Self::JogPlatter(side, _)
             | Self::MemoryCue(side, _)
             | Self::ManualLoop(side, _)
             | Self::ExitLoop(side)
@@ -50,20 +60,42 @@ impl Action {
             | Self::Master(side)
             | Self::SetPadMode(side, _)
             | Self::ActivePad(side, _) => Some(side),
-            Self::Crossfader => None,
+            Self::Crossfader | Self::Browse(_) => None,
         }
     }
 
     fn continuous(self) -> bool {
+        matches!(self, Self::Gain(_) | Self::Tempo(_) | Self::Crossfader)
+            || self.relative().is_some()
+    }
+
+    fn relative(self) -> Option<RelativeCc> {
+        match self {
+            Self::Jog(_, encoding) | Self::JogPlatter(_, encoding) | Self::Browse(encoding) => {
+                Some(encoding)
+            }
+            _ => None,
+        }
+    }
+
+    fn feedback_capable(self) -> bool {
         matches!(
             self,
-            Self::Gain(_) | Self::Tempo(_) | Self::Crossfader | Self::Jog(_, _)
+            Self::Play(_)
+                | Self::DeckCue(_)
+                | Self::Load(_)
+                | Self::HotCue(_, _)
+                | Self::Sync(_)
+                | Self::Master(_)
+                | Self::SetPadMode(_, _)
         )
     }
 
     pub(super) fn same_target(self, other: Self) -> bool {
         match (self, other) {
-            (Self::Jog(a, _), Self::Jog(b, _)) => a == b,
+            (Self::Jog(a, _), Self::Jog(b, _))
+            | (Self::JogPlatter(a, _), Self::JogPlatter(b, _)) => a == b,
+            (Self::Browse(_), Self::Browse(_)) => true,
             _ => self == other,
         }
     }
@@ -163,6 +195,14 @@ pub(super) fn decode_packet(source: i32, mut words: &[u32]) -> impl Iterator<Ite
 pub(super) struct Binding {
     control: Control,
     action: Action,
+    #[serde(default, skip_serializing_if = "is_false")]
+    high_resolution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    feedback_velocity: Option<u8>,
+}
+
+fn is_false(value: &bool) -> bool {
+    !value
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -204,10 +244,11 @@ impl Bindings {
         write_json(&catalog.with_added_extension("midi.json"), self)
     }
 
-    fn action_for_control(&self, control: Control) -> Option<Action> {
+    fn for_control(&self, control: Control) -> Option<Binding> {
         self.bindings
             .iter()
-            .find_map(|binding| (binding.control == control).then_some(binding.action))
+            .copied()
+            .find(|binding| binding.owns(control))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -225,9 +266,8 @@ impl Bindings {
     }
 
     pub(super) fn bind(&mut self, binding: Binding) {
-        self.bindings.retain(|old| {
-            !old.action.same_target(binding.action) && old.control != binding.control
-        });
+        self.bindings
+            .retain(|old| !old.action.same_target(binding.action) && !old.overlaps(binding));
         self.bindings.push(binding);
     }
 
@@ -238,6 +278,40 @@ impl Bindings {
 }
 
 impl Binding {
+    fn new(control: Control, action: Action) -> Self {
+        Self {
+            control,
+            action,
+            high_resolution: false,
+            feedback_velocity: None,
+        }
+    }
+
+    fn fine_control(self) -> Option<Control> {
+        self.high_resolution.then(|| Control {
+            number: self.control.number + 32,
+            ..self.control
+        })
+    }
+
+    fn owns(self, control: Control) -> bool {
+        self.control == control || self.fine_control() == Some(control)
+    }
+
+    fn overlaps(self, other: Self) -> bool {
+        self.owns(other.control)
+            || other
+                .fine_control()
+                .is_some_and(|control| self.owns(control))
+    }
+
+    fn reserve_controls(self, controls: &mut HashSet<Control>) -> bool {
+        controls.insert(self.control)
+            && self
+                .fine_control()
+                .is_none_or(|control| controls.insert(control))
+    }
+
     fn validate(self) -> io::Result<()> {
         let control = self.control;
         let valid_number = match control.kind {
@@ -248,6 +322,11 @@ impl Binding {
             || control.group > 15
             || control.channel > 15
             || (self.action.continuous() && control.kind != Kind::Cc)
+            || (self.high_resolution
+                && (!matches!(self.action, Action::Tempo(_)) || control.number > 31))
+            || self
+                .feedback_velocity
+                .is_some_and(|velocity| !self.action.feedback_capable() || velocity > 127)
             || matches!(self.action, Action::HotCue(_, slot) | Action::ActivePad(_, slot) if usize::from(slot) >= HOT_SLOTS.len())
         {
             return Err(io::Error::other("Invalid MIDI binding"));
@@ -302,7 +381,7 @@ impl Profile {
         let mut validated = Bindings::default();
         for &binding in &profile.bindings {
             binding.validate()?;
-            if !controls.insert(binding.control) || validated.contains(binding.action) {
+            if !binding.reserve_controls(&mut controls) || validated.contains(binding.action) {
                 return Err(io::Error::other("MIDI profile has duplicate mappings"));
             }
             sources.insert(binding.control.source);
@@ -340,7 +419,7 @@ impl Profile {
             binding.control.source = *sources
                 .get(&binding.control.source)
                 .ok_or_else(|| io::Error::other("Choose a MIDI input for every profile source"))?;
-            if !controls.insert(binding.control) {
+            if !binding.reserve_controls(&mut controls) {
                 return Err(io::Error::other(
                     "Two profile mappings use the same MIDI control",
                 ));
@@ -370,8 +449,7 @@ pub(super) enum InputEvent {
     Run(Action, f32),
     PadPress(Side, u8, Control),
     PadRelease(Control),
-    #[cfg(target_os = "macos")]
-    ReleaseAllPads,
+    Hold(Action, bool),
 }
 
 #[derive(Default)]
@@ -379,11 +457,30 @@ pub(super) struct Mapper {
     pub(super) bindings: Bindings,
     pub(super) learning: Option<Action>,
     pressed: HashSet<Control>,
+    held: HashMap<Control, Action>,
+    tempo_msb: HashMap<Control, (u8, Instant)>,
 }
 
 impl Mapper {
-    pub(super) fn clear_pressed(&mut self) {
+    pub(super) fn cancel_inputs(&mut self, events: &mut Vec<InputEvent>) {
         self.pressed.clear();
+        self.tempo_msb.clear();
+        self.release_held(events);
+    }
+
+    pub(super) fn release_held(&mut self, events: &mut Vec<InputEvent>) {
+        events.extend(
+            self.held
+                .drain()
+                .map(|(control, action)| Self::release(control, action)),
+        );
+    }
+
+    fn release(control: Control, action: Action) -> InputEvent {
+        match action {
+            Action::ActivePad(_, _) => InputEvent::PadRelease(control),
+            _ => InputEvent::Hold(action, false),
+        }
     }
 
     pub(super) fn forget_disconnected(
@@ -391,81 +488,121 @@ impl Mapper {
         is_connected: impl Fn(i32) -> bool,
         events: &mut Vec<InputEvent>,
     ) {
-        let bindings = &self.bindings;
-        self.pressed.retain(|&control| {
+        self.pressed.retain(|control| is_connected(control.source));
+        self.tempo_msb
+            .retain(|control, _| is_connected(control.source));
+        self.held.retain(|&control, action| {
             let connected = is_connected(control.source);
-            if !connected
-                && matches!(
-                    bindings.action_for_control(control),
-                    Some(Action::ActivePad(_, _))
-                )
-            {
-                events.push(InputEvent::PadRelease(control));
+            if !connected {
+                events.push(Self::release(control, *action));
             }
             connected
         });
     }
 
     pub(super) fn update_bindings(&mut self, bindings: Bindings) {
-        self.pressed.retain(|control| {
-            bindings
-                .bindings
-                .iter()
-                .any(|binding| binding.control == *control)
-        });
+        self.pressed
+            .retain(|&control| bindings.for_control(control).is_some());
+        self.tempo_msb.clear();
         self.bindings = bindings;
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn rearm(&mut self, message: Message) {
+        if !message.is_pressed() {
+            self.pressed.remove(&message.control);
+        }
+    }
+
     pub(super) fn receive(&mut self, message: Message) -> Option<InputEvent> {
+        self.receive_at(message, Instant::now())
+    }
+
+    fn receive_at(&mut self, message: Message, now: Instant) -> Option<InputEvent> {
         let control = message.control;
         let pressed = message.is_pressed();
-        if !pressed
-            && self.pressed.remove(&control)
-            && matches!(
-                self.bindings.action_for_control(control),
-                Some(Action::ActivePad(_, _))
-            )
-        {
-            return Some(InputEvent::PadRelease(control));
+        if !pressed {
+            self.pressed.remove(&control);
+            if let Some(action) = self.held.remove(&control) {
+                return Some(Self::release(control, action));
+            }
         }
 
         if let Some(action) = self.learning {
-            let matches_control = match action {
-                Action::Jog(_, encoding) => {
-                    control.kind == Kind::Cc && encoding.steps(message.value) != 0
-                }
-                _ if action.continuous() => control.kind == Kind::Cc,
-                _ => pressed && self.pressed.insert(control),
+            self.tempo_msb.clear();
+            let matches_control = if let Some(encoding) = action.relative() {
+                control.kind == Kind::Cc && encoding.steps(message.value) != 0
+            } else if action.continuous() {
+                control.kind == Kind::Cc
+            } else {
+                pressed && self.pressed.insert(control)
             };
             if matches_control {
                 self.learning = None;
-                return Some(InputEvent::Learn(Binding { control, action }));
+                return Some(InputEvent::Learn(Binding::new(control, action)));
             }
             return None;
         }
 
-        let action = self.bindings.action_for_control(control)?;
-        if let Action::Jog(_, encoding) = action {
+        let binding = self.bindings.for_control(control)?;
+        let action = binding.action;
+        if binding.high_resolution {
+            return self.tempo_position(binding, message, now);
+        }
+        if let Some(encoding) = action.relative() {
             let steps = encoding.steps(message.value);
             return (steps != 0).then_some(InputEvent::Run(action, f32::from(steps)));
         }
         if action.continuous() {
-            let value = f32::from(message.value);
-            // Preserve both endpoints and the usual hardware center detent at 64.
-            let position = if value < 64.0 {
-                value / 128.0
-            } else {
-                0.5 + (value - 64.0) / 126.0
-            };
-            return Some(InputEvent::Run(action, position));
+            return Some(InputEvent::Run(
+                action,
+                position(u16::from(message.value), 128),
+            ));
         }
         if !pressed || !self.pressed.insert(control) {
             return None;
         }
         Some(match action {
-            Action::ActivePad(side, slot) => InputEvent::PadPress(side, slot, control),
+            Action::ActivePad(side, slot) => {
+                self.held.insert(control, action);
+                InputEvent::PadPress(side, slot, control)
+            }
+            Action::DeckCue(_) | Action::JogTouch(_) => {
+                self.held.insert(control, action);
+                InputEvent::Hold(action, true)
+            }
             _ => InputEvent::Run(action, 1.0),
         })
+    }
+
+    fn tempo_position(
+        &mut self,
+        binding: Binding,
+        message: Message,
+        now: Instant,
+    ) -> Option<InputEvent> {
+        // Take each MSB once, and discard old partial samples across MIDI polls.
+        const MAX_PAIR_GAP: Duration = Duration::from_millis(50);
+        if message.control == binding.control {
+            self.tempo_msb.insert(binding.control, (message.value, now));
+            return None;
+        }
+        let (msb, received) = self.tempo_msb.remove(&binding.control)?;
+        if now.saturating_duration_since(received) > MAX_PAIR_GAP {
+            return None;
+        }
+        let value = (u16::from(msb) << 7) | u16::from(message.value);
+        Some(InputEvent::Run(binding.action, position(value, 16_384)))
+    }
+}
+
+fn position(value: u16, resolution: u16) -> f32 {
+    // Preserve both endpoints and the exact center detent.
+    let midpoint = resolution / 2;
+    if value < midpoint {
+        f32::from(value) / f32::from(resolution)
+    } else {
+        0.5 + f32::from(value - midpoint) / f32::from(resolution - 2)
     }
 }
 
@@ -480,7 +617,7 @@ pub(super) enum NoteRelease {
 #[cfg(target_os = "macos")]
 #[derive(Default)]
 pub(super) struct Feedback {
-    lights: BTreeMap<u32, bool>,
+    lights: BTreeMap<u32, u8>,
 }
 
 #[cfg(target_os = "macos")]
@@ -493,14 +630,8 @@ impl Feedback {
     ) -> Vec<u32> {
         let mut candidates = BTreeMap::new();
         for binding in &bindings.bindings {
-            if !matches!(
-                binding.action,
-                Action::Play(_)
-                    | Action::HotCue(_, _)
-                    | Action::Sync(_)
-                    | Action::Master(_)
-                    | Action::SetPadMode(_, _)
-            ) {
+            let velocity = binding.feedback_velocity.unwrap_or(127);
+            if velocity == 0 || !binding.action.feedback_capable() {
                 continue;
             }
             let control = binding.control;
@@ -519,7 +650,7 @@ impl Feedback {
             candidates
                 .entry(address)
                 .and_modify(|light| *light = None)
-                .or_insert_with(|| Some(state(binding.action)));
+                .or_insert_with(|| Some(if state(binding.action) { velocity } else { 0 }));
         }
         let lights: BTreeMap<_, _> = candidates
             .into_iter()
@@ -527,8 +658,8 @@ impl Feedback {
             .collect();
         let mut updates = Vec::new();
         for (&address, &was_lit) in &self.lights {
-            if was_lit && !lights.contains_key(&address) {
-                updates.push(Self::word(address, false, note_off));
+            if was_lit != 0 && !lights.contains_key(&address) {
+                updates.push(Self::word(address, 0, note_off));
             }
         }
         for (&address, &is_lit) in &lights {
@@ -540,9 +671,9 @@ impl Feedback {
         updates
     }
 
-    fn word(address: u32, lit: bool, note_off: NoteRelease) -> u32 {
-        if lit {
-            address | 127
+    fn word(address: u32, velocity: u8, note_off: NoteRelease) -> u32 {
+        if velocity != 0 {
+            address | u32::from(velocity)
         } else if (address >> 20) & 0xf == 9 && note_off == NoteRelease::Explicit {
             address & !(1 << 20)
         } else {

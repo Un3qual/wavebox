@@ -45,6 +45,7 @@ mod app {
         more_mappings: bool,
         enabled: bool,
         window_active: bool,
+        pub(in crate::desktop) jogging: [bool; Side::ALL.len()],
         saving: bool,
         profile_busy: bool,
         profile: Option<ProfileImport>,
@@ -74,6 +75,7 @@ mod app {
                 more_mappings: false,
                 enabled: true,
                 window_active: false,
+                jogging: [false; Side::ALL.len()],
                 saving: false,
                 profile_busy: false,
                 profile: None,
@@ -94,11 +96,11 @@ mod app {
             self.window_active = active;
         }
 
-        pub(in crate::desktop) fn pause(&mut self) {
+        fn pause(&mut self, events: &mut Vec<InputEvent>) {
             if let Some(input) = &mut self.input {
                 input.active(false);
             }
-            self.mapper.clear_pressed();
+            self.mapper.cancel_inputs(events);
             self.mapper.learning = None;
             self.next_scan = None;
         }
@@ -170,9 +172,8 @@ mod app {
             }
             if input.overflowed() {
                 input.messages().for_each(drop);
-                self.mapper.clear_pressed();
+                self.mapper.cancel_inputs(events);
                 self.mapper.learning = None;
-                events.push(InputEvent::ReleaseAllPads);
                 self.message = Some("MIDI input overflowed. Try the control again.".into());
                 return true;
             }
@@ -180,11 +181,9 @@ mod app {
                 .messages()
                 .filter(|message| !disconnected.contains(&message.source()))
             {
-                if let Some(event) = self
-                    .mapper
-                    .receive(message)
-                    .filter(|event| !self.saving || matches!(event, InputEvent::PadRelease(_)))
-                {
+                if self.saving {
+                    self.mapper.rearm(message);
+                } else if let Some(event) = self.mapper.receive(message) {
                     let learned = matches!(event, InputEvent::Learn(_));
                     events.push(event);
                     if learned {
@@ -197,6 +196,23 @@ mod app {
     }
 
     impl PreviewDeck {
+        pub(in crate::desktop) fn pause_midi(&mut self, cx: &mut Context<Self>) {
+            let mut releases = Vec::new();
+            self.midi.pause(&mut releases);
+            self.release_midi_controls(releases, cx);
+        }
+
+        fn release_midi_controls(&mut self, releases: Vec<InputEvent>, cx: &mut Context<Self>) {
+            for event in releases {
+                if let InputEvent::Hold(action, false) = event {
+                    self.apply_midi_hold(action, false, cx);
+                }
+            }
+            if self.performance.release_midi_slices() {
+                cx.notify();
+            }
+        }
+
         pub(in crate::desktop) fn tick_midi(&mut self, cx: &mut Context<Self>) {
             if !self.performance.active {
                 return;
@@ -206,7 +222,10 @@ mod app {
             let mut events = events.into_iter().peekable();
             while let Some(event) = events.next() {
                 match event {
-                    InputEvent::Run(action @ Action::Jog(_, _), mut steps) => {
+                    InputEvent::Run(
+                        action @ (Action::Jog(_, _) | Action::JogPlatter(_, _)),
+                        mut steps,
+                    ) => {
                         while let Some(InputEvent::Run(next, delta)) = events.peek() {
                             if *next != action {
                                 break;
@@ -229,11 +248,7 @@ mod app {
                             cx.notify();
                         }
                     }
-                    InputEvent::ReleaseAllPads => {
-                        if self.performance.release_midi_slices() {
-                            cx.notify();
-                        }
-                    }
+                    InputEvent::Hold(action, pressed) => self.apply_midi_hold(action, pressed, cx),
                     InputEvent::Learn(binding) => self.save_midi_mapping(Some(binding), cx),
                 }
             }
@@ -285,7 +300,9 @@ mod app {
             cx: &mut Context<Self>,
         ) {
             let path = self.library.path.clone();
-            self.performance.release_midi_slices();
+            let mut releases = Vec::new();
+            self.midi.mapper.release_held(&mut releases);
+            self.release_midi_controls(releases, cx);
             self.midi.saving = true;
             self.midi.message = None;
             cx.spawn(async move |view, cx| {
@@ -307,7 +324,7 @@ mod app {
                             }
                         }
                         Err(error) => {
-                            deck.midi.mapper.clear_pressed();
+                            deck.midi.mapper.cancel_inputs(&mut Vec::new());
                             deck.midi.message =
                                 Some(format!("Could not save MIDI mapping: {error}"));
                         }
@@ -426,7 +443,6 @@ mod app {
             let (Some(import), Some(input)) = (&midi.profile, &mut midi.input) else {
                 return;
             };
-            self.performance.release_midi_slices();
             let _ = input.refresh_sources();
             let result = if import.sources.values().all(|id| input.has_source(*id)) {
                 import.profile.merge(&midi.mapper.bindings, &import.sources)
@@ -552,6 +568,8 @@ mod app {
 
         fn render_additional_mappings(&self, side: Side, cx: &mut Context<Self>) -> gpui::Div {
             let controls = [
+                ("CUE", Action::DeckCue(side)),
+                ("Load", Action::Load(side)),
                 ("Prev cue", Action::MemoryCue(side, MemoryStep::Previous)),
                 ("Next cue", Action::MemoryCue(side, MemoryStep::Next)),
                 ("Loop in", Action::ManualLoop(side, ManualLoopAction::In)),
@@ -652,8 +670,7 @@ mod app {
                                     |deck, _, _, cx| {
                                         deck.midi.enabled = !deck.midi.enabled;
                                         if !deck.midi.enabled {
-                                            deck.midi.pause();
-                                            deck.performance.release_midi_slices();
+                                            deck.pause_midi(cx);
                                         }
                                         cx.notify();
                                     },

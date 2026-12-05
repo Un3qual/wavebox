@@ -123,6 +123,11 @@ impl Performance {
             Action::Play(side) => {
                 self.layout.enables(side) && self.channels[side as usize].transport.is_playing()
             }
+            Action::DeckCue(side) => self.deck_cue_lit(side),
+            Action::Load(side) => {
+                let channel = &self.channels[side as usize];
+                self.layout.enables(side) && channel.load.is_none() && channel.loaded.is_some()
+            }
             Action::HotCue(side, slot) => {
                 let channel = &self.channels[side as usize];
                 self.layout.enables(side)

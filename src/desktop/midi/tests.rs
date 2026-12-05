@@ -116,14 +116,8 @@ fn mappings_round_trip_per_catalog_and_keep_a_single_binding_for_each_control_an
     let first = folder.path().join("first.sqlite");
     let second = folder.path().join("second.sqlite");
     let mut bindings = Bindings::default();
-    let gain = Binding {
-        control: message(CC_CENTER).control,
-        action: Action::Gain(Side::A),
-    };
-    let play = Binding {
-        control: message(NOTE_ON).control,
-        action: Action::Play(Side::A),
-    };
+    let gain = Binding::new(message(CC_CENTER).control, Action::Gain(Side::A));
+    let play = Binding::new(message(NOTE_ON).control, Action::Play(Side::A));
     bindings.bind(gain);
     bindings.bind(play);
     bindings.bind(Binding {
@@ -147,10 +141,7 @@ fn input_disconnection_and_mute_rearm_learned_buttons() {
     let mut mapper = Mapper::default();
     let note = message(NOTE_ON);
     let action = Action::Play(Side::A);
-    mapper.bindings.bind(Binding {
-        control: note.control,
-        action,
-    });
+    mapper.bindings.bind(Binding::new(note.control, action));
 
     let run = Some(InputEvent::Run(action, 1.0));
     assert_eq!(mapper.receive(note), run);
@@ -158,7 +149,7 @@ fn input_disconnection_and_mute_rearm_learned_buttons() {
     assert_eq!(mapper.receive(note), None);
     mapper.forget_disconnected(|_| false, &mut Vec::new());
     assert_eq!(mapper.receive(note), run);
-    mapper.clear_pressed();
+    mapper.cancel_inputs(&mut Vec::new());
     assert_eq!(mapper.receive(note), run);
 }
 
@@ -201,14 +192,8 @@ fn feedback_is_deduplicated_tracks_changes_and_releases_removed_addresses() {
     let cc = message(CC_HIGH).control;
     let play = Action::Play(Side::A);
     let pad = Action::HotCue(Side::A, 1);
-    bindings.bind(Binding {
-        control: note,
-        action: play,
-    });
-    bindings.bind(Binding {
-        control: cc,
-        action: pad,
-    });
+    bindings.bind(Binding::new(note, play));
+    bindings.bind(Binding::new(cc, pad));
 
     let level = |action| action == play;
     assert_eq!(
@@ -233,13 +218,13 @@ fn feedback_is_deduplicated_tracks_changes_and_releases_removed_addresses() {
         [NOTE_ON]
     );
 
-    bindings.bind(Binding {
-        control: Control {
+    bindings.bind(Binding::new(
+        Control {
             source: 555,
             ..note
         },
-        action: Action::Play(Side::B),
-    });
+        Action::Play(Side::B),
+    ));
     assert_eq!(
         feedback.update(&bindings, NoteRelease::Explicit, |_| true),
         [0x23823c00, CC_HIGH]
@@ -257,10 +242,10 @@ fn portable_profile_remaps_sources_and_keeps_unrelated_catalog_mappings() {
     let catalog = folder.path().join("catalog.sqlite");
     let file = folder.path().join("profile.json");
     let mut source = Bindings::default();
-    source.bind(Binding {
-        control: message(CC_HIGH).control,
-        action: Action::Jog(Side::A, RelativeCc::BinaryOffset),
-    });
+    source.bind(Binding::new(
+        message(CC_HIGH).control,
+        Action::Jog(Side::A, RelativeCc::BinaryOffset),
+    ));
     Profile::new(&source, |id| {
         (id == SOURCE).then(|| "Deck controller".into())
     })
@@ -271,10 +256,10 @@ fn portable_profile_remaps_sources_and_keeps_unrelated_catalog_mappings() {
     assert_eq!(profile.sources.get(&SOURCE).unwrap(), "Deck controller");
 
     let mut existing = Bindings::default();
-    existing.bind(Binding {
-        control: message(NOTE_ON).control,
-        action: Action::Play(Side::B),
-    });
+    existing.bind(Binding::new(
+        message(NOTE_ON).control,
+        Action::Play(Side::B),
+    ));
     let merged = profile
         .merge(&existing, &BTreeMap::from([(SOURCE, 71)]))
         .unwrap();
@@ -302,17 +287,14 @@ fn portable_profile_remaps_sources_and_keeps_unrelated_catalog_mappings() {
 fn portable_profile_requires_every_source_and_rejects_colliding_remaps() {
     let mut bindings = Bindings::default();
     let control = message(NOTE_ON).control;
-    bindings.bind(Binding {
-        control,
-        action: Action::Play(Side::A),
-    });
-    bindings.bind(Binding {
-        control: Control {
+    bindings.bind(Binding::new(control, Action::Play(Side::A)));
+    bindings.bind(Binding::new(
+        Control {
             source: 53,
             ..control
         },
-        action: Action::Play(Side::B),
-    });
+        Action::Play(Side::B),
+    ));
     let profile = Profile::new(&bindings, |_| None);
     let existing = Bindings::default();
     assert_eq!(profile.sources.len(), 2);
@@ -350,10 +332,10 @@ fn portable_profile_cannot_overwrite_active_catalog_or_mapping_sidecar() {
     let catalog = folder.path().join("catalog.sqlite");
     let sidecar = catalog.with_added_extension("midi.json");
     let mut bindings = Bindings::default();
-    bindings.bind(Binding {
-        control: message(NOTE_ON).control,
-        action: Action::Play(Side::B),
-    });
+    bindings.bind(Binding::new(
+        message(NOTE_ON).control,
+        Action::Play(Side::B),
+    ));
     bindings.save(&catalog).unwrap();
     fs::write(&catalog, b"active catalog").unwrap();
 
@@ -431,10 +413,9 @@ fn active_midi_pad_releases_only_the_original_note_or_cc() {
     let cc = message(CC_HIGH).control;
     let mut mapper = Mapper::default();
     for (control, slot) in [(note, 0), (cc, 1)] {
-        mapper.bindings.bind(Binding {
-            control,
-            action: Action::ActivePad(Side::C, slot),
-        });
+        mapper
+            .bindings
+            .bind(Binding::new(control, Action::ActivePad(Side::C, slot)));
     }
 
     assert_eq!(
@@ -480,14 +461,12 @@ fn midi_disconnect_releases_only_the_held_pad_on_the_missing_source() {
     let a = message(NOTE_ON).control;
     let b = decode_packet(42, &[NOTE_ON]).next().unwrap().control;
     let mut mapper = Mapper::default();
-    mapper.bindings.bind(Binding {
-        control: a,
-        action: Action::ActivePad(Side::A, 0),
-    });
-    mapper.bindings.bind(Binding {
-        control: b,
-        action: Action::ActivePad(Side::B, 0),
-    });
+    mapper
+        .bindings
+        .bind(Binding::new(a, Action::ActivePad(Side::A, 0)));
+    mapper
+        .bindings
+        .bind(Binding::new(b, Action::ActivePad(Side::B, 0)));
     mapper.receive(message(NOTE_ON));
     mapper.receive(decode_packet(42, &[NOTE_ON]).next().unwrap());
 
@@ -506,7 +485,7 @@ fn rx3_profile_dispatches_the_documented_messages_after_source_remapping() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/midi/xdj-rx3.json");
     let profile = Profile::load(&path).unwrap();
     assert_eq!(profile.sources.len(), 1);
-    assert_eq!(profile.bindings.len(), 37);
+    assert_eq!(profile.bindings.len(), 48);
     let reference = *profile.sources.keys().next().unwrap();
     assert_ne!(reference, SOURCE);
     let mut mapper = Mapper::default();
@@ -558,9 +537,18 @@ fn rx3_profile_dispatches_the_documented_messages_after_source_remapping() {
             receive(SOURCE, jog_cc, 0x21, 0x41),
             Some(InputEvent::Run(jog, 1.0))
         );
-        assert_eq!(receive(SOURCE, jog_cc, 0x22, 0x41), None);
+        assert_eq!(
+            receive(SOURCE, jog_cc, 0x22, 0x41),
+            Some(InputEvent::Run(
+                Action::JogPlatter(side, RelativeCc::BinaryOffset),
+                1.0
+            )),
+        );
         assert_eq!(receive(SOURCE, jog_cc, 0x00, 0x40), None);
-        assert_eq!(receive(SOURCE, jog_cc, 0x20, 0x40), None);
+        assert_eq!(
+            receive(SOURCE, jog_cc, 0x20, 0x00),
+            Some(InputEvent::Run(Action::Tempo(side), 0.5)),
+        );
         assert_eq!(
             receive(SOURCE, 0xb4, fader_number, 0x7f),
             Some(InputEvent::Run(Action::Gain(side), 1.0))
@@ -571,5 +559,123 @@ fn rx3_profile_dispatches_the_documented_messages_after_source_remapping() {
             receive(SOURCE, 0xb4, 0x0b, value),
             Some(InputEvent::Run(Action::Crossfader, position))
         );
+    }
+}
+
+#[test]
+fn rx3_profile_dispatches_cue_touch_tempo_browse_and_load() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/midi/xdj-rx3.json");
+    let profile = Profile::load(&path).unwrap();
+    let mut mapper = Mapper {
+        bindings: profile
+            .merge(&Bindings::default(), &BTreeMap::from([(1, SOURCE)]))
+            .unwrap(),
+        ..Mapper::default()
+    };
+
+    for (address, action) in [
+        (0x20900100, Action::DeckCue(Side::A)),
+        (0x20912000, Action::JogTouch(Side::B)),
+    ] {
+        assert_eq!(
+            mapper.receive(message(address | 0x7f)),
+            Some(InputEvent::Hold(action, true))
+        );
+        assert_eq!(mapper.receive(message(address | 0x7f)), None);
+        assert_eq!(
+            mapper.receive(decode_packet(42, &[address]).next().unwrap()),
+            None,
+        );
+        assert_eq!(
+            mapper.receive(message(address)),
+            Some(InputEvent::Hold(action, false))
+        );
+        assert_eq!(mapper.receive(message(address)), None);
+    }
+
+    let cue = Action::DeckCue(Side::A);
+    assert_eq!(
+        mapper.receive(message(0x2090017f)),
+        Some(InputEvent::Hold(cue, true))
+    );
+    let mut releases = Vec::new();
+    mapper.forget_disconnected(|_| false, &mut releases);
+    assert_eq!(releases, [InputEvent::Hold(cue, false)]);
+    assert_eq!(mapper.receive(message(0x20800140)), None);
+
+    assert_eq!(
+        mapper.receive(message(0x20b04f7f)),
+        Some(InputEvent::Run(
+            Action::Browse(RelativeCc::TwosComplement),
+            -1.0
+        )),
+    );
+    assert_eq!(
+        mapper.receive(message(0x2091517f)),
+        Some(InputEvent::Run(Action::Load(Side::B), 1.0)),
+    );
+}
+
+#[test]
+fn high_resolution_tempo_pairs_each_deck_and_discards_missing_or_stale_halves() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/midi/xdj-rx3.json");
+    let mut mapper = Mapper {
+        bindings: Profile::load(&path)
+            .unwrap()
+            .merge(&Bindings::default(), &BTreeMap::from([(1, SOURCE)]))
+            .unwrap(),
+        ..Mapper::default()
+    };
+    let now = Instant::now();
+    let later = now + Duration::from_millis(51);
+    assert_eq!(mapper.receive_at(message(0x20b0207f), now), None);
+    assert_eq!(mapper.receive_at(message(0x20b00040), now), None);
+    assert_eq!(mapper.receive_at(message(0x20b1007f), now), None);
+    assert_eq!(
+        mapper.receive_at(message(0x20b1207f), now),
+        Some(InputEvent::Run(Action::Tempo(Side::B), 1.0)),
+    );
+    assert_eq!(mapper.receive_at(message(0x20b02001), later), None);
+    assert_eq!(mapper.receive_at(message(0x20b00040), later), None);
+    assert_eq!(
+        mapper.receive_at(message(0x20b02000), later),
+        Some(InputEvent::Run(Action::Tempo(Side::A), 0.5))
+    );
+    assert_eq!(mapper.receive_at(message(0x20b02001), later), None);
+    assert_eq!(mapper.receive_at(message(0x20b00040), later), None);
+    let Some(InputEvent::Run(Action::Tempo(Side::A), fine)) =
+        mapper.receive_at(message(0x20b02001), later)
+    else {
+        panic!("Did not dispatch fine tempo");
+    };
+    assert!(fine > 0.5);
+    assert!(fine < 0.5001);
+    assert_eq!(mapper.receive_at(message(0x20b00000), later), None);
+    mapper.cancel_inputs(&mut Vec::new());
+    assert_eq!(mapper.receive_at(message(0x20b02000), later), None);
+    assert_eq!(mapper.receive_at(message(0x20b00000), later), None);
+    assert_eq!(
+        mapper.receive_at(message(0x20b02000), later),
+        Some(InputEvent::Run(Action::Tempo(Side::A), 0.0))
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn rx3_feedback_uses_expected_pad_and_transport_velocities() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/midi/xdj-rx3.json");
+    let bindings = Profile::load(&path)
+        .unwrap()
+        .merge(&Bindings::default(), &BTreeMap::from([(1, SOURCE)]))
+        .unwrap();
+    let mut feedback = Feedback::default();
+    let lit = feedback.update(&bindings, NoteRelease::ZeroVelocity, |_| true);
+    for word in [0x2090007f, 0x2091017f, 0x2091517f, 0x20950001, 0x20960701] {
+        assert!(lit.contains(&word), "Missing {word:08x}");
+    }
+    assert!(!lit.contains(&0x20901f7f));
+    let off = feedback.update(&bindings, NoteRelease::ZeroVelocity, |_| false);
+    for word in [0x20900000, 0x20910100, 0x20915100, 0x20950000, 0x20960700] {
+        assert!(off.contains(&word), "Missing {word:08x}");
     }
 }
