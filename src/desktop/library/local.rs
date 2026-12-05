@@ -722,22 +722,34 @@ impl PreviewDeck {
                         return;
                     }
                 };
-                deck.change_playlist(cx, move |catalog| {
-                    let report = add_local_audio(&catalog, id, &paths)?;
-                    let mut message = format!("Added {} tracks", report.added);
-                    if report.skipped != 0 {
-                        message.push_str(&format!(" · {} skipped", report.skipped));
-                    }
-                    Ok(Change {
-                        message: Some(message),
-                        ..Change::open(id)
-                    })
-                });
-                deck.library.message = Some("Adding audio…".into());
-                cx.notify();
+                deck.import_local_audio(id, paths, cx);
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(super) fn import_local_audio(
+        &mut self,
+        playlist: i64,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.busy || self.manual_playlist() != Some(playlist) || paths.is_empty() {
+            return;
+        }
+        self.change_playlist(cx, move |catalog| {
+            let report = add_local_audio(&catalog, playlist, &paths)?;
+            let mut message = format!("Added {} tracks", report.added);
+            if report.skipped != 0 {
+                message.push_str(&format!(" · {} skipped", report.skipped));
+            }
+            Ok(Change {
+                message: Some(message),
+                ..Change::open(playlist)
+            })
+        });
+        self.library.message = Some("Adding audio…".into());
         cx.notify();
     }
 
