@@ -13,6 +13,8 @@
 - [x] Performance. Add momentary deck CUE, Instant Doubles, alternate waveform and browser layouts, configurable Pad FX banks, and Release FX using Echo Out. Verify transport position and FX release with the in-memory mixer.
 - [x] RX3. Expand the published software-control MIDI mappings and feedback. Verify CoreMIDI with virtual destinations, LAN announcements over loopback, and the macOS USB product probe.
 
+Dual Player was subsequently removed. Transition rehearsal and saved mix points are available in Performance.
+
 ## Integrated checks
 
 - [x] Run the locked desktop and headless workspace suites, strict desktop Clippy, and formatting. The suites passed 331 desktop tests and 136 headless tests. The separately run virtual CoreMIDI and UDP loopback tests passed.

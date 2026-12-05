@@ -1883,10 +1883,8 @@ impl Render for PreviewDeck {
             .text_color(rgb(FOREGROUND))
             .key_context(if self.preferences.open {
                 "PreviewDeck PreferencesWorkspace"
-            } else if self.performance.active && !self.performance.dual_player_active() {
-                "PreviewDeck PerformanceWorkspace BoothWorkspace"
             } else if self.performance.active {
-                "PreviewDeck PerformanceWorkspace"
+                "PreviewDeck PerformanceWorkspace BoothWorkspace"
             } else {
                 "PreviewDeck"
             })
@@ -2007,26 +2005,19 @@ impl Render for PreviewDeck {
         if self.preferences.open {
             return view.child(self.render_preferences(cx));
         }
-        view.when(
-            self.performance.active && !self.performance.dual_player_active(),
-            |view| {
-                let height = window.viewport_size().height;
-                let performance = div()
-                    .id("performance-panel-scroll")
-                    .flex_none()
-                    .max_h(self.performance_height_limit(height))
-                    .overflow_y_scroll()
-                    .child(self.render_performance(waveform_height, height, cx));
-                view.child(performance).child(self.performance_divider(cx))
-            },
-        )
-        .when(self.performance.dual_player_active(), |view| {
-            view.child(self.render_dual_player(waveform_height, cx))
+        view.when(self.performance.active, |view| {
+            let height = window.viewport_size().height;
+            let performance = div()
+                .id("performance-panel-scroll")
+                .flex_none()
+                .max_h(self.performance_height_limit(height))
+                .overflow_y_scroll()
+                .child(self.render_performance(waveform_height, height, cx));
+            view.child(performance).child(self.performance_divider(cx))
         })
-        .when(
-            self.recording_visible() && !self.performance.dual_player_active(),
-            |view| view.child(self.recording_panel(cx)),
-        )
+        .when(self.recording_visible(), |view| {
+            view.child(self.recording_panel(cx))
+        })
         .when(!self.performance.active, |view| {
             view.child(
                 div()

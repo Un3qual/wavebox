@@ -50,11 +50,6 @@ In **Preferences**, enable **BPM**, **Key**, or both under **Analyze
 after import**. Analysis fills missing values for the imported local
 tracks and skips tracks protected by **Analysis Lock**.
 
-In **Dual Player**, turn on **Link movement** to move both waveforms
-by the same amount of track time and jump by the same beat count
-on each deck’s grid. **Play both** and **Pause both** are available
-with either link setting.
-
 In **Preparation → Phrases**, review 32-beat guides based on the current
 beatgrid. **Find audio changes** suggests bar boundaries where the
 loaded waveform shows a sustained rise or drop in level. **Import

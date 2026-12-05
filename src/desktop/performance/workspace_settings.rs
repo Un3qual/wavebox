@@ -64,9 +64,7 @@ impl Performance {
 
     fn workspace_settings(&self) -> WorkspaceSettings {
         WorkspaceSettings {
-            layout: self
-                .dual_player_return
-                .map_or(self.layout, |(layout, _)| layout),
+            layout: self.layout,
             axis: self.wave_axis,
             browse: self.browse_view,
             details: self.all_deck_controls,

@@ -6,7 +6,6 @@ mod crossfader;
 mod cue;
 mod decks;
 mod doubles;
-mod dual_player;
 mod filter;
 mod fx_units;
 mod marks;
@@ -55,7 +54,6 @@ use super::{
 
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
-use dual_player::Workspace;
 use filter::FilterDrag;
 use meter::Level;
 
@@ -220,8 +218,6 @@ pub(super) struct Performance {
     pub target: Side,
     channels: [Channel; Side::ALL.len()],
     layout: DeckLayout,
-    dual_player_return: Option<(DeckLayout, Side)>,
-    dual_link_movement: bool,
     wave_axis: WaveAxis,
     browse_view: bool,
     all_deck_controls: bool,
@@ -257,8 +253,6 @@ impl Default for Performance {
             target: Side::A,
             channels: Side::ALL.map(Channel::new),
             layout: DeckLayout::default(),
-            dual_player_return: None,
-            dual_link_movement: false,
             wave_axis: WaveAxis::default(),
             browse_view: false,
             all_deck_controls: false,
@@ -799,12 +793,8 @@ impl PreviewDeck {
         }
     }
 
-    pub(super) fn switch_performance(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn switch_performance(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_preferences();
         if self.performance.active != enabled {
             self.stop_library_audition();
             self.close_deck_grid();
@@ -1222,7 +1212,7 @@ impl PreviewDeck {
         true
     }
 
-    fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
+    pub(super) fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
         self.seek_performance_with(side, cx, |_, audio| {
             super::audio::frame_at(fraction, audio.frames)
         });
@@ -1312,28 +1302,15 @@ impl PreviewDeck {
                             .h_7()
                             .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_workspace(Workspace::Preparation, window, cx)
-                            })),
-                    )
-                    .child(
-                        mode_button("dual-player-mode", Icon::Wave, "Dual Player")
-                            .h_7()
-                            .when(self.performance.dual_player_active(), |button| {
-                                button.bg(rgb(SELECTED))
-                            })
-                            .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_workspace(Workspace::DualPlayer, window, cx)
+                                deck.switch_performance(false, window, cx)
                             })),
                     )
                     .child(
                         mode_button("performance-mode", Icon::Mixer, "Performance")
                             .h_7()
-                            .when(
-                                self.performance.active && !self.performance.dual_player_active(),
-                                |button| button.bg(rgb(SELECTED)),
-                            )
+                            .when(self.performance.active, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_workspace(Workspace::Performance, window, cx)
+                                deck.switch_performance(true, window, cx)
                             })),
                     ),
             )
@@ -1343,17 +1320,14 @@ impl PreviewDeck {
                     cx.listener(|deck, _, window, cx| deck.toggle_preferences(window, cx)),
                 ),
             )
-            .when(
-                self.performance.active && !self.performance.dual_player_active(),
-                |bar| {
-                    let bar = bar.when(!self.output.route().is_external(), |bar| {
-                        bar.child(self.render_automix_button(cx))
-                    });
-                    #[cfg(target_os = "macos")]
-                    let bar = bar.child(self.render_ableton_link(cx));
-                    bar
-                },
-            )
+            .when(self.performance.active, |bar| {
+                let bar = bar.when(!self.output.route().is_external(), |bar| {
+                    bar.child(self.render_automix_button(cx))
+                });
+                #[cfg(target_os = "macos")]
+                let bar = bar.child(self.render_ableton_link(cx));
+                bar
+            })
             .child(drag_region(
                 div()
                     .flex_1()
@@ -1943,10 +1917,9 @@ impl PreviewDeck {
         let Some(loaded) = loaded else {
             return panel
                 .child(title.h(px(36.0)))
-                .when(
-                    !self.performance.layout.four() || self.performance.dual_player_active(),
-                    |panel| panel.child(self.render_deck_overview(side, cx)),
-                )
+                .when(!self.performance.layout.four(), |panel| {
+                    panel.child(self.render_deck_overview(side, cx))
+                })
                 .when_some(
                     channel
                         .error
@@ -2002,10 +1975,9 @@ impl PreviewDeck {
 
         panel
             .child(title)
-            .when(
-                !self.performance.layout.four() || self.performance.dual_player_active(),
-                |panel| panel.child(self.render_deck_overview(side, cx)),
-            )
+            .when(!self.performance.layout.four(), |panel| {
+                panel.child(self.render_deck_overview(side, cx))
+            })
             .child(
                 div()
                     .flex()

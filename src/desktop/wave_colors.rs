@@ -259,7 +259,7 @@ impl PreviewDeck {
                     let fraction = (event.position().x - bounds.left()) / bounds.size.width;
                     match deck {
                         WaveDeck::Preview => view.seek(fraction, cx),
-                        WaveDeck::Performance(side) => view.seek_deck_overview(side, fraction, cx),
+                        WaveDeck::Performance(side) => view.seek_performance(side, fraction, cx),
                     }
                 }
             }))

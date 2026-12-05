@@ -357,8 +357,6 @@ impl PreviewDeck {
     pub(super) fn render_rehearsal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let performance = &self.performance;
         let rehearsal = &performance.rehearsal;
-        let dual_player = performance.dual_player_active();
-        let open = dual_player || rehearsal.open;
         let waiting = rehearsal.entry.is_some();
         let pair = performance.rehearsal_pair();
         let ready = !rehearsal.catalog_busy && !waiting;
@@ -376,21 +374,19 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
-            .when(!dual_player, |row| {
-                row.child(self.render_sampler_toggle(cx))
-                    .child(self.render_audio_settings_toggle(cx))
-                    .child(
-                        header_button("rehearsal-toggle", "Rehearsal")
-                            .h_6()
-                            .text_xs()
-                            .when(rehearsal.open, |button| button.bg(rgb(SELECTED)))
-                            .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.performance.rehearsal.open = !deck.performance.rehearsal.open;
-                                cx.notify();
-                            })),
-                    )
-            })
-            .when(open, |row| {
+            .child(self.render_sampler_toggle(cx))
+            .child(self.render_audio_settings_toggle(cx))
+            .child(
+                header_button("rehearsal-toggle", "Rehearsal")
+                    .h_6()
+                    .text_xs()
+                    .when(rehearsal.open, |button| button.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.performance.rehearsal.open = !deck.performance.rehearsal.open;
+                        cx.notify();
+                    })),
+            )
+            .when(rehearsal.open, |row| {
                 row.children(pair.into_iter().enumerate().map(|(role, side)| {
                     let direction = ["Out", "In"][role];
                     let side_button = rehearsal_button(
@@ -487,7 +483,7 @@ impl PreviewDeck {
             .when_some(
                 if let Some(entry) = rehearsal.entry {
                     Some(format!("{} entry queued", entry.pair[1].deck()))
-                } else if open {
+                } else if rehearsal.open {
                     rehearsal.message.clone()
                 } else {
                     None

@@ -135,21 +135,6 @@ impl ManualLoopAction {
     }
 }
 
-impl super::Performance {
-    fn linked_jump_targets(
-        &self,
-        side: Side,
-        peer: Side,
-        count: i32,
-    ) -> Option<[(usize, Option<LoopFrames>); 2]> {
-        let target = |side: Side| {
-            let channel = &self.channels[side as usize];
-            jump_target(channel, channel.loaded.as_ref()?, count)
-        };
-        Some([target(side)?, target(peer)?])
-    }
-}
-
 impl Channel {
     fn apply_beat_action(
         &mut self,
@@ -251,30 +236,9 @@ impl PreviewDeck {
         self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.select_deck(side);
-        if let BeatAction::Jump(count) = action
-            && let Some(peer) = self.performance.dual_linked_peer(side)
-        {
-            self.finish_wave_for(WaveDeck::Performance(peer));
-            if let Some(targets) = self.performance.linked_jump_targets(side, peer, count) {
-                for (side, (frame, range)) in [side, peer].into_iter().zip(targets) {
-                    let channel = &mut self.performance.channels[side as usize];
-                    if let Some(loaded) = &channel.loaded {
-                        channel.error = channel
-                            .transport
-                            .beat_jump(frame, range, &loaded.audio, &mut self.output)
-                            .err()
-                            .map(|error| format!("Could not move deck: {error}"));
-                    }
-                }
-            } else {
-                self.performance.channels[side as usize].error =
-                    Some("Beat Jump needs an in-range beat on both decks".into());
-            }
-        } else {
-            let channel = &mut self.performance.channels[side as usize];
-            channel.error = channel.apply_beat_action(action, &mut self.output).err();
-        }
-        if self.performance.channels[side as usize].error.is_none() {
+        let channel = &mut self.performance.channels[side as usize];
+        channel.error = channel.apply_beat_action(action, &mut self.output).err();
+        if channel.error.is_none() {
             self.performance.output_error = None;
         }
         cx.notify();
@@ -496,32 +460,6 @@ mod tests {
     use crate::{TrackPreparation, desktop::TrackRow, fixture::FIXTURE_TRACKS};
 
     use super::*;
-
-    #[test]
-    fn linked_jumps_require_two_in_bounds_destinations_and_use_each_grid() {
-        let mut performance = super::super::Performance::default();
-        let [a, b] = Side::MAIN;
-        let track = |bpm| LoadedTrack {
-            track: TrackRow::fixture(FIXTURE_TRACKS[0]),
-            audio: PreviewAudio::fixture(110),
-            preparation: Some(Arc::new(TrackPreparation {
-                grid: vec![GridAnchor {
-                    start_us: 0,
-                    bpm,
-                    meter: "4/4".into(),
-                    beat: 1,
-                }],
-                ..TrackPreparation::default()
-            })),
-        };
-        performance.channels[a as usize].loaded = Some(track(120.0));
-        performance.channels[b as usize].loaded = Some(track(60.0));
-        let plans = performance.linked_jump_targets(a, b, 2).unwrap();
-        assert_eq!(plans.map(|(frame, _)| frame), [44_100, 88_200]);
-        assert!(performance.linked_jump_targets(a, b, -1).is_none());
-        performance.channels[b as usize].loaded = None;
-        assert!(performance.linked_jump_targets(a, b, 4).is_none());
-    }
 
     #[test]
     fn manual_loop_and_reloop_keep_exact_frames_and_play_state_without_a_grid() {
