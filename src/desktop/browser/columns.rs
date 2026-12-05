@@ -1,35 +1,115 @@
-use std::{collections::BTreeSet, fs, io, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs, io,
+    path::Path,
+};
 
-use gpui::{Context, IntoElement, ScrollStrategy, div, prelude::*, rgb};
+use gpui::{
+    Context, Div, IntoElement, MouseButton, Render, ScrollStrategy, Stateful, Window, div,
+    prelude::*, px, rgb,
+};
+use serde::{Deserialize, Serialize};
 
 use super::{
     super::{LINE, PreviewDeck, SELECTED, WARNING, WELL, header_button},
     SortColumn,
 };
 
-pub(in crate::desktop) struct TableColumns {
+const COLUMN_ORDER: [SortColumn; 9] = [
+    SortColumn::Title,
+    SortColumn::Artist,
+    SortColumn::Album,
+    SortColumn::Genre,
+    SortColumn::Rating,
+    SortColumn::Key,
+    SortColumn::Bpm,
+    SortColumn::DateAdded,
+    SortColumn::Comment,
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(default)]
+struct Layout {
     hidden: BTreeSet<SortColumn>,
-    pub open: bool,
-    pub error: Option<String>,
+    order: Vec<SortColumn>,
+    widths: BTreeMap<SortColumn, f32>,
 }
 
-impl Default for TableColumns {
+impl Default for Layout {
     fn default() -> Self {
         Self {
             hidden: BTreeSet::from([SortColumn::DateAdded, SortColumn::Comment]),
-            open: false,
-            error: None,
+            order: COLUMN_ORDER.to_vec(),
+            widths: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedColumns {
+    Current(Layout),
+    Legacy(BTreeSet<SortColumn>),
+}
+
+#[derive(Clone, Copy)]
+enum ColumnDrag {
+    Move(SortColumn),
+    Resize(SortColumn),
+}
+
+impl Render for ColumnDrag {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div().when_some(
+            match self {
+                Self::Move(column) => Some(column.label()),
+                Self::Resize(_) => None,
+            },
+            |label, column| {
+                label
+                    .bg(rgb(SELECTED))
+                    .rounded_sm()
+                    .px_2()
+                    .py_1()
+                    .text_xs()
+                    .child(column)
+            },
+        )
+    }
+}
+
+#[derive(Default)]
+pub(in crate::desktop) struct TableColumns {
+    layout: Layout,
+    resize_dirty: bool,
+    pub open: bool,
+    pub error: Option<String>,
 }
 
 impl TableColumns {
     pub fn load(catalog: &Path) -> io::Result<Self> {
         match fs::read(catalog.with_added_extension("columns.json")) {
-            Ok(contents) => Ok(Self {
-                hidden: serde_json::from_slice(&contents).map_err(io::Error::other)?,
-                ..Self::default()
-            }),
+            Ok(contents) => {
+                let mut layout =
+                    match serde_json::from_slice(&contents).map_err(io::Error::other)? {
+                        SavedColumns::Current(layout) => layout,
+                        SavedColumns::Legacy(hidden) => Layout {
+                            hidden,
+                            ..Layout::default()
+                        },
+                    };
+                let mut seen = BTreeSet::new();
+                layout.order.retain(|&column| seen.insert(column));
+                layout.order.extend(
+                    COLUMN_ORDER
+                        .into_iter()
+                        .filter(|column| !seen.contains(column)),
+                );
+                Ok(Self {
+                    layout,
+                    ..Self::default()
+                })
+            }
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(error) => Err(error),
         }
@@ -45,20 +125,76 @@ impl TableColumns {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(file.as_file_mut(), &self.hidden).map_err(io::Error::other)?;
+        serde_json::to_writer(file.as_file_mut(), &self.layout).map_err(io::Error::other)?;
         file.as_file().sync_all()?;
         file.persist(path)?;
         Ok(())
     }
 
     pub fn visible(&self, column: SortColumn) -> bool {
-        column == SortColumn::Title || !self.hidden.contains(&column)
+        column == SortColumn::Title || !self.layout.hidden.contains(&column)
     }
 
     pub(super) fn toggle(&mut self, column: SortColumn) {
-        if column != SortColumn::Title && !self.hidden.remove(&column) {
-            self.hidden.insert(column);
+        if column != SortColumn::Title && !self.layout.hidden.remove(&column) {
+            self.layout.hidden.insert(column);
         }
+    }
+    pub(in crate::desktop) fn ordered_visible(&self) -> impl Iterator<Item = SortColumn> + '_ {
+        self.layout
+            .order
+            .iter()
+            .copied()
+            .filter(|&column| self.visible(column))
+    }
+
+    fn width(&self, column: SortColumn) -> Option<f32> {
+        let width = *self.layout.widths.get(&column)?;
+        width.is_finite().then(|| width.clamp(32.0, 720.0))
+    }
+
+    fn move_to(&mut self, from: SortColumn, to: SortColumn) {
+        let order = &mut self.layout.order;
+        if let Some(source) = order.iter().position(|column| *column == from)
+            && let Some(target) = order.iter().position(|column| *column == to)
+            && source != target
+        {
+            let column = order.remove(source);
+            order.insert(target, column);
+        }
+    }
+
+    fn resize(&mut self, column: SortColumn, width: f32) -> bool {
+        let width = width.clamp(32.0, 720.0).round();
+        if self.width(column) == Some(width) {
+            return false;
+        }
+        self.layout.widths.insert(column, width);
+        self.resize_dirty = true;
+        true
+    }
+
+    pub(in crate::desktop) fn cell(&self, column: SortColumn) -> Div {
+        let saved = self.width(column);
+        let flexible = matches!(
+            column,
+            SortColumn::Title | SortColumn::Artist | SortColumn::Album
+        );
+        let width = saved.unwrap_or_else(|| match column {
+            SortColumn::Title => 238.0,
+            SortColumn::Artist => 132.0,
+            SortColumn::Album => 142.0,
+            _ => SortColumn::FIXED
+                .iter()
+                .find(|&&(item, _)| item == column)
+                .map_or(64.0, |&(_, size)| size),
+        });
+        div()
+            .w(px(width))
+            .min_w_0()
+            .when(saved.is_none() && flexible, |cell| cell.flex_grow())
+            .when(flexible || saved.is_some(), |cell| cell.flex_shrink())
+            .when(!flexible && saved.is_none(), |cell| cell.flex_none())
     }
 }
 
@@ -79,6 +215,77 @@ impl PreviewDeck {
             .save(&self.library.path)
             .err()
             .map(|error| format!("Could not save columns: {error}"));
+    }
+
+    pub(in crate::desktop) fn resizable_track_heading(
+        &self,
+        column: SortColumn,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        self.columns
+            .cell(column)
+            .id(("track-column", column as usize))
+            .flex()
+            .items_center()
+            .child(
+                self.sort_heading(Some(column), column.label(), cx)
+                    .flex_1()
+                    .min_w_0()
+                    .on_drag(ColumnDrag::Move(column), |drag, _, _, cx| cx.new(|_| *drag)),
+            )
+            .child(
+                div()
+                    .id(("resize-track-column", column as usize))
+                    .w_2()
+                    .h_5()
+                    .flex_none()
+                    .cursor_col_resize()
+                    .border_r_1()
+                    .border_color(rgb(LINE))
+                    .hover(|handle| handle.bg(rgb(SELECTED)))
+                    .on_drag(ColumnDrag::Resize(column), |drag, _, _, cx| {
+                        cx.new(|_| *drag)
+                    }),
+            )
+            .on_drag_move::<ColumnDrag>(cx.listener(
+                move |deck, event: &gpui::DragMoveEvent<ColumnDrag>, _, cx| {
+                    if matches!(event.drag(cx), ColumnDrag::Resize(resized) if *resized == column)
+                        && deck.columns.resize(
+                            column,
+                            f32::from(event.event.position.x - event.bounds.left()),
+                        )
+                    {
+                        cx.notify();
+                    }
+                },
+            ))
+            .drag_over::<ColumnDrag>(move |style, drag, _, _| {
+                if matches!(drag, ColumnDrag::Move(from) if *from != column) {
+                    style.bg(rgb(SELECTED))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |deck, drag: &ColumnDrag, _, cx| {
+                if let ColumnDrag::Move(from) = *drag
+                    && from != column
+                {
+                    deck.columns.move_to(from, column);
+                    deck.save_columns();
+                    cx.notify();
+                }
+            }))
+    }
+
+    pub(in crate::desktop) fn finish_column_resize(
+        &mut self,
+        button: MouseButton,
+        cx: &mut Context<Self>,
+    ) {
+        if button == MouseButton::Left && std::mem::take(&mut self.columns.resize_dirty) {
+            self.save_columns();
+            cx.notify();
+        }
     }
 
     pub(in crate::desktop) fn render_column_controls(
@@ -133,5 +340,28 @@ impl PreviewDeck {
             .when_some(self.columns.error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_visibility_is_preserved_when_column_widths_and_order_are_saved() -> io::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        fs::write(&catalog, [])?;
+        fs::write(catalog.with_added_extension("columns.json"), b"[\"album\"]")?;
+        let mut columns = TableColumns::load(&catalog)?;
+        columns.move_to(SortColumn::Bpm, SortColumn::Title);
+        columns.resize(SortColumn::Artist, 167.0);
+        columns.save(&catalog)?;
+        let columns = TableColumns::load(&catalog)?;
+        assert_eq!(columns.ordered_visible().next(), Some(SortColumn::Bpm));
+        assert_eq!(columns.width(SortColumn::Artist), Some(167.0));
+        assert!(!columns.visible(SortColumn::Album));
+        assert!(columns.visible(SortColumn::Title));
+        Ok(())
     }
 }

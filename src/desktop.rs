@@ -1530,18 +1530,13 @@ impl PreviewDeck {
                             .w(px(TRACK_NUMBER_WIDTH))
                             .flex_none(),
                     )
-                    .child(track_columns(&self.columns, |column| {
-                        self.sort_heading(Some(column), column.label(), cx)
+                    .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
+                        deck.finish_column_resize(event.button, cx);
                     }))
                     .children(
-                        SortColumn::FIXED
-                            .into_iter()
-                            .filter(|&(column, _)| self.columns.visible(column))
-                            .map(|(column, width)| {
-                                self.sort_heading(Some(column), column.label(), cx)
-                                    .w(px(width))
-                                    .flex_none()
-                            }),
+                        self.columns
+                            .ordered_visible()
+                            .map(|column| self.resizable_track_heading(column, cx)),
                     )
                     .when(self.inline_preview_visible(), |row| {
                         row.child(
@@ -1694,22 +1689,16 @@ impl PreviewDeck {
                     .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
                     .child(self.browser.row_number(index).to_string()),
             )
-            .child(track_columns(&self.columns, |column| column.text(track)))
-            .children(
-                SortColumn::FIXED
-                    .into_iter()
-                    .filter(|&(column, _)| self.columns.visible(column))
-                    .map(|(column, width)| {
-                        div()
-                            .w(px(width))
-                            .flex_none()
-                            .pr_2()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(column.text(track))
-                    }),
-            )
+            .children(self.columns.ordered_visible().map(|column| {
+                self.columns
+                    .cell(column)
+                    .pr_2()
+                    .truncate()
+                    .when(column != SortColumn::Title, |cell| {
+                        cell.text_xs().text_color(rgb(MUTED))
+                    })
+                    .child(column.text(track))
+            }))
             .when(self.inline_preview_visible(), |row| {
                 row.child(self.render_inline_preview(index, cx))
             })
@@ -1756,51 +1745,6 @@ fn show_filter_error(row: gpui::Div, message: &str) -> gpui::Div {
             .text_color(rgb(WARNING))
             .child(message.to_owned()),
     )
-}
-
-fn track_columns<E: IntoElement>(
-    columns: &TableColumns,
-    mut cell: impl FnMut(SortColumn) -> E,
-) -> impl IntoElement {
-    let artist = columns.visible(SortColumn::Artist);
-    let album = columns.visible(SortColumn::Album);
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .when(artist && album, |title| title.w(relative(0.46)))
-                .when(!(artist && album), |title| title.flex_1())
-                .min_w_0()
-                .pr_3()
-                .truncate()
-                .child(cell(SortColumn::Title)),
-        )
-        .when(artist, |row| {
-            row.child(
-                div()
-                    .w(relative(if album { 0.26 } else { 0.36 }))
-                    .min_w_0()
-                    .pr_3()
-                    .truncate()
-                    .text_color(rgb(MUTED))
-                    .child(cell(SortColumn::Artist)),
-            )
-        })
-        .when(album, |row| {
-            row.child(
-                div()
-                    .when(artist, |column| column.flex_1())
-                    .when(!artist, |column| column.w(relative(0.36)))
-                    .min_w_0()
-                    .pr_3()
-                    .truncate()
-                    .text_color(rgb(MUTED))
-                    .child(cell(SortColumn::Album)),
-            )
-        })
 }
 
 impl Render for PreviewDeck {
