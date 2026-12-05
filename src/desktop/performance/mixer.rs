@@ -66,6 +66,9 @@ impl PreviewDeck {
             )
             .child(self.render_effects([left, right], cx))
             .child(self.render_gain_and_echo_out([left, right], cx))
+            .when(self.output.headphone_controls_visible(), |mixer| {
+                mixer.child(self.render_headphone_controls(cx))
+            })
             .child(
                 div()
                     .flex()
@@ -83,6 +86,37 @@ impl PreviewDeck {
                     )))
                     .child(right_bus),
             )
+    }
+
+    fn render_headphone_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let controls = &self.performance.headphones;
+        div()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child("Cue")
+                    .child(div().flex_1().child(self.mixer_slider(
+                        Fader::HeadphoneMix,
+                        controls.blend(),
+                        cx,
+                    )))
+                    .child("Master"),
+            )
+            .child(div().flex().items_center().gap_1().child("Phones").child(
+                div().flex_1().child(self.mixer_slider(
+                    Fader::HeadphoneLevel,
+                    controls.level(),
+                    cx,
+                )),
+            ))
     }
 
     fn render_effects(&self, pair: [Side; 2], cx: &mut Context<Self>) -> impl IntoElement {
@@ -285,6 +319,31 @@ impl PreviewDeck {
                             }))
                             .child(side.label()),
                     )
+                    .when(self.output.headphone_controls_visible(), |row| {
+                        row.child(
+                            header_button("headphone-cue", "Cue")
+                                .px_1()
+                                .h_5()
+                                .text_xs()
+                                .when(channel.transport.cue_selected(), |button| {
+                                    button.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
+                                })
+                                .tooltip(|_, cx| {
+                                    cx.new(|_| {
+                                        ControlHint(
+                                            "Send this deck to headphones before the faders",
+                                        )
+                                    })
+                                    .into()
+                                })
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.performance.channels[side as usize]
+                                        .transport
+                                        .toggle_cue();
+                                    cx.notify();
+                                })),
+                        )
+                    })
                     .child(
                         icon_button("reset-eq", Icon::Reset, "Reset EQ")
                             .h_6()

@@ -28,7 +28,7 @@ use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
-    audio::{EqBand, PreviewAudio, Transport, WaveMotion},
+    audio::{EqBand, HeadphoneMix, PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
@@ -100,6 +100,8 @@ enum Fader {
     EffectMix,
     Crossfader,
     Sampler,
+    HeadphoneMix,
+    HeadphoneLevel,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -195,6 +197,7 @@ pub(super) struct Performance {
     crossfader: f32,
     auto_gain: bool,
     master: Level,
+    headphones: Arc<HeadphoneMix>,
     sync_master: Option<Side>,
     drag: Option<MixerDrag>,
     filter_click: Option<Side>,
@@ -217,6 +220,7 @@ impl Default for Performance {
             crossfader: 0.5,
             auto_gain: false,
             master: Level::default(),
+            headphones: Arc::default(),
             sync_master: None,
             drag: None,
             filter_click: None,
@@ -248,6 +252,10 @@ fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation
 }
 
 impl Performance {
+    pub(super) fn headphone_controls(&self) -> Arc<HeadphoneMix> {
+        self.headphones.clone()
+    }
+
     pub fn zoom_wave(&mut self, side: Side, factor: f64) {
         let scale = &mut self.channels[side as usize].wave_scale;
         *scale = (*scale * factor).clamp(1.0 / 16.0, 4.0);
@@ -581,6 +589,8 @@ impl Performance {
                 self.crossfader = value;
             }
             Fader::Sampler => return self.sampler.set_level(value),
+            Fader::HeadphoneMix => return self.headphones.set_blend(value),
+            Fader::HeadphoneLevel => return self.headphones.set_level(value),
             Fader::EffectMix => {
                 for channel in &self.channels {
                     channel.transport.set_effect_mix(value);
@@ -1592,7 +1602,11 @@ impl PreviewDeck {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
         let eq = matches!(fader, Fader::Eq(_, _));
-        let compact = eq || matches!(fader, Fader::EffectMix | Fader::Sampler);
+        let compact = eq
+            || matches!(
+                fader,
+                Fader::EffectMix | Fader::Sampler | Fader::HeadphoneMix | Fader::HeadphoneLevel
+            );
         div()
             .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
             .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if compact { 19.0 } else { 26.0 })).w_full())
@@ -1814,6 +1828,9 @@ mod tests {
         let pending = performance.channels[1].load.as_ref().unwrap();
         assert_eq!(loaded.track.bpm, Some(120.0));
         assert_eq!(loaded.preparation, pending.preparation);
+        performance.refresh_preparation(id, &TrackPreparation::default());
+        let loaded = performance.channels[0].loaded.as_ref().unwrap();
+        assert_eq!(loaded.track.bpm, Some(118.25));
     }
 
     #[test]

@@ -9,7 +9,9 @@ profile stays available with its saved settings.
 
 Byte-level comparisons with Rekordbox 6 and 7 settings fixtures
 confirmed the changed field, valid checksum, and unchanged companion
-files. The player model and firmware determine which fields it applies.
+files. The macOS app also opened the profile editor and changed Quantize and
+Jog Mode in the test package. The player model and firmware determine
+which fields it applies.
 
 ## MIDI profiles
 
@@ -18,6 +20,8 @@ Import a profile and assign each source to the connected input it
 should use. Applying merges the learned controls into the current
 catalog's mapping. **More mappings** includes memory cues, loop
 transport, beat sync and master, pad mode switches, and pad controls.
+Momentary Slicer mappings release on the matching Note Off, zero-velocity
+Note On, or CC value below 64. Losing the input cancels the held slice.
 
 ## Sampler
 
@@ -48,6 +52,17 @@ uses the system default and the settings panel shows the fallback.
 A native macOS smoke test opened a BlackHole 16ch stream with the device
 default buffer and played two decks through it.
 
+Enable **Headphones on 3/4** for a device with at least four output
+channels. Use each deck’s **Cue** switch and the mixer’s **Cue–Master**
+blend and **Phones** level. Master stays on 1/2 and is the only signal
+captured by the stereo WAV recorder. If the selected device is missing,
+reconnect it or turn off headphone routing before opening a fallback.
+
+A 44.1 kHz BlackHole loopback measured isolated master and cue signals
+on 1/2 and 3/4 respectively, including while the crossfader fully muted
+the cued deck in the master. Moving the blend to Master sent it to both
+pairs at the selected headphone level. Channels 5–16 stayed silent.
+
 ## Beat FX
 
 Cycle the mixer’s effect selector to **Trans** for rhythmic gating or
@@ -68,4 +83,21 @@ can be operated with the pointer or the deck’s number-key shortcuts.
 Open **Recordings** in the recording strip to browse completed sets for
 the current catalog. Wavebox remembers folders used for new recordings.
 Use **Add Folder** for earlier recordings, **Refresh** to rescan, or
-**Open Setlist** and **Show Files** on an individual export.
+**Open Setlist** and **Show Files** on an individual export. The macOS
+smoke test recorded a WAV through BlackHole, showed the saved set with one
+play, and reopened its setlist from the browser.
+
+## Network compatibility checks
+
+A disposable PRO DJ LINK probe served the legacy database and WAV byte
+ranges from a Wavebox transfer package on loopback. Stock player discovery
+needs UDP port 111. The standard bind failed on the test Mac because port
+111 was occupied, and an independent non-root bind was denied. Player
+publication still needs a compatible device and an available discovery
+port.
+
+Two Ableton Link instances on a private loopback group agreed on tempo
+and phase. A separate CoreAudio probe exposed predicted presentation
+timestamps and their relationship to the Link clock. Wavebox’s Rodio
+output sink discards those timestamps. Playback phase following still
+needs output-clock integration and feedback from a recorded signal.

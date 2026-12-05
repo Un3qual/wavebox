@@ -53,7 +53,7 @@ impl PreviewDeck {
             return;
         }
         let draft = &self.audio_settings.draft;
-        let result = AudioOutput::prepare(draft.clone()).and_then(|output| {
+        let result = self.output.prepare(draft.clone()).and_then(|output| {
             draft.save(&self.library.path)?;
             Ok(output)
         });
@@ -102,7 +102,14 @@ impl PreviewDeck {
         let default = settings.devices.default.as_deref().unwrap_or("Unavailable");
         let active = self.output.active_output().map_or_else(
             || "Idle".into(),
-            |output| format!("{} · {}", output.name, buffer_label(output.buffer)),
+            |output| {
+                let pairs = if output.headphone_pair {
+                    " · master 1/2 · headphones 3/4"
+                } else {
+                    ""
+                };
+                format!("{} · {}{pairs}", output.name, buffer_label(output.buffer))
+            },
         );
         let locked = self.audio_settings_lock();
         let missing = settings.draft.device.as_ref().filter(|saved| {
@@ -118,7 +125,7 @@ impl PreviewDeck {
             .flex_col()
             .items_start()
             .gap_1()
-            .max_h(px(112.0))
+            .max_h(px(96.0))
             .overflow_y_scroll()
             .child(
                 header_button(
@@ -208,26 +215,22 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(format!("Current output · {active}")),
-            )
-            .when_some(missing, |panel, device| {
-                panel.child(div().text_xs().text_color(rgb(WARNING)).child(format!(
-                    "{} is unavailable. Wavebox can use the system default.",
-                    device.name,
-                )))
-            })
-            .child(devices)
-            .child(buffers)
-            .child(
-                div()
                     .flex()
                     .items_center()
                     .gap_2()
                     .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Current output · {active}")),
+                    )
+                    .child(
                         header_button("refresh-audio-devices", "Refresh devices")
                             .h_6()
+                            .flex_none()
                             .px_2()
                             .text_xs()
                             .on_click(cx.listener(|deck, _, _, cx| {
@@ -239,6 +242,7 @@ impl PreviewDeck {
                     .child(
                         header_button("apply-audio-settings", "Apply")
                             .h_6()
+                            .flex_none()
                             .px_2()
                             .text_xs()
                             .when(locked.is_some(), |button| button.opacity(0.45))
@@ -247,13 +251,61 @@ impl PreviewDeck {
                                     cx.listener(|deck, _, _, cx| deck.apply_audio_settings(cx)),
                                 )
                             }),
-                    )
-                    .when_some(locked, |row, reason| {
-                        row.child(div().text_xs().text_color(rgb(MUTED)).child(reason))
-                    }),
+                    ),
             )
+            .when_some(locked, |panel, reason| {
+                panel.child(div().text_xs().text_color(rgb(MUTED)).child(reason))
+            })
             .when_some(settings.message.clone(), |panel, message| {
                 panel.child(div().text_xs().text_color(rgb(WARNING)).child(message))
             })
+            .when_some(missing, |panel, device| {
+                let recovery = if settings.draft.headphone_pair {
+                    "Reconnect it or disable headphones to use the system default."
+                } else {
+                    "Wavebox can use the system default."
+                };
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(WARNING))
+                        .child(format!("{} is unavailable. {recovery}", device.name,)),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        header_button(
+                            "audio-headphone-pair",
+                            if settings.draft.headphone_pair {
+                                "Headphones on 3/4"
+                            } else {
+                                "Enable headphones on 3/4"
+                            },
+                        )
+                        .h_6()
+                        .px_2()
+                        .text_xs()
+                        .when(settings.draft.headphone_pair, |button| {
+                            button.bg(rgb(SELECTED))
+                        })
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            let enabled = &mut deck.audio_settings.draft.headphone_pair;
+                            *enabled = !*enabled;
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("Requires four output channels"),
+                    ),
+            )
+            .child(buffers)
+            .child(devices)
     }
 }

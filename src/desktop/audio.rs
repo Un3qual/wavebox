@@ -5,6 +5,7 @@ mod device;
 mod echo;
 mod eq;
 mod filter;
+mod headphones;
 mod key_lock;
 mod meter;
 pub(super) mod recording;
@@ -46,6 +47,8 @@ pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
+pub(super) use headphones::HeadphoneMix;
+use headphones::{DeckCue, DeckOutput, DeckSource};
 use key_lock::{KeyLock, StretchInput, StretchRead};
 use meter::{Peak, metered_mixer};
 
@@ -861,11 +864,13 @@ pub(super) struct ActiveOutput {
     pub name: String,
     pub buffer: BufferSize,
     pub using_default_fallback: bool,
+    pub headphone_pair: bool,
 }
 
 struct OutputStream {
     sink: MixerDeviceSink,
     mixer: Mixer,
+    decks: Option<DeckOutput>,
     description: ActiveOutput,
 }
 
@@ -875,6 +880,7 @@ pub(super) struct AudioOutput {
     test_mixer: Option<Mixer>,
     stream: Option<OutputStream>,
     preferences: OutputPreferences,
+    headphones: Arc<HeadphoneMix>,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
     record_port: Option<mpsc::SyncSender<recording::Capture>>,
@@ -920,6 +926,19 @@ impl AudioOutput {
             .ok_or_else(|| "Audio output unavailable".into())
     }
 
+    fn transport_output(&mut self, cue: Option<&Arc<DeckCue>>) -> AudioResult<TransportOutput<'_>> {
+        self.mixer()?;
+        #[cfg(test)]
+        if let Some(mixer) = &self.test_mixer {
+            return Ok(TransportOutput::Master(mixer));
+        }
+        let stream = self.stream.as_ref().ok_or("Audio output unavailable")?;
+        Ok(match (&stream.decks, cue) {
+            (Some(output), Some(cue)) => TransportOutput::Headphones(output, cue.clone()),
+            _ => TransportOutput::Master(&stream.mixer),
+        })
+    }
+
     pub fn with_preferences(preferences: OutputPreferences) -> Self {
         Self {
             preferences,
@@ -927,8 +946,14 @@ impl AudioOutput {
         }
     }
 
-    pub fn prepare(preferences: OutputPreferences) -> AudioResult<Self> {
-        let mut output = Self::with_preferences(preferences);
+    pub fn with_headphone_controls(mut self, controls: Arc<HeadphoneMix>) -> Self {
+        self.headphones = controls;
+        self
+    }
+
+    pub fn prepare(&self, preferences: OutputPreferences) -> AudioResult<Self> {
+        let mut output =
+            Self::with_preferences(preferences).with_headphone_controls(self.headphones.clone());
         output.open_stream()?;
         Ok(output)
     }
@@ -941,36 +966,70 @@ impl AudioOutput {
         self.stream.as_ref().map(|stream| &stream.description)
     }
 
+    pub fn headphone_controls_visible(&self) -> bool {
+        self.active_output()
+            .map_or(self.preferences.headphone_pair, |output| {
+                output.headphone_pair
+            })
+    }
+
     fn open_stream(&mut self) -> AudioResult<()> {
         let (device, using_default_fallback) = self
             .preferences
             .resolve_device()
             .ok_or("No system audio output available")?;
+        let headphone_pair = self.preferences.headphone_pair;
+        if headphone_pair && using_default_fallback {
+            return Err(
+                "Reconnect the selected headphone device or disable headphones in Audio Settings"
+                    .into(),
+            );
+        }
         let name = device::device_name(&device);
         let (sender, errors) = mpsc::sync_channel(1);
-        let builder = DeviceSinkBuilder::from_device(device)?.with_error_callback(move |error| {
-            let _ = sender.try_send(error.to_string());
-        });
-        let mut sink = builder
-            .with_buffer_size(self.preferences.buffer.setting())
-            .open_sink_or_fallback()?;
+        let buffer = self.preferences.buffer.setting();
+        let mut sink = if headphone_pair {
+            headphones::open_stream(device, buffer, sender)?
+        } else {
+            DeviceSinkBuilder::from_device(device)?
+                .with_error_callback(move |error| {
+                    let _ = sender.try_send(error.to_string());
+                })
+                .with_buffer_size(buffer)
+                .open_sink_or_fallback()?
+        };
         sink.log_on_drop(false);
         let config = sink.config();
         let description = ActiveOutput {
             name,
             buffer: *config.buffer_size(),
             using_default_fallback,
+            headphone_pair,
         };
-        let (mixer, mut measured) = metered_mixer(
-            config.channel_count(),
-            config.sample_rate(),
-            self.peak.clone(),
-        );
-        self.record_port = Some(measured.recording_port());
-        sink.mixer().add(measured);
+        let (mixer, decks, recording) = if headphone_pair {
+            let (mixer, decks, source, recording) = headphones::mix(
+                config.channel_count(),
+                config.sample_rate(),
+                self.peak.clone(),
+                self.headphones.clone(),
+            )?;
+            sink.mixer().add(source);
+            (mixer, Some(decks), recording)
+        } else {
+            let (mixer, mut measured) = metered_mixer(
+                config.channel_count(),
+                config.sample_rate(),
+                self.peak.clone(),
+            );
+            let recording = measured.recording_port();
+            sink.mixer().add(measured);
+            (mixer, None, recording)
+        };
+        self.record_port = Some(recording);
         self.stream = Some(OutputStream {
             sink,
             mixer,
+            decks,
             description,
         });
         self.errors = Some(errors);
@@ -1007,6 +1066,17 @@ impl AudioOutput {
     }
 }
 
+enum TransportOutput<'a> {
+    Master(&'a Mixer),
+    Headphones(&'a DeckOutput, Arc<DeckCue>),
+}
+
+impl<'a> From<&'a Mixer> for TransportOutput<'a> {
+    fn from(mixer: &'a Mixer) -> Self {
+        Self::Master(mixer)
+    }
+}
+
 struct WaveDrag {
     frame: usize,
     resume: bool,
@@ -1028,6 +1098,8 @@ pub(super) struct Transport {
     paused_slip: Option<f64>,
     wave: Option<WaveDrag>,
     tone: Option<Arc<DeckTone>>,
+    cue: Option<Arc<DeckCue>>,
+    cue_voice: bool,
     peak: Arc<Peak>,
 }
 
@@ -1048,6 +1120,8 @@ impl Default for Transport {
             paused_slip: None,
             wave: None,
             tone: None,
+            cue: None,
+            cue_voice: false,
             peak: Arc::default(),
         }
     }
@@ -1057,7 +1131,18 @@ impl Transport {
     pub fn for_performance() -> Self {
         Self {
             tone: Some(Arc::new(DeckTone::default())),
+            cue: Some(Arc::default()),
             ..Self::default()
+        }
+    }
+
+    pub fn cue_selected(&self) -> bool {
+        self.cue.as_ref().is_some_and(|cue| cue.selected())
+    }
+
+    pub fn toggle_cue(&self) {
+        if let Some(cue) = &self.cue {
+            cue.set_selected(!cue.selected());
         }
     }
 
@@ -1249,7 +1334,7 @@ impl Transport {
         let mixer = if self.is_playing() {
             None
         } else {
-            Some(output.mixer()?)
+            Some(output.transport_output(self.cue.as_ref())?)
         };
         self.begin_wave_on(audio, motion, frame, mixer);
         Ok(())
@@ -1260,20 +1345,21 @@ impl Transport {
         audio: &PreviewAudio,
         motion: WaveMotion,
         frame: usize,
-        paused_mixer: Option<&Mixer>,
+        paused_output: Option<TransportOutput<'_>>,
     ) {
         self.stop_slice();
         self.cancel_loop_exit();
         self.loop_frames = self.loop_frames();
-        if let Some(mixer) = paused_mixer {
+        let resume = paused_output.is_none();
+        if let Some(output) = paused_output {
             self.stop_at(self.frame());
             let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
             control.move_to(motion, frame);
-            self.start_player_with(mixer, audio, control);
+            self.start_player_with(output, audio, control);
         }
         self.wave = Some(WaveDrag {
             frame,
-            resume: paused_mixer.is_none(),
+            resume,
             dirty: false,
         });
         self.move_wave(motion, frame);
@@ -1491,10 +1577,10 @@ impl Transport {
             self.remember_loop(range);
             return Ok(());
         }
-        let mixer = output.mixer()?;
+        let destination = output.transport_output(self.cue.as_ref())?;
         self.stop_at(frame.unwrap_or_else(|| self.frame()));
         self.remember_loop(range);
-        self.start_player(mixer, audio);
+        self.start_player(destination, audio);
         Ok(())
     }
 
@@ -1562,7 +1648,12 @@ impl Transport {
 
     pub fn set_volume(&mut self, volume: f32) {
         self.volume = volume.clamp(0.0, 1.0);
-        if let Some((player, _)) = &self.playback {
+        if let Some(cue) = &self.cue {
+            cue.set_gain(self.volume);
+        }
+        if !self.cue_voice
+            && let Some((player, _)) = &self.playback
+        {
             player.set_volume(self.volume);
         }
     }
@@ -1693,23 +1784,23 @@ impl Transport {
     }
 
     fn play(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
-        self.start_player(output.mixer()?, audio);
+        let destination = output.transport_output(self.cue.as_ref())?;
+        self.start_player(destination, audio);
         Ok(())
     }
 
-    fn start_player(&mut self, mixer: &Mixer, audio: &PreviewAudio) {
+    fn start_player<'a>(&mut self, output: impl Into<TransportOutput<'a>>, audio: &PreviewAudio) {
         let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
-        self.start_player_with(mixer, audio, control);
+        self.start_player_with(output.into(), audio, control);
     }
 
     fn start_player_with(
         &mut self,
-        mixer: &Mixer,
+        output: TransportOutput<'_>,
         audio: &PreviewAudio,
         control: Arc<PlaybackControl>,
     ) {
         let (player, source) = Player::new();
-        player.set_volume(self.volume);
         control.set_key_lock(self.key_lock);
         control.set_key_shift(self.key_shift);
         if control.command.load(Ordering::Relaxed) == 0 {
@@ -1728,9 +1819,19 @@ impl Transport {
                 usize::from(audio.channels.get()),
             )
         });
-        player.append(playback);
-        // Rodio reads the queue's channel count and rate as soon as the mixer receives it.
-        mixer.add(source);
+        self.cue_voice = matches!(&output, TransportOutput::Headphones(..));
+        match output {
+            TransportOutput::Master(mixer) => {
+                player.set_volume(self.volume);
+                player.append(playback);
+                mixer.add(source);
+            }
+            TransportOutput::Headphones(output, cue) => {
+                cue.set_gain(self.volume);
+                player.append(DeckSource::new(playback, output.rate, cue));
+                output.mixer.add(source);
+            }
+        }
         self.playback = Some((player, control));
     }
 }
@@ -2726,7 +2827,7 @@ mod tests {
             loop_frames: Some(range),
             ..Transport::default()
         };
-        deck.begin_wave_on(&audio, WaveMotion::Scrub, 1_400, Some(&mixer));
+        deck.begin_wave_on(&audio, WaveMotion::Scrub, 1_400, Some((&mixer).into()));
         assert!(!deck.is_playing());
         assert_eq!(output.by_ref().take(300).count(), 300);
         deck.finish_wave();
@@ -3452,6 +3553,29 @@ mod tests {
         assert_eq!(frame_at(0.25, 800), 200);
         assert_eq!(frame_at(1.25, 800), 800);
         assert_eq!(frame_at(0.4, 0), 0);
+    }
+
+    #[test]
+    fn performance_headphones_follow_deck_cue_but_ignore_the_deck_fader() {
+        let rate = nz!(8_000);
+        let controls = Arc::new(HeadphoneMix::default());
+        controls.set_level(1.0);
+        let (_, decks, mut routed, _) =
+            headphones::mix(nz!(4), rate, Arc::default(), controls).unwrap();
+        let audio = PreviewAudio::new([0.5, -0.25].repeat(256), nz!(2), rate);
+        let mut transport = Transport::for_performance();
+        transport.set_volume(0.5);
+        transport.toggle_cue();
+        let cue = transport.cue.clone().unwrap();
+        transport.start_player(TransportOutput::Headphones(&decks, cue), &audio);
+        let mut next_frame = || std::array::from_fn::<_, 4, _>(|_| routed.next().unwrap());
+        assert_eq!(next_frame(), [0.25, -0.125, 0.5, -0.25]);
+        transport.set_volume(0.0);
+        assert_eq!(next_frame(), [0.0, 0.0, 0.5, -0.25]);
+        transport.toggle_cue();
+        assert_eq!(next_frame(), [0.0; 4]);
+        transport.set_volume(0.5);
+        assert_eq!(next_frame(), [0.25, -0.125, 0.0, 0.0]);
     }
 
     #[test]

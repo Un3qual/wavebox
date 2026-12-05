@@ -58,6 +58,7 @@ pub(in crate::desktop) fn buffer_label(setting: BufferSize) -> String {
 pub(in crate::desktop) struct OutputPreferences {
     pub device: Option<OutputDevice>,
     pub buffer: OutputBuffer,
+    pub headphone_pair: bool,
 }
 
 impl OutputPreferences {
@@ -153,6 +154,7 @@ mod tests {
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
+            headphone_pair: true,
         };
         let choose = |explicit| requested.resolve(|_| explicit, || Some("internal"));
         assert_eq!(choose(None), Some(("internal", true)));
@@ -178,12 +180,14 @@ mod tests {
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
+            headphone_pair: true,
         };
         requested.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), requested);
         let restored = OutputPreferences {
             device: None,
             buffer: OutputBuffer::Auto,
+            headphone_pair: false,
         };
         restored.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), restored);

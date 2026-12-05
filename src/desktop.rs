@@ -561,7 +561,9 @@ impl PreviewDeck {
 
         let mut browser = Browser::default();
         browser.replace(FIXTURE_TRACKS.map(TrackRow::fixture).into());
+        let performance = Performance::default();
         let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
+        let output = output.with_headphone_controls(performance.headphone_controls());
         let mut deck = Self {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
@@ -579,7 +581,7 @@ impl PreviewDeck {
             preview_wave: WaveRange::default(),
             output,
             audio_settings,
-            performance: Performance::default(),
+            performance,
             recording: recording::Recording::default(),
             table_focus: cx.focus_handle(),
             search,
