@@ -548,43 +548,50 @@ impl PreviewDeck {
                             }),
                     )
             }))
-            .child(self.render_filter(side, channel.transport.filter(), cx))
             .child(
                 div()
                     .flex()
-                    .items_start()
+                    .when(multi, |row| row.items_end().gap_3())
+                    .when(!multi, |row| row.flex_col().gap_0p5())
                     .justify_center()
-                    .gap_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .when(!self.output.route().is_external(), |row| {
-                        row.child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .w(px(29.0))
-                                .child(div().h(px(46.0)).child(self.mixer_slider(
-                                    Fader::Gain(side),
-                                    channel.gain,
-                                    cx,
-                                )))
-                                .child("Level"),
-                        )
-                    })
+                    .child(self.render_filter(side, channel.transport.filter(), cx))
                     .child(
                         div()
                             .flex()
-                            .flex_col()
-                            .items_center()
-                            .w(px(39.0))
-                            .child(div().h(px(46.0)).child(channel.level.vertical()))
+                            .items_start()
+                            .justify_center()
+                            .gap_1()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .when(internal, |row| {
+                                row.child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .w(px(37.0))
+                                        .child(div().h(px(46.0)).child(self.mixer_slider(
+                                            Fader::Gain(side),
+                                            channel.gain,
+                                            cx,
+                                        )))
+                                        .child(div().whitespace_nowrap().child("Level")),
+                                )
+                            })
                             .child(
                                 div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.0))
-                                    .whitespace_nowrap()
-                                    .child(channel.level.reading()),
+                                    .flex()
+                                    .flex_col()
+                                    .items_center()
+                                    .w(px(39.0))
+                                    .child(div().h(px(46.0)).child(channel.level.vertical()))
+                                    .child(
+                                        div()
+                                            .font_family("Menlo")
+                                            .text_size(px(10.0))
+                                            .whitespace_nowrap()
+                                            .child(channel.level.reading()),
+                                    ),
                             ),
                     ),
             )

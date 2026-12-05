@@ -1458,9 +1458,10 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let performance = &self.performance;
         let [left, right] = performance.shown_decks();
-        let all_controls = performance.layout.four() && performance.all_deck_controls;
-        let lane_height = if performance.layout.four() {
-            waveform_height.min(px(24.0))
+        let four_decks = performance.layout.four();
+        let all_controls = four_decks && performance.all_deck_controls;
+        let lane_height = if four_decks {
+            waveform_height.min(px(18.0))
         } else {
             waveform_height
         };
@@ -1487,21 +1488,41 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .when(axis == WaveAxis::Horizontal, |lanes| lanes.flex_col())
             .when(axis == WaveAxis::Vertical, |lanes| {
-                lanes.h(if compact { px(94.0) } else { px(132.0) })
+                lanes.h(if four_decks {
+                    px(60.0)
+                } else if compact {
+                    px(94.0)
+                } else {
+                    px(132.0)
+                })
             })
-            .children(
-                performance
-                    .available_decks()
-                    .iter()
-                    .copied()
-                    .map(|side| self.render_wave_lane(side, lane_height, axis, cx)),
-            );
+            .when(axis == WaveAxis::Horizontal && four_decks, |lanes| {
+                lanes.children([Side::MAIN, Side::EXTRA].map(|pair| {
+                    div().flex().gap_2().children(pair.map(|side| {
+                        div().flex_1().min_w_0().child(self.render_wave_lane(
+                            side,
+                            lane_height,
+                            axis,
+                            cx,
+                        ))
+                    }))
+                }))
+            })
+            .when(axis == WaveAxis::Vertical || !four_decks, |lanes| {
+                lanes.children(
+                    performance
+                        .available_decks()
+                        .iter()
+                        .copied()
+                        .map(|side| self.render_wave_lane(side, lane_height, axis, cx)),
+                )
+            });
         let controls = div()
             .flex_none()
             .flex()
             .border_t_1()
             .border_color(rgb(LINE));
-        let controls = if performance.layout.four() {
+        let controls = if four_decks {
             controls
                 .flex_col()
                 .child(self.render_browse_decks(cx))
