@@ -6,10 +6,7 @@ use censor::CensorEditor;
 pub(super) use censor::paint_censor_regions;
 use structure::StructureEditor;
 
-use std::{
-    sync::{Arc, atomic::AtomicBool},
-    time::Duration,
-};
+use std::{sync::atomic::AtomicBool, time::Duration};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, prelude::*,
@@ -23,7 +20,10 @@ use crate::{
 
 use super::{
     ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, TextField, TrackId, WARNING, clock,
-    header_button, loops::LoopEditor, waveform::WaveArea,
+    header_button,
+    loops::LoopEditor,
+    track_update::{TrackUpdate, sorted_preparation},
+    waveform::WaveArea,
 };
 
 pub(super) const HOT_SLOTS: [&str; crate::catalog::HOT_CUE_COUNT] =
@@ -809,6 +809,7 @@ impl PreviewDeck {
             .as_ref()
             .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
             .and_then(|loaded| loaded.preparation.as_deref())
+            .or_else(|| self.performance.loaded_preparation(TrackId::Catalog(id)))
         {
             // Analysis only edits the grid. A more recent preparation action can already be visible.
             result.analysis_locked = current.analysis_locked;
@@ -826,44 +827,10 @@ impl PreviewDeck {
     ) {
         self.invalidate_sampler_censor(id, Some(&saved.censor_regions));
         self.reload_censored_sampler(cx);
-        let bpm = saved.grid.first().map(|anchor| anchor.bpm);
-        self.performance
-            .refresh_preparation(TrackId::Catalog(id), &saved);
-        if let Some(loaded) = self
-            .loaded
-            .as_mut()
-            .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
-        {
-            let click = self.transport.metronome_level();
-            if click != 0
-                && loaded
-                    .preparation
-                    .as_ref()
-                    .is_none_or(|prep| prep.grid != saved.grid)
-            {
-                self.transport.set_metronome(click, &saved.grid);
-            }
-            if loaded
-                .preparation
-                .as_ref()
-                .is_none_or(|old| old.censor_regions != saved.censor_regions)
-            {
-                self.transport
-                    .set_censor_regions(&loaded.audio, &saved.censor_regions);
-            }
-            loaded.track.bpm = bpm.or(loaded.track.source_bpm);
-            loaded.preparation = Some(Arc::new(saved));
-        }
-        let mut bpm_changed = false;
-        for track in &mut self.browser.tracks {
-            if track.id == TrackId::Catalog(id) && track.bpm != bpm.or(track.source_bpm) {
-                track.bpm = bpm.or(track.source_bpm);
-                bpm_changed = true;
-            }
-        }
-        if bpm_changed {
-            self.browser.refresh_metadata(super::SortColumn::Bpm);
-        }
+        self.publish_track_update(
+            TrackUpdate::Preparation(TrackId::Catalog(id), &sorted_preparation(saved)),
+            cx,
+        );
     }
 
     pub(super) fn edit_click<F>(

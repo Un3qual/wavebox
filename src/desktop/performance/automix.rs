@@ -1,22 +1,21 @@
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-use gpui::{Context, IntoElement, Task, div, prelude::*, rgb};
+use gpui::{Context, IntoElement, div, prelude::*, rgb};
 use rand::seq::SliceRandom;
 
 use crate::{
-    TrackPreparation,
     catalog::{catalog_track_by_id, rehearsal::read_rehearsal},
     catalog_track_preparation,
 };
 
 use super::{
     super::{
-        ACCENT, MUTED, Media, PreviewDeck, TrackRow, WARNING,
+        ACCENT, LoadedTrack, MUTED, Media, PreviewDeck, TrackId, TrackRow, WARNING,
         audio::{AudioOutput, PreviewAudio},
         header_button,
         style::ControlHint,
     },
-    CrossfaderAssignment, Performance, Side, sorted_preparation,
+    CrossfaderAssignment, PendingLoad, Performance, Side, TrackUpdate, sorted_preparation,
 };
 
 const MAX_FADE_SECONDS: f64 = 4.0;
@@ -160,13 +159,19 @@ pub(super) struct Automix {
     order: AutomixOrder,
     run: Option<Run>,
     generation: usize,
-    load: Option<Task<()>>,
+    load: Option<PendingLoad>,
     message: Option<String>,
 }
 
 impl Automix {
     pub(super) fn active(&self) -> bool {
         self.run.is_some()
+    }
+
+    pub(super) fn apply_track_update(&mut self, update: &TrackUpdate<'_>) {
+        if let Some(load) = &mut self.load {
+            load.apply_update(update);
+        }
     }
 }
 
@@ -418,13 +423,7 @@ impl Performance {
     }
 }
 
-struct ReadyTrack {
-    track: TrackRow,
-    audio: PreviewAudio,
-    preparation: Option<Arc<TrackPreparation>>,
-}
-
-fn read_track(catalog: &Path, id: i64) -> Result<ReadyTrack, String> {
+fn read_track(catalog: &Path, id: i64) -> Result<LoadedTrack, String> {
     let track = catalog_track_by_id(catalog, id)
         .map_err(|error| error.to_string())?
         .ok_or("Track is no longer in the catalog")?;
@@ -437,7 +436,7 @@ fn read_track(catalog: &Path, id: i64) -> Result<ReadyTrack, String> {
     };
     let audio = PreviewAudio::from_file(path)
         .map_err(|error| format!("Could not decode {}: {error}", track.title))?;
-    Ok(ReadyTrack {
+    Ok(LoadedTrack {
         track,
         audio,
         preparation: Some(preparation),
@@ -477,7 +476,11 @@ impl PreviewDeck {
                 {
                     return;
                 }
-                let result = result.and_then(|(ready, points)| {
+                let Some(load) = deck.performance.automix.load.take() else {
+                    return;
+                };
+                let result = result.and_then(|(mut ready, points)| {
+                    load.apply_to_decoded(&mut ready);
                     if deck.accept_performance(
                         request.side,
                         ready.track,
@@ -494,7 +497,8 @@ impl PreviewDeck {
                 cx.notify();
             });
         });
-        self.performance.automix.load = Some(task);
+        self.performance.automix.load =
+            Some(PendingLoad::new(task, TrackId::Catalog(request.track)));
         true
     }
 

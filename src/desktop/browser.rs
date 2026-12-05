@@ -97,6 +97,24 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    pub(super) fn apply_track_update(
+        &mut self,
+        update: &super::track_update::TrackUpdate<'_>,
+    ) -> bool {
+        let mut changed = false;
+        for row in &mut self.tracks {
+            changed |= update.apply_row(row);
+        }
+        if changed {
+            if let Some(column) = update.column() {
+                self.refresh_metadata(column);
+            } else {
+                self.refresh();
+            }
+        }
+        changed
+    }
+
     pub(super) fn refresh_playlist_rows(&mut self, rows: super::BrowseRows) {
         self.smart_rules = rows.rules;
         self.replace_rows(rows.rows);

@@ -860,12 +860,7 @@ impl PreviewDeck {
         });
         let channel = &mut self.performance.channels[side as usize];
         channel.error = None;
-        channel.load = Some(PendingLoad {
-            _task: task,
-            id,
-            preparation: None,
-            key: None,
-        });
+        channel.load = Some(PendingLoad::new(task, id));
         cx.notify();
     }
 
@@ -1827,12 +1822,7 @@ mod tests {
             None
         ));
         performance.remember_scratch_source(pending_id, origin);
-        performance.channels[1].load = Some(PendingLoad {
-            _task: Task::ready(()),
-            id: pending_id,
-            preparation: None,
-            key: None,
-        });
+        performance.channels[1].load = Some(PendingLoad::new(Task::ready(()), pending_id));
         performance.sampler.invalidate_censor(7, Some(&[]));
         assert!(performance.sampler.pads[0].playing());
         let current = [CensorRegion {
@@ -1996,12 +1986,7 @@ mod tests {
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         performance.sampler.pads[0].busy = false;
         assert!(performance.scratch_clip(Side::A, 0).is_some());
-        performance.channels[0].load = Some(PendingLoad {
-            _task: Task::ready(()),
-            id: TrackId::Fixture(7),
-            preparation: None,
-            key: None,
-        });
+        performance.channels[0].load = Some(PendingLoad::new(Task::ready(()), TrackId::Fixture(7)));
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         performance.channels[0].load = None;
 

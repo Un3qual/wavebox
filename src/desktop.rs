@@ -18,6 +18,7 @@ mod style;
 mod text_field;
 mod toolbar_menu;
 mod track_analysis;
+mod track_update;
 mod wave_colors;
 mod wave_pointer;
 mod waveform;
@@ -34,9 +35,9 @@ use std::{
 
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    KeyUpEvent, MouseButton, Pixels, ScrollStrategy, Task, TitlebarOptions,
-    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    KeyUpEvent, MouseButton, Pixels, ScrollStrategy, TitlebarOptions, UniformListScrollHandle,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, fill,
+    point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 
 use crate::{
@@ -52,6 +53,7 @@ use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
 use toolbar_menu::{OpenMenu, ToolbarMenu};
+use track_update::PendingLoad;
 use wave_colors::{WaveColors, WaveView, paint_playhead};
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
 use waveform::{WaveRange, Waveform};
@@ -557,7 +559,7 @@ struct PreviewDeck {
     filters: TrackFilters,
     metadata: metadata::MetadataEditor,
     loaded: Option<LoadedTrack>,
-    load: Option<Task<()>>,
+    load: Option<PendingLoad>,
     transport: Transport,
     wave_pointer: Option<WavePointer>,
     preview_wave: WaveRange,
@@ -865,7 +867,14 @@ impl PreviewDeck {
         match &track.media {
             Media::Fixture(tone) => {
                 let audio = PreviewAudio::fixture(*tone);
-                self.accept_loaded(track, audio, None, None, cx);
+                self.accept_loaded(
+                    LoadedTrack {
+                        track,
+                        audio,
+                        preparation: None,
+                    },
+                    cx,
+                );
                 if let Some(PreviewStart::Inline(fraction, _)) = start {
                     self.launch_inline_preview(fraction, cx);
                 }
@@ -883,12 +892,15 @@ impl PreviewDeck {
                 let catalog = self.library.path.clone();
                 let id = track.id;
                 self.error = None;
-                self.load = Some(cx.spawn(async move |view, cx| {
+                let task = cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move { decode_local_track(&catalog, id, &path) })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
+                        let Some(pending) = deck.load.take_if(|pending| pending.id == id) else {
+                            return;
+                        };
                         let generation = match start {
                             Some(
                                 PreviewStart::CueBank(_, generation)
@@ -900,7 +912,6 @@ impl PreviewDeck {
                             deck.performance.active
                                 || deck.cue_banks.playback_generation != generation
                         }) {
-                            deck.load = None;
                             cx.notify();
                             return;
                         }
@@ -908,16 +919,12 @@ impl PreviewDeck {
                             && deck.transport.is_playing()
                         {
                             deck.error = Some("Pause the deck before loading another track".into());
-                            deck.load = None;
                             cx.notify();
                             return;
                         }
-                        match result {
-                            Ok(LocalTrackLoad {
-                                audio,
-                                preparation: Ok(preparation),
-                            }) => {
-                                deck.accept_loaded(track, audio, preparation, None, cx);
+                        match pending.finish(track, result) {
+                            Ok(loaded) => {
+                                deck.accept_loaded(loaded, cx);
                                 match start {
                                     Some(PreviewStart::CueBank(point, _)) => {
                                         deck.launch_preview_bank_point(point)
@@ -928,21 +935,12 @@ impl PreviewDeck {
                                     None => {}
                                 }
                             }
-                            Ok(LocalTrackLoad {
-                                preparation: Err(error),
-                                ..
-                            }) => {
-                                deck.error = Some(format!("Could not read preparation: {error}"));
-                            }
-                            Err(error) => {
-                                deck.error =
-                                    Some(format!("Could not decode {}: {error}", track.title))
-                            }
+                            Err(error) => deck.error = Some(error),
                         }
-                        deck.load = None;
                         cx.notify();
                     });
-                }));
+                });
+                self.load = Some(PendingLoad::new(task, id));
             }
         }
         cx.notify();
@@ -962,15 +960,8 @@ impl PreviewDeck {
         }
     }
 
-    fn accept_loaded(
-        &mut self,
-        mut track: TrackRow,
-        audio: PreviewAudio,
-        preparation: Option<TrackPreparation>,
-        notice: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        track.artwork = self.request_track_artwork(track.id, cx);
+    fn accept_loaded(&mut self, mut loaded: LoadedTrack, cx: &mut Context<Self>) {
+        loaded.track.artwork = self.request_track_artwork(loaded.track.id, cx);
         self.clear_wave(WaveDeck::Preview);
         self.preview_wave = WaveRange::default();
         self.wave_colors.reset_track();
@@ -978,23 +969,12 @@ impl PreviewDeck {
         self.transport.park_at_cue(
             self.preferences
                 .auto_cue()
-                .frame(&audio, preparation.as_ref()),
+                .frame(&loaded.audio, loaded.preparation.as_deref()),
         );
-        if let Some(preparation) = &preparation {
-            self.transport
-                .set_censor_regions(&audio, &preparation.censor_regions);
-        }
-        if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
-            track.key = updated.key;
-            track.update_metadata_from(updated);
-        }
-        self.loaded = Some(LoadedTrack {
-            track,
-            audio,
-            preparation: preparation.map(Arc::new),
-        });
+        loaded.install_preparation(&mut self.transport);
+        self.loaded = Some(loaded);
         self.error = None;
-        self.reset_editor(notice, cx);
+        self.reset_editor(None, cx);
         self.prepare_wave_colors(cx);
     }
 

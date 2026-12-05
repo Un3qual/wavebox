@@ -175,7 +175,10 @@ mod tests {
         performance.sync_key(Side::A);
         assert_eq!(performance.channels[0].transport.key_shift(), Some(-1));
 
-        performance.refresh_key(b.id, MusicalKey::from_code(0).unwrap());
+        performance.apply_track_update(&crate::desktop::track_update::TrackUpdate::Key(
+            b.id,
+            MusicalKey::from_code(0).unwrap(),
+        ));
         performance.set_key_shift(Side::B, Some(2));
         performance.sync_key(Side::A);
         assert_eq!(performance.channels[0].transport.key_shift(), Some(2));

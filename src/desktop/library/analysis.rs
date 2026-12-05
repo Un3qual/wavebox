@@ -17,7 +17,9 @@ use crate::{
 };
 
 use super::PreviewDeck;
-use crate::desktop::{LINE, MUTED, TrackId, header_button, track_analysis::analyze_track};
+use crate::desktop::{
+    LINE, MUTED, TrackId, header_button, track_analysis::analyze_track, track_update::TrackUpdate,
+};
 
 enum Analysis {
     Grid(Option<PathBuf>),
@@ -336,7 +338,9 @@ impl PreviewDeck {
                                 saved += 1;
                                 if view.update(cx, |deck, cx| {
                                     match result {
-                                        Analyzed::Key(key) => deck.show_saved_key(TrackId::Catalog(id), key),
+                                        Analyzed::Key(key) => deck.publish_track_update(
+                                            TrackUpdate::Key(TrackId::Catalog(id), key), cx,
+                                        ),
                                         Analyzed::Grid(preparation, bar_aligned) => {
                                             review += usize::from(!bar_aligned);
                                             deck.show_analyzed_grid(id, preparation, cx);
@@ -373,24 +377,6 @@ impl PreviewDeck {
             });
         }).detach();
         cx.notify();
-    }
-
-    fn show_saved_key(&mut self, id: TrackId, key: MusicalKey) {
-        let mut key_changed = false;
-        for track in &mut self.browser.tracks {
-            if track.id == id && track.key != Some(key) {
-                track.key = Some(key);
-                key_changed = true;
-            }
-        }
-        if let Some(loaded) = self.loaded.as_mut().filter(|loaded| loaded.track.id == id) {
-            loaded.track.key = Some(key);
-        }
-        self.performance.refresh_key(id, key);
-        if key_changed {
-            self.browser
-                .refresh_metadata(crate::desktop::SortColumn::Key);
-        }
     }
 }
 

@@ -12,7 +12,7 @@ use super::{
 };
 use crate::desktop::{
     ACCENT, AuditionTrack, Browser, LINE, LoadTrack, MUTED, NextTrack, PreviousTrack, SELECTED,
-    SURFACE, SelectGesture, SortColumn, header_button,
+    SURFACE, SelectGesture, SortColumn, header_button, track_update::TrackUpdate,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -132,6 +132,24 @@ impl SplitBrowser {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn apply_split_track_update(
+        &mut self,
+        update: &TrackUpdate<'_>,
+        cx: &mut Context<Self>,
+    ) {
+        let split = &mut self.library.split;
+        if !split.open {
+            return;
+        }
+        if split.browser.apply_track_update(update) {
+            split.reveal_selection(ScrollStrategy::Center);
+        }
+        // A background read may have captured the library before the edit was saved.
+        if split.load.is_some() {
+            self.refresh_split_browser(cx);
+        }
+    }
+
     pub(in crate::desktop) fn split_browser_tracks(&self) -> &Browser {
         &self.library.split.browser
     }

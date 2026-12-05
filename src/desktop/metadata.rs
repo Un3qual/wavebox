@@ -5,7 +5,7 @@ use std::{
     path::Path,
 };
 
-use gpui::{Context, Entity, IntoElement, ScrollStrategy, Window, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, IntoElement, Window, div, prelude::*, px, rgb};
 
 use crate::{
     MyTagEdit, TrackColor, TrackMetadataEdit,
@@ -15,6 +15,7 @@ use crate::{
 
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, TextField, TrackId, TrackRow, WARNING, header_button,
+    track_update::TrackUpdate,
 };
 
 type MetadataRows = HashMap<i64, TrackRow>;
@@ -321,26 +322,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn refresh_metadata_rows(&mut self, rows: MetadataRows, cx: &mut Context<Self>) {
-        let update = |track: &mut TrackRow| {
-            if let TrackId::Catalog(id) = track.id
-                && let Some(row) = rows.get(&id)
-            {
-                track.update_metadata_from(row);
-            }
-        };
-        for track in &mut self.browser.tracks {
-            update(track);
-        }
-        if let Some(loaded) = &mut self.loaded {
-            update(&mut loaded.track);
-        }
-        self.performance.refresh_track_metadata(&rows);
-        self.browser.refresh();
-        self.refresh_collection_categories();
-        self.refresh_split_browser(cx);
-        if let Some(position) = self.browser.selected_visible() {
-            self.scroll.scroll_to_item(position, ScrollStrategy::Center);
-        }
+        self.publish_track_update(TrackUpdate::Metadata(&rows), cx);
     }
 
     pub(super) fn metadata_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

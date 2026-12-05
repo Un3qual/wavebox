@@ -27,7 +27,7 @@ use std::{sync::Arc, time::Instant};
 
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Pixels, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
 use crate::catalog::{
@@ -37,8 +37,8 @@ use crate::catalog::{
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 
 use super::{
-    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, LocalTrackLoad, MUTED, Media, PreviewDeck,
-    SELECTED, ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
+    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, ToolbarMenu,
+    TrackId, TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
@@ -47,6 +47,7 @@ use super::{
     decode_local_track, glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
+    track_update::{PendingLoad, TrackUpdate, sorted_preparation},
     wave_colors::{WaveColors, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
     waveform::{WaveArea, WaveAxis},
@@ -146,13 +147,6 @@ struct Channel {
     beat_count: i32,
     quantize: bool,
     error: Option<String>,
-}
-
-struct PendingLoad {
-    _task: Task<()>,
-    id: TrackId,
-    preparation: Option<Arc<TrackPreparation>>,
-    key: Option<MusicalKey>,
 }
 
 #[cfg(test)]
@@ -290,11 +284,6 @@ fn midi_jog_frame(frame: usize, frames: usize, rate: u32, steps: isize, playing:
     frame
         .saturating_add_signed(steps.saturating_mul(step_frames))
         .min(upper)
-}
-
-fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation> {
-    preparation.grid.sort_by_key(|anchor| anchor.start_us);
-    Arc::new(preparation)
 }
 
 impl Performance {
@@ -483,7 +472,7 @@ impl Performance {
     fn replace_track(
         &mut self,
         side: Side,
-        mut track: TrackRow,
+        track: TrackRow,
         audio: PreviewAudio,
         preparation: Option<Arc<TrackPreparation>>,
     ) -> bool {
@@ -508,24 +497,13 @@ impl Performance {
         channel.keyboard_cue = None;
         channel.manual_loop_in = None;
         channel.recalled_memory_cue = None;
-        if let Some(prep) = &preparation {
-            channel
-                .transport
-                .set_censor_regions(&audio, &prep.censor_regions);
-            track.bpm = prep
-                .grid
-                .first()
-                .map(|anchor| anchor.bpm)
-                .or(track.source_bpm);
-        }
-        channel
-            .transport
-            .set_echo_preparation(preparation.clone(), track.bpm);
-        channel.loaded = Some(LoadedTrack {
+        let mut loaded = LoadedTrack {
             track,
             audio,
             preparation,
-        });
+        };
+        loaded.install_preparation(&mut channel.transport);
+        channel.loaded = Some(loaded);
         channel.apply_auto_gain(self.auto_gain);
         channel.error = None;
         self.update_sync_preparation(side);
@@ -580,21 +558,6 @@ impl Performance {
         }
     }
 
-    pub(super) fn refresh_key(&mut self, id: TrackId, key: MusicalKey) {
-        for channel in &mut self.channels {
-            if let Some(loaded) = channel
-                .loaded
-                .as_mut()
-                .filter(|loaded| loaded.track.id == id)
-            {
-                loaded.track.key = Some(key);
-            }
-            if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
-                pending.key = Some(key);
-            }
-        }
-    }
-
     fn toggle_reverse(&mut self, side: Side) {
         let channel = &self.channels[side as usize];
         if channel.loaded.is_none() || channel.load.is_some() {
@@ -612,20 +575,6 @@ impl Performance {
         self.channels[side as usize].transport.set_reverse(reverse);
     }
 
-    pub(super) fn refresh_track_metadata(
-        &mut self,
-        rows: &std::collections::HashMap<i64, TrackRow>,
-    ) {
-        for channel in &mut self.channels {
-            if let Some(loaded) = &mut channel.loaded
-                && let TrackId::Catalog(id) = loaded.track.id
-                && let Some(row) = rows.get(&id)
-            {
-                loaded.track.update_metadata_from(row);
-            }
-        }
-    }
-
     pub(super) fn show_track_artwork(&mut self, id: TrackId, cover: Option<Cover>) {
         for loaded in self
             .channels
@@ -639,49 +588,29 @@ impl Performance {
     }
 
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
-        let mut sorted = None;
+        self.apply_track_update(&TrackUpdate::Preparation(
+            id,
+            &sorted_preparation(preparation.clone()),
+        ));
+    }
+
+    pub(super) fn loaded_preparation(&self, id: TrackId) -> Option<&TrackPreparation> {
+        self.channels
+            .iter()
+            .filter_map(|channel| channel.loaded.as_ref())
+            .filter(|loaded| loaded.track.id == id)
+            .find_map(|loaded| loaded.preparation.as_deref())
+    }
+
+    pub(super) fn apply_track_update(&mut self, update: &TrackUpdate<'_>) {
+        self.automix.apply_track_update(update);
         let mut updated = [false; Side::ALL.len()];
         for (side, channel) in self.channels.iter_mut().enumerate() {
-            if let Some(track) = channel
-                .loaded
-                .as_mut()
-                .filter(|loaded| loaded.track.id == id)
-            {
-                let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
-                if matches!(id, TrackId::Catalog(_)) {
-                    track.track.bpm = current
-                        .grid
-                        .first()
-                        .map(|anchor| anchor.bpm)
-                        .or(track.track.source_bpm);
-                }
-                updated[side] = track
-                    .preparation
-                    .as_ref()
-                    .is_none_or(|old| old.grid != current.grid);
-                if updated[side] {
-                    channel
-                        .transport
-                        .set_echo_preparation(Some(current.clone()), track.track.bpm);
-                    let click = channel.transport.metronome_level();
-                    if click != 0 {
-                        channel.transport.set_metronome(click, &current.grid);
-                    }
-                }
-                if track
-                    .preparation
-                    .as_ref()
-                    .is_none_or(|old| old.censor_regions != current.censor_regions)
-                {
-                    channel
-                        .transport
-                        .set_censor_regions(&track.audio, &current.censor_regions);
-                }
-                track.preparation = Some(current.clone());
+            if let Some(loaded) = &mut channel.loaded {
+                updated[side] = loaded.apply_update(update, &mut channel.transport);
             }
-            if let Some(pending) = channel.load.as_mut().filter(|pending| pending.id == id) {
-                let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
-                pending.preparation = Some(current.clone());
+            if let Some(pending) = &mut channel.load {
+                pending.apply_update(update);
             }
         }
         for side in Side::ALL {
@@ -865,7 +794,6 @@ impl PreviewDeck {
                 let path = path.clone();
                 let catalog = self.library.path.clone();
                 let track_id = track.id;
-                let key = track.key;
                 let task = cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
@@ -873,14 +801,8 @@ impl PreviewDeck {
                         .await;
                     let _ = view.update(cx, |deck, cx| {
                         let channel = &mut deck.performance.channels[side as usize];
-                        if channel
-                            .load
-                            .as_ref()
-                            .is_none_or(|pending| pending.id != track_id)
-                        {
-                            return;
-                        }
-                        let Some(pending) = channel.load.take() else {
+                        let Some(pending) = channel.load.take_if(|pending| pending.id == track_id)
+                        else {
                             return;
                         };
                         if recall.is_some_and(|(_, generation)| {
@@ -889,44 +811,26 @@ impl PreviewDeck {
                             cx.notify();
                             return;
                         }
-                        let mut track = track;
-                        track.key = pending.key;
-                        match result {
-                            Ok(LocalTrackLoad { audio, preparation }) => {
-                                match pending.preparation.map_or_else(
-                                    || {
-                                        preparation
-                                            .map(|preparation| preparation.map(sorted_preparation))
-                                    },
-                                    |current| Ok(Some(current)),
-                                ) {
-                                    Ok(prep) => {
-                                        if deck.accept_performance(side, track, audio, prep, cx)
-                                            && let Some((point, _)) = recall
-                                        {
-                                            deck.launch_performance_bank_point(side, point);
-                                        }
-                                    }
-                                    Err(error) => {
-                                        deck.performance.channels[side as usize].error =
-                                            Some(format!("Could not read preparation: {error}"));
-                                    }
+                        match pending.finish(track, result) {
+                            Ok(LoadedTrack {
+                                track,
+                                audio,
+                                preparation,
+                            }) => {
+                                if deck.accept_performance(side, track, audio, preparation, cx)
+                                    && let Some((point, _)) = recall
+                                {
+                                    deck.launch_performance_bank_point(side, point);
                                 }
                             }
                             Err(error) => {
-                                deck.performance.channels[side as usize].error =
-                                    Some(format!("Could not decode {}: {error}", track.title));
+                                deck.performance.channels[side as usize].error = Some(error);
                             }
                         }
                         cx.notify();
                     });
                 });
-                channel.load = Some(PendingLoad {
-                    _task: task,
-                    id: track_id,
-                    preparation: None,
-                    key,
-                });
+                channel.load = Some(PendingLoad::new(task, track_id));
             }
         }
         cx.notify();
@@ -988,9 +892,6 @@ impl PreviewDeck {
         preparation: Option<Arc<TrackPreparation>>,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
-            track.update_metadata_from(updated);
-        }
         track.artwork = self.request_track_artwork(track.id, cx);
         let cue_frame = self
             .preferences
@@ -2479,12 +2380,7 @@ mod tests {
             audio: PreviewAudio::fixture(110),
             preparation: None,
         });
-        performance.channels[1].load = Some(PendingLoad {
-            _task: Task::ready(()),
-            id,
-            preparation: None,
-            key: None,
-        });
+        performance.channels[1].load = Some(PendingLoad::new(gpui::Task::ready(()), id));
         let saved = TrackPreparation {
             grid: vec![
                 crate::GridAnchor {
@@ -2504,8 +2400,19 @@ mod tests {
         };
         performance.refresh_preparation(id, &saved);
         let loaded = performance.channels[0].loaded.as_ref().unwrap();
-        let pending = performance.channels[1].load.as_ref().unwrap();
         assert_eq!(loaded.track.bpm, Some(120.0));
+        let pending = performance.channels[1]
+            .load
+            .take()
+            .unwrap()
+            .finish(
+                loaded.track.clone(),
+                Ok(crate::desktop::LocalTrackLoad {
+                    audio: loaded.audio.clone(),
+                    preparation: Ok(None),
+                }),
+            )
+            .unwrap();
         assert_eq!(loaded.preparation, pending.preparation);
         performance.refresh_preparation(id, &TrackPreparation::default());
         let loaded = performance.channels[0].loaded.as_ref().unwrap();
