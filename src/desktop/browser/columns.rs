@@ -137,19 +137,7 @@ impl TableColumns {
     }
 
     pub fn save(&self, catalog: &Path) -> io::Result<()> {
-        if !catalog.try_exists()? {
-            return Ok(());
-        }
-        let path = catalog.with_added_extension("columns.json");
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(file.as_file_mut(), &self.layout).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        crate::desktop::preferences::write(catalog, "columns.json", &self.layout)
     }
 
     pub fn visible(&self, column: SortColumn) -> bool {

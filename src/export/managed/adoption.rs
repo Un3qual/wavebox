@@ -4,7 +4,10 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-use rbox::{DeviceLibrary, OneLibrary, Track, core::enums::PlaylistType};
+use rbox::{
+    DeviceLibrary, OneLibrary, Track, core::enums::PlaylistType, devlib::models::DevPlaylist,
+    onelib::models::Playlist as OneLibraryPlaylist,
+};
 
 use super::{
     Boundary, CLEANUP, CONTENTS, CURRENT, Destination, Inventory, Layout, MANAGED_AUDIO, STATE,
@@ -344,10 +347,33 @@ pub(super) fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) struct Playlist {
-    pub parent: i64,
-    pub name: String,
-    pub folder: bool,
+pub(crate) struct PlaylistNode {
+    id: i64,
+    parent: i64,
+    name: String,
+    folder: bool,
+}
+
+impl From<DevPlaylist> for PlaylistNode {
+    fn from(node: DevPlaylist) -> Self {
+        Self {
+            id: node.id,
+            parent: node.parent_id,
+            name: node.name,
+            folder: node.attribute == PlaylistType::Folder,
+        }
+    }
+}
+
+impl From<OneLibraryPlaylist> for PlaylistNode {
+    fn from(node: OneLibraryPlaylist) -> Self {
+        Self {
+            id: node.id,
+            parent: node.parent_id,
+            name: node.name,
+            folder: node.attribute == PlaylistType::Folder,
+        }
+    }
 }
 
 fn read_libraries(
@@ -412,16 +438,7 @@ fn legacy_inventory(root: &Path, contents: &Path) -> Result<UsbLibraryInventory>
     for entry in library.get_playlist_associations()? {
         *counts.entry(entry.playlist_id).or_insert(0) += 1;
     }
-    let playlists = library.get_playlists()?.into_iter().map(|node| {
-        (
-            node.id,
-            Playlist {
-                parent: node.parent_id,
-                name: node.name,
-                folder: node.attribute == PlaylistType::Folder,
-            },
-        )
-    });
+    let playlists = library.get_playlists()?.into_iter().map(PlaylistNode::from);
     Ok(UsbLibraryInventory {
         format: UsbLibraryFormat::DeviceLibrary,
         track_count: tracks.len(),
@@ -439,19 +456,11 @@ fn modern_inventory(root: &Path, contents: &Path) -> Result<UsbLibraryInventory>
     check_track_files(&tracks, contents)?;
     let mut nodes = Vec::new();
     let mut counts = BTreeMap::new();
-    for node in library.get_playlists()? {
-        let folder = node.attribute == PlaylistType::Folder;
-        if !folder {
+    for node in library.get_playlists()?.into_iter().map(PlaylistNode::from) {
+        if !node.folder {
             counts.insert(node.id, library.get_playlist_contents(node.id)?.len());
         }
-        nodes.push((
-            node.id,
-            Playlist {
-                parent: node.parent_id,
-                name: node.name,
-                folder,
-            },
-        ));
+        nodes.push(node);
     }
     Ok(UsbLibraryInventory {
         format: UsbLibraryFormat::OneLibrary,
@@ -490,7 +499,7 @@ fn check_track_files(tracks: &[Track], contents: &Path) -> Result<()> {
 }
 
 fn playlist_inventory(
-    nodes: impl IntoIterator<Item = (i64, Playlist)>,
+    nodes: impl IntoIterator<Item = PlaylistNode>,
     counts: BTreeMap<i64, usize>,
 ) -> Result<Vec<UsbPlaylistInventory>> {
     let playlists = playlist_paths(nodes)?;
@@ -508,11 +517,11 @@ fn playlist_inventory(
 }
 
 pub(crate) fn playlist_paths(
-    nodes: impl IntoIterator<Item = (i64, Playlist)>,
+    nodes: impl IntoIterator<Item = PlaylistNode>,
 ) -> Result<Vec<(i64, Vec<String>)>> {
     let mut by_id = BTreeMap::new();
-    for (id, node) in nodes {
-        if id == 0 || by_id.insert(id, node).is_some() {
+    for node in nodes {
+        if node.id == 0 || by_id.insert(node.id, node).is_some() {
             return Err("Invalid or duplicate USB playlist ID".into());
         }
     }

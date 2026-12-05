@@ -1,16 +1,47 @@
 mod inspector;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::Path,
+};
 
 use gpui::{Context, Entity, IntoElement, ScrollStrategy, Window, div, prelude::*, px, rgb};
 
 use crate::{
-    MyTagEdit, TrackColor, TrackMetadataEdit, catalog::catalog_metadata_rows, edit_catalog_metadata,
+    MyTagEdit, TrackColor, TrackMetadataEdit,
+    catalog::{self, catalog_metadata_rows},
+    edit_catalog_metadata,
 };
 
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, TextField, TrackId, TrackRow, WARNING, header_button,
 };
+
+type MetadataRows = HashMap<i64, TrackRow>;
+
+pub(super) struct MetadataChange {
+    pub count: usize,
+    pub rows: catalog::Result<MetadataRows>,
+}
+
+pub(super) fn edit_metadata_and_read_rows(
+    catalog: &Path,
+    ids: &[i64],
+    edit: &TrackMetadataEdit,
+) -> catalog::Result<MetadataChange> {
+    let count = edit_catalog_metadata(catalog, ids, edit)?;
+    Ok(MetadataChange {
+        count,
+        rows: read_metadata_rows(catalog, ids),
+    })
+}
+
+fn read_metadata_rows(catalog: &Path, ids: &[i64]) -> catalog::Result<MetadataRows> {
+    Ok(catalog_metadata_rows(catalog, ids)?
+        .into_iter()
+        .map(|row| (row.id, TrackRow::from(row)))
+        .collect())
+}
 
 const LABELS: [&str; 6] = ["Title", "Artist", "Album", "Genre", "Comments", "Rating"];
 const FIELD_IDS: [&str; 6] = [
@@ -259,30 +290,18 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let count = edit_catalog_metadata(&catalog, &ids, &edit)?;
-                    let rows = catalog_metadata_rows(&catalog, &ids).map(|rows| {
-                        rows.into_iter()
-                            .map(|row| (row.id, TrackRow::from(row)))
-                            .collect::<HashMap<_, _>>()
-                    });
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((count, rows))
-                })
+                .spawn(async move { edit_metadata_and_read_rows(&catalog, &ids, &edit) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 deck.metadata.saving = false;
                 match result {
-                    Ok((count, rows)) => {
+                    Ok(MetadataChange { count, rows }) => {
                         deck.metadata.close();
                         deck.refresh_my_tag_library(cx);
                         deck.library.message = Some(match rows {
                             Ok(rows) => {
-                                deck.apply_metadata_rows(rows);
-                                deck.refresh_split_browser(cx);
-                                if let Some(position) = deck.browser.selected_visible() {
-                                    deck.scroll.scroll_to_item(position, ScrollStrategy::Center);
-                                }
+                                deck.refresh_metadata_rows(rows, cx);
                                 format!("Metadata saved for {count} tracks")
                             }
                             Err(error) => {
@@ -301,7 +320,7 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(super) fn apply_metadata_rows(&mut self, rows: HashMap<i64, TrackRow>) {
+    pub(super) fn refresh_metadata_rows(&mut self, rows: MetadataRows, cx: &mut Context<Self>) {
         let update = |track: &mut TrackRow| {
             if let TrackId::Catalog(id) = track.id
                 && let Some(row) = rows.get(&id)
@@ -318,6 +337,10 @@ impl PreviewDeck {
         self.performance.refresh_track_metadata(&rows);
         self.browser.refresh();
         self.refresh_collection_categories();
+        self.refresh_split_browser(cx);
+        if let Some(position) = self.browser.selected_visible() {
+            self.scroll.scroll_to_item(position, ScrollStrategy::Center);
+        }
     }
 
     pub(super) fn metadata_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -1,13 +1,13 @@
-use std::collections::HashMap;
-
-use gpui::{Context, IntoElement, ScrollStrategy, div, prelude::*, px, rgb};
+use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 use crate::{
-    catalog::{catalog_metadata_rows, reload_file_tags},
+    catalog::reload_file_tags,
     desktop::{
         LINE, MUTED, Media, PreviewDeck, SortColumn, TrackId, TrackRow, WELL, header_button,
     },
 };
+
+use super::read_metadata_rows;
 
 #[derive(Default)]
 pub(super) struct Inspector {
@@ -122,11 +122,7 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     reload_file_tags(&catalog, id)?;
-                    catalog_metadata_rows(&catalog, &[id]).map(|rows| {
-                        rows.into_iter()
-                            .map(|row| (row.id, TrackRow::from(row)))
-                            .collect::<HashMap<_, _>>()
-                    })
+                    read_metadata_rows(&catalog, &[id])
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {
@@ -134,11 +130,7 @@ impl PreviewDeck {
                 deck.metadata.inspector.pending = None;
                 let message = match result {
                     Ok(rows) => {
-                        deck.apply_metadata_rows(rows);
-                        deck.refresh_split_browser(cx);
-                        if let Some(row) = deck.browser.selected_visible() {
-                            deck.scroll.scroll_to_item(row, ScrollStrategy::Center);
-                        }
+                        deck.refresh_metadata_rows(rows, cx);
                         "File tags reloaded".to_owned()
                     }
                     Err(error) => format!("Could not reload tags: {error}"),

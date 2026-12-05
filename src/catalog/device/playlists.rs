@@ -10,7 +10,7 @@ use std::{
 use diesel::{Connection, SqliteConnection, prelude::*};
 use rbox::{
     DeviceLibrary, OneLibrary, Track,
-    core::enums::{HistoryType, PlaylistType},
+    core::enums::HistoryType,
     db::{ConnectionOptions, OpenMode},
     onelib::{
         models::{Cue, HistoryContent, PlaylistContent},
@@ -27,7 +27,7 @@ use crate::{
     export::{
         UsbLibraryFormat,
         managed::{
-            adoption::{Playlist, playlist_paths},
+            adoption::{PlaylistNode, playlist_paths},
             history_generation,
         },
     },
@@ -329,16 +329,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
                 let nodes = database
                     .get_playlists()?
                     .into_iter()
-                    .map(|node| {
-                        (
-                            node.id,
-                            Playlist {
-                                parent: node.parent_id,
-                                name: node.name,
-                                folder: node.attribute == PlaylistType::Folder,
-                            },
-                        )
-                    })
+                    .map(PlaylistNode::from)
                     .collect::<Vec<_>>();
                 let (tracks, entries) = if dual_format {
                     let tracks = database.get_tracks()?;
@@ -360,16 +351,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
                     .library
                     .get_playlists()?
                     .into_iter()
-                    .map(|node| {
-                        (
-                            node.id,
-                            Playlist {
-                                parent: node.parent_id,
-                                name: node.name,
-                                folder: node.attribute == PlaylistType::Folder,
-                            },
-                        )
-                    })
+                    .map(PlaylistNode::from)
                     .collect::<Vec<_>>();
                 let (tracks, entries) = if dual_format {
                     let tracks = database.library.get_tracks()?;

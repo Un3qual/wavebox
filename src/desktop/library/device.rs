@@ -1,6 +1,6 @@
 use std::{collections::HashSet, sync::Arc};
 
-use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbDuplicateCleanup, UsbLibraryFormat,
@@ -11,7 +11,7 @@ use crate::{
     preview_usb_reconciliation,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, usb::AdoptionReview};
+use super::{PreviewDeck, analysis::AnalysisScope, prompt_folder, usb::AdoptionReview};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
@@ -447,14 +447,9 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.sync_plan = None;
         let catalog = self.library.path.clone();
-        let chooser = selected.is_none().then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some("Choose the USB root to inspect".into()),
-            })
-        });
+        let chooser = selected
+            .is_none()
+            .then(|| prompt_folder(cx, "Choose the USB root to inspect"));
         cx.spawn(async move |view, cx| {
             let result = async {
                 let Some(path) = super::usb::resolve_drive(selected.as_ref(), chooser).await?
@@ -674,12 +669,7 @@ impl PreviewDeck {
         let playlist = matches!(review, DeviceMode::Playlist(..));
         let chooser = match &review {
             DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0 => {
-                Some(cx.prompt_for_paths(PathPromptOptions {
-                    files: false,
-                    directories: true,
-                    multiple: false,
-                    prompt: Some("Copy USB audio into this folder".into()),
-                }))
+                Some(prompt_folder(cx, "Copy USB audio into this folder"))
             }
             _ => None,
         };
@@ -698,11 +688,7 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = async {
                 let folder = if let Some(chooser) = chooser {
-                    let choice = chooser
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?;
-                    let Some(folder) = choice.and_then(|paths| paths.into_iter().next()) else {
+                    let Some(folder) = chooser.await? else {
                         return Ok(None);
                     };
                     Some(folder)

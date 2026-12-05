@@ -23,7 +23,12 @@ mod wave_pointer;
 mod waveform;
 
 use std::{
-    cell::Cell, collections::BTreeSet, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc,
+    cell::Cell,
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    rc::Rc,
+    sync::Arc,
     time::Duration,
 };
 
@@ -240,6 +245,26 @@ enum TrackId {
     Fixture(i64),
     Catalog(i64),
     Sample(u64),
+}
+
+struct LocalTrackLoad {
+    audio: PreviewAudio,
+    preparation: crate::catalog::Result<Option<TrackPreparation>>,
+}
+
+fn decode_local_track(
+    catalog: &Path,
+    id: TrackId,
+    path: &Path,
+) -> crate::catalog::Result<LocalTrackLoad> {
+    let audio = PreviewAudio::from_file(path)?;
+    // Decode and preparation errors are handled separately. A pending performance
+    // load may already have newer preparation data.
+    let preparation = match id {
+        TrackId::Catalog(id) => catalog_track_preparation(catalog, id).map(Some),
+        TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
+    };
+    Ok(LocalTrackLoad { audio, preparation })
 }
 
 #[derive(Clone)]
@@ -859,20 +884,12 @@ impl PreviewDeck {
             Media::Local(path) => {
                 let path = path.clone();
                 let catalog = self.library.path.clone();
+                let id = track.id;
                 self.error = None;
                 self.load = Some(cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move {
-                            let audio = PreviewAudio::from_file(&path)?;
-                            let preparation = match track.id {
-                                TrackId::Catalog(id) => {
-                                    catalog_track_preparation(&catalog, id).map(Some)
-                                }
-                                TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
-                            };
-                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, preparation))
-                        })
+                        .spawn(async move { decode_local_track(&catalog, id, &path) })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
                         let generation = match start {
@@ -899,7 +916,10 @@ impl PreviewDeck {
                             return;
                         }
                         match result {
-                            Ok((audio, Ok(preparation))) => {
+                            Ok(LocalTrackLoad {
+                                audio,
+                                preparation: Ok(preparation),
+                            }) => {
                                 deck.accept_loaded(track, audio, preparation, None, cx);
                                 match start {
                                     Some(PreviewStart::CueBank(point, _)) => {
@@ -911,7 +931,10 @@ impl PreviewDeck {
                                     None => {}
                                 }
                             }
-                            Ok((_, Err(error))) => {
+                            Ok(LocalTrackLoad {
+                                preparation: Err(error),
+                                ..
+                            }) => {
                                 deck.error = Some(format!("Could not read preparation: {error}"));
                             }
                             Err(error) => {

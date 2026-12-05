@@ -1,5 +1,5 @@
 use std::{
-    fs, io,
+    io,
     path::Path,
     time::{Duration, Instant},
 };
@@ -122,28 +122,11 @@ impl Default for Settings {
 
 impl Settings {
     fn load(catalog: &Path) -> io::Result<Self> {
-        let path = catalog.with_added_extension("fx-units.json");
-        match fs::read(path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        crate::desktop::preferences::read(catalog, "fx-units.json")
     }
 
     fn save(&self, catalog: &Path) -> io::Result<()> {
-        if !catalog.try_exists()? {
-            return Ok(());
-        }
-        let path = catalog.with_added_extension("fx-units.json");
-        let parent = path
-            .parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(temp.as_file_mut(), self).map_err(io::Error::other)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-        Ok(())
+        crate::desktop::preferences::write(catalog, "fx-units.json", self)
     }
 }
 
@@ -980,6 +963,8 @@ impl PreviewDeck {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

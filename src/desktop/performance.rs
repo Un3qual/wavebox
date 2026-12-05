@@ -34,17 +34,17 @@ use crate::catalog::{
     crossfader::{CrossfaderAssignment, CrossfaderCurve, CrossfaderPreferences},
     performance_pads::{DEFAULT_ORDER, PadOrders},
 };
-use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_track_preparation};
+use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 
 use super::{
-    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, ToolbarMenu,
-    TrackId, TrackRow, WARNING, WELL,
+    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, LocalTrackLoad, MUTED, Media, PreviewDeck,
+    SELECTED, ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
-    glass, header_button, icon, icon_button, icon_label, play_button,
+    decode_local_track, glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
     wave_colors::{WaveColors, paint_playhead},
@@ -869,16 +869,7 @@ impl PreviewDeck {
                 let task = cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
-                        .spawn(async move {
-                            let audio = PreviewAudio::from_file(&path)?;
-                            let prep = match track_id {
-                                TrackId::Catalog(id) => {
-                                    catalog_track_preparation(&catalog, id).map(Some)
-                                }
-                                TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
-                            };
-                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, prep))
-                        })
+                        .spawn(async move { decode_local_track(&catalog, track_id, &path) })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
                         let channel = &mut deck.performance.channels[side as usize];
@@ -901,22 +892,27 @@ impl PreviewDeck {
                         let mut track = track;
                         track.key = pending.key;
                         match result {
-                            Ok((audio, prep)) => match pending.preparation.map_or_else(
-                                || prep.map(|preparation| preparation.map(sorted_preparation)),
-                                |current| Ok(Some(current)),
-                            ) {
-                                Ok(prep) => {
-                                    if deck.accept_performance(side, track, audio, prep, cx)
-                                        && let Some((point, _)) = recall
-                                    {
-                                        deck.launch_performance_bank_point(side, point);
+                            Ok(LocalTrackLoad { audio, preparation }) => {
+                                match pending.preparation.map_or_else(
+                                    || {
+                                        preparation
+                                            .map(|preparation| preparation.map(sorted_preparation))
+                                    },
+                                    |current| Ok(Some(current)),
+                                ) {
+                                    Ok(prep) => {
+                                        if deck.accept_performance(side, track, audio, prep, cx)
+                                            && let Some((point, _)) = recall
+                                        {
+                                            deck.launch_performance_bank_point(side, point);
+                                        }
+                                    }
+                                    Err(error) => {
+                                        deck.performance.channels[side as usize].error =
+                                            Some(format!("Could not read preparation: {error}"));
                                     }
                                 }
-                                Err(error) => {
-                                    deck.performance.channels[side as usize].error =
-                                        Some(format!("Could not read preparation: {error}"));
-                                }
-                            },
+                            }
                             Err(error) => {
                                 deck.performance.channels[side as usize].error =
                                     Some(format!("Could not decode {}: {error}", track.title));

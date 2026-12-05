@@ -8,7 +8,7 @@ use crate::{
     import_rekordbox_database, relink_missing_media,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, prepare_catalog};
+use super::{PreviewDeck, analysis::AnalysisScope, prepare_catalog, prompt_folder};
 use crate::desktop::{LINE, MUTED, header_button};
 
 pub(super) fn is_rekordbox_database(path: &Path) -> bool {
@@ -368,35 +368,26 @@ impl PreviewDeck {
         };
         self.library.busy = true;
         let catalog = self.library.path.clone();
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose the root folder containing your moved audio".into()),
-        });
+        let chooser = prompt_folder(cx, "Choose the root folder containing your moved audio");
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(directory) => {
-                        let _ = view.update(cx, |deck, cx| {
-                            deck.library.message = Some("Finding missing audio…".into());
-                            cx.notify();
-                        });
-                        cx.background_executor()
-                            .spawn(async move {
-                                let report = relink_missing_media(&catalog, playlist, &directory)?;
-                                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
-                                    report,
-                                    catalog_missing_media(&catalog, playlist)?,
-                                )))
-                            })
-                            .await
-                    }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
+                Ok(Some(directory)) => {
+                    let _ = view.update(cx, |deck, cx| {
+                        deck.library.message = Some("Finding missing audio…".into());
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            let report = relink_missing_media(&catalog, playlist, &directory)?;
+                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
+                                report,
+                                catalog_missing_media(&catalog, playlist)?,
+                            )))
+                        })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.into()),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;

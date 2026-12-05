@@ -25,7 +25,7 @@ use std::{
 };
 
 use gpui::{
-    Context, Entity, FocusHandle, PathPromptOptions, SharedString, div, prelude::*, px, rgb,
+    App, Context, Entity, FocusHandle, PathPromptOptions, SharedString, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -37,6 +37,25 @@ use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, ToolbarMenu, T
 pub(super) use navigation::Category;
 pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
+
+fn prompt_folder(
+    cx: &App,
+    prompt: &'static str,
+) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
+    let chooser = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some(prompt.into()),
+    });
+    async move {
+        Ok(chooser
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string())?
+            .and_then(|paths| paths.into_iter().next()))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSource {

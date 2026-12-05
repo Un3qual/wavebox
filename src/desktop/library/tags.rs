@@ -1,16 +1,17 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 
 use gpui::{Context, Entity, ScrollStrategy, Task, Window, div, prelude::*, px, rgb};
 
 use crate::{
-    MyTagEdit, MyTagLibrary, MyTagLibraryEdit, SmartMatchMode, TrackMetadataEdit,
-    catalog::catalog_metadata_rows,
-    catalog_my_tags,
-    desktop::{ACCENT, LINE, MUTED, SELECTED, WARNING, WELL, header_button},
-    edit_catalog_metadata, edit_catalog_my_tags,
+    MyTagEdit, MyTagLibrary, MyTagLibraryEdit, SmartMatchMode, TrackMetadataEdit, catalog_my_tags,
+    desktop::{
+        ACCENT, LINE, MUTED, SELECTED, WARNING, WELL, header_button,
+        metadata::{MetadataChange, edit_metadata_and_read_rows},
+    },
+    edit_catalog_my_tags,
 };
 
-use super::{PreviewDeck, TextField, TrackId, TrackRow, prepare_catalog};
+use super::{PreviewDeck, TextField, TrackId, prepare_catalog};
 
 #[derive(Clone, Copy)]
 enum NameEdit {
@@ -192,26 +193,22 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    let count = edit_catalog_metadata(&catalog, &ids, &edit)?;
-                    let rows = catalog_metadata_rows(&catalog, &ids).map(|rows| {
-                        rows.into_iter()
-                            .map(|row| (row.id, TrackRow::from(row)))
-                            .collect::<HashMap<_, _>>()
-                    });
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((count, rows))
-                })
+                .spawn(async move { edit_metadata_and_read_rows(&catalog, &ids, &edit) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 deck.library.tags.status = Some(match result {
-                    Ok((count, Ok(rows))) => {
-                        deck.apply_metadata_rows(rows);
-                        deck.refresh_split_browser(cx);
+                    Ok(MetadataChange {
+                        count,
+                        rows: Ok(rows),
+                    }) => {
+                        deck.refresh_metadata_rows(rows, cx);
                         let verb = if assign { "Assigned" } else { "Removed from" };
                         format!("{verb} {count} selected tracks")
                     }
-                    Ok((_, Err(error))) => {
+                    Ok(MetadataChange {
+                        rows: Err(error), ..
+                    }) => {
                         format!("My Tag saved · Could not refresh tracks: {error}")
                     }
                     Err(error) => format!("Could not save My Tag: {error}"),

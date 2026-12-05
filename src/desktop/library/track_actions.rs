@@ -67,7 +67,7 @@ impl TrackDrag {
             DragPane::Main => (main, main_id),
             DragPane::Split => (split, split_id),
         };
-        if self.source != playlist {
+        if !self.is_current_source(browser, playlist) {
             return Vec::new();
         }
         browser
@@ -75,6 +75,12 @@ impl TrackDrag {
             .into_iter()
             .map(|entry| entry.track_id)
             .collect()
+    }
+
+    fn is_current_source(&self, browser: &Browser, playlist: Option<i64>) -> bool {
+        self.source == playlist
+            && self.generation == browser.generation
+            && browser.visible_position(self.index).is_some()
     }
 }
 
@@ -164,37 +170,16 @@ impl PreviewDeck {
         } else {
             row
         };
-        let target = self.manual_playlist();
-        let can_reorder = self.can_reorder_tracks();
-        row.when_some(
-            target.filter(|_| !self.library.busy && !self.performance.active),
-            |row, target| {
-                row.drag_over::<TrackDrag>(move |style, drag, _, _| {
-                    let reorder =
-                        can_reorder && drag.pane == DragPane::Main && drag.generation == generation;
-                    let copy = drag.pane == DragPane::Split && drag.source != Some(target);
-                    if reorder || copy {
-                        style.border_color(rgb(crate::desktop::ACCENT))
-                    } else {
-                        style
-                    }
-                })
-                .on_drop(cx.listener(move |deck, drag: &TrackDrag, _, cx| {
-                    if drag.pane == DragPane::Split && deck.manual_playlist() == Some(target) {
-                        deck.copy_dragged_tracks(drag, target, cx);
-                    } else if let TrackId::Catalog(track_id) = track_id {
-                        deck.drop_before_track(
-                            drag,
-                            generation,
-                            Some(PlaylistEntrySelection {
-                                position: index,
-                                track_id,
-                            }),
-                            cx,
-                        );
-                    }
-                }))
-            },
+        let TrackId::Catalog(track_id) = track_id else {
+            return row;
+        };
+        self.playlist_editor_drop_target(
+            row,
+            Some(PlaylistEntrySelection {
+                position: index,
+                track_id,
+            }),
+            cx,
         )
     }
 
@@ -203,59 +188,69 @@ impl PreviewDeck {
         row: Stateful<Div>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        self.playlist_editor_drop_target(row, None, cx)
+    }
+
+    fn playlist_editor_drop_target(
+        &self,
+        row: Stateful<Div>,
+        before: Option<PlaylistEntrySelection>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let generation = self.browser.generation;
-        let can_reorder = self.can_reorder_tracks();
         row.when_some(
             self.manual_playlist()
                 .filter(|_| !self.library.busy && !self.performance.active),
             |row, target| {
-                row.drag_over::<TrackDrag>(move |style, drag, _, _| {
-                    let reorder =
-                        can_reorder && drag.pane == DragPane::Main && drag.generation == generation;
-                    let copy = drag.pane == DragPane::Split && drag.source != Some(target);
-                    if reorder || copy {
-                        style.bg(rgb(SELECTED))
+                let view = cx.weak_entity();
+                row.can_drop(move |value, _, cx| {
+                    value.downcast_ref::<TrackDrag>().is_some_and(|drag| {
+                        view.read_with(cx, |deck, _| {
+                            deck.can_drop_in_playlist_editor(drag, target, generation)
+                        })
+                        .unwrap_or(false)
+                    })
+                })
+                .drag_over::<TrackDrag>(move |style, _, _, _| {
+                    if before.is_some() {
+                        style.border_color(rgb(crate::desktop::ACCENT))
                     } else {
-                        style
+                        style.bg(rgb(SELECTED))
                     }
                 })
-                .on_drop(cx.listener(move |deck, drag: &TrackDrag, _, cx| {
-                    if drag.pane == DragPane::Split && deck.manual_playlist() == Some(target) {
-                        deck.copy_dragged_tracks(drag, target, cx);
-                    } else {
-                        deck.drop_before_track(drag, generation, None, cx);
-                    }
-                }))
+                .on_drop(
+                    cx.listener(move |deck, drag: &TrackDrag, _, cx| match drag.pane {
+                        DragPane::Main => {
+                            let entries = deck.browser.command_entries(drag.index, drag.generation);
+                            if !entries.is_empty() {
+                                deck.reorder_tracks(target, entries, before, cx);
+                            }
+                        }
+                        DragPane::Split => deck.copy_dragged_tracks(drag, target, cx),
+                    }),
+                )
             },
         )
     }
 
-    fn can_reorder_tracks(&self) -> bool {
-        !self.performance.active
-            && !self.library.busy
-            && self.manual_playlist().is_some()
-            && self.browser.sort_column().is_none()
-            && self.browser.matches.len() == self.browser.tracks.len()
-    }
-
-    fn drop_before_track(
-        &mut self,
-        drag: &TrackDrag,
-        generation: u64,
-        before: Option<PlaylistEntrySelection>,
-        cx: &mut Context<Self>,
-    ) {
-        if drag.pane != DragPane::Main
-            || !self.can_reorder_tracks()
+    fn can_drop_in_playlist_editor(&self, drag: &TrackDrag, target: i64, generation: u64) -> bool {
+        if self.performance.active
+            || self.library.busy
             || self.browser.generation != generation
-            || drag.source != self.library.playlist_id()
+            || self.manual_playlist() != Some(target)
+            || !self
+                .track_from_drag(drag)
+                .is_some_and(|track| matches!(track.id, TrackId::Catalog(_)))
         {
-            return;
+            return false;
         }
-        let entries = self.browser.command_entries(drag.index, drag.generation);
-        let Some(playlist) = drag.source else { return };
-        if !entries.is_empty() {
-            self.reorder_tracks(playlist, entries, before, cx);
+        match drag.pane {
+            DragPane::Main => {
+                drag.source == Some(target)
+                    && self.browser.sort_column().is_none()
+                    && self.browser.matches.len() == self.browser.tracks.len()
+            }
+            DragPane::Split => drag.source != Some(target),
         }
     }
 
@@ -269,10 +264,7 @@ impl PreviewDeck {
             ),
             DragPane::Split => return None,
         };
-        if drag.source != playlist
-            || drag.generation != browser.generation
-            || browser.visible_position(drag.index).is_none()
-        {
+        if !drag.is_current_source(browser, playlist) {
             return None;
         }
         browser.tracks.get(drag.index)
@@ -489,6 +481,19 @@ impl PreviewDeck {
 mod tests {
     use super::*;
     use crate::desktop::{TrackRow, browser::SelectGesture};
+
+    #[test]
+    fn playlist_drop_source_expires_when_the_browser_changes() {
+        let mut browser = Browser::default();
+        let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
+        track.id = TrackId::Catalog(12);
+        browser.replace(vec![track.clone()]);
+        let drag = TrackDrag::for_row(DragPane::Split, &browser, Some(4), 0);
+        assert!(drag.is_current_source(&browser, Some(4)));
+        assert!(!drag.is_current_source(&browser, Some(5)));
+        browser.replace(vec![track]);
+        assert!(!drag.is_current_source(&browser, Some(4)));
+    }
 
     #[test]
     fn split_drag_uses_its_own_generation_and_keeps_repeated_entries() {

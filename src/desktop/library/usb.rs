@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     BackedUpUsbAdoption, CatalogExportSelection, CatalogSyncChangeKind, UsbAdoptionPreview,
@@ -12,7 +12,7 @@ use crate::{
     preview_usb_adoption, recover_managed_export, sync_catalog_playlist,
 };
 
-use super::{PreviewDeck, volumes::DriveId};
+use super::{PreviewDeck, prompt_folder, volumes::DriveId};
 use crate::desktop::{LINE, MUTED, SELECTED, header_button};
 
 pub(in crate::desktop) enum AdoptionReview {
@@ -28,23 +28,17 @@ fn sync_action(kind: CatalogSyncChangeKind) -> &'static str {
     }
 }
 
-pub(super) async fn resolve_drive<E: std::fmt::Display>(
+pub(super) async fn resolve_drive(
     selected: Option<&DriveId>,
-    chooser: Option<
-        impl Future<Output = std::result::Result<gpui::Result<Option<Vec<PathBuf>>>, E>>,
-    >,
+    chooser: Option<impl Future<Output = Result<Option<PathBuf>, String>>>,
 ) -> Result<Option<PathBuf>, String> {
     if let Some(selected) = selected {
         return Ok(Some(selected.root.clone()));
     }
-    let Some(chooser) = chooser else {
-        return Ok(None);
-    };
-    Ok(chooser
-        .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())?
-        .and_then(|paths| paths.into_iter().next()))
+    match chooser {
+        Some(chooser) => chooser.await,
+        None => Ok(None),
+    }
 }
 
 enum UsbCheck {
@@ -62,34 +56,18 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.message = None;
         self.library.exported = None;
-        let pick_folder = |prompt: &'static str| PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(prompt.into()),
-        };
-        let chooser = cx.prompt_for_paths(pick_folder("Choose a Wavebox USB backup"));
+        let chooser = prompt_folder(cx, "Choose a Wavebox USB backup");
         cx.spawn(async move |view, cx| {
             let result = async {
-                let Some(backup) = chooser
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?
-                    .and_then(|paths| paths.into_iter().next())
-                else {
+                let Some(backup) = chooser.await? else {
                     return Ok(false);
                 };
                 let drive_chooser = view
                     .update(cx, |_, cx| {
-                        cx.prompt_for_paths(pick_folder("Restore backup to a spare USB drive"))
+                        prompt_folder(cx, "Restore backup to a spare USB drive")
                     })
                     .map_err(|error| error.to_string())?;
-                let Some(drive) = drive_chooser
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?
-                    .and_then(|paths| paths.into_iter().next())
-                else {
+                let Some(drive) = drive_chooser.await? else {
                     return Ok(false);
                 };
                 let _ = view.update(cx, |deck, cx| {
@@ -551,25 +529,16 @@ impl PreviewDeck {
         }
         self.library.busy = true;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose a My Settings folder or source USB drive".into()),
-        });
+        let chooser = prompt_folder(cx, "Choose a My Settings folder or source USB drive");
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
-                Ok(Ok(Some(mut paths))) => match paths.pop() {
-                    Some(path) => cx
-                        .background_executor()
-                        .spawn(async move { UsbMySettingsProfile::load(&path).map(Some) })
-                        .await
-                        .map_err(|error| error.to_string()),
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(Some(path)) => cx
+                    .background_executor()
+                    .spawn(async move { UsbMySettingsProfile::load(&path).map(Some) })
+                    .await
+                    .map_err(|error| error.to_string()),
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
@@ -761,19 +730,12 @@ impl PreviewDeck {
         self.library.exported = None;
         self.library.message = None;
         let chooser = selected.is_none().then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: false,
-                directories: true,
-                multiple: false,
-                prompt: Some(
-                    if hfs_plus.is_some() {
-                        "Choose the USB root to preview sync"
-                    } else {
-                        "Choose the Wavebox-managed USB root to recover"
-                    }
-                    .into(),
-                ),
-            })
+            let prompt = if hfs_plus.is_some() {
+                "Choose the USB root to preview sync"
+            } else {
+                "Choose the Wavebox-managed USB root to recover"
+            };
+            prompt_folder(cx, prompt)
         });
         cx.spawn(async move |view, cx| {
             let result = async {
@@ -897,39 +859,30 @@ impl PreviewDeck {
         let catalog = self.library.path.clone();
         let settings = self.library.usb_settings.clone();
         let include_settings = settings.is_some();
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose where to save the USB export folder".into()),
-        });
+        let chooser = prompt_folder(cx, "Choose where to save the USB export folder");
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(parent) => {
-                        let _ = view.update(cx, |deck, cx| {
-                            deck.library.message = Some("Building USB export…".into());
-                            cx.notify();
-                        });
-                        cx.background_executor()
-                            .spawn(async move {
-                                match settings.as_ref() {
-                                    Some(profile) => export_catalog_tree_with_settings(
-                                        &catalog, &selection, &parent, hfs_plus, profile,
-                                    ),
-                                    None => {
-                                        export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
-                                    }
+                Ok(Some(parent)) => {
+                    let _ = view.update(cx, |deck, cx| {
+                        deck.library.message = Some("Building USB export…".into());
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            match settings.as_ref() {
+                                Some(profile) => export_catalog_tree_with_settings(
+                                    &catalog, &selection, &parent, hfs_plus, profile,
+                                ),
+                                None => {
+                                    export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
                                 }
-                                .map(Some)
-                            })
-                            .await
-                    }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
+                            }
+                            .map(Some)
+                        })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error.into()),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
@@ -1092,34 +1045,25 @@ impl PreviewDeck {
         self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose a Rekordbox USB root to inspect".into()),
-        });
+        let chooser = prompt_folder(cx, "Choose a Rekordbox USB root to inspect");
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(root) => {
-                        let _ = view.update(cx, |deck, cx| {
-                            deck.library.message =
-                                Some("Inspecting the existing USB libraries…".into());
-                            cx.notify();
-                        });
-                        cx.background_executor()
-                            .spawn(async move {
-                                preview_usb_adoption(&catalog, &selection, &root)
-                                    .map(Some)
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await
-                    }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(Some(root)) => {
+                    let _ = view.update(cx, |deck, cx| {
+                        deck.library.message =
+                            Some("Inspecting the existing USB libraries…".into());
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            preview_usb_adoption(&catalog, &selection, &root)
+                                .map(Some)
+                                .map_err(|error| error.to_string())
+                        })
+                        .await
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
@@ -1144,43 +1088,34 @@ impl PreviewDeck {
         }
         self.library.busy = true;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose a backup folder outside the Rekordbox USB".into()),
-        });
+        let chooser = prompt_folder(cx, "Choose a backup folder outside the Rekordbox USB");
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(parent) => {
-                        let review = view
-                            .update(cx, |deck, cx| {
-                                deck.library.message =
-                                    Some("Copying and verifying the USB backup…".into());
-                                cx.notify();
-                                deck.library.usb_adoption.take()
+                Ok(Some(parent)) => {
+                    let review = view
+                        .update(cx, |deck, cx| {
+                            deck.library.message =
+                                Some("Copying and verifying the USB backup…".into());
+                            cx.notify();
+                            deck.library.usb_adoption.take()
+                        })
+                        .ok()
+                        .flatten();
+                    if let Some(AdoptionReview::Inspected(review)) = review {
+                        cx.background_executor()
+                            .spawn(async move {
+                                review
+                                    .back_up(&parent)
+                                    .map(Some)
+                                    .map_err(|error| error.to_string())
                             })
-                            .ok()
-                            .flatten();
-                        if let Some(AdoptionReview::Inspected(review)) = review {
-                            cx.background_executor()
-                                .spawn(async move {
-                                    review
-                                        .back_up(&parent)
-                                        .map(Some)
-                                        .map_err(|error| error.to_string())
-                                })
-                                .await
-                        } else {
-                            Ok(None)
-                        }
+                            .await
+                    } else {
+                        Ok(None)
                     }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
+                }
+                Ok(None) => Ok(None),
+                Err(error) => Err(error),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;

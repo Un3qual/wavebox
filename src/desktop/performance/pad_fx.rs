@@ -1,4 +1,4 @@
-use std::{fs, io, path::Path};
+use std::{io, path::Path};
 
 use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
@@ -91,27 +91,11 @@ impl Default for FxBanks {
 
 impl FxBanks {
     fn load(catalog: &Path) -> io::Result<Self> {
-        match fs::read(catalog.with_added_extension("pad-fx.json")) {
-            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        crate::desktop::preferences::read(catalog, "pad-fx.json")
     }
 
     fn save(&self, catalog: &Path) -> io::Result<()> {
-        if !catalog.try_exists()? {
-            return Ok(());
-        }
-        let path = catalog.with_added_extension("pad-fx.json");
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(temp.as_file_mut(), self).map_err(io::Error::other)?;
-        temp.as_file().sync_all()?;
-        temp.persist(path)?;
-        Ok(())
+        crate::desktop::preferences::write(catalog, "pad-fx.json", self)
     }
 }
 
