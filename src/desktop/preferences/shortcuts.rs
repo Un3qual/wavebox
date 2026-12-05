@@ -36,7 +36,9 @@ impl Key {
         matches!(
             self.name.as_str(),
             "" | "enter" | "escape" | "up" | "down" | "tab"
-        ) || (self.modifiers.platform && matches!(self.name.as_str(), "f" | "q" | ","))
+        ) || (self.modifiers.platform
+            && (matches!(self.name.as_str(), "f" | "l" | "q" | ",")
+                || (self.modifiers.shift && matches!(self.name.as_str(), "m" | "w"))))
     }
 }
 

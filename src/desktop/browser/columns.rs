@@ -35,6 +35,7 @@ struct Layout {
     order: Vec<SortColumn>,
     widths: BTreeMap<SortColumn, f32>,
     inspector: bool,
+    larger_rows: bool,
 }
 
 impl Default for Layout {
@@ -44,6 +45,7 @@ impl Default for Layout {
             order: COLUMN_ORDER.to_vec(),
             widths: BTreeMap::new(),
             inspector: false,
+            larger_rows: false,
         }
     }
 }
@@ -142,6 +144,10 @@ impl TableColumns {
     }
     pub(in crate::desktop) fn inspector_open(&self) -> bool {
         self.layout.inspector
+    }
+
+    pub(in crate::desktop) fn larger_rows(&self) -> bool {
+        self.layout.larger_rows
     }
 
     pub(in crate::desktop) fn ordered_visible(&self) -> impl Iterator<Item = SortColumn> + '_ {
@@ -415,9 +421,34 @@ impl PreviewDeck {
                             }))
                     }),
             )
-            .when(!self.performance.active, |controls| {
-                controls.child(self.inline_preview_toggle(cx))
-            })
+            .child(self.inline_preview_toggle(cx))
+            .child(
+                header_button("track-row-size", "Larger rows")
+                    .h_6()
+                    .text_xs()
+                    .when(self.columns.larger_rows(), |button| {
+                        button.bg(rgb(SELECTED))
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.columns.layout.larger_rows = !deck.columns.layout.larger_rows;
+                        deck.save_columns();
+                        cx.notify();
+                    })),
+            )
+            .when(
+                self.performance.active && !self.played.is_empty(),
+                |controls| {
+                    controls.child(
+                        header_button("clear-played-tracks", "Clear played")
+                            .h_6()
+                            .text_xs()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.played.clear();
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
             .child(
                 header_button("reset-track-columns", "Reset")
                     .h_6()

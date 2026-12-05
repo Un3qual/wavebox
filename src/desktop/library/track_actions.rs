@@ -149,7 +149,9 @@ impl PreviewDeck {
                         }),
                     ),
             );
-        let row = if matches!(track.id, TrackId::Catalog(_)) && !self.performance.active {
+        let row = if matches!(track.id, TrackId::Catalog(_))
+            || (self.performance.active && matches!(track.media, Media::Fixture(_)))
+        {
             row.on_drag(
                 TrackDrag::for_row(
                     DragPane::Main,
@@ -255,6 +257,43 @@ impl PreviewDeck {
         if !entries.is_empty() {
             self.reorder_tracks(playlist, entries, before, cx);
         }
+    }
+
+    /// A deck takes the row under the pointer, even when that row is part of a selection.
+    fn track_from_drag(&self, drag: &TrackDrag) -> Option<&crate::desktop::TrackRow> {
+        let (browser, playlist) = match drag.pane {
+            DragPane::Main => (&self.browser, self.library.playlist_id()),
+            DragPane::Split if self.library.split.open() => (
+                self.library.split.tracks(),
+                self.library.split.playlist_id(),
+            ),
+            DragPane::Split => return None,
+        };
+        if drag.source != playlist
+            || drag.generation != browser.generation
+            || browser.visible_position(drag.index).is_none()
+        {
+            return None;
+        }
+        browser.tracks.get(drag.index)
+    }
+
+    pub(in crate::desktop) fn deck_drop_target(
+        &self,
+        deck: Stateful<Div>,
+        side: crate::desktop::Side,
+        playing: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        deck.drag_over::<TrackDrag>(move |style, _, _, _| {
+            style.bg(rgb(if playing { SURFACE } else { SELECTED }))
+        })
+        .on_drop(cx.listener(move |view, drag: &TrackDrag, window, cx| {
+            if let Some(track) = view.track_from_drag(drag).cloned() {
+                view.load_dropped_performance_track(side, track, cx);
+                view.table_focus.focus(window);
+            }
+        }))
     }
 
     pub(super) fn playlist_track_drop_target(

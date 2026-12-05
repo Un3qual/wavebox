@@ -21,6 +21,12 @@ pub(super) struct Cue {
     held: Option<CueInput>,
 }
 
+impl Cue {
+    pub(super) fn auditioning(&self) -> bool {
+        self.held.is_some()
+    }
+}
+
 impl Channel {
     fn press_cue(&mut self, input: CueInput, output: &mut AudioOutput) -> Result<(), String> {
         let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {

@@ -1448,6 +1448,16 @@ impl Transport {
         }
     }
 
+    pub(super) fn for_library_audition() -> Self {
+        let cue = Arc::new(DeckCue::default());
+        cue.set_selected(true);
+        Self {
+            cue: Some(cue),
+            volume: 0.0,
+            ..Self::default()
+        }
+    }
+
     pub fn cue_selected(&self) -> bool {
         self.cue.as_ref().is_some_and(|cue| cue.selected())
     }
@@ -4045,6 +4055,29 @@ mod tests {
         transport.toggle_cue();
         assert_eq!(next_frame(), [0.0; 4]);
         transport.set_volume(0.5);
+        assert_eq!(next_frame(), [0.25, -0.125, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn library_audition_plays_only_in_the_cue_pair_while_master_audio_continues() {
+        let rate = nz!(8_000);
+        let controls = Arc::new(HeadphoneMix::default());
+        controls.set_level(1.0);
+        let (master, decks, mut routed, _) =
+            headphones::mix(nz!(4), rate, Arc::default(), controls).unwrap();
+        let mut output = AudioOutput {
+            test_mix: Some(MixOutput::Headphones { master, decks }),
+            ..Default::default()
+        };
+        let mut deck = Transport::for_performance(Side::A);
+        let mut audition = Transport::for_library_audition();
+        let music = PreviewAudio::new([0.25, -0.125].repeat(256), nz!(2), rate);
+        let preview = PreviewAudio::new([0.125, 0.375].repeat(256), nz!(2), rate);
+        deck.launch(0, &music, &mut output).unwrap();
+        audition.launch(0, &preview, &mut output).unwrap();
+        let mut next_frame = || std::array::from_fn::<_, 4, _>(|_| routed.next().unwrap());
+        assert_eq!(next_frame(), [0.25, -0.125, 0.125, 0.375]);
+        audition.park();
         assert_eq!(next_frame(), [0.25, -0.125, 0.0, 0.0]);
     }
 

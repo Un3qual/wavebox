@@ -4,7 +4,7 @@ use std::{cmp::Reverse, collections::BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use super::{TrackId, TrackRow};
+use super::{TrackId, TrackRow, library::Category};
 use crate::{MusicalKey, SmartField, SmartPlaylistRules, catalog::TrackFilterValues};
 pub(super) use columns::TableColumns;
 
@@ -78,6 +78,9 @@ pub(super) struct Browser {
     smart_rules: Option<SmartPlaylistRules>,
     related_reference: Option<TrackId>,
     saved_related: Option<BTreeSet<TrackId>>,
+    related_scope: Option<BTreeSet<TrackId>>,
+    related_rank: Option<super::library::RelatedRank>,
+    category: Option<(Category, String)>,
     track_count: usize,
     pub tracks: Vec<TrackRow>,
     pub matches: Vec<usize>,
@@ -91,16 +94,22 @@ pub(super) struct Browser {
 
 impl Browser {
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
+        self.category = None;
         self.smart_rules = None;
         self.related_reference = None;
         self.saved_related = None;
+        self.related_scope = None;
+        self.related_rank = None;
         self.replace_rows(tracks);
     }
 
     pub fn replace_smart(&mut self, tracks: Vec<TrackRow>, rules: SmartPlaylistRules) {
+        self.category = None;
         self.smart_rules = Some(rules);
         self.related_reference = None;
         self.saved_related = None;
+        self.related_scope = None;
+        self.related_rank = None;
         self.filters = SmartPlaylistRules::default();
         self.replace_rows(tracks);
     }
@@ -111,10 +120,15 @@ impl Browser {
         id: TrackId,
         rules: SmartPlaylistRules,
         saved: Option<BTreeSet<TrackId>>,
+        scope: Option<BTreeSet<TrackId>>,
+        rank: Option<super::library::RelatedRank>,
     ) {
+        self.category = None;
         self.smart_rules = Some(rules);
         self.related_reference = Some(id);
         self.saved_related = saved;
+        self.related_scope = scope;
+        self.related_rank = rank;
         self.replace_rows(tracks);
     }
 
@@ -123,15 +137,26 @@ impl Browser {
         id: TrackId,
         rules: SmartPlaylistRules,
         saved: Option<BTreeSet<TrackId>>,
+        scope: Option<BTreeSet<TrackId>>,
+        rank: Option<super::library::RelatedRank>,
     ) {
         self.smart_rules = Some(rules);
         self.related_reference = Some(id);
         self.saved_related = saved;
+        self.related_scope = scope;
+        self.related_rank = rank;
         self.refresh();
     }
 
     pub fn track_count(&self) -> usize {
         self.track_count
+    }
+
+    pub fn browse_category(&mut self, category: Option<(Category, String)>) {
+        if self.category != category {
+            self.category = category;
+            self.refresh();
+        }
     }
 
     pub fn row_number(&self, index: usize) -> usize {
@@ -255,6 +280,15 @@ impl Browser {
                         .saved_related
                         .as_ref()
                         .is_some_and(|matches| !matches.contains(&track.id))
+                    || self
+                        .related_scope
+                        .as_ref()
+                        .is_some_and(|scope| !scope.contains(&track.id))
+                    || self.category.as_ref().is_some_and(|(category, key)| {
+                        category.value(track).is_none_or(|name| {
+                            !name.eq_ignore_ascii_case(key) && name.to_lowercase() != *key
+                        })
+                    })
                 {
                     return None;
                 }
@@ -334,6 +368,9 @@ impl Browser {
                         .map(f64::to_bits)
                 }),
             }
+        } else if let Some(rank) = &self.related_rank {
+            self.matches
+                .sort_by_cached_key(|&index| Reverse(rank.score(&self.tracks[index])));
         }
 
         self.visible_positions.clear();
@@ -487,6 +524,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn collection_category_intersects_search_in_original_order_and_resets_on_playlist_change() {
+        let [mut intro, mut second, mut finale] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        intro.artist = Some("Björk".into());
+        second.artist = Some("Wavebox".into());
+        finale.artist = Some("BJÖRK".into());
+        intro.title = "Intro".into();
+        second.title = "Finale remix".into();
+        finale.title = "Finale".into();
+        let rows = vec![intro, second, finale];
+        let mut browser = Browser::default();
+        browser.replace(rows.clone());
+        browser.browse_category(Some((Category::Artist, "björk".into())));
+        assert_eq!(browser.matches, [0, 2]);
+        browser.filter("finale");
+        assert_eq!(browser.matches, [2]);
+        browser.replace(rows);
+        assert_eq!(browser.matches, [1, 2]);
+    }
+
+    #[test]
     fn related_tracks_exclude_the_reference_and_compose_with_the_current_search() {
         let [mut reference, mut compatible, mut too_fast] =
             crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
@@ -511,6 +569,8 @@ mod tests {
                 ..Default::default()
             },
             None,
+            None,
+            None,
         );
         assert_eq!(browser.matches, [1]);
         assert_eq!(browser.track_count(), 1);
@@ -523,12 +583,16 @@ mod tests {
                 ..Default::default()
             },
             None,
+            None,
+            None,
         );
         assert_eq!(browser.matches, [1, 2]);
         browser.filter_related(
             id,
             SmartPlaylistRules::default(),
             Some(BTreeSet::from([too_fast.id])),
+            None,
+            None,
         );
         assert_eq!(browser.matches, [2]);
         browser.filter("compatible");

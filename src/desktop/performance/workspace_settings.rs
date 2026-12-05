@@ -1,4 +1,4 @@
-use gpui::{Context, prelude::*, rgb};
+use gpui::{Context, MouseButton, Pixels, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
@@ -20,6 +20,7 @@ pub(super) struct WorkspaceSettings {
     pub(super) mixer: bool,
     pub(super) waveforms: bool,
     pub(in crate::desktop) recording: bool,
+    panel_height: Option<f32>,
 }
 
 impl Default for WorkspaceSettings {
@@ -33,6 +34,7 @@ impl Default for WorkspaceSettings {
             mixer: true,
             waveforms: true,
             recording: true,
+            panel_height: None,
         }
     }
 }
@@ -72,6 +74,78 @@ impl Performance {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn performance_height_limit(&self, viewport: Pixels) -> Option<Pixels> {
+        self.performance
+            .workspace
+            .panel_height
+            .filter(|height| height.is_finite())
+            .map(|height| px(height).clamp(px(112.0), (viewport - px(218.0)).max(px(112.0))))
+    }
+
+    pub(in crate::desktop) fn resize_performance_panel(
+        &mut self,
+        divider_y: Pixels,
+        viewport: Pixels,
+    ) {
+        let height = (divider_y - px(44.0)).clamp(px(112.0), (viewport - px(218.0)).max(px(112.0)));
+        self.performance.workspace.panel_height = Some(f32::from(height));
+    }
+
+    pub(in crate::desktop) fn finish_performance_resize(&mut self) {
+        if std::mem::take(&mut self.resizing_performance) {
+            self.save_performance_workspace();
+        }
+    }
+
+    pub(in crate::desktop) fn performance_divider(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("performance-library-divider")
+            .h_2()
+            .flex_none()
+            .flex()
+            .justify_center()
+            .items_center()
+            .cursor(gpui::CursorStyle::ResizeUpDown)
+            .hover(|surface| surface.bg(rgb(SELECTED)))
+            .child(div().w_8().h(px(1.0)).bg(rgb(crate::desktop::MUTED)))
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    crate::desktop::style::ControlHint("Resize Performance. Double-click to reset.")
+                })
+                .into()
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|deck, event: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count == 2 {
+                        deck.performance.workspace.panel_height = None;
+                        deck.resizing_performance = false;
+                        deck.save_performance_workspace();
+                    } else {
+                        deck.resizing_performance = true;
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
+    pub(in crate::desktop) fn toggle_workspace_mixer(&mut self, cx: &mut Context<Self>) {
+        self.performance.workspace.mixer = !self.performance.workspace.mixer;
+        self.save_performance_workspace();
+        cx.notify();
+    }
+
+    pub(in crate::desktop) fn toggle_workspace_waveforms(&mut self, cx: &mut Context<Self>) {
+        self.finish_wave();
+        self.performance.workspace.waveforms = !self.performance.workspace.waveforms;
+        self.save_performance_workspace();
+        cx.notify();
+    }
+
     pub(in crate::desktop) fn set_wave_color_mode(&mut self, mode: Mode) {
         self.performance.workspace.color = mode;
         self.save_performance_workspace();

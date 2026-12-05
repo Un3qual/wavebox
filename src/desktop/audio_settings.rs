@@ -74,6 +74,7 @@ impl PreviewDeck {
         });
         match result {
             Ok(output) => {
+                self.stop_library_audition();
                 if output.route() == OutputRoute::ExternalTwo {
                     self.performance.set_four_decks(false);
                 }

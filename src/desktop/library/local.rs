@@ -593,6 +593,13 @@ impl PreviewDeck {
                                 })),
                         )
                         .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(self.pin_button(
+                            super::navigation::Pin::Folder {
+                                source: None,
+                                path: folder.clone(),
+                            },
+                            cx,
+                        ))
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             if !deck.library.busy {
                                 deck.library.organizer.selected_folder = folder.clone();
@@ -604,6 +611,7 @@ impl PreviewDeck {
                     let id = playlist.id;
                     let row = library_row(("native-playlist", id as usize), name.clone().into())
                         .pl(indent)
+                        .child(self.pin_button(super::navigation::Pin::Playlist(id), cx))
                         .when(playlist.smart_rules.is_some(), |row| {
                             row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart"))
                         })

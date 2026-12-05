@@ -21,7 +21,10 @@ mod wave_colors;
 mod wave_pointer;
 mod waveform;
 
-use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time::Duration};
+use std::{
+    cell::Cell, collections::BTreeSet, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc,
+    time::Duration,
+};
 
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
@@ -58,6 +61,9 @@ actions!(
         LoadTrack,
         FocusSearch,
         FocusTracks,
+        AuditionTrack,
+        ToggleMixerPanel,
+        ToggleWaveformPanel,
         ApplyTempo,
         ApplyCueDetails,
         CreateCueBank,
@@ -94,6 +100,22 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
             KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
+            KeyBinding::new(
+                "cmd-l",
+                FocusTracks,
+                Some("PreviewDeck && !PreferencesWorkspace"),
+            ),
+            KeyBinding::new("cmd-enter", AuditionTrack, Some("TrackTable")),
+            KeyBinding::new(
+                "cmd-shift-m",
+                ToggleMixerPanel,
+                Some("PerformanceWorkspace"),
+            ),
+            KeyBinding::new(
+                "cmd-shift-w",
+                ToggleWaveformPanel,
+                Some("PerformanceWorkspace"),
+            ),
             KeyBinding::new("cmd-,", OpenPreferences, Some("PreviewDeck")),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
@@ -136,6 +158,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         #[cfg(target_os = "macos")]
                         deck.midi.set_window_active(active);
                         if !active {
+                            deck.finish_performance_resize();
                             deck.release_preferences_keys(cx);
                             let waveform = deck.finish_wave();
                             if deck.performance.cancel_interaction() || waveform {
@@ -512,6 +535,8 @@ struct PreviewDeck {
     output: AudioOutput,
     audio_settings: audio_settings::AudioSettings,
     performance: Performance,
+    played: BTreeSet<TrackId>,
+    resizing_performance: bool,
     preferences: preferences::Preferences,
     #[cfg(target_os = "macos")]
     midi: midi::Midi,
@@ -572,6 +597,8 @@ impl PreviewDeck {
             output,
             audio_settings,
             performance,
+            played: BTreeSet::new(),
+            resizing_performance: false,
             preferences,
             recording: recording::Recording::default(),
             table_focus: cx.focus_handle(),
@@ -581,6 +608,7 @@ impl PreviewDeck {
             error: None,
         };
         if deck.library.path.exists() {
+            deck.restore_library_pins();
             deck.restore_performance_pad_orders();
             deck.restore_pad_fx();
             deck.restore_fx_units();
@@ -634,7 +662,15 @@ impl PreviewDeck {
         let master_peak = self.output.take_master_peak();
         let Some(error) = self.output.take_error() else {
             return if self.performance.active {
-                self.tick_automix(cx) | self.tick_performance(master_peak)
+                let changed = self.tick_automix(cx)
+                    | self.tick_performance(master_peak)
+                    | self.tick_library_audition();
+                let before = self.played.len();
+                self.played.extend(
+                    self.performance
+                        .session_plays(self.output.route().is_external()),
+                );
+                changed || self.played.len() != before
             } else {
                 self.loaded
                     .as_ref()
@@ -643,6 +679,7 @@ impl PreviewDeck {
         };
         self.wave_pointer = None;
         if self.performance.active {
+            self.stop_library_audition();
             self.stop_recording();
             self.performance.output_failed(&error);
         } else if self.loaded.is_some() {
@@ -691,6 +728,8 @@ impl PreviewDeck {
                 related.reference_id(),
                 related.rules(),
                 related.saved_filter(),
+                related.scope_filter(),
+                related.ranking(),
             );
         } else if let Some(rules) = self
             .library
@@ -706,6 +745,7 @@ impl PreviewDeck {
         } else {
             self.browser.replace(tracks);
         }
+        self.refresh_collection_categories();
         if let Some(id) = self.library.take_related_selection()
             && let Some(row) = self
                 .browser
@@ -1538,6 +1578,9 @@ impl PreviewDeck {
                     .relative()
                     .child(self.track_column_resize_events(cx))
                     .child(self.sort_heading(None, "#", cx).w(number_width).flex_none())
+                    .when(!compact && self.inline_preview_visible(), |row| {
+                        row.child(div().w_6().flex_none())
+                    })
                     .children(
                         self.columns
                             .table_columns(compact)
@@ -1555,13 +1598,20 @@ impl PreviewDeck {
                     .child(div().w_6().flex_none()),
             );
         let mut rows = div()
+            .id("track-table-focus")
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .key_context("TrackTable")
             .track_focus(&self.table_focus)
+            .focus(|style| style.border_color(rgb(ACCENT)))
+            .border_l_1()
+            .border_color(rgb(LINE))
             .on_action(cx.listener(|deck, _: &LoadTrack, _, cx| deck.load_selected(cx)))
+            .on_action(
+                cx.listener(|deck, _: &AuditionTrack, _, cx| deck.audition_selected_track(cx)),
+            )
             .on_action(
                 cx.listener(|deck, _: &PreviousTrack, _, cx| deck.move_selection(-1, false, cx)),
             )
@@ -1627,6 +1677,7 @@ impl PreviewDeck {
                         .px_3()
                         .flex()
                         .items_center()
+                        .gap_2()
                         .border_t_1()
                         .border_color(rgb(LINE))
                         .text_xs()
@@ -1635,6 +1686,14 @@ impl PreviewDeck {
                             format!("{tracks} tracks")
                         } else {
                             format!("{matches} of {tracks} tracks")
+                        })
+                        .when_some(self.library_audition_error(), |row, error| {
+                            row.child(
+                                div()
+                                    .truncate()
+                                    .text_color(rgb(WARNING))
+                                    .child(error.to_owned()),
+                            )
                         }),
                     cx,
                 ),
@@ -1666,6 +1725,7 @@ impl PreviewDeck {
             String::new()
         };
         let loaded = !assignment.is_empty();
+        let played = self.performance.active && self.played.contains(&track.id);
         let status = match (&track.media, loaded) {
             (_, true) => assignment,
             (
@@ -1676,6 +1736,7 @@ impl PreviewDeck {
                 _,
             ) => "Missing file".into(),
             (Media::Unavailable { .. }, _) => "Unavailable".into(),
+            (_, false) if played => "Played".into(),
             _ => String::new(),
         };
         let row = div()
@@ -1687,6 +1748,7 @@ impl PreviewDeck {
             .items_center()
             .h_7()
             .text_sm()
+            .when(self.columns.larger_rows(), |row| row.h_9().text_base())
             .px_3()
             .border_b_1()
             .border_color(rgb(LINE))
@@ -1702,6 +1764,9 @@ impl PreviewDeck {
                     .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
                     .child(self.browser.row_number(index).to_string()),
             )
+            .when(!compact && self.inline_preview_visible(), |row| {
+                row.child(self.render_library_cover(track.id))
+            })
             .children(self.columns.table_columns(compact).map(|column| {
                 self.columns
                     .cell(column)
@@ -1709,6 +1774,9 @@ impl PreviewDeck {
                     .truncate()
                     .when(column != SortColumn::Title, |cell| {
                         cell.text_xs().text_color(rgb(MUTED))
+                    })
+                    .when(played && !selected && column == SortColumn::Title, |cell| {
+                        cell.text_color(rgb(MUTED))
                     })
                     .child(column.text(track))
             }))
@@ -1720,7 +1788,13 @@ impl PreviewDeck {
                     div()
                         .w(px(78.0))
                         .text_xs()
-                        .text_color(rgb(if loaded { ACCENT } else { WARNING }))
+                        .text_color(rgb(if loaded {
+                            ACCENT
+                        } else if played {
+                            MUTED
+                        } else {
+                            WARNING
+                        }))
                         .child(status),
                 )
             })
@@ -1793,6 +1867,9 @@ impl Render for PreviewDeck {
                 "PreviewDeck"
             })
             .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
+                if event.button == MouseButton::Left {
+                    deck.finish_performance_resize();
+                }
                 if event.button == MouseButton::Left
                     && (deck.performance.release_bend()
                         | deck.performance.release_pointer_slices()
@@ -1800,6 +1877,23 @@ impl Render for PreviewDeck {
                 {
                     cx.notify();
                 }
+            }))
+            .on_mouse_move(
+                cx.listener(|deck, event: &gpui::MouseMoveEvent, window, cx| {
+                    if deck.resizing_performance {
+                        deck.resize_performance_panel(
+                            event.position.y,
+                            window.viewport_size().height,
+                        );
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_action(
+                cx.listener(|deck, _: &ToggleMixerPanel, _, cx| deck.toggle_workspace_mixer(cx)),
+            )
+            .on_action(cx.listener(|deck, _: &ToggleWaveformPanel, _, cx| {
+                deck.toggle_workspace_waveforms(cx)
             }))
             .on_mouse_up_out(
                 MouseButton::Left,
@@ -1826,7 +1920,7 @@ impl Render for PreviewDeck {
             .on_action(cx.listener(|deck, _: &FocusSearch, window, cx| {
                 if deck.preferences.open {
                     deck.focus_preferences_search(window, cx);
-                } else {
+                } else if !deck.library.split.focus_search_from_table(window, cx) {
                     deck.search.read(cx).focus.focus(window);
                 }
             }))
@@ -1839,7 +1933,7 @@ impl Render for PreviewDeck {
                     || deck.cue_banks.name.read(cx).composing()
                 {
                     cx.propagate();
-                } else {
+                } else if !deck.library.split.focus_table_from_search(window, cx) {
                     deck.table_focus.focus(window);
                 }
             }))
@@ -1891,11 +1985,15 @@ impl Render for PreviewDeck {
         view.when(
             self.performance.active && !self.performance.dual_player_active(),
             |view| {
-                view.child(self.render_performance(
-                    waveform_height,
-                    window.viewport_size().height,
-                    cx,
-                ))
+                let height = window.viewport_size().height;
+                let performance = div()
+                    .id("performance-panel-scroll")
+                    .flex_none()
+                    .when_some(self.performance_height_limit(height), |panel, height| {
+                        panel.max_h(height).overflow_y_scroll()
+                    })
+                    .child(self.render_performance(waveform_height, height, cx));
+                view.child(performance).child(self.performance_divider(cx))
             },
         )
         .when(self.performance.dual_player_active(), |view| {

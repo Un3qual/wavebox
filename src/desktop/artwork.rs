@@ -237,6 +237,7 @@ impl PreviewDeck {
                             loaded.track.show_artwork(cover.clone());
                         }
                         deck.performance.show_track_artwork(id, cover);
+                        deck.invalidate_library_cover(id);
                         deck.library.message = Some("Artwork saved in the catalog".into());
                     }
                     Ok(None) => {}

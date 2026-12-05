@@ -1,13 +1,70 @@
 use std::collections::BTreeSet;
 
 use gpui::{Context, ScrollStrategy, div, prelude::*, rgb};
+use serde::{Deserialize, Serialize};
 
 use crate::{
     MusicalKey, SmartCondition, SmartField, SmartOperator, SmartPlaylistRules, catalog::matching,
 };
 
-use super::{PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows};
-use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, header_button};
+use super::{
+    PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows, load_playlist_rows,
+    playlist_label,
+};
+use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, header_button, preferences};
+
+const CRITERIA_FILE: &str = "related-criteria.json";
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct SavedCriteria {
+    tempo: bool,
+    key: bool,
+    genre: bool,
+    tolerance: u8,
+    ranked: bool,
+}
+
+pub(in crate::desktop) struct RelatedRank {
+    bpm: Option<f64>,
+    key: Option<MusicalKey>,
+    genre: Option<String>,
+    artist: Option<String>,
+}
+
+impl RelatedRank {
+    pub(in crate::desktop) fn score(&self, track: &TrackRow) -> u16 {
+        let tempo = self
+            .bpm
+            .zip(track.bpm)
+            .filter(|(_, bpm)| bpm.is_finite() && *bpm > 0.0)
+            .map_or(0, |(reference, bpm)| {
+                let difference = [bpm / 2.0, bpm, bpm * 2.0]
+                    .into_iter()
+                    .map(|candidate| (candidate / reference - 1.0).abs())
+                    .reduce(f64::min)
+                    .unwrap_or_default();
+                (36.0 - difference * 180.0).clamp(0.0, 36.0).round() as u16
+            });
+        let key = self.key.zip(track.key).map_or(0, |(reference, key)| {
+            if reference == key {
+                32
+            } else if reference.compatible_with(key) {
+                23
+            } else {
+                0
+            }
+        });
+        let same = |a: Option<&str>, b: Option<&str>| {
+            a.zip(b).is_some_and(|(a, b)| {
+                !a.is_empty() && (a.eq_ignore_ascii_case(b) || a.to_lowercase() == b.to_lowercase())
+            })
+        };
+        tempo
+            + key
+            + 23 * u16::from(same(self.genre.as_deref(), track.genre.as_deref()))
+            + 9 * u16::from(same(self.artist.as_deref(), track.artist.as_deref()))
+    }
+}
 
 struct Reference {
     id: TrackId,
@@ -15,6 +72,7 @@ struct Reference {
     bpm: Option<f64>,
     key: Option<MusicalKey>,
     genre: Option<String>,
+    artist: Option<String>,
 }
 
 impl Reference {
@@ -39,6 +97,7 @@ impl Reference {
             bpm,
             key,
             genre: genre.map(str::to_owned),
+            artist: track.artist.clone(),
         })
     }
 }
@@ -57,6 +116,9 @@ pub(in crate::desktop) struct RelatedTracks {
     genre: bool,
     tolerance: u8,
     saved_only: bool,
+    ranked: bool,
+    choose_scope: bool,
+    scope: Option<(i64, BTreeSet<TrackId>)>,
     pairs: BTreeSet<[i64; 2]>,
     previous: TrackSource,
     selected: Option<TrackId>,
@@ -74,6 +136,9 @@ impl RelatedTracks {
             genre,
             tolerance: 5,
             saved_only: !tempo && !key && !genre,
+            ranked: false,
+            choose_scope: false,
+            scope: None,
             pairs: BTreeSet::new(),
             previous,
             selected,
@@ -82,6 +147,38 @@ impl RelatedTracks {
 
     pub(in crate::desktop) fn reference_id(&self) -> TrackId {
         self.reference.id
+    }
+
+    pub(in crate::desktop) fn scope_filter(&self) -> Option<BTreeSet<TrackId>> {
+        self.scope.as_ref().map(|(_, tracks)| tracks.clone())
+    }
+
+    pub(in crate::desktop) fn ranking(&self) -> Option<RelatedRank> {
+        self.ranked.then(|| RelatedRank {
+            bpm: self.reference.bpm,
+            key: self.reference.key,
+            genre: self.reference.genre.clone(),
+            artist: self.reference.artist.clone(),
+        })
+    }
+
+    fn use_saved_criteria(&mut self, criteria: SavedCriteria) {
+        self.tempo = criteria.tempo && self.reference.bpm.is_some();
+        self.key = criteria.key && self.reference.key.is_some();
+        self.genre = criteria.genre && self.reference.genre.is_some();
+        self.tolerance = criteria.tolerance.clamp(1, 50);
+        self.ranked = criteria.ranked;
+        self.saved_only = !self.ranked && !self.tempo && !self.key && !self.genre;
+    }
+
+    fn criteria(&self) -> SavedCriteria {
+        SavedCriteria {
+            tempo: self.tempo,
+            key: self.key,
+            genre: self.genre,
+            tolerance: self.tolerance,
+            ranked: self.ranked,
+        }
     }
 
     pub(super) fn remap_reference(&mut self, merged: &[TrackId], canonical: i64) {
@@ -104,6 +201,15 @@ impl RelatedTracks {
                 (a != b).then_some([a.min(b), a.max(b)])
             })
             .collect();
+        if let Some((_, scope)) = &mut self.scope {
+            let mut affected = false;
+            for track in merged {
+                affected |= scope.remove(track);
+            }
+            if affected {
+                scope.insert(TrackId::Catalog(canonical));
+            }
+        }
     }
 
     pub(in crate::desktop) fn saved_filter(&self) -> Option<BTreeSet<TrackId>> {
@@ -128,7 +234,7 @@ impl RelatedTracks {
     }
 
     pub(in crate::desktop) fn rules(&self) -> SmartPlaylistRules {
-        if self.saved_only {
+        if self.saved_only || self.ranked {
             return SmartPlaylistRules::default();
         }
         let mut conditions = Vec::new();
@@ -269,6 +375,9 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     related.pairs = matching::pairs(&catalog)?;
+                    if let Ok(Some(criteria)) = preferences::read(&catalog, CRITERIA_FILE) {
+                        related.use_saved_criteria(criteria);
+                    }
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                         related,
                         load_collection_rows(&catalog)?,
@@ -279,6 +388,9 @@ impl PreviewDeck {
                 deck.library.busy = false;
                 match result {
                     Ok((related, tracks)) => {
+                        if related.ranked {
+                            deck.browser.sort(None);
+                        }
                         deck.library.open(TrackSource::Related);
                         deck.library.related = Some(related);
                         deck.replace_tracks("Related Tracks".into(), tracks, cx);
@@ -342,11 +454,55 @@ impl PreviewDeck {
                 related.reference_id(),
                 related.rules(),
                 related.saved_filter(),
+                related.scope_filter(),
+                related.ranking(),
             );
             if let Some(row) = self.browser.selected_visible() {
                 self.scroll.scroll_to_item(row, ScrollStrategy::Top);
             }
         }
+        cx.notify();
+    }
+
+    fn set_related_scope(&mut self, id: Option<i64>, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let Some(related) = &mut self.library.related else {
+            return;
+        };
+        related.choose_scope = false;
+        let Some(id) = id else {
+            related.scope = None;
+            self.refresh_related_tracks(cx);
+            return;
+        };
+        let catalog = self.library.path.clone();
+        self.library.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    load_playlist_rows(&catalog, id, true)
+                        .map(|tracks| tracks.into_iter().map(|track| track.id).collect())
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(tracks) => {
+                        if let Some(related) = &mut deck.library.related {
+                            related.scope = Some((id, tracks));
+                        }
+                    }
+                    Err(error) => {
+                        deck.library.message = Some(format!("Could not open scope: {error}"))
+                    }
+                }
+                deck.refresh_related_tracks(cx);
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -427,6 +583,19 @@ impl PreviewDeck {
             ("related-key", "Compatible key", Criterion::Key),
             ("related-genre", "Same genre", Criterion::Genre),
         ];
+        let scope_name = related
+            .scope
+            .as_ref()
+            .and_then(|(id, _)| {
+                self.library
+                    .playlists
+                    .iter()
+                    .find(|playlist| playlist.id == *id)
+            })
+            .map_or_else(
+                || "Entire collection".to_owned(),
+                |playlist| playlist_label(&playlist.path),
+            );
         panel
             .child(
                 div()
@@ -462,12 +631,95 @@ impl PreviewDeck {
                         }),
                     )),
             )
+            .when(related.choose_scope, |panel| {
+                panel.child(
+                    div()
+                        .id("related-scope-playlists")
+                        .max_h(gpui::px(124.0))
+                        .overflow_y_scroll()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            library_row(("scope-collection", 0), "Entire collection".into())
+                                .on_click(
+                                    cx.listener(|deck, _, _, cx| deck.set_related_scope(None, cx)),
+                                ),
+                        )
+                        .children(
+                            self.library
+                                .playlists
+                                .iter()
+                                .filter(|playlist| !playlist.is_collection())
+                                .map(|playlist| {
+                                    let id = playlist.id;
+                                    library_row(
+                                        ("related-scope", id as usize),
+                                        playlist_label(&playlist.path).into(),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |deck, _, _, cx| deck.set_related_scope(Some(id), cx),
+                                    ))
+                                }),
+                        ),
+                )
+            })
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
                     .gap_1()
+                    .child(
+                        header_button("related-choose-scope", format!("Scope · {scope_name}"))
+                            .h_6()
+                            .px_2()
+                            .max_w_56()
+                            .truncate()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if let Some(related) = &mut deck.library.related {
+                                    related.choose_scope = !related.choose_scope;
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        header_button("related-rank-tracks", "Suggestions")
+                            .h_6()
+                            .px_2()
+                            .when(related.ranked, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if let Some(related) = &mut deck.library.related {
+                                    related.ranked = !related.ranked;
+                                    related.saved_only = false;
+                                    if related.ranked {
+                                        deck.browser.sort(None);
+                                    }
+                                }
+                                deck.refresh_related_tracks(cx);
+                            })),
+                    )
+                    .child(
+                        header_button("related-save-criteria", "Save criteria")
+                            .h_6()
+                            .px_2()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if let Some(related) = &deck.library.related {
+                                    deck.library.message = Some(
+                                        match preferences::write(
+                                            &deck.library.path,
+                                            CRITERIA_FILE,
+                                            &related.criteria(),
+                                        ) {
+                                            Ok(()) => "Related Tracks criteria saved".to_owned(),
+                                            Err(error) => {
+                                                format!("Could not save criteria: {error}")
+                                            }
+                                        },
+                                    );
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         header_button("related-saved-only", "Saved matches")
                             .h_6()
@@ -476,6 +728,7 @@ impl PreviewDeck {
                             .on_click(cx.listener(|deck, _, _, cx| {
                                 if let Some(related) = &mut deck.library.related {
                                     related.saved_only = !related.saved_only;
+                                    related.ranked = false;
                                 }
                                 deck.refresh_related_tracks(cx);
                             })),
@@ -529,39 +782,45 @@ impl PreviewDeck {
                                     .h_6()
                                     .px_2()
                                     .when(
-                                        related.enabled(criterion) && !related.saved_only,
+                                        related.enabled(criterion)
+                                            && !related.saved_only
+                                            && !related.ranked,
                                         |button| button.bg(rgb(SELECTED)),
                                     )
                                     .on_click(cx.listener(move |deck, _, _, cx| {
                                         if let Some(related) = &mut deck.library.related {
                                             related.saved_only = false;
+                                            related.ranked = false;
                                             related.toggle(criterion);
                                         }
                                         deck.refresh_related_tracks(cx);
                                     }))
                             }),
                     )
-                    .when(related.tempo && !related.saved_only, |row| {
-                        row.children([3, 5, 10].into_iter().map(|tolerance| {
-                            header_button(
-                                ("related-bpm-window", usize::from(tolerance)),
-                                format!("±{tolerance}%"),
-                            )
-                            .h_6()
-                            .px_2()
-                            .when(related.tolerance == tolerance, |button| {
-                                button.bg(rgb(SELECTED))
-                            })
-                            .on_click(cx.listener(
-                                move |deck, _, _, cx| {
-                                    if let Some(related) = &mut deck.library.related {
-                                        related.tolerance = tolerance;
-                                    }
-                                    deck.refresh_related_tracks(cx);
-                                },
-                            ))
-                        }))
-                    }),
+                    .when(
+                        related.tempo && !related.saved_only && !related.ranked,
+                        |row| {
+                            row.children([3, 5, 10].into_iter().map(|tolerance| {
+                                header_button(
+                                    ("related-bpm-window", usize::from(tolerance)),
+                                    format!("±{tolerance}%"),
+                                )
+                                .h_6()
+                                .px_2()
+                                .when(related.tolerance == tolerance, |button| {
+                                    button.bg(rgb(SELECTED))
+                                })
+                                .on_click(cx.listener(
+                                    move |deck, _, _, cx| {
+                                        if let Some(related) = &mut deck.library.related {
+                                            related.tolerance = tolerance;
+                                        }
+                                        deck.refresh_related_tracks(cx);
+                                    },
+                                ))
+                            }))
+                        },
+                    ),
             )
     }
 }
@@ -569,6 +828,41 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::Browser;
+
+    #[test]
+    fn ranked_suggestions_use_half_tempo_and_key_inside_the_selected_playlist() {
+        let [mut anchor, mut same, mut other] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        anchor.id = TrackId::Catalog(1);
+        same.id = TrackId::Catalog(2);
+        other.id = TrackId::Catalog(3);
+        anchor.key = MusicalKey::parse_camelot("8A");
+        same.key = anchor.key;
+        same.bpm = Some(60.0);
+        other.bpm = Some(130.0);
+        let reference = Reference::from_track(&anchor, anchor.key).unwrap();
+        let mut related = RelatedTracks::new(reference, TrackSource::AllTracks, None);
+        related.ranked = true;
+        let mut browser = Browser::default();
+        browser.replace_related(
+            vec![anchor, other, same],
+            related.reference_id(),
+            related.rules(),
+            None,
+            None,
+            related.ranking(),
+        );
+        assert_eq!(browser.matches, [2, 1]);
+        browser.filter_related(
+            related.reference_id(),
+            related.rules(),
+            None,
+            Some(BTreeSet::from([TrackId::Catalog(3)])),
+            related.ranking(),
+        );
+        assert_eq!(browser.matches, [1]);
+    }
 
     #[test]
     fn related_reference_uses_available_criteria_and_keeps_a_visible_rule() {

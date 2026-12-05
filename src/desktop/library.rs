@@ -7,6 +7,7 @@ mod link;
 mod local;
 mod m3u;
 mod migration;
+mod navigation;
 mod palette;
 mod queue;
 mod related;
@@ -31,6 +32,8 @@ use crate::{
 };
 
 use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackId, TrackRow};
+pub(super) use navigation::Category;
+pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,6 +61,7 @@ pub(super) struct Library {
     pub(super) organizer: local::Organizer,
     palette: palette::PlaylistPalette,
     queue: queue::SetQueue,
+    navigation: navigation::Navigation,
     queue_focus: FocusHandle,
     link: link::LinkDiscovery,
     #[cfg(target_os = "macos")]
@@ -130,6 +134,7 @@ impl Library {
             analysis: analysis::BatchAnalysis::default(),
             split: split::SplitBrowser::new(cx),
             strips: strips::PreviewStrips::default(),
+            navigation: navigation::Navigation::default(),
             track_menu: None,
             collapsed_folders: HashSet::new(),
         }
@@ -580,10 +585,13 @@ impl PreviewDeck {
                             row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                         })
                         .on_click(cx.listener(|deck, _, window, cx| {
+                            deck.clear_collection_focus();
                             deck.open_all_tracks(cx);
                             deck.table_focus.focus(window);
                         })),
                 )
+                .child(self.pinned_rows(cx))
+                .child(self.category_panel(cx))
                 .child(self.related_tracks_row(cx))
                 .when(!self.performance.active, |sidebar| {
                     sidebar.child(self.local_files_row(cx))
@@ -606,10 +614,15 @@ impl PreviewDeck {
                     if shown_folders.insert(key.clone()) {
                         let marker = if collapsed { "▸" } else { "▾" };
                         let title = format!("{marker} {}", playlist.path[depth - 1]);
+                        let pin = navigation::Pin::Folder {
+                            source: Some(key.0.clone()),
+                            path: key.1.clone(),
+                        };
                         content = content.child(
                             library_row(("playlist-folder", shown_folders.len()), title.into())
                                 .pl(px(8.0 + (depth - 1).min(5) as f32 * 9.0))
                                 .text_color(rgb(MUTED))
+                                .child(self.pin_button(pin, cx))
                                 .on_click(cx.listener(move |deck, _, _, cx| {
                                     if !deck.library.collapsed_folders.remove(&key) {
                                         deck.library.collapsed_folders.insert(key.clone());
@@ -636,9 +649,11 @@ impl PreviewDeck {
                         .into_owned()
                 });
                 let title = playlist.path.last().map_or("Collection", String::as_str);
-                let row = library_row(("saved-playlist", id as usize), title.to_owned().into()).pl(
-                    px(8.0 + playlist.path.len().saturating_sub(1).min(5) as f32 * 9.0),
-                );
+                let row = library_row(("saved-playlist", id as usize), title.to_owned().into())
+                    .pl(px(
+                        8.0 + playlist.path.len().saturating_sub(1).min(5) as f32 * 9.0
+                    ))
+                    .child(self.pin_button(navigation::Pin::Playlist(id), cx));
                 content = content.child(
                     row.when_some(source, |row, source| {
                         row.h_11()

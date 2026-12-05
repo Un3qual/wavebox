@@ -11,8 +11,8 @@ use super::{
     track_actions::{DragPane, TrackDrag},
 };
 use crate::desktop::{
-    Browser, LINE, LoadTrack, MUTED, NextTrack, PreviousTrack, SELECTED, SURFACE, SelectGesture,
-    SortColumn, header_button,
+    ACCENT, AuditionTrack, Browser, LINE, LoadTrack, MUTED, NextTrack, PreviousTrack, SELECTED,
+    SURFACE, SelectGesture, SortColumn, header_button,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -84,6 +84,30 @@ impl SplitBrowser {
 
     pub(in crate::desktop) fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
         self.open && self.search.read(cx).focus.is_focused(window)
+    }
+
+    pub(in crate::desktop) fn focus_search_from_table(
+        &self,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> bool {
+        if !self.open || !self.focus.is_focused(window) {
+            return false;
+        }
+        self.search.read(cx).focus.focus(window);
+        true
+    }
+
+    pub(in crate::desktop) fn focus_table_from_search(
+        &self,
+        window: &mut Window,
+        cx: &gpui::App,
+    ) -> bool {
+        if !self.search_focused(window, cx) {
+            return false;
+        }
+        self.focus.focus(window);
+        true
     }
 
     pub(in crate::desktop) fn search_composing(&self, cx: &gpui::App) -> bool {
@@ -272,6 +296,28 @@ impl PreviewDeck {
         }
     }
 
+    fn audition_split_track(&mut self, cx: &mut Context<Self>) {
+        let browser = &self.library.split.browser;
+        let Some(track) = browser
+            .selected
+            .and_then(|index| browser.tracks.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.performance.active {
+            self.audition_on_headphones(track.id, &track.media, None, cx);
+        } else if self
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.track.id == track.id)
+        {
+            self.toggle(cx);
+        } else {
+            self.load_inline_preview(track, 0.0, cx);
+        }
+    }
+
     fn move_split_selection(&mut self, direction: isize, extend: bool, cx: &mut Context<Self>) {
         self.use_split_track_inspector(true);
         let split = &mut self.library.split;
@@ -392,15 +438,22 @@ impl PreviewDeck {
                 )
                 .child(
                     div()
+                        .id("split-table-focus")
                         .flex_1()
                         .min_h_0()
                         .flex()
                         .flex_col()
                         .key_context("TrackTable")
                         .track_focus(&split.focus)
+                        .focus(|style| style.border_color(rgb(ACCENT)))
+                        .border_l_1()
+                        .border_color(rgb(LINE))
                         .on_action(
                             cx.listener(|deck, _: &LoadTrack, _, cx| deck.load_split_track(cx)),
                         )
+                        .on_action(cx.listener(|deck, _: &AuditionTrack, _, cx| {
+                            deck.audition_split_track(cx)
+                        }))
                         .on_action(cx.listener(|deck, _: &PreviousTrack, _, cx| {
                             deck.move_split_selection(-1, false, cx)
                         }))
@@ -632,6 +685,7 @@ impl PreviewDeck {
             .id(("split-track-row", index))
             .w_full()
             .h_7()
+            .when(self.columns.larger_rows(), |row| row.h_9().text_base())
             .px_3()
             .flex()
             .items_center()
@@ -711,7 +765,7 @@ impl PreviewDeck {
                 }),
             );
         row.when(
-            matches!(track.id, crate::desktop::TrackId::Catalog(_)) && !self.performance.active,
+            matches!(track.id, crate::desktop::TrackId::Catalog(_)),
             |row| {
                 row.on_drag(
                     TrackDrag::for_row(

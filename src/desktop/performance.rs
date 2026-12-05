@@ -477,6 +477,14 @@ impl Performance {
         })
     }
 
+    pub(super) fn session_plays(&self, external: bool) -> impl Iterator<Item = TrackId> + '_ {
+        self.recording_tracks(external)
+            .into_iter()
+            .enumerate()
+            .filter(|(side, _)| !self.channels[*side].cue.auditioning())
+            .filter_map(|(_, track)| track.map(|row| row.id))
+    }
+
     fn replace_track(
         &mut self,
         side: Side,
@@ -758,6 +766,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         if self.performance.active != enabled {
+            self.stop_library_audition();
             self.cue_banks.playback_generation = self.cue_banks.playback_generation.wrapping_add(1);
             self.wave_pointer = None;
             if self.performance.active {
@@ -781,6 +790,19 @@ impl PreviewDeck {
 
     pub(super) fn load_performance(&mut self, side: Side, cx: &mut Context<Self>) {
         self.load_performance_track(side, self.selected_track(), cx);
+    }
+
+    pub(super) fn load_dropped_performance_track(
+        &mut self,
+        side: Side,
+        track: TrackRow,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.performance.channels[side as usize].allow_load() {
+            cx.notify();
+            return;
+        }
+        self.load_performance_track(side, Some(track), cx);
     }
 
     pub(super) fn load_performance_track(
@@ -1400,7 +1422,7 @@ impl PreviewDeck {
                         .loaded
                         .as_ref()
                         .map_or("Empty", |loaded| &loaded.track.title);
-                    div()
+                    let deck = div()
                         .id(("browse-deck", side as usize))
                         .flex_1()
                         .min_w_0()
@@ -1445,9 +1467,61 @@ impl PreviewDeck {
                                     div().min_w_0().truncate().text_xs().child(title.to_owned()),
                                 ),
                         )
-                        .child(self.render_deck_overview(side, cx))
+                        .child(self.render_compact_deck_overview(side, cx));
+                    self.deck_drop_target(deck, side, playing, cx)
                 }),
         )
+    }
+
+    fn render_compact_deck_overview(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+        let channel = &self.performance.channels[side as usize];
+        let row = div().flex().items_center().gap_2().h_4().child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(self.render_deck_overview(side, cx)),
+        );
+        if let Some(error) = channel.error.as_deref() {
+            return row.child(
+                div()
+                    .max_w_40()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .child(error.to_owned()),
+            );
+        }
+        row.when_some(channel.loaded.as_ref(), |deck, loaded| {
+            let frame = channel.transport.frame();
+            let time = loaded.audio.duration_at(frame);
+            let left = loaded
+                .audio
+                .duration_at(loaded.audio.frames.saturating_sub(frame));
+            let tempo = loaded
+                .preparation
+                .as_deref()
+                .and_then(|prep| bpm_at(&prep.grid, time.as_micros() as i64))
+                .or(loaded.track.bpm)
+                .map(|bpm| format!("{:.1}", bpm * f64::from(self.performance.speed(side))));
+            let key = self.performance.sounding_key(side);
+            deck.child(
+                div()
+                    .flex()
+                    .gap_1p5()
+                    .min_w_0()
+                    .max_w(gpui::relative(0.68))
+                    .overflow_hidden()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .font_family("Menlo")
+                    .child(format!("{} −{}", clock(time, false), clock(left, false)))
+                    .children(tempo)
+                    .children(key.map(|key| key.to_string()))
+                    .when(channel.transport.loop_frames().is_some(), |status| {
+                        status.child(div().text_color(rgb(ACCENT)).child("LOOP"))
+                    }),
+            )
+        })
     }
 
     pub(super) fn render_performance(
@@ -1877,6 +1951,7 @@ impl PreviewDeck {
             .when(compact, |panel| panel.gap(px(2.0)).py_1())
             .px_3()
             .when(!compact, |panel| panel.py_2());
+        let panel = self.deck_drop_target(panel, side, channel.transport.is_playing(), cx);
         let Some(loaded) = loaded else {
             return panel.child(title.h(px(36.0))).when_some(
                 channel

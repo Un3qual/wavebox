@@ -16,7 +16,10 @@ use rodio::{Decoder, Source as _};
 
 use super::PreviewDeck;
 use crate::desktop::{
-    ACCENT, Icon, LINE, MUTED, Media, SELECTED, TrackId, WELL, header_button, icon_button,
+    ACCENT, Icon, LINE, MUTED, Media, SELECTED, TrackId, WELL,
+    artwork::{CoverSlot, artwork_thumbnail},
+    audio::{OutputRoute, PreviewAudio, Transport, frame_at},
+    header_button, icon_button,
 };
 
 pub(in crate::desktop) const STRIP_WIDTH: f32 = 120.0;
@@ -102,6 +105,11 @@ pub(in crate::desktop) struct PreviewStrips {
     cache: BTreeMap<TrackId, (Source, Option<Strip>)>,
     order: VecDeque<TrackId>,
     loading: Option<gpui::Task<()>>,
+    covers: BTreeMap<TrackId, CoverSlot>,
+    cover_order: VecDeque<TrackId>,
+    audition: Option<(TrackId, PreviewAudio, Transport)>,
+    loading_audition: Option<gpui::Task<()>>,
+    audition_error: Option<String>,
 }
 
 impl PreviewStrips {
@@ -120,7 +128,7 @@ impl PreviewStrips {
 
 impl PreviewDeck {
     pub(in crate::desktop) fn inline_preview_visible(&self) -> bool {
-        !self.performance.active && self.library.strips.open
+        self.library.strips.open
     }
 
     pub(in crate::desktop) fn inline_preview_toggle(
@@ -133,6 +141,9 @@ impl PreviewDeck {
             .when(self.library.strips.open, |button| button.bg(rgb(SELECTED)))
             .on_click(cx.listener(|deck, _, _, cx| {
                 deck.library.strips.open = !deck.library.strips.open;
+                if !deck.library.strips.open {
+                    deck.stop_library_audition();
+                }
                 cx.notify();
             }))
     }
@@ -142,7 +153,28 @@ impl PreviewDeck {
         visible: Range<usize>,
         cx: &mut Context<Self>,
     ) {
-        if !self.inline_preview_visible() || self.library.strips.loading.is_some() {
+        if !self.inline_preview_visible() {
+            return;
+        }
+        for visible in visible.clone().take(CACHE_SIZE) {
+            let Some(&index) = self.browser.matches.get(visible) else {
+                break;
+            };
+            let id = self.browser.tracks[index].id;
+            if !self.library.strips.covers.contains_key(&id)
+                && let Some(cover) = self.request_track_artwork(id, cx)
+            {
+                let strips = &mut self.library.strips;
+                strips.covers.insert(id, cover);
+                strips.cover_order.push_back(id);
+                if strips.cover_order.len() > CACHE_SIZE
+                    && let Some(old) = strips.cover_order.pop_front()
+                {
+                    strips.covers.remove(&old);
+                }
+            }
+        }
+        if self.library.strips.loading.is_some() {
             return;
         }
         let Some((id, source)) = visible
@@ -196,13 +228,22 @@ impl PreviewDeck {
                     .filter(|_| source.matches(&track.media))
                     .cloned()
             });
-        let loaded = self
-            .loaded
-            .as_ref()
-            .filter(|loaded| loaded.track.id == track.id);
-        let playing = loaded.is_some() && self.transport.is_playing();
+        let playback = if self.performance.active {
+            self.library
+                .strips
+                .audition
+                .as_ref()
+                .filter(|(id, _, _)| *id == track.id)
+                .map(|(_, audio, transport)| (audio, transport))
+        } else {
+            self.loaded
+                .as_ref()
+                .filter(|loaded| loaded.track.id == track.id)
+                .map(|loaded| (&loaded.audio, &self.transport))
+        };
+        let playing = playback.is_some_and(|(_, transport)| transport.is_playing());
         let progress =
-            loaded.map(|loaded| self.transport.frame() as f32 / loaded.audio.frames as f32);
+            playback.map(|(audio, transport)| transport.frame() as f32 / audio.frames as f32);
         let playable = matches!(track.media, Media::Fixture(_) | Media::Local(_));
         let wave_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let target_bounds = wave_bounds.clone();
@@ -284,6 +325,54 @@ impl PreviewDeck {
             })
     }
 
+    pub(in crate::desktop) fn render_library_cover(&self, id: TrackId) -> impl IntoElement {
+        let cover = self
+            .library
+            .strips
+            .covers
+            .get(&id)
+            .and_then(|slot| slot.get())
+            .and_then(|art| art.clone());
+        div().w_6().flex_none().when_some(cover, |slot, cover| {
+            slot.child(artwork_thumbnail(cover, 19.0))
+        })
+    }
+
+    pub(in crate::desktop) fn invalidate_library_cover(&mut self, id: TrackId) {
+        self.library.strips.covers.remove(&id);
+        self.library
+            .strips
+            .cover_order
+            .retain(|cached| *cached != id);
+    }
+
+    pub(in crate::desktop) fn stop_library_audition(&mut self) {
+        if let Some((_, _, mut transport)) = self.library.strips.audition.take() {
+            transport.park();
+        }
+        self.library.strips.loading_audition = None;
+        self.library.strips.audition_error = None;
+    }
+
+    pub(in crate::desktop) fn library_audition_error(&self) -> Option<&str> {
+        self.library.strips.audition_error.as_deref()
+    }
+
+    pub(in crate::desktop) fn tick_library_audition(&mut self) -> bool {
+        self.library
+            .strips
+            .audition
+            .as_mut()
+            .is_some_and(|(_, audio, transport)| transport.tick(audio.frames))
+    }
+
+    pub(in crate::desktop) fn audition_selected_track(&mut self, cx: &mut Context<Self>) {
+        if let Some(index) = self.browser.selected {
+            self.library.strips.open = true;
+            self.audition_inline(index, self.browser.generation, None, cx);
+        }
+    }
+
     fn audition_inline(
         &mut self,
         index: usize,
@@ -299,6 +388,10 @@ impl PreviewDeck {
             return;
         }
         let track = &self.browser.tracks[index];
+        if self.performance.active {
+            self.audition_on_headphones(track.id, &track.media.clone(), fraction, cx);
+            return;
+        }
         if self
             .loaded
             .as_ref()
@@ -313,6 +406,75 @@ impl PreviewDeck {
         } else {
             self.load_inline_preview(track.clone(), fraction.unwrap_or(0.0), cx);
         }
+    }
+
+    pub(super) fn audition_on_headphones(
+        &mut self,
+        id: TrackId,
+        media: &Media,
+        fraction: Option<f32>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.output.route() != OutputRoute::Headphones {
+            self.library.strips.audition_error =
+                Some("Select Master + headphones to preview during Performance".into());
+            cx.notify();
+            return;
+        }
+        if let Some((_, audio, transport)) = self
+            .library
+            .strips
+            .audition
+            .as_mut()
+            .filter(|(current, _, _)| *current == id)
+        {
+            let result = if let Some(fraction) = fraction {
+                transport.launch(
+                    frame_at(fraction, audio.frames).min(audio.frames.saturating_sub(1)),
+                    audio,
+                    &mut self.output,
+                )
+            } else {
+                transport.toggle(audio, &mut self.output)
+            };
+            self.library.strips.audition_error =
+                result.err().map(|error| format!("Preview failed: {error}"));
+            cx.notify();
+            return;
+        }
+        let Some(source) = Source::from_media(media) else {
+            return;
+        };
+        self.stop_library_audition();
+        self.library.strips.loading_audition = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    match source {
+                        Source::Fixture(tone) => Ok(PreviewAudio::fixture(tone)),
+                        Source::Local(path) => PreviewAudio::from_file(&path),
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.strips.loading_audition = None;
+                if !deck.performance.active || deck.output.route() != OutputRoute::Headphones {
+                    return;
+                }
+                let result = result.and_then(|audio| {
+                    let mut transport = Transport::for_library_audition();
+                    let frame = frame_at(fraction.unwrap_or_default(), audio.frames)
+                        .min(audio.frames.saturating_sub(1));
+                    transport.launch(frame, &audio, &mut deck.output)?;
+                    deck.library.strips.audition = Some((id, audio, transport));
+                    Ok(())
+                });
+                deck.library.strips.audition_error =
+                    result.err().map(|error| format!("Preview failed: {error}"));
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 }
 
