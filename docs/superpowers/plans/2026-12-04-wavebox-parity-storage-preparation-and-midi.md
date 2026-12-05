@@ -56,8 +56,9 @@ on each deck’s grid. **Play both** and **Pause both** are available
 with either link setting.
 
 In **Preparation → Phrases**, review 32-beat guides based on the current
-beatgrid. **Import labels…** accepts UTF-8 text with three tab-separated
-columns per row. Enter the start and end in seconds and begin the label
+beatgrid. **Find audio changes** suggests bar boundaries where the
+loaded waveform shows a sustained rise or drop in level. **Import
+labels…** accepts UTF-8 text with three tab-separated columns per row. Enter the start and end in seconds and begin the label
 with `Phrase:` or `Vocal:`. For a point, use the same time in both
 columns.
 

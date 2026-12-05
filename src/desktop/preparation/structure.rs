@@ -1,3 +1,7 @@
+mod transitions;
+
+use transitions::{AudioChange, audio_changes};
+
 use std::{collections::HashSet, fs::File, io::Read, path::Path, sync::Arc};
 
 use gpui::{Context, PathPromptOptions, canvas, div, fill, prelude::*, px, rgb, uniform_list};
@@ -24,12 +28,20 @@ const MAX_LABELS: usize = 256;
 const MAX_FILE_BYTES: u64 = 128 * 1024;
 const PHRASE_COLOR: u32 = 0x8ec8e4;
 const VOCAL_COLOR: u32 = 0xc4a5ff;
+const AUDIO_CHANGE_COLOR: u32 = 0xecc879;
 
 #[derive(Default)]
 pub(super) struct StructureEditor {
     labels: Arc<[StructureLabel]>,
     ready: bool,
     busy: bool,
+    analysis: Option<AudioAnalysis>,
+    analyzing: bool,
+}
+
+struct AudioAnalysis {
+    grid: Vec<GridAnchor>,
+    changes: Arc<[AudioChange]>,
 }
 
 fn parse_labels(text: &str, duration_us: i64) -> Result<Vec<StructureLabel>> {
@@ -112,17 +124,20 @@ struct PhraseGuide {
     full: bool,
 }
 
+fn first_boundary(grid: &BeatGrid<'_>, width: i32) -> Option<f64> {
+    let first = grid.phrase_start(0.0, width)?;
+    if first < 0.0 {
+        grid.offset(first, width, true)
+    } else {
+        Some(first)
+    }
+}
+
 fn phrase_guides(anchors: &[GridAnchor], duration_us: i64) -> Vec<PhraseGuide> {
     let grid = BeatGrid(anchors);
-    let Some(mut phrase) = grid.phrase_start(0.0, PHRASE_BEATS) else {
+    let Some(mut phrase) = first_boundary(&grid, PHRASE_BEATS) else {
         return Vec::new();
     };
-    if phrase < -0.5 {
-        let Some(next) = grid.offset(phrase, PHRASE_BEATS, true) else {
-            return Vec::new();
-        };
-        phrase = next;
-    }
     let mut guides = Vec::new();
     while guides.len() < MAX_GUIDES
         && phrase.is_finite()
@@ -154,9 +169,27 @@ fn phrase_guides(anchors: &[GridAnchor], duration_us: i64) -> Vec<PhraseGuide> {
     guides
 }
 
+#[derive(Clone, Copy)]
+enum CueSource {
+    Imported(LabelKind),
+    Audio,
+    Grid,
+}
+
+impl CueSource {
+    fn badge(self) -> Option<(&'static str, u32)> {
+        match self {
+            Self::Imported(LabelKind::Phrase) => Some(("Phrase label", PHRASE_COLOR)),
+            Self::Imported(LabelKind::Vocal) => Some(("Vocal label", VOCAL_COLOR)),
+            Self::Audio => Some(("Audio change", AUDIO_CHANGE_COLOR)),
+            Self::Grid => None,
+        }
+    }
+}
+
 struct CueSuggestion {
     name: String,
-    kind: Option<LabelKind>,
+    source: CueSource,
     start_us: i64,
     end_us: i64,
     can_save: bool,
@@ -165,6 +198,7 @@ struct CueSuggestion {
 fn cue_suggestions(
     guides: &[PhraseGuide],
     labels: &[StructureLabel],
+    audio_changes: &[AudioChange],
     marks: &[PositionMark],
     duration_us: i64,
 ) -> Vec<CueSuggestion> {
@@ -178,12 +212,31 @@ fn cue_suggestions(
         .filter(|label| label.start_us < duration_us)
         .map(|label| CueSuggestion {
             name: label.name.clone(),
-            kind: Some(label.kind),
+            source: CueSource::Imported(label.kind),
             start_us: label.start_us,
             end_us: label.end_us.min(duration_us),
             can_save: positions.insert(label.start_us),
         })
         .collect();
+    for change in audio_changes {
+        if !suggestions
+            .iter()
+            .any(|suggestion| suggestion.start_us == change.start_us)
+        {
+            suggestions.push(CueSuggestion {
+                name: if change.rises {
+                    "Level rise"
+                } else {
+                    "Level drop"
+                }
+                .into(),
+                source: CueSource::Audio,
+                start_us: change.start_us,
+                end_us: change.start_us,
+                can_save: positions.insert(change.start_us),
+            });
+        }
+    }
     for (name, guide) in [
         ("First grid phrase", guides.first()),
         (
@@ -198,7 +251,7 @@ fn cue_suggestions(
         {
             suggestions.push(CueSuggestion {
                 name: name.into(),
-                kind: None,
+                source: CueSource::Grid,
                 start_us: guide.start_us,
                 end_us: guide.start_us,
                 can_save: positions.insert(guide.start_us),
@@ -317,6 +370,58 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    fn find_audio_changes(&mut self, cx: &mut Context<Self>) {
+        if self.editor.structure.analyzing || self.load.is_some() {
+            return;
+        }
+        let Some(loaded) = self.loaded.as_ref() else {
+            return;
+        };
+        let Some(prep) = loaded
+            .preparation
+            .as_ref()
+            .filter(|prep| !prep.grid.is_empty())
+        else {
+            return;
+        };
+        let waveform = loaded.audio.waveform.clone();
+        let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros() as i64;
+        let grid = prep.grid.clone();
+        let generation = self.editor.generation;
+        self.editor.structure.analyzing = true;
+        self.editor.notice = None;
+        cx.spawn(async move |view, cx| {
+            let analysis = cx
+                .background_executor()
+                .spawn(async move {
+                    let changes = audio_changes(&grid, duration_us, &waveform);
+                    AudioAnalysis {
+                        grid,
+                        changes: changes.into(),
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                if generation == deck.editor.generation {
+                    deck.editor.structure.analyzing = false;
+                    if deck
+                        .preparation()
+                        .is_some_and(|prep| prep.grid == analysis.grid)
+                    {
+                        if analysis.changes.is_empty() {
+                            deck.editor.notice =
+                                Some("No sustained level changes found at bar boundaries".into());
+                        }
+                        deck.editor.structure.analysis = Some(analysis);
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn accept_structure_cue(&mut self, position: i64, name: String, cx: &mut Context<Self>) {
         let Some(prep) = self.preparation() else {
             return;
@@ -355,7 +460,13 @@ impl PreviewDeck {
         let editor = &self.editor.structure;
         let labels = editor.labels.clone();
         let guides = phrase_guides(&prep.grid, duration_us);
-        let rows = cue_suggestions(&guides, &labels, &prep.marks, duration_us);
+        let changes = editor
+            .analysis
+            .as_ref()
+            .filter(|analysis| prep.grid == analysis.grid)
+            .map(|analysis| analysis.changes.clone())
+            .unwrap_or_default();
+        let rows = cue_suggestions(&guides, &labels, &changes, &prep.marks, duration_us);
         let import_label = if labels.is_empty() {
             "Import labels…"
         } else {
@@ -363,6 +474,7 @@ impl PreviewDeck {
         };
         let can_import = editor.ready && !editor.busy && self.load.is_none();
         let can_save = !self.editor.saving && self.load.is_none();
+        let can_analyze = !prep.grid.is_empty() && !editor.analyzing && self.load.is_none();
         let header = div()
             .flex()
             .items_center()
@@ -377,7 +489,25 @@ impl PreviewDeck {
                     }),
             )
             .child(
+                header_button(
+                    "structure-find-audio-changes",
+                    if editor.analyzing {
+                        "Finding audio changes…"
+                    } else {
+                        "Find audio changes"
+                    },
+                )
+                .h_6()
+                .text_xs()
+                .when(!can_analyze, |button| button.opacity(0.45).cursor_default())
+                .when(can_analyze, |button| {
+                    button.on_click(cx.listener(|deck, _, _, cx| deck.find_audio_changes(cx)))
+                }),
+            )
+            .child(
                 div()
+                    .min_w_0()
+                    .truncate()
                     .text_xs()
                     .text_color(rgb(MUTED))
                     .child(if editor.busy {
@@ -424,6 +554,17 @@ impl PreviewDeck {
                                         area.cross_extent(),
                                     ),
                                     rgb(MUTED),
+                                ));
+                            }
+                            for change in changes.iter() {
+                                window.paint_quad(fill(
+                                    area.region(
+                                        mark(change.start_us),
+                                        area.cross_extent() - px(5.0),
+                                        px(2.0),
+                                        px(5.0),
+                                    ),
+                                    rgb(AUDIO_CHANGE_COLOR),
                                 ));
                             }
                             for label in labels.iter().filter(|label| label.start_us < duration_us)
@@ -476,11 +617,7 @@ impl PreviewDeck {
                                         .items_center()
                                         .gap_2()
                                         .text_xs()
-                                        .when_some(row.kind, |div, kind| {
-                                            let (label, color) = match kind {
-                                                LabelKind::Phrase => ("Phrase", PHRASE_COLOR),
-                                                LabelKind::Vocal => ("Vocal", VOCAL_COLOR),
-                                            };
+                                        .when_some(row.source.badge(), |div, (label, color)| {
                                             div.child(
                                                 gpui::div().text_color(rgb(color)).child(label),
                                             )
@@ -570,7 +707,7 @@ mod tests {
         assert!(structure::save(&catalog, id, &[], &labels[..1]).is_err());
         let mut prep = crate::catalog_track_preparation(&catalog, id)?;
         assert!(prep.marks.is_empty());
-        let suggestions = cue_suggestions(&[], &labels, &prep.marks, 12_000_000);
+        let suggestions = cue_suggestions(&[], &labels, &[], &prep.marks, 12_000_000);
         assert_eq!(
             suggestions
                 .iter()
@@ -587,9 +724,9 @@ mod tests {
                 after: &prep.marks,
             },
         )?;
-        let suggestions = cue_suggestions(&[], &labels, &prep.marks, 12_000_000);
+        let suggestions = cue_suggestions(&[], &labels, &[], &prep.marks, 12_000_000);
         assert!(!suggestions[1].can_save);
-        let shorter_media = cue_suggestions(&[], &labels, &prep.marks, 7_000_000);
+        let shorter_media = cue_suggestions(&[], &labels, &[], &prep.marks, 7_000_000);
         assert_eq!(shorter_media.len(), 1);
         assert_eq!(shorter_media[0].start_us, 0);
         Ok(())
@@ -637,7 +774,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1_000_000, 17_000_000, 33_000_000]
         );
-        let suggestions = cue_suggestions(&guides, &[], &[], 49_000_000);
+        let suggestions = cue_suggestions(&guides, &[], &[], &[], 49_000_000);
         assert_eq!(
             suggestions
                 .iter()
