@@ -282,7 +282,12 @@ fn import_track(
         color: track
             .attribute("Colour")
             .and_then(super::TrackColor::from_xml),
-        key: None,
+        key: track
+            .attribute("Tonality")
+            .and_then(crate::MusicalKey::parse_name),
+        average_bpm: decimal(id, "AverageBpm", track.attribute("AverageBpm"))
+            .ok()
+            .filter(|bpm| bpm.is_finite() && *bpm > 0.0),
         location,
         local_path,
         position_marks: Vec::new(),

@@ -24,7 +24,12 @@ fn import_fixture(root: &Path, catalog: &Path) -> Result {
     let url = url::Url::from_file_path(root).unwrap();
     fs::write(
         &source,
-        FIXTURE.replace("@MEDIA@", url.path().trim_matches('/')),
+        FIXTURE
+            .replace("@MEDIA@", url.path().trim_matches('/'))
+            .replace(
+                "Name=\"Missing\"",
+                "Name=\"Missing\" AverageBpm=\"120,25\" Tonality=\"8A\"",
+            ),
     )?;
     import_rekordbox_collection(&source, catalog)?;
     Ok(())
@@ -184,6 +189,18 @@ fn exports_collection_tracks_effective_preparation_and_nested_order() -> Result 
         .into_iter()
         .find(|track| track.title.as_deref() == Some("Élan & Friends"))
         .unwrap();
+    assert_eq!(result.key_code, Some(17));
+    let missing = catalog_tracks(&reimported)?
+        .into_iter()
+        .find(|track| track.title.as_deref() == Some("Missing"))
+        .unwrap();
+    assert_eq!(missing.bpm, Some(120.25));
+    assert_eq!(missing.key_code, Some(21));
+    assert!(
+        catalog_track_preparation(&reimported, missing.id)?
+            .grid
+            .is_empty()
+    );
     let prep = catalog_track_preparation(&reimported, result.id)?;
     assert_eq!(prep.marks[2].end_us, Some(4_500_001));
     assert_eq!(prep.grid, grid);

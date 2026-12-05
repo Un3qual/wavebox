@@ -846,6 +846,7 @@ impl UsbAudioCopy {
             && existing.genre == track.genre
             && existing.commnt == track.commnt
             && existing.rating == track.rating
+            && existing.bpm == track.bpm
             && existing.color.and_then(crate::TrackColor::from_device_id)
                 == track.color.and_then(crate::TrackColor::from_device_id)
     }
@@ -862,7 +863,8 @@ impl UsbAudioCopy {
             comment: track.commnt.clone(),
             rating: track.rating.filter(|rating| (1..=5).contains(rating)),
             color: track.color.and_then(crate::TrackColor::from_device_id),
-            key: None,
+            key: track.key.as_deref().and_then(crate::MusicalKey::parse_name),
+            average_bpm: track.bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0),
             location: location.into(),
             local_path: Some(path.to_owned()),
             position_marks: self.marks.clone(),

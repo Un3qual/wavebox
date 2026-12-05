@@ -163,6 +163,9 @@ pub struct CatalogTrack {
     pub local_path: Option<String>,
     #[diesel(sql_type = Nullable<Double>)]
     pub bpm: Option<f64>,
+    /// Imported tempo metadata, independent of the effective beatgrid.
+    #[diesel(sql_type = Nullable<Double>)]
+    pub source_bpm: Option<f64>,
     #[diesel(sql_type = Nullable<Integer>)]
     pub key_code: Option<i32>,
     #[diesel(sql_type = Bool)]
@@ -251,6 +254,11 @@ fn track_query(
     } else {
         (source_bpm.to_owned(), "")
     };
+    let tagged_bpm = if super::metadata::table_exists(connection, "track_source_tempos")? {
+        "(SELECT bpm FROM track_source_tempos WHERE track_id = t.id)"
+    } else {
+        "NULL"
+    };
     let has_keys =
         sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_keys') AS id")
             .get_result::<Id>(connection)?
@@ -281,8 +289,8 @@ fn track_query(
         "0"
     };
     Ok(format!(
-        "SELECT t.id, {metadata}, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code,
-          {date} AS date_added, {locked} AS analysis_locked
+        "SELECT t.id, {metadata}, t.location, t.local_path, coalesce({bpm}, {tagged_bpm}) AS bpm,
+          {tagged_bpm} AS source_bpm, {key} AS key_code, {date} AS date_added, {locked} AS analysis_locked
          FROM tracks t {entry_join} {edits} {metadata_joins} {date_join}"
     ))
 }
@@ -516,6 +524,19 @@ pub(super) fn refresh_track(
         track.rating,
     )?;
     super::track_color::refresh_track_color(connection, track_id, track.color)?;
+    if let Some(bpm) = track.average_bpm {
+        sql_query(
+            "INSERT INTO track_source_tempos (track_id, bpm) VALUES (?, ?)
+             ON CONFLICT (track_id) DO UPDATE SET bpm = excluded.bpm",
+        )
+        .bind::<BigInt, _>(track_id)
+        .bind::<Double, _>(bpm)
+        .execute(connection)?;
+    } else {
+        sql_query("DELETE FROM track_source_tempos WHERE track_id = ?")
+            .bind::<BigInt, _>(track_id)
+            .execute(connection)?;
+    }
     if let Some(key) = track.key {
         super::harmonic::import_key_in(connection, canonical.unwrap_or(track_id), key)?;
     }

@@ -25,7 +25,7 @@ fn create_database(path: &Path, audio: &Path) -> Result {
         CREATE TABLE djmdKey (ID TEXT, ScaleName TEXT);
         CREATE TABLE djmdContent (
             ID TEXT PRIMARY KEY, Title TEXT, FolderPath TEXT, ArtistID TEXT, AlbumID TEXT, GenreID TEXT,
-            KeyID TEXT, Commnt TEXT, Rating INTEGER, ColorID TEXT, AnalysisDataPath TEXT, rb_local_deleted INTEGER
+            KeyID TEXT, Commnt TEXT, Rating INTEGER, ColorID TEXT, AnalysisDataPath TEXT, rb_local_deleted INTEGER, BPM INTEGER
         );
         CREATE TABLE djmdCue (
             ID TEXT, ContentID TEXT, InMsec INTEGER, OutMsec INTEGER, Kind INTEGER, Color INTEGER,
@@ -37,7 +37,7 @@ fn create_database(path: &Path, audio: &Path) -> Result {
         INSERT INTO djmdAlbum VALUES ('b', 'Album');
         INSERT INTO djmdGenre VALUES ('g', 'House');
         INSERT INTO djmdKey VALUES ('k', 'Fm');
-        INSERT INTO djmdContent (ID, Title, FolderPath, rb_local_deleted) VALUES ('22', 'Missing', 'C:\Music\Missing %20.wav', 0), ('33', 'Deleted', NULL, 1);
+        INSERT INTO djmdContent (ID, Title, FolderPath, rb_local_deleted, BPM) VALUES ('22', 'Missing', 'C:\Music\Missing %20.wav', 0, 0), ('33', 'Deleted', NULL, 1, NULL);
         INSERT INTO djmdCue VALUES
             ('1', '11', 1234, -1, 0, 2, 2, 'Memory', 0, 0),
             ('2', '11', 8000, 9250, 8, -1, NULL, 'Hot loop H', 0, 0),
@@ -52,7 +52,7 @@ fn create_database(path: &Path, audio: &Path) -> Result {
             ('1', 'mix', '11', 3, 0), ('2', 'mix', '11', 1, 0), ('3', 'mix', '22', 2, 0),
             ('4', 'mix', '33', 4, 1);
     "#)?;
-    sql_query("INSERT INTO djmdContent VALUES ('11', 'Prepared', ?, 'a', 'b', 'g', 'k', 'Comment', 5, '7', NULL, 0)")
+    sql_query("INSERT INTO djmdContent VALUES ('11', 'Prepared', ?, 'a', 'b', 'g', 'k', 'Comment', 5, '7', NULL, 0, 12345)")
         .bind::<Text, _>(audio.to_str().unwrap()).execute(&mut connection)?;
     Ok(())
 }
@@ -100,7 +100,11 @@ fn imports_native_database_hierarchy_metadata_and_preparation_read_only() -> Res
     assert_eq!(rows[1].location, "file:///C:/Music/Missing%20%2520.wav");
     assert_eq!(rows[0].rating, Some(5));
     assert_eq!(rows[0].key_code, Some(17));
-    let marks = catalog_track_preparation(&catalog, rows[0].id)?.marks;
+    assert_eq!(rows[0].bpm, Some(123.45));
+    assert_eq!(rows[1].bpm, None);
+    let preparation = catalog_track_preparation(&catalog, rows[0].id)?;
+    assert!(preparation.grid.is_empty());
+    let marks = preparation.marks;
     assert_eq!(marks.len(), 2);
     assert_eq!(marks[0].color, Some(CueColor::Red));
     assert_eq!(marks[0].start_us, 1_234_000);

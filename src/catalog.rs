@@ -60,6 +60,7 @@ struct ImportedTrack {
     rating: Option<u8>,
     color: Option<TrackColor>,
     key: Option<crate::MusicalKey>,
+    average_bpm: Option<f64>,
     location: String,
     local_path: Option<PathBuf>,
     position_marks: Vec<PositionMark>,

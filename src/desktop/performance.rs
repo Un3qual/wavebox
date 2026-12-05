@@ -406,7 +406,11 @@ impl Performance {
         channel.manual_loop_in = None;
         channel.recalled_memory_cue = None;
         if let Some(prep) = &preparation {
-            track.bpm = prep.grid.first().map(|anchor| anchor.bpm);
+            track.bpm = prep
+                .grid
+                .first()
+                .map(|anchor| anchor.bpm)
+                .or(track.source_bpm);
         }
         channel
             .transport
@@ -539,7 +543,11 @@ impl Performance {
             {
                 let current = sorted.get_or_insert_with(|| sorted_preparation(preparation.clone()));
                 if matches!(id, TrackId::Catalog(_)) {
-                    track.track.bpm = current.grid.first().map(|anchor| anchor.bpm);
+                    track.track.bpm = current
+                        .grid
+                        .first()
+                        .map(|anchor| anchor.bpm)
+                        .or(track.track.source_bpm);
                 }
                 updated[side] = track
                     .preparation
@@ -1772,6 +1780,7 @@ mod tests {
         let id = TrackId::Catalog(7);
         let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
         track.id = id;
+        track.source_bpm = Some(118.25);
         performance.channels[0].loaded = Some(LoadedTrack {
             track,
             audio: PreviewAudio::fixture(110),

@@ -783,13 +783,13 @@ impl PreviewDeck {
             .as_mut()
             .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
         {
-            loaded.track.bpm = bpm;
+            loaded.track.bpm = bpm.or(loaded.track.source_bpm);
             loaded.preparation = Some(Arc::new(saved));
         }
         let mut bpm_changed = false;
         for track in &mut self.browser.tracks {
-            if track.id == TrackId::Catalog(id) && track.bpm != bpm {
-                track.bpm = bpm;
+            if track.id == TrackId::Catalog(id) && track.bpm != bpm.or(track.source_bpm) {
+                track.bpm = bpm.or(track.source_bpm);
                 bpm_changed = true;
             }
         }

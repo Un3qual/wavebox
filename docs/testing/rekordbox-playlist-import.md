@@ -53,8 +53,8 @@ an outstanding database journal or WAL and opens a verified private
 copy. Reimport applies the same catalog refresh rules as XML.
 
 Supported fields include track titles, artists, albums, genre,
-comments, rating, color, key, cue and loop timing, cue colors, and
-nearby fixed analysis grids. Regular playlists preserve their nested
+comments, rating, color, BPM, key, cue and loop timing, cue colors,
+and nearby fixed analysis grids. A track can retain BPM without a grid. Regular playlists preserve their nested
 paths and entry order. Flat play histories become ordered playlists
 under **Rekordbox History**, including repeated plays. Wavebox reports
 unsupported history folders, unavailable analysis, and playlist rules

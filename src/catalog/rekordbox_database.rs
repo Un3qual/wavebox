@@ -42,6 +42,8 @@ struct TrackRow {
     #[diesel(sql_type = Nullable<Text>)]
     key_name: Option<String>,
     #[diesel(sql_type = Nullable<Integer>)]
+    bpm_hundredths: Option<i32>,
+    #[diesel(sql_type = Nullable<Integer>)]
     rating: Option<i32>,
     #[diesel(sql_type = Nullable<Text>)]
     color_id: Option<String>,
@@ -172,7 +174,8 @@ fn read_snapshot(source: PathBuf, connection: &mut SqliteConnection) -> Result<C
     let mut marks = read_cues(connection, &mut imported)?;
     let tracks = sql_query(
         "SELECT CAST(c.ID AS TEXT) AS id, c.Title AS title, a.Name AS artist, b.Name AS album, g.Name AS genre,
-           c.Commnt AS comment, k.ScaleName AS key_name, c.Rating AS rating, CAST(c.ColorID AS TEXT) AS color_id,
+           c.Commnt AS comment, k.ScaleName AS key_name, c.BPM AS bpm_hundredths, c.Rating AS rating,
+           CAST(c.ColorID AS TEXT) AS color_id,
            c.FolderPath AS location, c.AnalysisDataPath AS analysis_path
          FROM djmdContent c LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
          LEFT JOIN djmdAlbum b ON b.ID = c.AlbumID LEFT JOIN djmdGenre g ON g.ID = c.GenreID
@@ -245,6 +248,10 @@ fn read_snapshot(source: PathBuf, connection: &mut SqliteConnection) -> Result<C
                     .and_then(|color| color.parse::<u8>().ok())
                     .and_then(TrackColor::from_device_id),
                 key,
+                average_bpm: row
+                    .bpm_hundredths
+                    .filter(|bpm| *bpm > 0)
+                    .map(|bpm| f64::from(bpm) / 100.0),
                 location,
                 local_path,
                 position_marks: marks.remove(&id).unwrap_or_default(),

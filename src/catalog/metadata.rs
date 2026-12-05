@@ -190,6 +190,10 @@ pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Resul
             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
             genre TEXT, comment TEXT, rating INTEGER CHECK (rating BETWEEN 0 AND 5)
          );
+         CREATE TABLE IF NOT EXISTS track_source_tempos (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            bpm REAL NOT NULL CHECK (bpm > 0)
+         );
          CREATE TABLE IF NOT EXISTS track_added_dates (
             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
             day TEXT NOT NULL
