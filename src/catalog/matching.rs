@@ -1,8 +1,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use diesel::{
-    Connection, QueryableByName, RunQueryDsl, SqliteConnection, connection::SimpleConnection,
-    sql_query, sql_types::BigInt,
+    Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_query, sql_types::BigInt,
 };
 
 use super::{
@@ -56,14 +55,6 @@ pub(crate) fn set_pair(path: &Path, ids: [i64; 2], saved: bool) -> Result<()> {
         let [low, high] =
             normalize(connection, ids)?.ok_or_else(|| invalid("Select two different tracks"))?;
         if saved {
-            connection.batch_execute(
-                "CREATE TABLE IF NOT EXISTS matching_tracks (
-                    low_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-                    high_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-                    PRIMARY KEY(low_id, high_id),
-                    CHECK(low_id < high_id)
-                 )",
-            )?;
             sql_query("INSERT OR IGNORE INTO matching_tracks (low_id, high_id) VALUES (?, ?)")
                 .bind::<BigInt, _>(low)
                 .bind::<BigInt, _>(high)

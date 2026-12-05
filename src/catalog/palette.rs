@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Integer},
 };
 
@@ -60,14 +58,6 @@ pub(crate) fn set_playlist_palette_slot(
     let palette = i32::try_from(palette)?;
     let slot = i32::try_from(slot)?;
     update_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS playlist_palette_slots (
-                palette INTEGER NOT NULL CHECK(palette BETWEEN 0 AND 3),
-                slot INTEGER NOT NULL CHECK(slot BETWEEN 0 AND 3),
-                playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
-                PRIMARY KEY(palette, slot)
-             )",
-        )?;
         if let Some(playlist) = playlist {
             sql_query(
                 "INSERT INTO playlist_palette_slots (palette, slot, playlist_id) VALUES (?, ?, ?)

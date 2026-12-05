@@ -25,7 +25,6 @@ use super::reader::{
 use crate::{
     catalog::{
         GridAnchor, ImportedTrack,
-        metadata::ensure_source_metadata,
         sqlite::{refresh_track, write_catalog},
     },
     export::{UsbLibraryFormat, managed::history_generation},
@@ -933,7 +932,6 @@ fn import_reviewed_playlist(
         };
         let mut copied = HashMap::new();
         if !staged.is_empty() {
-            ensure_source_metadata(connection)?;
             let source = import_source(connection, Path::new("wavebox-usb-audio"))?;
             let mut matcher = MediaMatcher::new(Some(connection))?;
             for (digest, key, copy, audio) in &staged {

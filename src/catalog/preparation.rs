@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Double, Nullable, Text},
 };
 
@@ -11,7 +9,7 @@ use super::{
     CensorRegion, GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
     duplicates::ensure_active_track,
     invalid,
-    sqlite::{Id, PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
+    sqlite::{Id, PREPARATION_VERSION, check_catalog, open_read_only, update_catalog},
 };
 
 mod analysis_lock;
@@ -157,7 +155,7 @@ pub(super) fn read_preparation_with_overrides(
         .get_result::<ExistingTrack>(connection)
         .optional()?
         .ok_or_else(|| invalid(format!("Track {id} is no longer in the catalog")))?;
-    let edits = if version == PREPARATION_VERSION {
+    let edits = if version >= PREPARATION_VERSION {
         sql_query("SELECT marks_json, grid_json FROM preparation_edits WHERE track_id = ?")
             .bind::<BigInt, _>(id)
             .get_result::<Overrides>(connection)
@@ -248,15 +246,6 @@ pub(super) fn save_source_cue_colors(
     if marks.iter().all(|mark| mark.color.is_none()) {
         return Ok(());
     }
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS source_mark_colors (
-            track_id INTEGER NOT NULL,
-            ordinal INTEGER NOT NULL,
-            color_json TEXT NOT NULL CHECK (json_valid(color_json)),
-            PRIMARY KEY (track_id, ordinal),
-            FOREIGN KEY (track_id, ordinal) REFERENCES position_marks(track_id, ordinal) ON DELETE CASCADE
-        )",
-    )?;
     for (ordinal, color) in marks
         .iter()
         .enumerate()
@@ -279,8 +268,7 @@ pub fn save_track_preparation(
     id: i64,
     edit: PreparationEdit<'_>,
 ) -> Result<TrackPreparation> {
-    let mut connection = open_for_write(path)?;
-    connection.immediate_transaction(|connection| save_preparation_in(connection, id, edit))
+    update_catalog(path, |connection| save_preparation_in(connection, id, edit))
 }
 
 pub(super) fn save_preparation_in(
@@ -403,16 +391,6 @@ pub(super) fn save_preparation_in_with_override(
         }
     };
 
-    if version < PREPARATION_VERSION {
-        connection.batch_execute(&format!(
-            "CREATE TABLE preparation_edits (
-                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                    marks_json TEXT CHECK (json_valid(marks_json)),
-                    grid_json TEXT CHECK (json_valid(grid_json))
-                );
-                PRAGMA user_version = {PREPARATION_VERSION};"
-        ))?;
-    }
     sql_query(
         "INSERT INTO preparation_edits (track_id, marks_json, grid_json) VALUES (?, ?, ?)
              ON CONFLICT (track_id) DO UPDATE SET

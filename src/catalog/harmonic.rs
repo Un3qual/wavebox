@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Integer, Text},
 };
 
@@ -35,7 +33,7 @@ pub fn save_detected_key(
             #[diesel(sql_type = Integer)]
             code: i32,
         }
-        ensure_key_table(connection)?;
+
         sql_query(
             "INSERT OR IGNORE INTO track_keys (track_id, code)
             SELECT id, ? FROM tracks WHERE id = ? AND local_path = ?",
@@ -97,21 +95,11 @@ fn key_persists_without_replacing_an_earlier_result() -> Result<()> {
     Ok(())
 }
 
-fn ensure_key_table(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS track_keys (
-             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-             code INTEGER NOT NULL CHECK (code BETWEEN 0 AND 23))",
-    )?;
-    Ok(())
-}
-
 pub(super) fn import_key_in(
     connection: &mut SqliteConnection,
     id: i64,
     key: MusicalKey,
 ) -> Result<()> {
-    ensure_key_table(connection)?;
     sql_query("INSERT OR IGNORE INTO track_keys (track_id, code) VALUES (?, ?)")
         .bind::<BigInt, _>(id)
         .bind::<Integer, _>(key.code())

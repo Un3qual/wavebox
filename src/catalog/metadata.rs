@@ -1,9 +1,7 @@
 use std::{collections::BTreeSet, path::Path};
 
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
 
@@ -68,7 +66,6 @@ pub fn edit_catalog_metadata(
         tag.validate()?;
     }
     update_catalog(path, |connection| {
-        ensure_metadata_edits(connection)?;
         for track_id in &track_ids {
             ensure_active_track(connection, *track_id)?;
             if sql_query("SELECT id FROM tracks WHERE id = ?")
@@ -88,17 +85,6 @@ pub fn edit_catalog_metadata(
         }
         Ok(track_ids.len())
     })
-}
-
-fn ensure_metadata_edits(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS track_metadata_edits (
-            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-            title TEXT, artist TEXT, album TEXT, genre TEXT, comment TEXT,
-            rating INTEGER CHECK (rating BETWEEN 0 AND 5)
-         )",
-    )?;
-    Ok(())
 }
 
 pub(super) fn save_metadata_edit_in(
@@ -182,27 +168,6 @@ pub(super) fn load_metadata_edit(
         color,
         ..Default::default()
     })
-}
-
-pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS track_source_metadata (
-            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-            genre TEXT, comment TEXT, rating INTEGER CHECK (rating BETWEEN 0 AND 5)
-         );
-         CREATE TABLE IF NOT EXISTS track_source_tempos (
-            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-            bpm REAL NOT NULL CHECK (bpm > 0)
-         );
-         CREATE TABLE IF NOT EXISTS track_added_dates (
-            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-            day TEXT NOT NULL
-         );
-         CREATE TRIGGER IF NOT EXISTS record_track_date_added AFTER INSERT ON tracks BEGIN
-            INSERT INTO track_added_dates (track_id, day) VALUES (new.id, CURRENT_DATE);
-         END;",
-    )?;
-    Ok(())
 }
 
 pub(super) fn refresh_source_metadata(

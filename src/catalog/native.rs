@@ -4,9 +4,7 @@ use std::{
 };
 
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Bool, Nullable, Text},
 };
 use symphonia::{
@@ -114,9 +112,6 @@ pub fn create_native_folder(path: &Path, name: &str, parent: &[String]) -> Resul
     let encoded = serde_json::to_string(&folder)?;
     write_catalog(path, |connection| {
         ensure_folder(connection, parent)?;
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS native_playlist_folders (path_json TEXT PRIMARY KEY NOT NULL)",
-        )?;
         let created = sql_query(
             "INSERT INTO native_playlist_folders (path_json)
              SELECT ? WHERE NOT EXISTS (
@@ -457,12 +452,6 @@ impl LocalTrack {
     }
 }
 
-fn ensure_local_media_tables(connection: &mut SqliteConnection) -> Result<()> {
-    sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
-        .execute(connection)?;
-    super::metadata::ensure_source_metadata(connection)
-}
-
 pub(super) fn create_local_playlist_from_audio(
     catalog: &Path,
     name: &str,
@@ -472,9 +461,6 @@ pub(super) fn create_local_playlist_from_audio(
 ) -> Result<i64> {
     write_catalog(catalog, |connection| {
         let source = ensure_native_source(connection)?;
-        if !tracks.is_empty() {
-            ensure_local_media_tables(connection)?;
-        }
         let ids = tracks
             .iter()
             .map(|track| track.lookup_or_insert(connection, source))
@@ -522,21 +508,19 @@ pub(crate) fn reload_file_tags(catalog: &Path, id: i64) -> Result<()> {
         if changed != 1 {
             return Err(invalid("Track location changed before tags were reloaded").into());
         }
-        ensure_local_media_tables(connection)?;
+
         sql_query("INSERT INTO track_source_metadata (track_id, genre, comment) VALUES (?, ?, ?)
                    ON CONFLICT (track_id) DO UPDATE SET genre = excluded.genre, comment = excluded.comment")
             .bind::<BigInt, _>(id)
             .bind::<Nullable<Text>, _>(audio.tags.genre.as_deref())
             .bind::<Nullable<Text>, _>(audio.tags.comment.as_deref())
             .execute(connection)?;
-        if super::metadata::table_exists(connection, "track_metadata_edits")? {
-            sql_query(
-                "UPDATE track_metadata_edits SET title = NULL, artist = NULL, album = NULL,
-                       genre = NULL, comment = NULL WHERE track_id = ?",
-            )
-            .bind::<BigInt, _>(id)
-            .execute(connection)?;
-        }
+        sql_query(
+            "UPDATE track_metadata_edits SET title = NULL, artist = NULL, album = NULL,
+                   genre = NULL, comment = NULL WHERE track_id = ?",
+        )
+        .bind::<BigInt, _>(id)
+        .execute(connection)?;
         Ok(())
     })
 }
@@ -608,7 +592,7 @@ pub(crate) fn add_local_audio_with_ids(
         if tracks.is_empty() {
             return Ok((LocalImportReport { added: 0, skipped }, Vec::new()));
         }
-        ensure_local_media_tables(connection)?;
+
         let end = next_playlist_position(connection, playlist_id)?;
         let mut ids = Vec::with_capacity(tracks.len());
         for (offset, track) in tracks.iter().enumerate() {
@@ -636,7 +620,6 @@ pub(crate) fn import_audio_sources(path: &Path, paths: &[PathBuf]) -> Result<(Ve
     }
     let ids = write_catalog(path, |connection| {
         let source = ensure_native_source(connection)?;
-        ensure_local_media_tables(connection)?;
         tracks
             .iter()
             .map(|track| track.lookup_or_insert(connection, source))

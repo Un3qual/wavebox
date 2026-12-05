@@ -16,9 +16,12 @@ use super::{
     smart::{parse_rules, read_rules, rules_table_exists},
 };
 
+pub(super) mod migrations;
+
 const APPLICATION_ID: i64 = 0x5756_4258; // WVBX
 const SCHEMA_VERSION: i64 = 1;
 pub(super) const PREPARATION_VERSION: i64 = 2;
+const CURRENT_VERSION: i64 = 3;
 
 #[derive(QueryableByName)]
 pub(super) struct Id {
@@ -43,7 +46,7 @@ fn catalog_version(connection: &mut SqliteConnection) -> Result<(i64, i64)> {
 
 pub(super) fn check_catalog(connection: &mut SqliteConnection) -> Result<i64> {
     match catalog_version(connection)? {
-        (APPLICATION_ID, version @ SCHEMA_VERSION..=PREPARATION_VERSION) => Ok(version),
+        (APPLICATION_ID, version @ SCHEMA_VERSION..=CURRENT_VERSION) => Ok(version),
         (APPLICATION_ID, version) => {
             Err(invalid(format!("Unsupported Wavebox catalog version {version}")).into())
         }
@@ -97,12 +100,13 @@ pub(super) fn catalog_playlists_in(
         rules_json: Option<String>,
     }
 
-    let has_collection_order = sql_query(
+    let current = check_catalog(connection)? == CURRENT_VERSION;
+    let has_collection_order = current || sql_query(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'rekordbox_playlist_order') AS id",
     )
     .get_result::<Id>(connection)?
     .id != 0;
-    let (rules, smart_join) = if rules_table_exists(connection)? {
+    let (rules, smart_join) = if current || rules_table_exists(connection)? {
         (
             "r.rules_json",
             "LEFT JOIN smart_playlist_rules r ON r.playlist_id = p.id",
@@ -115,11 +119,17 @@ pub(super) fn catalog_playlists_in(
          FROM playlists p JOIN sources s ON s.id = p.source_id {smart_join}"
     );
     let query = if has_collection_order {
+        let order = if current {
+            "CASE WHEN EXISTS (SELECT 1 FROM rekordbox_playlist_order)
+                  THEN coalesce(c.id, p.id) ELSE p.id END"
+        } else {
+            "coalesce(c.id, p.id)"
+        };
         format!(
             "{select}
          LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
          LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
-         ORDER BY coalesce(c.id, p.id), o.position IS NULL, o.position, p.id"
+         ORDER BY {order}, o.position IS NULL, o.position, p.id"
         )
     } else {
         format!("{select} ORDER BY p.id")
@@ -203,8 +213,7 @@ pub(super) fn catalog_tracks_in(
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
     let query = track_query(connection, version, "")?;
-    let active = active_tracks_filter(connection)?;
-    Ok(sql_query(format!("{query} WHERE 1 = 1 {active} ORDER BY t.id")).load(connection)?)
+    Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
 }
 
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
@@ -260,9 +269,8 @@ fn playlist_candidates_in(
         version,
         "JOIN playlist_entries e ON e.track_id = t.id",
     )?;
-    let active = active_tracks_filter(connection)?;
     let tracks = sql_query(format!(
-        "{query} WHERE e.playlist_id = ? {active} ORDER BY e.position"
+        "{query} WHERE e.playlist_id = ? ORDER BY e.position"
     ))
     .bind::<BigInt, _>(entries_id)
     .load(connection)?;
@@ -274,9 +282,21 @@ fn track_query(
     version: i64,
     entry_join: &str,
 ) -> Result<String> {
+    if version == CURRENT_VERSION {
+        return Ok(format!("SELECT t.* FROM catalog_track_rows t {entry_join}"));
+    }
+    let projection = track_projection(connection, version)?;
+    let active = active_tracks_filter(connection)?;
+    Ok(format!(
+        "SELECT t.* FROM ({projection} WHERE 1 = 1 {active}) t {entry_join}"
+    ))
+}
+
+// Legacy readers and the migration use the same effective metadata rules.
+fn track_projection(connection: &mut SqliteConnection, version: i64) -> Result<String> {
     let source_bpm =
         "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
-    let (bpm, edits) = if version == PREPARATION_VERSION {
+    let (bpm, edits) = if version >= PREPARATION_VERSION {
         (
             format!(
                 "CASE WHEN ep.grid_json IS NULL THEN {source_bpm}
@@ -336,7 +356,7 @@ fn track_query(
         "SELECT t.id, {metadata}, t.location, t.local_path, coalesce({bpm}, {tagged_bpm}) AS bpm,
           {tagged_bpm} AS source_bpm, {key} AS key_code, {date} AS date_added, {locked} AS analysis_locked,
           {label} AS label, {plays} AS play_count
-         FROM tracks t {entry_join} {edits} {metadata_joins} {date_join} {rb_join}"
+         FROM tracks t {edits} {metadata_joins} {date_join} {rb_join}"
     ))
 }
 
@@ -346,9 +366,8 @@ pub(super) fn catalog_rows_in(
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
     let query = track_query(connection, version, "")?;
-    let active = active_tracks_filter(connection)?;
     Ok(sql_query(format!(
-        "{query} WHERE t.id IN (SELECT value FROM json_each(?)) {active} ORDER BY t.id"
+        "{query} WHERE t.id IN (SELECT value FROM json_each(?)) ORDER BY t.id"
     ))
     .bind::<Text, _>(serde_json::to_string(ids)?)
     .load(connection)?)
@@ -430,10 +449,8 @@ pub(super) fn write_catalog<T>(
         let staged = tempfile::NamedTempFile::new_in(parent)?;
         let mut connection = open_for_write(staged.path())?;
         let result = connection.immediate_transaction(|connection| {
-            connection.batch_execute(include_str!("schema_v1.sql"))?;
-            connection.batch_execute(&format!(
-                "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
-            ))?;
+            initialize_catalog(connection)?;
+            migrations::migrate(connection, SCHEMA_VERSION)?;
             operation(connection)
         })?;
         drop(connection);
@@ -446,13 +463,22 @@ pub(super) fn write_catalog<T>(
     update_catalog(&path, operation)
 }
 
+pub(super) fn initialize_catalog(connection: &mut SqliteConnection) -> Result<()> {
+    connection.batch_execute(include_str!("schema_v1.sql"))?;
+    connection.batch_execute(&format!(
+        "PRAGMA application_id = {APPLICATION_ID}; PRAGMA user_version = {SCHEMA_VERSION};"
+    ))?;
+    Ok(())
+}
+
 pub(super) fn update_catalog<T>(
     path: &Path,
     operation: impl FnOnce(&mut SqliteConnection) -> Result<T>,
 ) -> Result<T> {
     let mut connection = open_for_write(path)?;
     connection.immediate_transaction(|connection| {
-        check_catalog(connection)?;
+        let version = check_catalog(connection)?;
+        migrations::migrate(connection, version)?;
         operation(connection)
     })
 }
@@ -511,7 +537,6 @@ pub(super) fn replace_playlist_entries(
 }
 
 fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
-    super::metadata::ensure_source_metadata(connection)?;
     let source_id = import_source(connection, &imported.source)?;
     let playlist_id = import_playlist_id(connection, source_id, &imported.path)?;
     let mut track_ids = HashMap::new();
@@ -621,4 +646,96 @@ pub(super) fn refresh_track(
         .execute(connection)?;
     }
     Ok(canonical.unwrap_or(track_id))
+}
+
+#[cfg(test)]
+mod schema_tests {
+    use super::*;
+
+    #[test]
+    fn new_catalog_has_the_current_schema_before_its_first_write() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("catalog.sqlite");
+        write_catalog(&path, |connection| {
+            assert_eq!(check_catalog(connection)?, 3);
+            assert!(super::super::metadata::table_exists(
+                connection,
+                "track_metadata_edits"
+            )?);
+            assert!(super::super::metadata::table_exists(
+                connection,
+                "sampler_bank_pads"
+            )?);
+            connection.batch_execute(
+                "INSERT INTO sources VALUES (1, 'test');
+                 INSERT INTO tracks (id, source_id, external_key, title, location)
+                    VALUES (1, 1, 'track', 'New Track', 'file:///new.wav');",
+            )?;
+            Ok(())
+        })?;
+        assert!(catalog_tracks(&path)?[0].date_added.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_catalogs_upgrade_in_the_write_transaction() -> Result<()> {
+        for version in [1, 2] {
+            let directory = tempfile::tempdir()?;
+            let path = directory.path().join("catalog.sqlite");
+            std::fs::File::create(&path)?;
+            let mut connection = open_for_write(&path)?;
+            initialize_catalog(&mut connection)?;
+            connection.batch_execute(&format!(
+                "PRAGMA user_version = {version};
+                 INSERT INTO sources VALUES (1, 'test');
+                 INSERT INTO playlists VALUES (1, 1, '[\"Set\"]');
+                 INSERT INTO tracks (id, source_id, external_key, title, location)
+                    VALUES (1, 1, 'track', 'Old Track', 'file:///old.wav');
+                 INSERT INTO playlist_entries VALUES (1, 0, 1), (1, 1, 1);
+                 INSERT INTO grid_anchors VALUES (1, 0, 0, 120, '4/4', 1);"
+            ))?;
+            if version == 2 {
+                connection.batch_execute(
+                    r#"CREATE TABLE preparation_edits (
+                           track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                           marks_json TEXT CHECK (json_valid(marks_json)),
+                           grid_json TEXT CHECK (json_valid(grid_json))
+                       );
+                       INSERT INTO preparation_edits (track_id, grid_json) VALUES
+                           (1, '[{"start_us":20000,"bpm":125,"meter":"4/4","beat":1}]');"#,
+                )?;
+            }
+            drop(connection);
+
+            let original = std::fs::read(&path)?;
+            let bpm = if version == 1 { 120.0 } else { 125.0 };
+            assert_eq!(catalog_tracks(&path)?[0].bpm, Some(bpm));
+            assert_eq!(catalog_playlist_tracks(&path, 1)?.len(), 2);
+            assert_eq!(std::fs::read(&path)?, original);
+
+            let failed = update_catalog(&path, |connection| {
+                assert_eq!(check_catalog(connection)?, 3);
+                Err::<(), _>(invalid("Abort after migration").into())
+            });
+            assert!(failed.is_err());
+            assert_eq!(check_catalog(&mut open_read_only(&path)?)?, version);
+
+            update_catalog(&path, |_| Ok(()))?;
+            update_catalog(&path, |connection| {
+                assert_eq!(check_catalog(connection)?, 3);
+                Ok(())
+            })?;
+            let mut tracks = catalog_tracks(&path)?;
+            let track = tracks.pop().unwrap();
+            assert_eq!(track.title.as_deref(), Some("Old Track"));
+            assert_eq!(track.bpm, Some(bpm));
+            assert!(track.date_added.is_none());
+            assert_eq!(catalog_playlist_tracks(&path, 1)?.len(), 2);
+            assert_eq!(
+                super::super::catalog_track_preparation(&path, 1)?.grid[0].bpm,
+                bpm
+            );
+        }
+        Ok(())
+    }
 }

@@ -6,9 +6,7 @@ use std::{
 };
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Binary, Integer, Nullable, Text},
 };
 
@@ -194,15 +192,6 @@ pub fn merge_catalog_duplicates(
             }
         }
 
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS duplicate_track_aliases (
-               alias_id INTEGER PRIMARY KEY REFERENCES tracks(id),
-               canonical_id INTEGER NOT NULL REFERENCES tracks(id),
-               fingerprint BLOB NOT NULL CHECK (length(fingerprint) = 32),
-               CHECK (alias_id != canonical_id)
-             );
-             CREATE INDEX IF NOT EXISTS duplicate_tracks_by_canonical ON duplicate_track_aliases(canonical_id);",
-        )?;
         for track in &tracks {
             let mismatch = sql_query(
                 "SELECT EXISTS(SELECT 1 FROM duplicate_track_aliases

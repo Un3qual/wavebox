@@ -1,9 +1,6 @@
 use std::path::Path;
 
-use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, connection::SimpleConnection, sql_query,
-    sql_types::Text,
-};
+use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query, sql_types::Text};
 use serde::{Deserialize, Serialize};
 
 use super::{
@@ -74,12 +71,6 @@ impl CrossfaderPreferences {
             return Ok(());
         }
         update_catalog(path, |connection| {
-            connection.batch_execute(
-                "CREATE TABLE IF NOT EXISTS crossfader_preferences (
-                    id INTEGER PRIMARY KEY CHECK (id = 1),
-                    preferences_json TEXT NOT NULL CHECK (json_valid(preferences_json))
-                )",
-            )?;
             sql_query(
                 "INSERT INTO crossfader_preferences (id, preferences_json) VALUES (1, ?)
                     ON CONFLICT(id) DO UPDATE SET preferences_json = excluded.preferences_json",

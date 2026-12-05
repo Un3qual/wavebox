@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
     sql_types::{BigInt, Binary, Nullable, Text},
 };
 use symphonia::core::meta::{Limit, MetadataOptions, StandardVisualKey, Visual};
@@ -128,20 +126,12 @@ pub fn edit_track_artwork(catalog: &Path, id: i64, edit: ArtworkEdit<'_>) -> Res
             ArtworkEdit::Set(image) => Some(image.bytes()),
             ArtworkEdit::Hide => None,
             ArtworkEdit::UseEmbedded => {
-                if table_exists(connection, "track_artwork")? {
-                    sql_query("DELETE FROM track_artwork WHERE track_id = ?")
-                        .bind::<BigInt, _>(id)
-                        .execute(connection)?;
-                }
+                sql_query("DELETE FROM track_artwork WHERE track_id = ?")
+                    .bind::<BigInt, _>(id)
+                    .execute(connection)?;
                 return Ok(());
             }
         };
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS track_artwork (
-                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                image BLOB CHECK (length(image) BETWEEN 1 AND 8388608)
-            )",
-        )?;
         sql_query(
             "INSERT INTO track_artwork (track_id, image) VALUES (?, ?)
                    ON CONFLICT (track_id) DO UPDATE SET image = excluded.image",

@@ -3,16 +3,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
-    sql_types::{BigInt, Binary, Nullable, Text},
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
+    sql_types::{BigInt, Binary, Nullable},
 };
 
 use super::{
     Result, invalid,
     metadata::table_exists,
-    sqlite::{Id, open_read_only, update_catalog},
+    sqlite::{Id, migrations::has_column, open_read_only, update_catalog},
 };
 
 pub(crate) const PAD_COUNT: usize = 16;
@@ -139,7 +137,6 @@ pub(crate) fn assign(
     let bank = bank_index(bank)?;
     let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
-        ensure_bank_table(connection)?;
         if let Some(assignment) = assignment {
             let track_id =
                 super::duplicates::resolve_duplicate_id(connection, assignment.track_id)?;
@@ -178,7 +175,6 @@ pub(crate) fn assign_empty(path: &Path, bank: usize, ids: &[i64]) -> Result<Vec<
         return Ok(Vec::new());
     }
     update_catalog(path, |connection| {
-        ensure_bank_table(connection)?;
         let used = sql_query("SELECT pad AS id FROM sampler_bank_pads WHERE bank = ?")
             .bind::<BigInt, _>(bank)
             .load::<Id>(connection)?;
@@ -211,7 +207,6 @@ pub(crate) fn set_mode(path: &Path, bank: usize, pad: usize, mode: PlaybackMode)
     let bank = bank_index(bank)?;
     let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
-        ensure_bank_table(connection)?;
         let changed =
             sql_query("UPDATE sampler_bank_pads SET playback_mode = ? WHERE bank = ? AND pad = ?")
                 .bind::<BigInt, _>(mode as i64)
@@ -230,7 +225,6 @@ pub(crate) fn set_mix(path: &Path, bank: usize, pad: usize, mix: PadMix) -> Resu
     let bank = bank_index(bank)?;
     let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
-        ensure_bank_table(connection)?;
         let changed = sql_query(
             "UPDATE sampler_bank_pads SET gain = ?, beat_sync = ? WHERE bank = ? AND pad = ?",
         )
@@ -258,58 +252,6 @@ fn pad_index(pad: usize) -> Result<i64> {
         return Err(invalid("Invalid sampler pad").into());
     }
     Ok(i64::try_from(pad)?)
-}
-
-fn has_column(connection: &mut SqliteConnection, table: &str, column: &str) -> Result<bool> {
-    Ok(
-        sql_query("SELECT 1 AS id FROM pragma_table_info(?) WHERE name = ?")
-            .bind::<Text, _>(table)
-            .bind::<Text, _>(column)
-            .get_result::<Id>(connection)
-            .optional()?
-            .is_some(),
-    )
-}
-
-fn ensure_bank_table(connection: &mut SqliteConnection) -> Result<()> {
-    if !table_exists(connection, "sampler_bank_pads")? {
-        create_bank_table(connection)?;
-        if table_exists(connection, "sampler_pads")? {
-            sql_query("INSERT INTO sampler_bank_pads (bank, pad, track_id) SELECT 0, pad, track_id FROM sampler_pads")
-                .execute(connection)?;
-        }
-    } else if !has_column(connection, "sampler_bank_pads", "gain")? {
-        let has_modes = has_column(connection, "sampler_bank_pads", "playback_mode")?;
-        connection
-            .batch_execute("ALTER TABLE sampler_bank_pads RENAME TO previous_sampler_bank_pads")?;
-        create_bank_table(connection)?;
-        let copy = if has_modes {
-            "INSERT INTO sampler_bank_pads (bank, pad, track_id, playback_mode, start_us, end_us)
-                SELECT bank, pad, track_id, playback_mode, start_us, end_us FROM previous_sampler_bank_pads"
-        } else {
-            "INSERT INTO sampler_bank_pads (bank, pad, track_id) SELECT bank, pad, track_id FROM previous_sampler_bank_pads"
-        };
-        connection.batch_execute(copy)?;
-        connection.batch_execute("DROP TABLE previous_sampler_bank_pads")?;
-    }
-    Ok(())
-}
-
-fn create_bank_table(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE sampler_bank_pads (
-            bank INTEGER NOT NULL CHECK (bank BETWEEN 0 AND 3),
-            pad INTEGER NOT NULL CHECK (pad BETWEEN 0 AND 15),
-            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-            playback_mode INTEGER NOT NULL DEFAULT 0 CHECK (playback_mode BETWEEN 0 AND 2),
-            start_us INTEGER NOT NULL DEFAULT 0 CHECK (start_us >= 0),
-            end_us INTEGER CHECK (end_us > start_us),
-            gain INTEGER NOT NULL DEFAULT 100 CHECK (gain BETWEEN 0 AND 150),
-            beat_sync INTEGER NOT NULL DEFAULT 0 CHECK (beat_sync IN (0, 1)),
-            PRIMARY KEY (bank, pad)
-        )",
-    )?;
-    Ok(())
 }
 
 pub(crate) const PATTERN_SLOTS: usize = 4;
@@ -427,7 +369,6 @@ pub(crate) fn save_pattern(path: &Path, slot: usize, pattern: Pattern) -> Result
         return Err(invalid("Invalid sampler pattern").into());
     }
     update_catalog(path, |connection| {
-        ensure_pattern_table(connection)?;
         let bytes: Vec<_> = pattern.steps[..pattern.step_count()]
             .iter()
             .flat_map(|step| step.to_le_bytes())
@@ -445,33 +386,6 @@ pub(crate) fn save_pattern(path: &Path, slot: usize, pattern: Pattern) -> Result
     })
 }
 
-fn ensure_pattern_table(connection: &mut SqliteConnection) -> Result<()> {
-    if has_column(connection, "sampler_patterns", "bars")? {
-        return Ok(());
-    }
-    let legacy = table_exists(connection, "sampler_patterns")?;
-    if legacy {
-        connection
-            .batch_execute("ALTER TABLE sampler_patterns RENAME TO previous_sampler_patterns")?;
-    }
-    connection.batch_execute(
-        "CREATE TABLE sampler_patterns (
-            slot INTEGER PRIMARY KEY CHECK (slot BETWEEN 0 AND 3),
-            tempo INTEGER NOT NULL CHECK (tempo BETWEEN 60 AND 200),
-            bars INTEGER NOT NULL CHECK (bars IN (1, 2, 4)),
-            steps BLOB NOT NULL CHECK (length(steps) = bars * 32 OR (bars = 1 AND length(steps) = 16))
-        )",
-    )?;
-    if legacy {
-        connection.batch_execute(
-            "INSERT INTO sampler_patterns (slot, tempo, steps, bars)
-                SELECT slot, tempo, steps, 1 FROM previous_sampler_patterns;
-             DROP TABLE previous_sampler_patterns",
-        )?;
-    }
-    Ok(())
-}
-
 fn pattern_slot(slot: usize) -> Result<i64> {
     if slot >= PATTERN_SLOTS {
         return Err(invalid("Invalid sampler pattern slot").into());
@@ -481,10 +395,20 @@ fn pattern_slot(slot: usize) -> Result<i64> {
 
 #[cfg(test)]
 mod tests {
-    use diesel::RunQueryDsl;
+    use diesel::{SqliteConnection, connection::SimpleConnection};
 
     use super::*;
-    use crate::catalog::sqlite::update_catalog;
+    use crate::catalog::sqlite::{initialize_catalog, open_for_write};
+
+    fn legacy_catalog(path: &Path) -> SqliteConnection {
+        std::fs::File::create(path).unwrap();
+        let mut connection = open_for_write(path).unwrap();
+        initialize_catalog(&mut connection).unwrap();
+        connection
+            .batch_execute("INSERT INTO sources VALUES (1, 'test');")
+            .unwrap();
+        connection
+    }
 
     #[test]
     fn bulk_assignment_leaves_occupied_pads_untouched() {
@@ -519,9 +443,8 @@ mod tests {
     fn legacy_sample_bank_keeps_existing_assignments_and_accepts_pad_sixteen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.sqlite");
-        crate::create_native_playlist(&path, "Samples").unwrap();
-        update_catalog(&path, |connection| {
-            connection.batch_execute(
+        legacy_catalog(&path)
+            .batch_execute(
                 "INSERT INTO tracks (id, source_id, external_key, location, local_path)
                    SELECT 41, id, 'sample', 'file:///shot.wav', '/shot.wav' FROM sources;
                  CREATE TABLE sampler_bank_pads (
@@ -530,10 +453,8 @@ mod tests {
                    playback_mode INTEGER NOT NULL, start_us INTEGER NOT NULL, end_us INTEGER,
                    PRIMARY KEY (bank, pad));
                  INSERT INTO sampler_bank_pads VALUES (0, 2, 41, 2, 500000, 750000);",
-            )?;
-            Ok(())
-        })
-        .unwrap();
+            )
+            .unwrap();
         let legacy = read(&path, 0).unwrap()[2].unwrap();
         assert_eq!(legacy.mode, PlaybackMode::Loop);
         assert_eq!(legacy.mix, PadMix::default());
@@ -553,15 +474,13 @@ mod tests {
     fn widened_sampler_patterns_keep_legacy_beats_and_save_four_bars() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.sqlite");
-        crate::create_native_playlist(&path, "Samples").unwrap();
-        update_catalog(&path, |connection| {
-            connection.batch_execute(
+        legacy_catalog(&path)
+            .batch_execute(
                 "CREATE TABLE sampler_patterns (slot INTEGER PRIMARY KEY, tempo INTEGER NOT NULL,
                      steps BLOB NOT NULL CHECK (length(steps) = 16));
                  INSERT INTO sampler_patterns VALUES (0, 111, X'04000000000000000000000000000002');",
-            )?;
-            Ok(())
-        }).unwrap();
+            )
+            .unwrap();
         let legacy = read_pattern(&path, 0).unwrap().unwrap();
         assert_eq!(
             (legacy.bars, legacy.tempo, legacy.steps[0], legacy.steps[15]),
@@ -606,9 +525,8 @@ mod tests {
     fn existing_bank_pads_default_to_one_shot_and_modes_and_regions_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.sqlite");
-        crate::create_native_playlist(&path, "Samples").unwrap();
-        update_catalog(&path, |connection| {
-            connection.batch_execute(
+        legacy_catalog(&path)
+            .batch_execute(
                 "INSERT INTO tracks (id, source_id, external_key, location, local_path)
                  SELECT 11, id, 'sample', 'file:///shot.wav', '/shot.wav' FROM sources;
                  CREATE TABLE sampler_bank_pads (
@@ -618,10 +536,8 @@ mod tests {
                      PRIMARY KEY (bank, pad)
                  );
                  INSERT INTO sampler_bank_pads VALUES (0, 0, 11), (1, 0, 11);",
-            )?;
-            Ok(())
-        })
-        .unwrap();
+            )
+            .unwrap();
 
         let shot = PadAssignment::one_shot(11);
         assert_eq!(read(&path, 0).unwrap()[0], Some(shot));
@@ -653,25 +569,21 @@ mod tests {
     fn pad_assignments_reopen_and_clear_independently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.sqlite");
-        crate::create_native_playlist(&path, "Samples").unwrap();
-        update_catalog(&path, |connection| {
-            diesel::sql_query(
+        legacy_catalog(&path)
+            .batch_execute(
                 "INSERT INTO tracks (id, source_id, external_key, location, local_path)
                  SELECT 11, id, 'sample', 'file:///shot.wav', '/shot.wav' FROM sources",
             )
-            .execute(connection)?;
-            Ok(())
-        })
-        .unwrap();
+            .unwrap();
 
         assert_eq!(read(&path, 0).unwrap(), [None; PAD_COUNT]);
-        update_catalog(&path, |connection| {
-            connection.batch_execute(
+        open_for_write(&path)
+            .unwrap()
+            .batch_execute(
                 "CREATE TABLE sampler_pads (pad INTEGER PRIMARY KEY, track_id INTEGER NOT NULL REFERENCES tracks(id));
                  INSERT INTO sampler_pads VALUES (0, 11), (3, 11);",
-            )?;
-            Ok(())
-        }).unwrap();
+            )
+            .unwrap();
 
         let shot = Some(PadAssignment::one_shot(11));
         let bank = |first, last| {

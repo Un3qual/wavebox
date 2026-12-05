@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{Binary, Integer},
 };
 
@@ -66,12 +64,6 @@ pub(crate) fn swap(path: &Path, layout: Layout, first: usize, second: usize) -> 
         return Err(invalid("Choose two pads to swap").into());
     }
     write_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS performance_pad_order (
-                 mode INTEGER PRIMARY KEY CHECK (mode IN (0, 1)),
-                 pad_order BLOB NOT NULL CHECK (length(pad_order) = 8)
-             )",
-        )?;
         let mut orders = read_orders(connection)?;
         let order = &mut orders[layout as usize];
         order.swap(first, second);

@@ -1,8 +1,6 @@
 use baken_export::pdb::fixed::COLORS;
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Integer, Nullable},
 };
 
@@ -81,24 +79,12 @@ impl TrackColor {
     }
 }
 
-fn ensure_track_colors(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS track_colors (
-            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-            source_id INTEGER CHECK (source_id BETWEEN 1 AND 8),
-            edited_id INTEGER CHECK (edited_id BETWEEN 0 AND 8)
-        )",
-    )?;
-    Ok(())
-}
-
 pub(super) fn refresh_track_color(
     connection: &mut SqliteConnection,
     id: i64,
     color: Option<TrackColor>,
 ) -> Result<()> {
     if let Some(color) = color {
-        ensure_track_colors(connection)?;
         sql_query(
             "INSERT INTO track_colors (track_id, source_id) VALUES (?, ?)
                    ON CONFLICT (track_id) DO UPDATE SET source_id = excluded.source_id",
@@ -106,7 +92,7 @@ pub(super) fn refresh_track_color(
         .bind::<BigInt, _>(id)
         .bind::<Integer, _>(i32::from(color.device_id()))
         .execute(connection)?;
-    } else if table_exists(connection, "track_colors")? {
+    } else {
         sql_query("UPDATE track_colors SET source_id = NULL WHERE track_id = ?")
             .bind::<BigInt, _>(id)
             .execute(connection)?;
@@ -119,7 +105,6 @@ pub(super) fn save_track_color(
     id: i64,
     color: Option<TrackColor>,
 ) -> Result<()> {
-    ensure_track_colors(connection)?;
     sql_query(
         "INSERT INTO track_colors (track_id, edited_id) VALUES (?, ?)
                ON CONFLICT (track_id) DO UPDATE SET edited_id = excluded.edited_id",

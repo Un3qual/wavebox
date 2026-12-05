@@ -2,7 +2,6 @@ use std::{collections::BTreeSet, path::Path};
 
 use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
     deserialize::{self, FromSql},
     sql_query,
     sql_types::{BigInt, Nullable, Text},
@@ -86,16 +85,6 @@ pub fn catalog_my_tags(path: &Path) -> Result<MyTagLibrary> {
 /// Update My Tag organization without changing any track assignments.
 pub fn edit_catalog_my_tags(path: &Path, edit: &MyTagLibraryEdit) -> Result<MyTagLibrary> {
     write_catalog(path, |connection| {
-        ensure_tags(connection)?;
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS my_tag_categories (
-                id INTEGER PRIMARY KEY, name TEXT NOT NULL, folded TEXT NOT NULL UNIQUE
-             );
-             CREATE TABLE IF NOT EXISTS my_tag_groups (
-                tag_id INTEGER PRIMARY KEY REFERENCES my_tags(id) ON DELETE CASCADE,
-                category_id INTEGER NOT NULL REFERENCES my_tag_categories(id) ON DELETE CASCADE
-             );",
-        )?;
         match edit {
             MyTagLibraryEdit::CreateCategory(name) => {
                 let name = validate_name(name)?;
@@ -188,20 +177,6 @@ fn read_library_in(connection: &mut SqliteConnection) -> Result<MyTagLibrary> {
     Ok(MyTagLibrary { categories, tags })
 }
 
-fn ensure_tags(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS my_tags (
-            id INTEGER PRIMARY KEY, name TEXT NOT NULL, folded TEXT NOT NULL UNIQUE
-        );
-        CREATE TABLE IF NOT EXISTS track_my_tags (
-            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-            tag_id INTEGER NOT NULL REFERENCES my_tags(id) ON DELETE CASCADE,
-            PRIMARY KEY (track_id, tag_id)
-        );",
-    )?;
-    Ok(())
-}
-
 #[derive(Debug)]
 pub(super) struct MyTagNames(pub(super) Vec<String>);
 
@@ -233,7 +208,6 @@ pub(super) fn edit_my_tag_in(
     let ids = serde_json::to_string(ids)?;
     match edit {
         MyTagEdit::Assign(_) => {
-            ensure_tags(connection)?;
             let id = sql_query("INSERT INTO my_tags (name, folded) VALUES (?, ?)
                                 ON CONFLICT (folded) DO UPDATE SET folded = excluded.folded RETURNING id")
                 .bind::<Text, _>(name)
@@ -245,7 +219,7 @@ pub(super) fn edit_my_tag_in(
                 .bind::<Text, _>(ids)
                 .execute(connection)?;
         }
-        MyTagEdit::Remove(_) if table_exists(connection, "track_my_tags")? => {
+        MyTagEdit::Remove(_) => {
             sql_query(
                 "DELETE FROM track_my_tags WHERE tag_id = (SELECT id FROM my_tags WHERE folded = ?)
                        AND track_id IN (SELECT value FROM json_each(?))",
@@ -254,7 +228,6 @@ pub(super) fn edit_my_tag_in(
             .bind::<Text, _>(ids)
             .execute(connection)?;
         }
-        MyTagEdit::Remove(_) => {}
     }
     Ok(())
 }
@@ -264,12 +237,10 @@ pub(super) fn carry_my_tags(
     canonical: i64,
     sources: &[i64],
 ) -> Result<()> {
-    if table_exists(connection, "track_my_tags")? {
-        sql_query("INSERT OR IGNORE INTO track_my_tags (track_id, tag_id)
-                   SELECT ?, tag_id FROM track_my_tags WHERE track_id IN (SELECT value FROM json_each(?))")
-            .bind::<BigInt, _>(canonical)
-            .bind::<Text, _>(serde_json::to_string(sources)?)
-            .execute(connection)?;
-    }
+    sql_query("INSERT OR IGNORE INTO track_my_tags (track_id, tag_id)
+               SELECT ?, tag_id FROM track_my_tags WHERE track_id IN (SELECT value FROM json_each(?))")
+        .bind::<BigInt, _>(canonical)
+        .bind::<Text, _>(serde_json::to_string(sources)?)
+        .execute(connection)?;
     Ok(())
 }

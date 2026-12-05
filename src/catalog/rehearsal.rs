@@ -1,9 +1,6 @@
 use std::path::Path;
 
-use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, connection::SimpleConnection, sql_query,
-    sql_types::BigInt,
-};
+use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query, sql_types::BigInt};
 
 use super::{
     Result,
@@ -48,15 +45,6 @@ pub(crate) fn save_rehearsal(
     [exit_us, entry_us]: [i64; 2],
 ) -> Result<()> {
     update_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS rehearsal_cues (
-                outgoing_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-                incoming_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-                exit_us INTEGER NOT NULL CHECK (exit_us >= 0),
-                entry_us INTEGER NOT NULL CHECK (entry_us >= 0),
-                PRIMARY KEY (outgoing_id, incoming_id)
-            )",
-        )?;
         sql_query(
             "INSERT INTO rehearsal_cues (outgoing_id, incoming_id, exit_us, entry_us)
              VALUES (?, ?, ?, ?)

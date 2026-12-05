@@ -1,9 +1,6 @@
 use std::{collections::HashSet, path::Path};
 
-use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, connection::SimpleConnection, sql_query,
-    sql_types::Text,
-};
+use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query, sql_types::Text};
 
 use super::{
     Result,
@@ -39,12 +36,6 @@ pub(crate) fn save(path: &Path, volume: &str, playlists: &HashSet<i64>) -> Resul
     let ids = playlists.iter().collect::<std::collections::BTreeSet<_>>();
     let json = serde_json::to_string(&ids)?;
     update_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS usb_playlist_selections (
-                volume_uuid TEXT PRIMARY KEY,
-                playlist_ids TEXT NOT NULL CHECK (json_valid(playlist_ids))
-            )",
-        )?;
         sql_query(
             "INSERT INTO usb_playlist_selections (volume_uuid, playlist_ids) VALUES (?, ?)
                 ON CONFLICT(volume_uuid) DO UPDATE SET playlist_ids = excluded.playlist_ids",

@@ -5,9 +5,7 @@ use std::{
 };
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 use serde::Serialize;
@@ -168,37 +166,20 @@ pub(super) fn write_collection(
         imported.tracks.iter().map(|(_, track)| track),
     )?;
     let (collection_id, missing) = write_catalog(&path, |connection| {
-        super::metadata::ensure_source_metadata(connection)?;
         let source_id = import_source(connection, &imported.source)?;
         let collection_id = import_playlist_id(connection, source_id, &[])?;
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS rekordbox_playlist_order (
-              playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
-              position INTEGER NOT NULL CHECK (position >= 0)
-            )",
-        )?;
         sql_query(
             "DELETE FROM rekordbox_playlist_order WHERE playlist_id IN (SELECT id FROM playlists WHERE source_id = ?)",
         ).bind::<BigInt, _>(source_id).execute(connection)?;
         set_order(connection, collection_id, 0)?;
         let mut keys = HashMap::with_capacity(imported.tracks.len());
         let mut entries = Vec::with_capacity(imported.tracks.len());
-        if !imported.rekordbox_metadata.is_empty() {
-            connection.batch_execute(
-                "CREATE TABLE IF NOT EXISTS rekordbox_track_metadata (
-                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                    date_added TEXT, label TEXT, play_count INTEGER CHECK (play_count >= 0)
-                )",
-            )?;
-        }
-        if super::metadata::table_exists(connection, "rekordbox_track_metadata")? {
-            sql_query(
-                "DELETE FROM rekordbox_track_metadata WHERE track_id IN (
-                           SELECT id FROM tracks WHERE source_id = ?)",
-            )
-            .bind::<BigInt, _>(source_id)
-            .execute(connection)?;
-        }
+        sql_query(
+            "DELETE FROM rekordbox_track_metadata WHERE track_id IN (
+                       SELECT id FROM tracks WHERE source_id = ?)",
+        )
+        .bind::<BigInt, _>(source_id)
+        .execute(connection)?;
         for (key, track) in &imported.tracks {
             let id = refresh_track(connection, source_id, key, track)?;
             if let Some(metadata) = imported.rekordbox_metadata.get(key) {

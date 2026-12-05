@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Text},
 };
 use serde::{Deserialize, Serialize};
@@ -47,12 +45,6 @@ pub(crate) fn save(
         if read(connection, id)? != before {
             return Err(invalid("Structure labels changed since they were opened").into());
         }
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS track_structure_labels (
-                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                labels_json TEXT NOT NULL CHECK (json_valid(labels_json))
-            )",
-        )?;
         sql_query(
             "INSERT INTO track_structure_labels (track_id, labels_json) VALUES (?, ?)
              ON CONFLICT (track_id) DO UPDATE SET labels_json = excluded.labels_json",

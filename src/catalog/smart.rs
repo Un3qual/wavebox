@@ -2,9 +2,7 @@ use std::{path::Path, time::SystemTime};
 
 use chrono::{DateTime, Days, Months, NaiveDate, Utc};
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Nullable, Text},
 };
 use serde::{Deserialize, Serialize};
@@ -511,7 +509,6 @@ pub fn create_smart_playlist(
     rules.validate()?;
     let rules = serde_json::to_string(rules)?;
     write_catalog(catalog, |connection| {
-        ensure_rules_table(connection)?;
         let id = create_local_playlist(connection, name, folder, &[])?;
         sql_query("INSERT INTO smart_playlist_rules (playlist_id, rules_json) VALUES (?, ?)")
             .bind::<BigInt, _>(id)
@@ -519,16 +516,6 @@ pub fn create_smart_playlist(
             .execute(connection)?;
         Ok(id)
     })
-}
-
-fn ensure_rules_table(connection: &mut SqliteConnection) -> Result<()> {
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS smart_playlist_rules (
-             playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
-             rules_json TEXT NOT NULL
-         )",
-    )?;
-    Ok(())
 }
 
 pub(super) fn refresh_imported_rules(
@@ -539,13 +526,7 @@ pub(super) fn refresh_imported_rules(
     if rules.is_none() && !super::metadata::table_exists(connection, "rekordbox_smart_rules")? {
         return Ok(());
     }
-    ensure_rules_table(connection)?;
-    connection.batch_execute(
-        "CREATE TABLE IF NOT EXISTS rekordbox_smart_rules (
-             playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
-             rules_json TEXT
-         )",
-    )?;
+
     let next = rules.map(serde_json::to_string).transpose()?;
     // Keep edits when the current rules differ from the last source version.
     if let Some(next) = &next {
@@ -790,6 +771,7 @@ fn contains_words<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::catalog::sqlite::{initialize_catalog, open_for_write};
     use crate::{
         CatalogExportSelection, GridAnchor, PreparationEdit, add_local_audio,
         append_catalog_tracks, catalog_playlist_tracks, catalog_playlists,
@@ -797,6 +779,7 @@ mod tests {
         export_catalog_tree, preview_catalog_tree_sync, save_detected_key, save_track_preparation,
         sync_catalog_playlist,
     };
+    use diesel::connection::SimpleConnection;
     use rbox::{DeviceLibrary, OneLibrary};
 
     fn set_bpm(catalog: &Path, track: &CatalogTrack, bpm: f64) -> Result<()> {
@@ -908,15 +891,15 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let catalog = dir.path().join("catalog.sqlite");
         let xml = dir.path().join("tracks.xml");
-        create_native_playlist(&catalog, "Legacy catalog")?;
-        update_catalog(&catalog, |connection| {
-            connection.batch_execute(
-                "INSERT INTO sources (id, xml_path) VALUES (80, 'Old source');
-                 INSERT INTO tracks (source_id, external_key, title, location)
-                 VALUES (80, 'old', 'Legacy track', 'missing.wav');",
-            )?;
-            Ok(())
-        })?;
+        std::fs::File::create(&catalog)?;
+        let mut connection = open_for_write(&catalog)?;
+        initialize_catalog(&mut connection)?;
+        connection.batch_execute(
+            "INSERT INTO sources (id, xml_path) VALUES (80, 'Old source');
+             INSERT INTO tracks (source_id, external_key, title, location)
+             VALUES (80, 'old', 'Legacy track', 'missing.wav');",
+        )?;
+        drop(connection);
         assert!(crate::catalog_tracks(&catalog)?[0].date_added.is_none());
 
         std::fs::write(

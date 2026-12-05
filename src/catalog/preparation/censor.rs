@@ -1,7 +1,5 @@
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Text},
 };
 
@@ -67,12 +65,6 @@ pub(super) fn write(
             .bind::<BigInt, _>(id)
             .execute(connection)?;
     } else {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS track_censor_regions (
-                track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
-                regions_json TEXT NOT NULL CHECK (json_valid(regions_json))
-            )",
-        )?;
         sql_query(
             "INSERT INTO track_censor_regions (track_id, regions_json) VALUES (?, ?)
                 ON CONFLICT (track_id) DO UPDATE SET regions_json = excluded.regions_json",

@@ -1,9 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
-    connection::SimpleConnection,
-    sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Text},
 };
 use serde::{Deserialize, Serialize};
@@ -88,13 +86,6 @@ pub fn create_cue_bank(path: &Path, name: &str) -> Result<i64> {
     }
     let slots = serde_json::to_string(&[None::<CueBankEntry>; HOT_CUE_COUNT])?;
     write_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS cue_banks (
-                id INTEGER PRIMARY KEY,
-                name TEXT NOT NULL COLLATE NOCASE UNIQUE,
-                slots_json TEXT NOT NULL CHECK (json_valid(slots_json))
-            )",
-        )?;
         Ok(sql_query(
             "INSERT INTO cue_banks (name, slots_json) VALUES (?, ?)
              ON CONFLICT(name) DO NOTHING RETURNING id",
