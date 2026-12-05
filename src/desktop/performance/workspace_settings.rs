@@ -74,12 +74,13 @@ impl Performance {
 }
 
 impl PreviewDeck {
-    pub(in crate::desktop) fn performance_height_limit(&self, viewport: Pixels) -> Option<Pixels> {
+    pub(in crate::desktop) fn performance_height_limit(&self, viewport: Pixels) -> Pixels {
+        let maximum = (viewport - px(224.0)).max(px(112.0));
         self.performance
             .workspace
             .panel_height
             .filter(|height| height.is_finite())
-            .map(|height| px(height).clamp(px(112.0), (viewport - px(218.0)).max(px(112.0))))
+            .map_or(maximum, |height| px(height).clamp(px(112.0), maximum))
     }
 
     pub(in crate::desktop) fn resize_performance_panel(
@@ -87,7 +88,7 @@ impl PreviewDeck {
         divider_y: Pixels,
         viewport: Pixels,
     ) {
-        let height = (divider_y - px(44.0)).clamp(px(112.0), (viewport - px(218.0)).max(px(112.0)));
+        let height = (divider_y - px(44.0)).clamp(px(112.0), (viewport - px(224.0)).max(px(112.0)));
         self.performance.workspace.panel_height = Some(f32::from(height));
     }
 

@@ -1989,9 +1989,8 @@ impl Render for PreviewDeck {
                 let performance = div()
                     .id("performance-panel-scroll")
                     .flex_none()
-                    .when_some(self.performance_height_limit(height), |panel, height| {
-                        panel.max_h(height).overflow_y_scroll()
-                    })
+                    .max_h(self.performance_height_limit(height))
+                    .overflow_y_scroll()
                     .child(self.render_performance(waveform_height, height, cx));
                 view.child(performance).child(self.performance_divider(cx))
             },
