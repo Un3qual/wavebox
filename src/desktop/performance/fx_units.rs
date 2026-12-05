@@ -155,6 +155,13 @@ pub(super) struct Units {
 }
 
 impl Units {
+    pub(super) fn transition_sounds(&self) -> [Option<TransitionSound>; 2] {
+        [
+            self.settings.transition.build_sound,
+            self.settings.transition.drop_sound,
+        ]
+    }
+
     fn effects_for(&self, target: Target) -> impl Iterator<Item = Option<FxPreset>> {
         self.settings
             .units
@@ -262,6 +269,7 @@ impl Default for TransitionSettings {
 struct Transition {
     active: Option<Side>,
     amount: u8,
+    sound_error: Option<String>,
 }
 
 impl Transition {
@@ -298,13 +306,14 @@ impl Performance {
 }
 
 impl PreviewDeck {
-    pub(in crate::desktop) fn restore_fx_units(&mut self) {
+    pub(in crate::desktop) fn restore_fx_units(&mut self, cx: &mut Context<Self>) {
         match Settings::load(&self.library.path) {
             Ok(settings) => self.performance.fx_units.settings = settings,
             Err(error) => {
                 self.performance.fx_units.status = Some(format!("Could not load FX units: {error}"))
             }
         }
+        self.prepare_transition_sounds(cx);
     }
 
     fn fx_target(&self, target: Target) -> Option<&RackControl> {
@@ -409,9 +418,6 @@ impl PreviewDeck {
             })
             .on_click(cx.listener(|deck, _, _, cx| {
                 deck.performance.fx_units.open = !deck.performance.fx_units.open;
-                if deck.performance.fx_units.open {
-                    deck.prime_transition_sounds(cx);
-                }
                 deck.update_fx_routing();
                 cx.notify();
             }))
@@ -441,29 +447,39 @@ impl PreviewDeck {
                         .child("Master and sampler FX require internal mixing."),
                 )
             })
-            .when_some(units.status.clone(), |panel, status| {
-                panel.child(div().text_xs().text_color(rgb(WARNING)).child(status))
-            })
+            .when_some(
+                units
+                    .status
+                    .clone()
+                    .or_else(|| units.transition.sound_error.clone()),
+                |panel, status| panel.child(div().text_xs().text_color(rgb(WARNING)).child(status)),
+            )
     }
 
     fn trigger_fx_transition(&mut self, cx: &mut Context<Self>) {
         let settings = self.performance.fx_units.settings.transition;
         let transition = &mut self.performance.fx_units.transition;
-        if let Some(side) = transition.active {
+        let (stage, sound) = if let Some(side) = transition.active {
             self.performance.cancel_fx_transition(Some(side));
             self.release_fx_on(Target::ALL[side as usize], settings.release, cx);
-            self.play_transition_sound(1, settings.drop_sound, cx);
+            (1, settings.drop_sound)
         } else {
             let side = self.performance.target;
-            if self.performance.channels[side as usize]
+            if !self.performance.channels[side as usize]
                 .transport
                 .is_playing()
             {
-                transition.active = Some(side);
-                self.adjust_fx_build(25, cx);
-                self.play_transition_sound(0, settings.build_sound, cx);
+                return;
             }
-        }
+            transition.active = Some(side);
+            self.adjust_fx_build(25, cx);
+            (0, settings.build_sound)
+        };
+        self.performance.fx_units.transition.sound_error = self
+            .play_transition_sound(stage, sound)
+            .err()
+            .map(|error| format!("Could not play transition sound: {error}"));
+        cx.notify();
     }
 
     fn adjust_fx_build(&mut self, amount: i16, cx: &mut Context<Self>) {
@@ -559,7 +575,7 @@ impl PreviewDeck {
                     .enumerate()
                     .map(|(stage, (label, sound))| {
                         let sampler = &self.performance.sampler;
-                        let title = sampler.transition_sound_label(sound);
+                        let title = sampler.transition_sound_label(stage, sound);
                         let next = sampler.next_transition_sound(sound);
                         header_button(("transition-sound", stage), format!("{label} · {title}"))
                             .h_5()
@@ -570,7 +586,7 @@ impl PreviewDeck {
                             .tooltip(|_, cx| {
                                 cx.new(|_| {
                                     ControlHint(
-                                        "Cycle through one-shots from the active sampler bank",
+                                        "Open Sampler and choose a one-shot from its active bank",
                                     )
                                 })
                                 .into()
@@ -590,6 +606,8 @@ impl PreviewDeck {
                                                 settings.transition.drop_sound = next;
                                             }
                                         });
+                                        deck.performance.fx_units.transition.sound_error = None;
+                                        deck.prepare_transition_sounds(cx);
                                         cx.notify();
                                     }))
                                 },

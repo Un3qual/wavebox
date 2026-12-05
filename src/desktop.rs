@@ -603,7 +603,7 @@ impl PreviewDeck {
             deck.restore_library_pins();
             deck.restore_performance_pad_orders();
             deck.restore_pad_fx();
-            deck.restore_fx_units();
+            deck.restore_fx_units(cx);
             deck.restore_crossfader_settings();
             deck.restore_performance_workspace();
             match crate::catalog::catalog_native_folders(&deck.library.path) {

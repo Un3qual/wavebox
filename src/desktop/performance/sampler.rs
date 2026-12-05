@@ -273,10 +273,60 @@ pub(super) struct TransitionSound {
     pub pad: usize,
 }
 
+fn load_transition_sound(catalog: &Path, sound: TransitionSound) -> Result<Assignment> {
+    let assignment = read(catalog, sound.bank)?
+        .get(sound.pad)
+        .copied()
+        .flatten()
+        .ok_or("The configured sampler pad is empty or unavailable")?;
+    let decoded = load_assignment(catalog, assignment)?;
+    decoded.clip.as_ref().map_err(|error| error.to_string())?;
+    Ok(decoded)
+}
+
 struct TransitionVoice {
     player: Player,
-    source: SampleOrigin,
     gain: f32,
+}
+
+#[derive(Default)]
+struct TransitionSlot {
+    sound: Option<TransitionSound>,
+    assignment: Option<Result<Assignment>>,
+    voice: Option<TransitionVoice>,
+    task: Option<Task<()>>,
+    generation: usize,
+}
+
+impl TransitionSlot {
+    fn select(&mut self, sound: Option<TransitionSound>) {
+        if self.sound != sound {
+            self.sound = sound;
+            self.invalidate();
+        }
+    }
+
+    fn invalidate(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.task = None;
+        self.assignment = None;
+        self.stop();
+    }
+
+    fn finish_load(&mut self, generation: usize, result: Result<Assignment>) -> bool {
+        if self.sound.is_none() || self.generation != generation {
+            return false;
+        }
+        self.task = None;
+        self.assignment = Some(result);
+        true
+    }
+
+    fn stop(&mut self) {
+        if let Some(voice) = self.voice.take() {
+            voice.player.stop();
+        }
+    }
 }
 
 pub(super) struct Sampler {
@@ -289,7 +339,7 @@ pub(super) struct Sampler {
     reload_censored_bank: bool,
     censor_edit: bool,
     sequence: sequence::Sequencer,
-    transition_voices: [Option<TransitionVoice>; 2],
+    transitions: [TransitionSlot; 2],
     level: f32,
     pub(super) open: bool,
     restored: bool,
@@ -311,7 +361,7 @@ impl Default for Sampler {
             reload_censored_bank: false,
             censor_edit: false,
             sequence: sequence::Sequencer::default(),
-            transition_voices: [None, None],
+            transitions: Default::default(),
             level: 0.5,
             open: false,
             restored: false,
@@ -328,9 +378,9 @@ impl Sampler {
         self.sequence.playing()
             || self.pads.iter().any(Pad::playing)
             || self
-                .transition_voices
+                .transitions
                 .iter()
-                .flatten()
+                .filter_map(|stage| stage.voice.as_ref())
                 .any(|voice| !voice.player.empty())
     }
 
@@ -340,20 +390,18 @@ impl Sampler {
         (self.restored && !pad.busy && assignment.clip.is_ok()).then_some(assignment)
     }
 
-    pub(super) fn transition_sound_label(&self, sound: Option<TransitionSound>) -> String {
+    pub(super) fn transition_sound_label(
+        &self,
+        stage: usize,
+        sound: Option<TransitionSound>,
+    ) -> &str {
         match sound {
-            None => "Off".into(),
-            Some(sound) if sound.bank != self.bank => {
-                format!(
-                    "Bank {} · Pad {}",
-                    sound.bank.saturating_add(1),
-                    sound.pad.saturating_add(1)
-                )
-            }
-            Some(sound) => self.transition_sound(sound.pad).map_or_else(
-                || "Unavailable".to_owned(),
-                |assignment| assignment.title.clone(),
-            ),
+            None => "Off",
+            Some(_) => match &self.transitions[stage].assignment {
+                Some(Ok(assignment)) => &assignment.title,
+                Some(Err(_)) => "Unavailable",
+                None => "Loading…",
+            },
         }
     }
 
@@ -376,23 +424,30 @@ impl Sampler {
         &mut self,
         output: &mut AudioOutput,
         stage: usize,
-        index: usize,
+        sound: TransitionSound,
     ) -> Result<()> {
-        let Some(sound) = self.transition_sound(index) else {
-            return Ok(());
-        };
-        let Ok(clip) = &sound.clip else { return Ok(()) };
+        let stage = &mut self.transitions[stage];
+        let sound = stage
+            .assignment
+            .as_ref()
+            .filter(|_| stage.sound == Some(sound))
+            .ok_or("The configured sample is still loading")?
+            .as_ref()
+            .map_err(|error| error.to_string())?;
         let gain = f32::from(sound.mix.gain) * 0.01;
+        let clip = sound.clip.as_ref().map_err(|error| error.to_string())?;
         let player = play(clip, output, self.level * gain, PlaybackMode::OneShot)?;
-        let voice = TransitionVoice {
-            player,
-            source: sound.source.clone(),
-            gain,
-        };
-        if let Some(previous) = self.transition_voices[stage].replace(voice) {
-            previous.player.stop();
-        }
+        stage.stop();
+        stage.voice = Some(TransitionVoice { player, gain });
         Ok(())
+    }
+
+    fn invalidate_transition_pad(&mut self, bank: usize, pad: usize) {
+        for stage in &mut self.transitions {
+            if stage.sound == Some(TransitionSound { bank, pad }) {
+                stage.invalidate();
+            }
+        }
     }
 
     fn can_load_bank(&self, bank: usize) -> bool {
@@ -421,7 +476,7 @@ impl Sampler {
         if !self.can_load_bank(bank) {
             return None;
         }
-        self.park();
+        self.park_bank();
         self.bank_task = None;
         self.pads = Default::default();
         self.bank = bank;
@@ -456,13 +511,19 @@ impl Sampler {
     }
 
     fn invalidate_censor(&mut self, track_id: i64, regions: Option<&[CensorRegion]>) {
+        for stage in &mut self.transitions {
+            if stage.task.is_some()
+                || stage.assignment.as_ref().is_some_and(|assigned| {
+                    assigned
+                        .as_ref()
+                        .is_ok_and(|assigned| assigned.source.changed(track_id, regions))
+                })
+            {
+                stage.invalidate();
+            }
+        }
         if self.restoring
             || self.bulk_loading
-            || self
-                .transition_voices
-                .iter()
-                .flatten()
-                .any(|voice| voice.source.changed(track_id, regions))
             || self.pads.iter().any(|pad| {
                 pad.loading_track == Some(track_id)
                     || pad
@@ -471,7 +532,7 @@ impl Sampler {
                         .is_some_and(|assignment| assignment.source.changed(track_id, regions))
             })
         {
-            self.park();
+            self.park_bank();
             self.restored = false;
             self.restoring = false;
             self.bank_task = None;
@@ -480,12 +541,14 @@ impl Sampler {
     }
 
     pub(super) fn park(&mut self) {
-        self.sequence.park();
-        for voice in &mut self.transition_voices {
-            if let Some(voice) = voice.take() {
-                voice.player.stop();
-            }
+        self.park_bank();
+        for stage in &mut self.transitions {
+            stage.stop();
         }
+    }
+
+    fn park_bank(&mut self) {
+        self.sequence.park();
         for pad in &mut self.pads {
             pad.stop();
         }
@@ -507,9 +570,13 @@ impl Sampler {
 
     pub(super) fn tick(&mut self, tempo: Option<f64>) -> bool {
         let mut changed = self.sequence.tick(Instant::now());
-        for voice in &mut self.transition_voices {
-            if voice.as_ref().is_some_and(|voice| voice.player.empty()) {
-                *voice = None;
+        for stage in &mut self.transitions {
+            if stage
+                .voice
+                .as_ref()
+                .is_some_and(|voice| voice.player.empty())
+            {
+                stage.voice = None;
                 changed = true;
             }
         }
@@ -531,7 +598,11 @@ impl Sampler {
     pub(super) fn set_level(&mut self, level: f32) {
         self.level = level;
         self.sequence.set_level(level);
-        for voice in self.transition_voices.iter().flatten() {
+        for voice in self
+            .transitions
+            .iter()
+            .filter_map(|stage| stage.voice.as_ref())
+        {
             voice.player.set_volume(level * voice.gain);
         }
         for pad in &self.pads {
@@ -700,19 +771,14 @@ impl PreviewDeck {
         &mut self,
         stage: usize,
         sound: Option<TransitionSound>,
-        cx: &mut Context<Self>,
-    ) {
-        let sampler = &mut self.performance.sampler;
-        let Some(sound) = sound.filter(|sound| sound.bank == sampler.bank) else {
-            return;
-        };
+    ) -> Result<()> {
+        let Some(sound) = sound else { return Ok(()) };
         if self.output.route().is_external() {
-            return;
+            return Err("Transition sounds require internal mixing".into());
         }
-        if let Err(error) = sampler.trigger_transition_voice(&mut self.output, stage, sound.pad) {
-            sampler.message = Some(format!("Transition sound failed: {error}"));
-        }
-        cx.notify();
+        self.performance
+            .sampler
+            .trigger_transition_voice(&mut self.output, stage, sound)
     }
 
     pub(in crate::desktop) fn invalidate_sampler_censor(
@@ -750,6 +816,7 @@ impl PreviewDeck {
         if self.performance.sampler.reload_censored_bank {
             self.load_sampler_bank(self.performance.sampler.bank, cx);
         }
+        self.prepare_transition_sounds(cx);
     }
 
     fn load_sample_scratch(&mut self, side: Side, index: usize, cx: &mut Context<Self>) {
@@ -815,9 +882,31 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(super) fn prime_transition_sounds(&mut self, cx: &mut Context<Self>) {
-        if !self.output.route().is_external() {
-            self.load_sampler_bank(self.performance.sampler.bank, cx);
+    pub(super) fn prepare_transition_sounds(&mut self, cx: &mut Context<Self>) {
+        let sounds = self.performance.fx_units.transition_sounds();
+        let sampler = &mut self.performance.sampler;
+        for (index, (stage, sound)) in sampler.transitions.iter_mut().zip(sounds).enumerate() {
+            stage.select(sound);
+            let Some(sound) = sound else { continue };
+            let pad_busy = sound.bank == sampler.bank
+                && sampler.pads.get(sound.pad).is_some_and(|pad| pad.busy);
+            if sampler.censor_edit || pad_busy || stage.assignment.is_some() || stage.task.is_some()
+            {
+                continue;
+            }
+            let generation = stage.generation;
+            let catalog = self.library.path.clone();
+            stage.task = Some(cx.spawn(async move |view, cx| {
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { load_transition_sound(&catalog, sound) })
+                    .await;
+                let _ = view.update(cx, |deck, cx| {
+                    if deck.performance.sampler.transitions[index].finish_load(generation, result) {
+                        cx.notify();
+                    }
+                });
+            }));
         }
     }
 
@@ -926,6 +1015,9 @@ impl PreviewDeck {
                     Ok(Some(result)) => {
                         refresh_library = result.imported;
                         let added = result.pads.len();
+                        for (index, _) in &result.pads {
+                            sampler.invalidate_transition_pad(bank, *index);
+                        }
                         if sampler.bank_generation == generation && sampler.restored {
                             for (index, assignment) in result.pads {
                                 sampler.pads[index].assignment = Some(assignment);
@@ -1055,6 +1147,9 @@ impl PreviewDeck {
             PadEdit::Assignment(Some(assignment)) => Some(assignment.track_id),
             _ => None,
         };
+        if !matches!(edit, PadEdit::Mode(_)) {
+            sampler.invalidate_transition_pad(bank, index);
+        }
         sampler.message = None;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
@@ -1515,6 +1610,38 @@ mod tests {
     use crate::desktop::audio::WaveMotion;
 
     #[test]
+    fn prepared_transition_sound_survives_a_sampler_bank_switch() {
+        let directory = tempfile::tempdir().unwrap();
+        let catalog = directory.path().join("samples.sqlite");
+        let path = directory.path().join("Rise.wav");
+        let clip = SamplesBuffer::new(rodio::nz!(2), rodio::nz!(8_000), [0.5; 160]);
+        export_loop_wav(clip, &path).unwrap();
+        let bulk = add_to_sampler(&catalog, 2, 1, Vec::new(), Some(vec![path])).unwrap();
+        assert_eq!(bulk.pads.len(), 1);
+        let saved = TransitionSound { bank: 2, pad: 0 };
+        let mut sampler = Sampler::default();
+        let stage = &mut sampler.transitions[0];
+        stage.select(Some(saved));
+        let prepared = load_transition_sound(&catalog, saved);
+        assert!(stage.finish_load(stage.generation, prepared));
+        let (mut output, mut master) =
+            AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
+        sampler
+            .trigger_transition_voice(&mut output, 0, saved)
+            .unwrap();
+        assert_eq!(master.by_ref().take(2).collect::<Vec<_>>(), [0.25; 2]);
+        assert!(sampler.begin_bank_load(1).is_some());
+        assert_eq!(master.by_ref().take(2).collect::<Vec<_>>(), [0.25; 2]);
+        assert_eq!(sampler.transition_sound_label(0, Some(saved)), "Rise");
+        let stage = &mut sampler.transitions[0];
+        let old_generation = stage.generation;
+        stage.select(None);
+        stage.select(Some(saved));
+        assert!(!stage.finish_load(old_generation, load_transition_sound(&catalog, saved)));
+        assert_eq!(sampler.transition_sound_label(0, Some(saved)), "Loading…");
+    }
+
+    #[test]
     fn imported_audio_can_fire_as_independent_build_and_drop_sounds() {
         let directory = tempfile::tempdir().unwrap();
         let catalog = directory.path().join("samples.sqlite");
@@ -1543,22 +1670,25 @@ mod tests {
             restored: true,
             ..Sampler::default()
         };
-        for (index, assignment) in bulk.pads {
-            sampler.pads[index].assignment = Some(assignment);
+        let sounds = [
+            TransitionSound { bank: 0, pad: 0 },
+            TransitionSound { bank: 0, pad: 1 },
+        ];
+        for (stage, sound) in sampler.transitions.iter_mut().zip(sounds) {
+            stage.select(Some(sound));
+            assert!(stage.finish_load(stage.generation, load_transition_sound(&catalog, sound)));
         }
-        assert_eq!(
-            sampler.transition_sound_label(Some(TransitionSound { bank: 0, pad: 0 })),
-            "Rise"
-        );
-        assert_eq!(
-            sampler.transition_sound_label(Some(TransitionSound { bank: 0, pad: 1 })),
-            "Drop"
-        );
+        assert_eq!(sampler.transition_sound_label(0, Some(sounds[0])), "Rise");
+        assert_eq!(sampler.transition_sound_label(1, Some(sounds[1])), "Drop");
         let (mut output, mut master) =
             AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
-        sampler.trigger_transition_voice(&mut output, 0, 0).unwrap();
+        sampler
+            .trigger_transition_voice(&mut output, 0, sounds[0])
+            .unwrap();
         assert_eq!(master.by_ref().take(2).collect::<Vec<_>>(), [0.125; 2]);
-        sampler.trigger_transition_voice(&mut output, 1, 1).unwrap();
+        sampler
+            .trigger_transition_voice(&mut output, 1, sounds[1])
+            .unwrap();
         assert_eq!(master.by_ref().take(2).collect::<Vec<_>>(), [0.375; 2]);
         sampler.set_level(1.0);
         // Rodio applies changes to existing voices on its 5 ms control tick.
