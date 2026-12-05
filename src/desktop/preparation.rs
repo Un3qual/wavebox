@@ -622,7 +622,7 @@ impl PreviewDeck {
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));
                 match result {
                     Ok((preparation, _)) => {
-                        deck.show_analyzed_grid(id, preparation);
+                        deck.show_analyzed_grid(id, preparation, cx);
                         if is_loaded {
                             deck.reset_anchor(cx);
                             deck.editor.notice = Some("Beatgrid saved. Review beat 1.".into());
@@ -670,6 +670,10 @@ impl PreviewDeck {
         };
         self.editor.saving = true;
         self.editor.notice = None;
+        let censor_edit = matches!(selection, SelectAfterSave::Censor(_));
+        if censor_edit {
+            self.begin_sampler_censor_edit(id, &edited.censor_regions);
+        }
         let path = self.library.path.clone();
         cx.spawn(async move |view, cx| {
             let (result, refreshed) = cx
@@ -706,6 +710,9 @@ impl PreviewDeck {
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.editor.saving = false;
+                if censor_edit {
+                    deck.finish_sampler_censor_edit();
+                }
                 if deck
                     .loaded
                     .as_ref()
@@ -719,7 +726,7 @@ impl PreviewDeck {
                             let grid_changed = deck
                                 .preparation()
                                 .is_none_or(|prep| prep.grid != saved.grid);
-                            deck.show_saved_preparation(id, saved);
+                            deck.show_saved_preparation(id, saved, cx);
                             match selection {
                                 SelectAfterSave::Cue(target) => {
                                     deck.editor.cue = target;
@@ -782,12 +789,15 @@ impl PreviewDeck {
                         }
                         Err(error) => {
                             if let Some(refreshed) = refreshed {
-                                deck.show_saved_preparation(id, refreshed);
+                                deck.show_saved_preparation(id, refreshed, cx);
                                 deck.reset_editor(None, cx);
                             }
                             deck.editor.notice = Some(format!("Could not save: {error}"));
                         }
                     }
+                }
+                if censor_edit {
+                    deck.reload_censored_sampler(cx);
                 }
                 cx.notify();
             });
@@ -796,7 +806,12 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(in crate::desktop) fn show_analyzed_grid(&mut self, id: i64, mut result: TrackPreparation) {
+    pub(in crate::desktop) fn show_analyzed_grid(
+        &mut self,
+        id: i64,
+        mut result: TrackPreparation,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(current) = self
             .loaded
             .as_ref()
@@ -808,10 +823,17 @@ impl PreviewDeck {
             result.marks.clone_from(&current.marks);
             result.censor_regions.clone_from(&current.censor_regions);
         }
-        self.show_saved_preparation(id, result);
+        self.show_saved_preparation(id, result, cx);
     }
 
-    pub(super) fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
+    pub(super) fn show_saved_preparation(
+        &mut self,
+        id: i64,
+        saved: TrackPreparation,
+        cx: &mut Context<Self>,
+    ) {
+        self.invalidate_sampler_censor(id, Some(&saved.censor_regions));
+        self.reload_censored_sampler(cx);
         let bpm = saved.grid.first().map(|anchor| anchor.bpm);
         self.performance
             .refresh_preparation(TrackId::Catalog(id), &saved);

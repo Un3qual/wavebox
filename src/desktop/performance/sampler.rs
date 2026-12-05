@@ -1,6 +1,6 @@
 mod sequence;
 
-use std::{path::Path, time::Instant};
+use std::{path::Path, sync::Arc, time::Instant};
 
 use gpui::{Context, IntoElement, MouseButton, Task, div, prelude::*, px, rgb};
 use rodio::{Player, buffer::SamplesBuffer};
@@ -11,13 +11,14 @@ use crate::catalog::{
         BANK_COUNT, PAD_COUNT, PadAssignment, PlaybackMode, SampleRegion, assign, read, set_mode,
     },
 };
+use crate::{CensorRegion, catalog_track_preparation};
 
 use super::{
     super::{
         ACCENT, LINE, MUTED, Media, SELECTED, WARNING, WELL,
         audio::{
             AudioOutput,
-            sampler::{decode, play, scratch_audio},
+            sampler::{decode_with_censor, play, scratch_audio},
         },
         style::ControlHint,
         wave_pointer::WaveDeck,
@@ -25,7 +26,21 @@ use super::{
     Fader, PendingLoad, Performance, PreviewDeck, Side, TrackId, TrackRow, header_button,
 };
 
+#[derive(Clone)]
+struct SampleOrigin {
+    track_id: i64,
+    region: Option<SampleRegion>,
+    censor_regions: Arc<[CensorRegion]>,
+}
+
+impl SampleOrigin {
+    fn changed(&self, id: i64, regions: Option<&[CensorRegion]>) -> bool {
+        self.track_id == id && regions.is_none_or(|regions| self.censor_regions.as_ref() != regions)
+    }
+}
+
 struct Assignment {
+    source: SampleOrigin,
     title: String,
     mode: PlaybackMode,
     clip: Result<SamplesBuffer>,
@@ -35,12 +50,24 @@ fn load_assignment(path: &Path, assignment: PadAssignment) -> Result<Assignment>
     let track =
         catalog_track_by_id(path, assignment.track_id)?.ok_or("Catalog track no longer exists")?;
     let title = track.display_title().to_owned();
+    let preparation = catalog_track_preparation(path, assignment.track_id)?;
     let clip = track
         .local_path
         .as_deref()
         .ok_or_else(|| "Catalog track has no local audio".into())
-        .and_then(|path| decode(Path::new(path), assignment.region));
+        .and_then(|path| {
+            decode_with_censor(
+                Path::new(path),
+                assignment.region,
+                &preparation.censor_regions,
+            )
+        });
     Ok(Assignment {
+        source: SampleOrigin {
+            track_id: assignment.track_id,
+            region: assignment.region,
+            censor_regions: preparation.censor_regions.into(),
+        },
         title,
         mode: assignment.mode,
         clip,
@@ -51,6 +78,11 @@ fn restore(path: &Path, bank: usize) -> Result<[Option<Assignment>; PAD_COUNT]> 
     Ok(read(path, bank)?.map(|assignment| {
         assignment.map(|assignment| {
             load_assignment(path, assignment).unwrap_or_else(|error| Assignment {
+                source: SampleOrigin {
+                    track_id: assignment.track_id,
+                    region: assignment.region,
+                    censor_regions: Arc::default(),
+                },
                 title: "Unavailable track".into(),
                 mode: assignment.mode,
                 clip: Err(error),
@@ -64,6 +96,7 @@ struct Pad {
     assignment: Option<Assignment>,
     voice: Option<Player>,
     busy: bool,
+    loading_track: Option<i64>,
 }
 
 impl Pad {
@@ -118,6 +151,9 @@ pub(super) struct Sampler {
     bank_generation: usize,
     bank_task: Option<Task<()>>,
     next_sample_id: u64,
+    scratch_origins: Vec<(TrackId, SampleOrigin)>,
+    reload_censored_bank: bool,
+    censor_edit: bool,
     sequence: sequence::Sequencer,
     level: f32,
     pub(super) open: bool,
@@ -134,6 +170,9 @@ impl Default for Sampler {
             bank_generation: 0,
             bank_task: None,
             next_sample_id: 0,
+            scratch_origins: Vec::new(),
+            reload_censored_bank: false,
+            censor_edit: false,
             sequence: sequence::Sequencer::default(),
             level: 0.5,
             open: false,
@@ -150,7 +189,8 @@ impl Sampler {
     }
 
     fn can_load_bank(&self, bank: usize) -> bool {
-        bank < BANK_COUNT
+        !self.censor_edit
+            && bank < BANK_COUNT
             && (bank != self.bank || (!self.restored && !self.restoring))
             && self.pads.iter().all(|pad| !pad.busy)
     }
@@ -166,6 +206,7 @@ impl Sampler {
         self.bank_generation = self.bank_generation.wrapping_add(1);
         self.restored = false;
         self.restoring = true;
+        self.reload_censored_bank = false;
         self.message = None;
         Some(self.bank_generation)
     }
@@ -190,6 +231,24 @@ impl Sampler {
             Err(error) => self.message = Some(format!("Could not read sampler bank: {error}")),
         }
         true
+    }
+
+    fn invalidate_censor(&mut self, track_id: i64, regions: Option<&[CensorRegion]>) {
+        if self.restoring
+            || self.pads.iter().any(|pad| {
+                pad.loading_track == Some(track_id)
+                    || pad
+                        .assignment
+                        .as_ref()
+                        .is_some_and(|assignment| assignment.source.changed(track_id, regions))
+            })
+        {
+            self.park();
+            self.restored = false;
+            self.restoring = false;
+            self.bank_task = None;
+            self.reload_censored_bank = true;
+        }
     }
 
     pub(super) fn park(&mut self) {
@@ -254,7 +313,11 @@ impl TrackRow {
 }
 
 impl Performance {
-    fn scratch_clip(&self, side: Side, index: usize) -> Option<(&str, &SamplesBuffer)> {
+    fn scratch_clip(
+        &self,
+        side: Side,
+        index: usize,
+    ) -> Option<(&SampleOrigin, &str, &SamplesBuffer)> {
         let channel = &self.channels[side as usize];
         if !self.active
             || !self.layout.enables(side)
@@ -268,27 +331,126 @@ impl Performance {
             return None;
         }
         let assignment = pad.assignment.as_ref()?;
-        Some((&assignment.title, assignment.clip.as_ref().ok()?))
+        Some((
+            &assignment.source,
+            &assignment.title,
+            assignment.clip.as_ref().ok()?,
+        ))
+    }
+
+    fn remember_scratch_source(&mut self, id: TrackId, origin: SampleOrigin) {
+        self.sampler.scratch_origins.retain(|(id, _)| {
+            self.channels.iter().any(|channel| {
+                channel
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.track.id == *id)
+                    || channel
+                        .load
+                        .as_ref()
+                        .is_some_and(|pending| pending.id == *id)
+            })
+        });
+        self.sampler.scratch_origins.push((id, origin));
+    }
+
+    fn discard_stale_scratch(
+        &mut self,
+        track_id: i64,
+        regions: Option<&[CensorRegion]>,
+    ) -> [bool; Side::ALL.len()] {
+        let mut stale = Vec::new();
+        self.sampler.scratch_origins.retain(|(id, origin)| {
+            if origin.changed(track_id, regions) {
+                stale.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+        std::array::from_fn(|side| {
+            let channel = &mut self.channels[side];
+            let loaded = channel
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| stale.contains(&loaded.track.id));
+            let loading = channel
+                .load
+                .as_ref()
+                .is_some_and(|pending| stale.contains(&pending.id));
+            if loading {
+                channel.load = None;
+            }
+            if loaded {
+                channel.transport.reset();
+                channel.loaded = None;
+                channel.slice_hold = None;
+            }
+            if loaded || loading {
+                channel.error =
+                    Some("Active Censor changed. Load the sample from its pad again.".into());
+            }
+            loaded
+        })
     }
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn invalidate_sampler_censor(
+        &mut self,
+        track_id: i64,
+        regions: Option<&[CensorRegion]>,
+    ) {
+        self.performance
+            .sampler
+            .invalidate_censor(track_id, regions);
+        for (side, discarded) in Side::ALL
+            .into_iter()
+            .zip(self.performance.discard_stale_scratch(track_id, regions))
+        {
+            if discarded {
+                self.clear_wave(WaveDeck::Performance(side));
+            }
+        }
+    }
+
+    pub(in crate::desktop) fn begin_sampler_censor_edit(
+        &mut self,
+        track_id: i64,
+        regions: &[CensorRegion],
+    ) {
+        self.performance.sampler.censor_edit = true;
+        self.invalidate_sampler_censor(track_id, Some(regions));
+    }
+
+    pub(in crate::desktop) fn finish_sampler_censor_edit(&mut self) {
+        self.performance.sampler.censor_edit = false;
+    }
+
+    pub(in crate::desktop) fn reload_censored_sampler(&mut self, cx: &mut Context<Self>) {
+        if self.performance.sampler.reload_censored_bank {
+            self.load_sampler_bank(self.performance.sampler.bank, cx);
+        }
+    }
+
     fn load_sample_scratch(&mut self, side: Side, index: usize, cx: &mut Context<Self>) {
-        let Some((title, clip)) = self.performance.scratch_clip(side, index) else {
+        let Some((origin, title, clip)) = self.performance.scratch_clip(side, index) else {
             return;
         };
         let track = TrackRow::sample(self.performance.sampler.next_sample_id, title);
         let clip = clip.clone();
+        let origin = origin.clone();
         let next_id = &mut self.performance.sampler.next_sample_id;
         *next_id = next_id.wrapping_add(1);
 
         self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
         let id = track.id;
+        self.performance.remember_scratch_source(id, origin.clone());
         let task = cx.spawn(async move |view, cx| {
             let audio = cx
                 .background_executor()
-                .spawn(async move { scratch_audio(clip) })
+                .spawn(async move { scratch_audio(clip, origin.region, &origin.censor_regions) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 let channel = &mut deck.performance.channels[side as usize];
@@ -297,7 +459,15 @@ impl PreviewDeck {
                 }
                 channel.load = None;
                 if deck.performance.active && deck.performance.layout.enables(side) {
-                    deck.accept_performance(side, track, audio, None, cx);
+                    match audio {
+                        Ok(audio) => {
+                            deck.accept_performance(side, track, audio, None, cx);
+                        }
+                        Err(error) => {
+                            channel.error =
+                                Some(format!("Could not prepare sample for Scratch: {error}"))
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -318,6 +488,7 @@ impl PreviewDeck {
         sampler.open = !sampler.open;
         let bank = sampler.bank;
         if sampler.open {
+            sampler.reload_censored_bank |= sampler.censor_edit;
             self.load_sampler_bank(bank, cx);
         } else {
             sampler.release_gates();
@@ -383,10 +554,14 @@ impl PreviewDeck {
         let bank = sampler.bank;
         let generation = sampler.bank_generation;
         let pad = &mut sampler.pads[index];
-        if !sampler.restored || pad.busy {
+        if sampler.censor_edit || !sampler.restored || pad.busy {
             return;
         }
         pad.busy = true;
+        pad.loading_track = match edit {
+            PadEdit::Assignment(Some(assignment)) => Some(assignment.track_id),
+            _ => None,
+        };
         sampler.message = None;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
@@ -420,6 +595,7 @@ impl PreviewDeck {
                 }
                 let pad = &mut sampler.pads[index];
                 pad.busy = false;
+                pad.loading_track = None;
                 match result {
                     Ok(assignment) => {
                         pad.stop();
@@ -440,6 +616,7 @@ impl PreviewDeck {
                             Some(format!("Could not update pad {}: {error}", index + 1))
                     }
                 }
+                deck.reload_censored_sampler(cx);
                 cx.notify();
             });
         })
@@ -599,6 +776,7 @@ impl PreviewDeck {
         let pad = &sampler.pads[index];
         let assigned = pad.assignment.is_some();
         let ready = sampler.restored && !pad.busy;
+        let editable = ready && !sampler.censor_edit;
         let playable = pad
             .assignment
             .as_ref()
@@ -688,7 +866,7 @@ impl PreviewDeck {
                         ASSIGN_IDS[index],
                         "Assign",
                         "Assign the selected local catalog track",
-                        ready && has_selection,
+                        editable && has_selection,
                         move |deck, cx| {
                             if let Some(track) = deck.sampler_selection() {
                                 let assignment = PadAssignment::one_shot(track);
@@ -705,7 +883,7 @@ impl PreviewDeck {
                         CLEAR_IDS[index],
                         "Clear",
                         "Remove this pad assignment",
-                        ready && assigned,
+                        editable && assigned,
                         move |deck, cx| deck.edit_sampler_pad(index, PadEdit::Assignment(None), cx),
                         cx,
                     )),
@@ -718,7 +896,7 @@ impl PreviewDeck {
                         ("sample-mode", index),
                         label,
                         "Cycle the pad mode through One-shot, Gate, and Loop",
-                        ready && assigned,
+                        editable && assigned,
                         move |deck, cx| deck.edit_sampler_pad(index, PadEdit::Mode(next), cx),
                         cx,
                     ))
@@ -726,7 +904,7 @@ impl PreviewDeck {
                         ("sample-capture", index),
                         "Capture loop",
                         "Assign the active loop on the target deck, up to 10 seconds",
-                        ready && has_loop,
+                        editable && has_loop,
                         move |deck, cx| {
                             if let Some(assignment) = deck.sampler_loop_selection() {
                                 deck.edit_sampler_pad(
@@ -790,6 +968,119 @@ mod tests {
     use crate::desktop::audio::WaveMotion;
 
     #[test]
+    fn assignment_loads_rendered_catalog_pcm_from_the_saved_censor_regions() {
+        use crate::{
+            CensorEffect, PreparationEdit, add_local_audio, catalog_playlist_tracks,
+            create_native_playlist, save_track_preparation,
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 8_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for i in 0..80 {
+            writer.write_sample(i as f32 / 128.0).unwrap();
+        }
+        writer.finalize().unwrap();
+        let catalog = directory.path().join("sample.sqlite");
+        let playlist = create_native_playlist(&catalog, "Samples").unwrap();
+        add_local_audio(&catalog, playlist, &[path]).unwrap();
+        let track_id = catalog_playlist_tracks(&catalog, playlist).unwrap()[0].id;
+        let region = CensorRegion {
+            start_us: 125,
+            end_us: 500,
+            effect: CensorEffect::Mute,
+        };
+        save_track_preparation(
+            &catalog,
+            track_id,
+            PreparationEdit::Censor {
+                before: &[],
+                after: &[region],
+            },
+        )
+        .unwrap();
+        let loaded = load_assignment(&catalog, PadAssignment::one_shot(track_id)).unwrap();
+        assert_eq!(&*loaded.source.censor_regions, &[region]);
+        assert_eq!(
+            loaded.clip.unwrap().take(6).collect::<Vec<_>>(),
+            [0.0, 0.0, 0.0, 0.0, 0.03125, 0.0390625]
+        );
+    }
+
+    #[test]
+    fn a_censor_edit_retires_cached_sampler_playback_and_pending_or_loaded_scratch_decks() {
+        let origin = SampleOrigin {
+            track_id: 7,
+            region: None,
+            censor_regions: Arc::default(),
+        };
+        let clip = SamplesBuffer::new(rodio::nz!(2), rodio::nz!(8_000), [0.25; 160]);
+        let mut performance = Performance {
+            active: true,
+            ..Performance::default()
+        };
+        performance.sampler.restored = true;
+        performance.sampler.pads[0].assignment = Some(Assignment {
+            source: origin.clone(),
+            title: "Source".into(),
+            mode: PlaybackMode::Loop,
+            clip: Ok(clip.clone()),
+        });
+        let (mut output, _master) =
+            AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
+        assert!(
+            performance.sampler.pads[0]
+                .trigger(&mut output, 1.0)
+                .unwrap()
+        );
+        let loaded_id = TrackId::Sample(1);
+        let pending_id = TrackId::Sample(2);
+        performance.remember_scratch_source(loaded_id, origin.clone());
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::sample(1, "Source"),
+            scratch_audio(clip.clone(), None, &[]).unwrap(),
+            None
+        ));
+        performance.remember_scratch_source(pending_id, origin);
+        performance.channels[1].load = Some(PendingLoad {
+            _task: Task::ready(()),
+            id: pending_id,
+            preparation: None,
+            key: None,
+        });
+        performance.sampler.invalidate_censor(7, Some(&[]));
+        assert!(performance.sampler.pads[0].playing());
+        let current = [CensorRegion {
+            start_us: 125,
+            end_us: 625,
+            effect: crate::CensorEffect::Mute,
+        }];
+        performance.sampler.censor_edit = true;
+        performance.sampler.invalidate_censor(7, Some(&current));
+        assert!(!performance.sampler.pads[0].playing());
+        assert!(performance.scratch_clip(Side::B, 0).is_none());
+        assert!(performance.sampler.reload_censored_bank);
+        assert!(performance.sampler.begin_bank_load(0).is_none());
+        assert_eq!(
+            performance.discard_stale_scratch(7, Some(&current)),
+            [true, false, false, false]
+        );
+        assert!(performance.channels[0].loaded.is_none());
+        assert!(performance.channels[1].load.is_none());
+        performance.sampler.censor_edit = false;
+        assert!(performance.sampler.begin_bank_load(0).is_some());
+    }
+
+    #[test]
     fn scratch_load_uses_the_captured_region_with_independent_deck_transport() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("source.wav");
@@ -822,19 +1113,25 @@ mod tests {
         let side = performance.target;
         performance.sampler.restored = true;
         performance.sampler.pads[0].assignment = Some(Assignment {
+            source: SampleOrigin {
+                track_id: 1,
+                region: None,
+                censor_regions: Arc::default(),
+            },
             title: "Source".into(),
             mode: PlaybackMode::Loop,
-            clip: decode(
+            clip: decode_with_censor(
                 &path,
                 Some(SampleRegion {
                     start_us: 125_000,
                     end_us: 625_000,
                 }),
+                &[],
             ),
         });
-        let (title, clip) = performance.scratch_clip(side, 0).unwrap();
+        let (_, title, clip) = performance.scratch_clip(side, 0).unwrap();
         let track = TrackRow::sample(1, title);
-        let audio = scratch_audio(clip.clone());
+        let audio = scratch_audio(clip.clone(), None, &[]).unwrap();
         assert!(performance.replace_track(side, track, audio, None));
 
         assert!(performance.sampler.begin_bank_load(1).is_some());
@@ -898,6 +1195,11 @@ mod tests {
         performance.sampler.restored = true;
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         performance.sampler.pads[0].assignment = Some(Assignment {
+            source: SampleOrigin {
+                track_id: 1,
+                region: None,
+                censor_regions: Arc::default(),
+            },
             title: "Unavailable".into(),
             mode: PlaybackMode::OneShot,
             clip: Err("Missing file".into()),
@@ -925,7 +1227,12 @@ mod tests {
 
         let track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
         let id = track.id;
-        assert!(performance.replace_track(Side::A, track, scratch_audio(clip), None));
+        assert!(performance.replace_track(
+            Side::A,
+            track,
+            scratch_audio(clip, None, &[]).unwrap(),
+            None
+        ));
         let (mut output, _master) =
             AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
         let channel = &mut performance.channels[0];
@@ -947,6 +1254,11 @@ mod tests {
         );
         let mut sampler = Sampler::default();
         sampler.pads[0].assignment = Some(Assignment {
+            source: SampleOrigin {
+                track_id: 1,
+                region: None,
+                censor_regions: Arc::default(),
+            },
             title: "Gate".into(),
             mode: PlaybackMode::Gate,
             clip: Ok(SamplesBuffer::new(
@@ -957,6 +1269,11 @@ mod tests {
         });
         assert!(sampler.pads[0].trigger(&mut output, 1.0).unwrap());
         sampler.pads[1].assignment = Some(Assignment {
+            source: SampleOrigin {
+                track_id: 1,
+                region: None,
+                censor_regions: Arc::default(),
+            },
             title: "Loop".into(),
             mode: PlaybackMode::Loop,
             clip: Ok(SamplesBuffer::new(
@@ -1018,6 +1335,11 @@ mod tests {
         assert!(sampler.message.is_none());
         let mut pads = std::array::from_fn(|_| None);
         pads[0] = Some(Assignment {
+            source: SampleOrigin {
+                track_id: 1,
+                region: None,
+                censor_regions: Arc::default(),
+            },
             title: "Fourth bank clip".into(),
             mode: PlaybackMode::OneShot,
             clip: Err("fixture".into()),

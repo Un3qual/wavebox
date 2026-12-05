@@ -139,6 +139,11 @@ impl PreviewDeck {
                 deck.library.message = None;
                 match result {
                     Ok((report, rows, current)) => {
+                        for track_id in &ids {
+                            if let TrackId::Catalog(id) = *track_id {
+                                deck.invalidate_sampler_censor(id, None);
+                            }
+                        }
                         if let Some(review) = &mut deck.library.duplicates {
                             review.scan.groups.remove(index);
                             review.index = index.min(review.scan.groups.len().saturating_sub(1));
@@ -173,7 +178,7 @@ impl PreviewDeck {
                             match current {
                                 Ok((row, preparation)) => {
                                     loaded.track = row;
-                                    deck.show_saved_preparation(keep, preparation);
+                                    deck.show_saved_preparation(keep, preparation, cx);
                                     deck.reset_editor(None, cx);
                                 }
                                 Err(error) => {
@@ -183,6 +188,7 @@ impl PreviewDeck {
                                 }
                             }
                         }
+                        deck.reload_censored_sampler(cx);
                     }
                     Err(error) => {
                         if let Some(review) = &mut deck.library.duplicates {

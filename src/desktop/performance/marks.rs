@@ -268,7 +268,7 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.editor.saving = false;
                 match result {
-                    Ok(preparation) => deck.show_saved_preparation(id, preparation),
+                    Ok(preparation) => deck.show_saved_preparation(id, preparation, cx),
                     Err(error) => {
                         let channel = &mut deck.performance.channels[side as usize];
                         if channel

@@ -70,6 +70,7 @@ pub(super) const MAX_KEY_SHIFT: i8 = 6;
 pub(super) struct PreviewAudio {
     samples: Arc<[f32]>,
     attacks: Arc<[usize]>,
+    baked_reverse: Arc<[CensorFrames]>,
     channels: rodio::ChannelCount,
     auto_gain: f32,
     pub frames: usize,
@@ -112,6 +113,7 @@ impl PreviewAudio {
             attacks: key_lock::attacks(&samples, channel_count, sample_rate.get()),
             auto_gain: auto_gain::estimate(&samples, channel_count, sample_rate.get()),
             samples: samples.into(),
+            baked_reverse: Arc::default(),
             channels,
             frames,
             sample_rate,
@@ -174,6 +176,7 @@ impl PreviewAudio {
             fade: None,
             processor: None,
             censor_regions: Arc::default(),
+            baked_reverse: self.baked_reverse.clone(),
             censor_muted: false,
             fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
             chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
@@ -428,6 +431,7 @@ struct PlaybackSource {
     fade: Option<Fade>,
     processor: Option<DeckProcessor>,
     censor_regions: Arc<[CensorFrames]>,
+    baked_reverse: Arc<[CensorFrames]>,
     censor_muted: bool,
     fade_step: f32,
     chase_frames: f64,
@@ -470,6 +474,10 @@ impl PlaybackSource {
             Some(region) if region.effect == CensorEffect::Mute => return 0.0,
             // Reading backwards already reverses the source. Reflecting it again would restore the original words.
             Some(region) if self.step >= 0.0 => region.reversed_frame(frame),
+            // Scratch clips already contain reflected PCM, so a backwards pass
+            // needs the opposite lookup to keep that part of the clip reversed.
+            _ if self.step < 0.0 => CensorFrames::at(&self.baked_reverse, frame)
+                .map_or(frame, |region| region.reversed_frame(frame)),
             _ => frame,
         };
         let channels = usize::from(self.channels.get());

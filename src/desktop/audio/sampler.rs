@@ -7,52 +7,101 @@ use rodio::{
     queue::SourcesQueueOutput,
 };
 
-use crate::catalog::sampler::{PlaybackMode, SampleRegion};
+use crate::{
+    CensorEffect, CensorRegion,
+    catalog::sampler::{PlaybackMode, SampleRegion},
+};
 
-use super::{AudioOutput, AudioResult, PreviewAudio};
+use super::{AudioOutput, AudioResult, LoopFrames, PreviewAudio, censor::CensorFrames};
 
 const MAX_SECONDS: u32 = 10;
 const MAX_SAMPLES: usize = 1_000_000;
 
-pub(in crate::desktop) fn decode(
+fn frame_at(rate: SampleRate, position_us: i64) -> AudioResult<usize> {
+    let frame = (u128::try_from(position_us)? * u128::from(rate.get()) + 500_000) / 1_000_000;
+    Ok(usize::try_from(frame)?)
+}
+
+fn sample_index(frame: usize, width: usize) -> AudioResult<usize> {
+    frame
+        .checked_mul(width)
+        .ok_or_else(|| "Invalid sampler frame position".into())
+}
+
+fn finite(sample: f32) -> f32 {
+    if sample.is_finite() { sample } else { 0.0 }
+}
+
+pub(in crate::desktop) fn decode_with_censor(
     path: &Path,
     region: Option<SampleRegion>,
+    censor_regions: &[CensorRegion],
 ) -> AudioResult<SamplesBuffer> {
-    let decoder = Decoder::try_from(File::open(path)?)?;
+    let mut decoder = Decoder::try_from(File::open(path)?)?;
     let channels = decoder.channels();
     let rate = decoder.sample_rate();
     let width = usize::from(channels.get());
     let frames = (rate.get().saturating_mul(MAX_SECONDS) as usize).min(MAX_SAMPLES / width);
     let limit = frames * width;
     let (start, count) = if let Some(region) = region {
-        let frame_at = |position_us: i64| -> AudioResult<usize> {
-            let frame =
-                (u128::try_from(position_us)? * u128::from(rate.get()) + 500_000) / 1_000_000;
-            Ok(usize::try_from(frame)?)
-        };
-        let start = frame_at(region.start_us)?;
-        let end = frame_at(region.end_us)?;
+        let start = frame_at(rate, region.start_us)?;
+        let end = frame_at(rate, region.end_us)?;
         let count = end.saturating_sub(start);
         if count == 0 || count > frames {
             return Err("Capture a nonempty loop within the sampler's 10-second limit".into());
         }
-        let start = start
-            .checked_mul(width)
-            .ok_or("Invalid sampler loop position")?;
         (start, count * width)
     } else {
         (0, limit + width)
     };
     let mut samples = decoder
-        .skip(start)
+        .by_ref()
+        .skip(sample_index(start, width)?)
         .take(count)
-        .map(|sample| if sample.is_finite() { sample } else { 0.0 })
+        .map(finite)
         .collect::<Vec<_>>();
     if region.is_some() && samples.len() != count {
         return Err("The saved loop extends past the decoded audio".into());
     }
-    if samples.len() > limit {
-        samples.truncate(limit);
+    let truncated = samples.len() > limit;
+    let captured_frames = samples.len() / width;
+    samples.truncate(samples.len().min(limit) / width * width);
+    if samples.is_empty() {
+        return Err("No audio frames in sample".into());
+    }
+    if !censor_regions.is_empty() {
+        let clip_end = start + samples.len() / width;
+        let mut overlapping = Vec::new();
+        let mut needed_end = start + captured_frames;
+        for region in censor_regions {
+            let first = frame_at(rate, region.start_us)?;
+            let last = frame_at(rate, region.end_us)?;
+            if first < clip_end && last > start && first < last {
+                overlapping.push((first, last, region.effect));
+                if region.effect == CensorEffect::SlipReverse {
+                    needed_end = needed_end.max(last);
+                }
+            }
+        }
+        // A relinked file can end inside a saved reverse region. Discover its actual
+        // end before reflection, without storing the audio between the clip and that end.
+        let captured_end = start + captured_frames;
+        let further_samples = sample_index(needed_end - captured_end, width)?;
+        let media_end = captured_end + decoder.take(further_samples).count() / width;
+        for (first, last, effect) in overlapping {
+            if let Some(bounds) = LoopFrames::new(first, last.min(media_end), media_end) {
+                bake_region(
+                    path,
+                    channels,
+                    rate,
+                    start,
+                    &mut samples,
+                    CensorFrames { bounds, effect },
+                )?;
+            }
+        }
+    }
+    if truncated {
         let fade = (rate.get() as usize / 200).max(1);
         for (i, frame) in samples.chunks_exact_mut(width).rev().take(fade).enumerate() {
             let gain = i as f32 / fade as f32;
@@ -60,19 +109,83 @@ pub(in crate::desktop) fn decode(
                 *sample *= gain;
             }
         }
-    } else {
-        samples.truncate(samples.len() / width * width);
-    }
-    if samples.is_empty() {
-        return Err("No audio frames in sample".into());
     }
     Ok(SamplesBuffer::new(channels, rate, samples))
 }
 
-pub(in crate::desktop) fn scratch_audio(clip: SamplesBuffer) -> PreviewAudio {
+fn bake_region(
+    path: &Path,
+    channels: ChannelCount,
+    rate: SampleRate,
+    clip_start: usize,
+    samples: &mut [f32],
+    region: CensorFrames,
+) -> AudioResult<()> {
+    let width = usize::from(channels.get());
+    let clip_end = clip_start + samples.len() / width;
+    let start = region.bounds.start.max(clip_start);
+    let end = region.bounds.end.min(clip_end);
+    if end <= start {
+        return Ok(());
+    }
+    let destination = &mut samples[(start - clip_start) * width..(end - clip_start) * width];
+    if region.effect == CensorEffect::Mute {
+        destination.fill(0.0);
+        return Ok(());
+    }
+    if start != region.bounds.start || end != region.bounds.end {
+        // Fetch the reflected source frames before reversing the result into the crop.
+        let source_start = region.reversed_frame(end - 1);
+        let decoder = Decoder::try_from(File::open(path)?)?;
+        if decoder.channels() != channels || decoder.sample_rate() != rate {
+            return Err("Sample source format changed while rendering Active Censor".into());
+        }
+        let mut reflected = decoder.skip(sample_index(source_start, width)?);
+        for sample in destination.iter_mut() {
+            *sample = finite(
+                reflected
+                    .next()
+                    .ok_or("The Active Censor region extends past the decoded audio")?,
+            );
+        }
+    }
+    destination.reverse();
+    for frame in destination.chunks_exact_mut(width) {
+        frame.reverse();
+    }
+    Ok(())
+}
+
+pub(in crate::desktop) fn scratch_audio(
+    clip: SamplesBuffer,
+    clip_region: Option<SampleRegion>,
+    censor_regions: &[CensorRegion],
+) -> AudioResult<PreviewAudio> {
     let channels = clip.channels();
     let rate = clip.sample_rate();
-    PreviewAudio::new(clip.collect(), channels, rate)
+    let mut audio = PreviewAudio::new(clip.collect(), channels, rate);
+    let start = frame_at(rate, clip_region.map_or(0, |region| region.start_us))?;
+    let mut baked_reverse = Vec::new();
+    for region in censor_regions
+        .iter()
+        .filter(|region| region.effect == CensorEffect::SlipReverse)
+    {
+        let offset = |position| {
+            frame_at(rate, position).map(|frame| frame.saturating_sub(start).min(audio.frames))
+        };
+        if let Some(bounds) = LoopFrames::new(
+            offset(region.start_us)?,
+            offset(region.end_us)?,
+            audio.frames,
+        ) {
+            baked_reverse.push(CensorFrames {
+                bounds,
+                effect: region.effect,
+            });
+        }
+    }
+    audio.baked_reverse = baked_reverse.into();
+    Ok(audio)
 }
 
 pub(in crate::desktop) fn play(
@@ -206,11 +319,122 @@ mod tests {
     }
 
     #[test]
+    fn sampler_censor_reflects_partial_reversals_in_original_track_frames() {
+        use crate::{CensorEffect, CensorRegion};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("censor.wav");
+        stereo_wav(
+            &path,
+            (1..=10).flat_map(|i| [i as f32 / 16.0, -i as f32 / 16.0]),
+        );
+        let time = |frame: i64| frame * 125;
+        let regions = [
+            CensorRegion {
+                start_us: time(1),
+                end_us: time(3),
+                effect: CensorEffect::Mute,
+            },
+            CensorRegion {
+                start_us: time(3),
+                end_us: time(8),
+                effect: CensorEffect::SlipReverse,
+            },
+        ];
+        let clip = decode_with_censor(
+            &path,
+            Some(SampleRegion {
+                start_us: time(2),
+                end_us: time(6),
+            }),
+            &regions,
+        )
+        .unwrap();
+        let expected = [0, 8, 7, 6]
+            .into_iter()
+            .flat_map(|i| [i as f32 / 16.0, -i as f32 / 16.0])
+            .collect::<Vec<_>>();
+        assert_eq!(clip.clone().collect::<Vec<_>>(), expected);
+
+        let (mut output, mut master) = AudioOutput::with_test_recording(nz!(2), nz!(8_000));
+        let _voice = play(&clip, &mut output, 1.0, PlaybackMode::OneShot).unwrap();
+        assert_eq!(
+            master.by_ref().take(expected.len()).collect::<Vec<_>>(),
+            expected
+        );
+        let scratch = scratch_audio(
+            clip,
+            Some(SampleRegion {
+                start_us: time(2),
+                end_us: time(6),
+            }),
+            &regions,
+        )
+        .unwrap();
+        assert_eq!(scratch.samples.as_ref(), expected);
+        let forward = std::sync::Arc::new(super::super::PlaybackControl::new(0, 1.0));
+        assert_eq!(
+            scratch
+                .source(0, None, forward)
+                .take(expected.len())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let last = scratch.frames - 1;
+        let backward = std::sync::Arc::new(super::super::PlaybackControl::new(last, 1.0));
+        backward.set_motion_modes(false, true);
+        assert_eq!(
+            scratch
+                .source(last, None, backward)
+                .take(expected.len())
+                .collect::<Vec<_>>(),
+            [0.5, -0.5, 0.4375, -0.4375, 0.375, -0.375, 0.0, 0.0]
+        );
+    }
+
+    #[test]
+    fn sampler_censor_uses_decoded_end_for_a_reverse_region_extending_past_media() {
+        use crate::{CensorEffect, CensorRegion};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("short.wav");
+        stereo_wav(
+            &path,
+            (1..=6).flat_map(|i| [i as f32 / 8.0, -i as f32 / 8.0]),
+        );
+        let reverse = CensorRegion {
+            start_us: 250,
+            end_us: 1_000,
+            effect: CensorEffect::SlipReverse,
+        };
+        let clip = decode_with_censor(
+            &path,
+            Some(SampleRegion {
+                start_us: 125,
+                end_us: 500,
+            }),
+            &[reverse],
+        )
+        .unwrap();
+        assert_eq!(
+            clip.collect::<Vec<_>>(),
+            [0.25, -0.25, 0.75, -0.75, 0.625, -0.625]
+        );
+        let whole = decode_with_censor(&path, None, &[reverse]).unwrap();
+        assert_eq!(
+            whole.collect::<Vec<_>>(),
+            [
+                0.125, -0.125, 0.25, -0.25, 0.75, -0.75, 0.625, -0.625, 0.5, -0.5, 0.375, -0.375
+            ]
+        );
+    }
+
+    #[test]
     fn a_one_shot_mixes_with_a_deck_and_is_captured_by_the_master_recording() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("shot.wav");
         stereo_wav(&path, [0.25, -0.5, 0.5, -0.75]);
-        let clip = decode(&path, None).unwrap();
+        let clip = decode_with_censor(&path, None, &[]).unwrap();
 
         let rate = nz!(8_000);
         let (mixer, mut mix) = metered_mixer(nz!(2), rate, Default::default());
@@ -237,14 +461,15 @@ mod tests {
             start_us: 125,
             end_us: 375,
         };
-        let clip = decode(&path, Some(region)).unwrap();
+        let clip = decode_with_censor(&path, Some(region), &[]).unwrap();
         assert!(
-            decode(
+            decode_with_censor(
                 &path,
                 Some(SampleRegion {
                     end_us: 625,
                     ..region
-                })
+                }),
+                &[],
             )
             .is_err()
         );
@@ -295,7 +520,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("long.wav");
         stereo_wav(&path, std::iter::repeat_n(0.25, 16_000 * 11));
-        let samples = decode(&path, None).unwrap().collect::<Vec<_>>();
+        let samples = decode_with_censor(&path, None, &[])
+            .unwrap()
+            .collect::<Vec<_>>();
         assert_eq!(samples.len(), 16_000 * 10);
         assert_eq!(samples[0], 0.25);
         assert_eq!(&samples[samples.len() - 2..], &[0.0, 0.0]);

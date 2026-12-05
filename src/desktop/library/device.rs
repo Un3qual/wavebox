@@ -611,7 +611,7 @@ impl PreviewDeck {
                     Ok(Some((report, playlists, adoption))) => {
                         deck.library.playlists = playlists;
                         for (id, prep) in report.updated_tracks {
-                            deck.show_saved_preparation(id, prep);
+                            deck.show_saved_preparation(id, prep, cx);
                         }
                         deck.library.device_review = None;
                         if let Some(&id) = report.playlist_ids.first() {

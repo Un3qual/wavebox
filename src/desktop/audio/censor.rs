@@ -9,7 +9,7 @@ use super::{LoopFrames, PreviewAudio};
 
 #[derive(Clone, Copy)]
 pub(super) struct CensorFrames {
-    bounds: LoopFrames,
+    pub(super) bounds: LoopFrames,
     pub effect: CensorEffect,
 }
 
