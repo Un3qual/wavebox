@@ -10,10 +10,10 @@ pub use catalog::{
     catalog_duplicate_tracks, merge_catalog_duplicates,
 };
 pub use catalog::{
-    CatalogPlaylist, CatalogTrack, GridAnchor, ImportReport, ImportWarning, LocalImportReport,
-    MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation, add_local_audio,
-    catalog_playlist_tracks, catalog_playlists, catalog_track_preparation, catalog_tracks,
-    create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
+    CatalogPlaylist, CatalogTrack, CueColor, GridAnchor, ImportReport, ImportWarning,
+    LocalImportReport, MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation,
+    add_local_audio, catalog_playlist_tracks, catalog_playlists, catalog_track_preparation,
+    catalog_tracks, create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
     rekordbox_playlist_paths, save_track_preparation,
 };
 pub use catalog::{
@@ -43,12 +43,15 @@ pub use catalog::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
     browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
-    inspect_usb_device, preview_usb_playlist,
+    inspect_usb_device, inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
 
-pub use catalog::{SmartPlaylistRules, create_smart_playlist, save_smart_playlist_rules};
+pub use catalog::{
+    SmartCondition, SmartField, SmartMatchMode, SmartOperator, SmartPlaylistRules,
+    create_smart_playlist, save_smart_playlist_rules,
+};
 
 pub use export::{
     BackedUpUsbAdoption, UsbAdoptionPreview, UsbLibraryFormat, UsbLibraryInventory,

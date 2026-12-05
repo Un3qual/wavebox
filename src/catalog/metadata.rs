@@ -147,7 +147,14 @@ pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Resul
         "CREATE TABLE IF NOT EXISTS track_source_metadata (
             track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
             genre TEXT, comment TEXT, rating INTEGER CHECK (rating BETWEEN 0 AND 5)
-         )",
+         );
+         CREATE TABLE IF NOT EXISTS track_added_dates (
+            track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+            day TEXT NOT NULL
+         );
+         CREATE TRIGGER IF NOT EXISTS record_track_date_added AFTER INSERT ON tracks BEGIN
+            INSERT INTO track_added_dates (track_id, day) VALUES (new.id, CURRENT_DATE);
+         END;",
     )?;
     Ok(())
 }

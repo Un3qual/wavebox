@@ -2633,7 +2633,7 @@ mod tests {
         deck.set_echo_preparation(
             Some(Arc::new(TrackPreparation {
                 grid,
-                marks: Vec::new(),
+                ..TrackPreparation::default()
             })),
             Some(120.0),
         );

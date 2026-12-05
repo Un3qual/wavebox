@@ -11,7 +11,7 @@ use baken_export::{
     layout::Layout,
     pdb::rows::TrackRow,
 };
-use rbox::core::enums::FileType;
+use rbox::{anlz::Anlz, core::enums::FileType};
 use symphonia::{
     core::{
         codecs::{
@@ -217,10 +217,11 @@ impl ExportTree {
                 let device_id = u32::try_from(index + 1)?;
                 let prior = generated.entry(audio_path.clone()).or_default();
                 // Separate preparations of one file may require distinct cue or grid data.
-                if let Some(&shared) = prior
-                    .iter()
-                    .find(|&&other| self.sources[other].preparation == source.preparation)
-                {
+                if let Some(&shared) = prior.iter().find(|&&other| {
+                    let prepared = &self.sources[other].preparation;
+                    prepared.grid == source.preparation.grid
+                        && prepared.marks == source.preparation.marks
+                }) {
                     let mut row = tracks[shared].row.clone();
                     row.id = device_id;
                     return Ok(source.library_track(row));
@@ -421,6 +422,7 @@ impl SourceTrack {
         for (ext, file) in ["DAT", "EXT", "2EX"].into_iter().zip(analysis) {
             fs::write(dat.with_extension(ext), file.to_bytes())?;
         }
+        write_memory_cue_colors(&dat.with_extension("EXT"), &self.preparation)?;
         let bitrate = mpeg
             .and_then(|audio| audio.kbps())
             .unwrap_or_else(|| (f64::from(file_size) * 8.0 / duration).round() as u32);
@@ -623,10 +625,37 @@ fn export_cues(preparation: &TrackPreparation, duration_ms: f64) -> Result<Vec<C
                 start: mark.start_us as f64 / 1_000_000.0,
                 end,
                 num: mark.slot.map_or(-1, |slot| slot as i32),
-                rgb: mark.slot.map(|_| (40, 226, 20)),
+                rgb: mark
+                    .slot
+                    .map(|_| mark.color.map_or((40, 226, 20), crate::CueColor::rgb)),
             })
         })
         .collect()
+}
+
+fn write_memory_cue_colors(path: &Path, preparation: &TrackPreparation) -> Result<()> {
+    let memory = preparation
+        .marks
+        .iter()
+        .rev()
+        .filter(|mark| mark.slot.is_none());
+    if !memory.clone().any(|mark| mark.color.is_some()) {
+        return Ok(());
+    }
+    let mut analysis = Anlz::load(path)?;
+    let cues = &mut analysis
+        .get_mut_extended_memory_cues()?
+        .ok_or("Missing exported memory cue list")?
+        .cues;
+    if cues.len() != memory.clone().count() {
+        return Err("Unexpected exported memory cue count".into());
+    }
+    // The ANLZ generator writes memory cues in reverse mark order.
+    for (cue, mark) in cues.iter_mut().zip(memory) {
+        cue.color = mark.color.map_or(0, crate::CueColor::memory_index).into();
+    }
+    analysis.dump()?;
+    Ok(())
 }
 
 #[cfg(test)]

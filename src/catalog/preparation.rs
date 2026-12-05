@@ -11,8 +11,15 @@ use super::{
     GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
     duplicates::ensure_active_track,
     invalid,
-    sqlite::{PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
+    sqlite::{Id, PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
 };
+
+mod analysis_lock;
+#[cfg(feature = "desktop")]
+pub(crate) use analysis_lock::AnalysisLocked;
+pub(crate) use analysis_lock::ensure_analysis_unlocked;
+use analysis_lock::write_analysis_lock;
+pub(super) use analysis_lock::{analysis_lock_table_exists, track_analysis_locked};
 
 #[derive(Default, QueryableByName)]
 struct Overrides {
@@ -46,6 +53,8 @@ struct ImportedMark {
     start_us: i64,
     #[diesel(sql_type = Nullable<BigInt>)]
     end_us: Option<i64>,
+    #[diesel(sql_type = Nullable<Text>)]
+    color_json: Option<String>,
 }
 
 #[derive(QueryableByName)]
@@ -67,7 +76,10 @@ pub enum PreparationEdit<'a> {
         after: &'a [PositionMark],
     },
     /// Fill a free hot-cue slot, preserving any mark already assigned to it.
-    AddHotCue { slot: usize, position_us: i64 },
+    AddHotCue {
+        slot: usize,
+        position_us: i64,
+    },
     Grid {
         before: &'a [GridAnchor],
         after: &'a [GridAnchor],
@@ -76,6 +88,10 @@ pub enum PreparationEdit<'a> {
     DetectedGrid {
         media: &'a Path,
         anchor: &'a GridAnchor,
+    },
+    AnalysisLock {
+        before: bool,
+        after: bool,
     },
 }
 
@@ -124,17 +140,41 @@ pub(super) fn read_preparation_with_overrides(
     let marks = if let Some(edited) = edits.marks_json {
         serde_json::from_str(&edited)?
     } else {
-        sql_query("SELECT name, kind, slot, start_us, end_us FROM position_marks WHERE track_id = ? ORDER BY ordinal")
-            .bind::<BigInt, _>(id).load::<ImportedMark>(connection)?
-            .into_iter().map(|mark| {
-                let kind = match mark.kind.as_str() {
-                    "cue" => MarkKind::Cue,
-                    "loop" => MarkKind::Loop,
-                    _ => return Err(invalid("Unknown preparation mark kind")),
-                };
-                Ok(PositionMark { name: mark.name, kind, slot: mark.slot,
-                    start_us: mark.start_us, end_us: mark.end_us })
-            }).collect::<std::result::Result<_, _>>()?
+        let (color, join) = if source_mark_colors_exist(connection)? {
+            (
+                "c.color_json",
+                "LEFT JOIN source_mark_colors c ON c.track_id = m.track_id AND c.ordinal = m.ordinal",
+            )
+        } else {
+            ("NULL", "")
+        };
+        sql_query(format!(
+            "SELECT m.name, m.kind, m.slot, m.start_us, m.end_us, {color} AS color_json
+                           FROM position_marks m {join} WHERE m.track_id = ? ORDER BY m.ordinal"
+        ))
+        .bind::<BigInt, _>(id)
+        .load::<ImportedMark>(connection)?
+        .into_iter()
+        .map(|mark| {
+            let kind = match mark.kind.as_str() {
+                "cue" => MarkKind::Cue,
+                "loop" => MarkKind::Loop,
+                _ => return Err(invalid("Unknown preparation mark kind")),
+            };
+            Ok(PositionMark {
+                name: mark.name,
+                kind,
+                slot: mark.slot,
+                start_us: mark.start_us,
+                end_us: mark.end_us,
+                color: mark
+                    .color_json
+                    .as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()?,
+            })
+        })
+        .collect::<std::result::Result<_, _>>()?
     };
     let grid = if let Some(edited) = edits.grid_json {
         serde_json::from_str(&edited)?
@@ -145,7 +185,56 @@ pub(super) fn read_preparation_with_overrides(
                 start_us: anchor.start_us, bpm: anchor.bpm, meter: anchor.meter, beat: anchor.beat,
             }).collect()
     };
-    Ok((TrackPreparation { marks, grid }, flags))
+    let analysis_locked = track_analysis_locked(connection, id)?;
+    Ok((
+        TrackPreparation {
+            marks,
+            grid,
+            analysis_locked,
+        },
+        flags,
+    ))
+}
+
+fn source_mark_colors_exist(connection: &mut SqliteConnection) -> Result<bool> {
+    Ok(sql_query(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'source_mark_colors') AS id",
+    )
+    .get_result::<Id>(connection)?
+    .id != 0)
+}
+
+pub(super) fn save_source_cue_colors(
+    connection: &mut SqliteConnection,
+    id: i64,
+    marks: &[PositionMark],
+) -> Result<()> {
+    if marks.iter().all(|mark| mark.color.is_none()) {
+        return Ok(());
+    }
+    connection.batch_execute(
+        "CREATE TABLE IF NOT EXISTS source_mark_colors (
+            track_id INTEGER NOT NULL,
+            ordinal INTEGER NOT NULL,
+            color_json TEXT NOT NULL CHECK (json_valid(color_json)),
+            PRIMARY KEY (track_id, ordinal),
+            FOREIGN KEY (track_id, ordinal) REFERENCES position_marks(track_id, ordinal) ON DELETE CASCADE
+        )",
+    )?;
+    for (ordinal, color) in marks
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, mark)| mark.color.map(|color| (ordinal, color)))
+    {
+        sql_query(
+            "INSERT INTO source_mark_colors (track_id, ordinal, color_json) VALUES (?, ?, ?)",
+        )
+        .bind::<BigInt, _>(id)
+        .bind::<BigInt, _>(i64::try_from(ordinal)?)
+        .bind::<Text, _>(serde_json::to_string(&color)?)
+        .execute(connection)?;
+    }
+    Ok(())
 }
 
 /// Save changed preparation data sets after checking that their previous values still match.
@@ -214,6 +303,7 @@ pub(super) fn save_preparation_in_with_override(
             (Some(serde_json::to_string(&current.marks)?), None)
         }
         PreparationEdit::DetectedGrid { media, anchor } => {
+            ensure_analysis_unlocked(current.analysis_locked)?;
             #[derive(QueryableByName)]
             struct Location {
                 #[diesel(sql_type = Nullable<Text>)]
@@ -242,6 +332,9 @@ pub(super) fn save_preparation_in_with_override(
             if before == after && !keep_equal_override {
                 return Ok(current);
             }
+            if before != after {
+                ensure_analysis_unlocked(current.analysis_locked)?;
+            }
             if after
                 .iter()
                 .any(|grid| !grid.bpm.is_finite() || grid.bpm <= 0.0 || grid.beat <= 0)
@@ -250,6 +343,16 @@ pub(super) fn save_preparation_in_with_override(
             }
             current.grid = after.to_vec();
             (None, Some(serde_json::to_string(after)?))
+        }
+        PreparationEdit::AnalysisLock { before, after } => {
+            if current.analysis_locked != before {
+                return Err(stale().into());
+            }
+            if before != after {
+                write_analysis_lock(connection, id, after)?;
+                current.analysis_locked = after;
+            }
+            return Ok(current);
         }
     };
 

@@ -655,6 +655,7 @@ mod tests {
                 slot: None,
                 start_us: 20,
                 end_us: Some(30),
+                color: None,
             },
         ];
         let grid = [GridAnchor {

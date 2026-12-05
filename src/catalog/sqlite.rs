@@ -4,13 +4,14 @@ use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Double, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Double, Integer, Nullable, Text},
 };
 
 use super::{
     ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
     duplicates::{active_tracks_filter, check_duplicate_source},
     invalid,
+    preparation::{analysis_lock_table_exists, save_source_cue_colors},
     smart::{parse_rules, read_rules, rules_table_exists},
 };
 
@@ -159,6 +160,11 @@ pub struct CatalogTrack {
     pub bpm: Option<f64>,
     #[diesel(sql_type = Nullable<Integer>)]
     pub key_code: Option<i32>,
+    #[diesel(sql_type = Bool)]
+    pub analysis_locked: bool,
+    /// The UTC day this track first entered Wavebox, when known.
+    #[diesel(sql_type = Nullable<Text>)]
+    pub date_added: Option<String>,
 }
 
 /// Read each track in an existing catalog once, including tracks outside of playlists.
@@ -238,9 +244,28 @@ fn track_query(
         "NULL"
     };
     let (metadata, metadata_joins) = super::metadata::metadata_projection(connection)?;
+    let has_dates = sql_query(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_added_dates') AS id",
+    )
+    .get_result::<Id>(connection)?
+    .id != 0;
+    let (date, date_join) = if has_dates {
+        (
+            "added.day",
+            "LEFT JOIN track_added_dates added ON added.track_id = t.id",
+        )
+    } else {
+        ("NULL", "")
+    };
+    let locked = if analysis_lock_table_exists(connection)? {
+        "EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = t.id)"
+    } else {
+        "0"
+    };
     Ok(format!(
-        "SELECT t.id, {metadata}, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code
-         FROM tracks t {entry_join} {edits} {metadata_joins}"
+        "SELECT t.id, {metadata}, t.location, t.local_path, {bpm} AS bpm, {key} AS key_code,
+          {date} AS date_added, {locked} AS analysis_locked
+         FROM tracks t {entry_join} {edits} {metadata_joins} {date_join}"
     ))
 }
 
@@ -493,6 +518,7 @@ pub(super) fn refresh_track(
         .bind::<Nullable<BigInt>, _>(mark.end_us)
         .execute(connection)?;
     }
+    save_source_cue_colors(connection, track_id, &track.position_marks)?;
     for (ordinal, grid) in track.grid_anchors.iter().enumerate() {
         sql_query(
             "INSERT INTO grid_anchors (track_id, ordinal, start_us, bpm, meter, beat)

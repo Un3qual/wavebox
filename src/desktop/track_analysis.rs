@@ -7,6 +7,7 @@ use std::{
 use beat_grid::neural::BeatModel;
 use rodio::{Decoder, Source};
 
+use crate::catalog::check_analysis_lock;
 use crate::{
     GridAnchor, PreparationEdit, TrackPreparation, catalog_track_preparation,
     save_track_preparation,
@@ -21,7 +22,9 @@ pub(super) fn analyze_track(
     model: Option<&mut BeatModel>,
     cancel: &AtomicBool,
 ) -> Result<(TrackPreparation, bool)> {
-    if !catalog_track_preparation(catalog, id)?.grid.is_empty() {
+    let preparation = catalog_track_preparation(catalog, id)?;
+    check_analysis_lock(preparation.analysis_locked)?;
+    if !preparation.grid.is_empty() {
         return Err("This track already has a beatgrid.".into());
     }
     let file = File::open(media)?;

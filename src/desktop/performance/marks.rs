@@ -129,6 +129,16 @@ impl PreviewDeck {
         slot: usize,
         cx: &mut Context<Self>,
     ) {
+        self.trigger_performance_hot_pad(side, slot, true, cx);
+    }
+
+    pub(super) fn trigger_performance_hot_pad(
+        &mut self,
+        side: Side,
+        slot: usize,
+        create_empty: bool,
+        cx: &mut Context<Self>,
+    ) {
         if !self.performance.active || slot >= HOT_SLOTS.len() {
             return;
         }
@@ -137,6 +147,9 @@ impl PreviewDeck {
             return;
         };
         let pad = hot_pad(loaded, slot);
+        if !create_empty && !matches!(pad, HotPad::Assigned(_)) {
+            return;
+        }
         self.performance.target = side;
         let mark = match pad {
             HotPad::Empty => {
@@ -509,6 +522,7 @@ mod tests {
             slot: None,
             start_us,
             end_us: None,
+            color: None,
         };
         let mut channel = Channel {
             loaded: Some(LoadedTrack {
@@ -560,6 +574,7 @@ mod tests {
             slot,
             start_us,
             end_us,
+            color: None,
         };
         let loaded = LoadedTrack {
             track: TrackRow::fixture(FIXTURE_TRACKS[0]),
@@ -572,7 +587,7 @@ mod tests {
                     mark(MarkKind::Loop, Some(3), 800_000, Some(800_000)),
                     mark(MarkKind::Cue, Some(4), i64::MAX, None),
                 ],
-                grid: Vec::new(),
+                ..TrackPreparation::default()
             })),
         };
         let at = |micros| loaded.audio.frame_at_us(micros);

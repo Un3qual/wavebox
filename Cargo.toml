@@ -10,7 +10,7 @@ default-run = "wavebox-export-fixture"
 members = ["crates/beat-grid"]
 
 [features]
-desktop = ["dep:gpui", "rodio/playback", "beat-grid/neural"]
+desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-foundation", "rodio/playback", "beat-grid/neural"]
 
 [[bin]]
 name = "wavebox"
@@ -21,6 +21,7 @@ required-features = ["desktop"]
 # This release has a hardware-tested DeviceSQL writer and no SQLite dependency.
 baken-export = "=4.3.0"
 beat-grid = { path = "crates/beat-grid" }
+chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 hound = "3.5"
@@ -37,6 +38,10 @@ sha2 = "0.10"
 symphonia = { version = "=0.5.5", default-features = false }
 tempfile = "3.27"
 url = "2.5"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = { version = "0.6.2", optional = true }
+objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

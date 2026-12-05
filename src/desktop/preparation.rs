@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use crate::{
-    GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackPreparation,
+    CueColor, GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackPreparation,
     catalog_track_preparation, save_track_preparation,
 };
 
@@ -39,13 +39,16 @@ pub(super) enum SelectAfterSave {
     Cue(CueTarget),
     Loop(Option<usize>),
     Grid(usize),
+    AnalysisLock,
 }
 
 pub(super) struct Editor {
     pub open: bool,
     pub tempo: Entity<TextField>,
+    pub cue_label: Entity<TextField>,
     tab: Tab,
     cue: CueTarget,
+    cue_color: Option<CueColor>,
     anchor: usize,
     pub(super) saving: bool,
     analyzing: bool,
@@ -59,8 +62,10 @@ impl Editor {
         Self {
             open: false,
             tempo: cx.new(|cx| TextField::new("grid-tempo", "GridTempo", "BPM", cx)),
+            cue_label: cx.new(|cx| TextField::new("cue-label", "CueLabel", "Cue label", cx)),
             tab: Tab::Cues,
             cue: CueTarget::Hot(0),
+            cue_color: None,
             anchor: 0,
             saving: false,
             analyzing: false,
@@ -95,6 +100,11 @@ fn editable_cue(marks: &[PositionMark], target: CueTarget) -> Result<Option<usiz
         }
     }
     Ok(cue_index(marks, target))
+}
+
+fn cue_rgb(color: CueColor) -> u32 {
+    let (r, g, b) = color.rgb();
+    u32::from_be_bytes([0, r, g, b])
 }
 
 fn set_cue(
@@ -211,7 +221,9 @@ pub(super) fn paint_marks(
             let end = to_screen((end as f64 / duration_us as f64).min(1.0));
             paint_loop_span(bounds, start, end, false, window);
         } else if (0.0..=1.0).contains(&start) {
-            let color = if mark.slot.is_some() { ACCENT } else { MUTED };
+            let color = mark
+                .color
+                .map_or(if mark.slot.is_some() { ACCENT } else { MUTED }, cue_rgb);
             window.paint_quad(fill(
                 Bounds::new(
                     point(mark_x(bounds, start), bounds.top()),
@@ -259,6 +271,7 @@ impl PreviewDeck {
         self.editor.generation = self.editor.generation.wrapping_add(1);
         self.editor.cue = CueTarget::Hot(0);
         self.editor.notice = notice;
+        self.sync_cue_details(cx);
         self.reset_loops();
         self.reset_anchor(cx);
     }
@@ -309,6 +322,7 @@ impl PreviewDeck {
         if !self.editor.saving {
             self.editor.cue = target;
             self.editor.notice = None;
+            self.sync_cue_details(cx);
             let position = self.preparation().and_then(|prep| {
                 cue_index(&prep.marks, target).map(|index| prep.marks[index].start_us)
             });
@@ -317,6 +331,56 @@ impl PreviewDeck {
             }
             cx.notify();
         }
+    }
+
+    fn sync_cue_details(&mut self, cx: &mut Context<Self>) {
+        let (name, color) = self
+            .preparation()
+            .and_then(|prep| {
+                cue_index(&prep.marks, self.editor.cue).map(|i| {
+                    let mark = &prep.marks[i];
+                    (mark.name.clone(), mark.color)
+                })
+            })
+            .unwrap_or_default();
+        self.editor.cue_color = color;
+        self.editor
+            .cue_label
+            .update(cx, |field, cx| field.set_text(name, cx));
+    }
+
+    pub(super) fn apply_cue_details(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.open
+            || self.editor.tab != Tab::Cues
+            || self.editor.saving
+            || self.load.is_some()
+            || self.performance.active
+        {
+            return;
+        }
+        let Some(preparation) = self.preparation() else {
+            return;
+        };
+        let target = self.editor.cue;
+        let Ok(Some(index)) = editable_cue(&preparation.marks, target) else {
+            return;
+        };
+        let field = self.editor.cue_label.read(cx);
+        if field.composing() {
+            return;
+        }
+        let label = &field.text;
+        if label.contains('\0') || label.encode_utf16().count() > 512 {
+            self.preparation_notice(
+                "Cue label is too long or contains an unsupported character",
+                cx,
+            );
+            return;
+        }
+        let mut edited = preparation.clone();
+        edited.marks[index].name = label.to_owned();
+        edited.marks[index].color = self.editor.cue_color;
+        self.save_preparation(edited, SelectAfterSave::Cue(target), cx);
     }
 
     fn step_memory(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -373,6 +437,7 @@ impl PreviewDeck {
                     slot: None,
                     start_us: position,
                     end_us: None,
+                    color: None,
                 });
                 index
             });
@@ -466,6 +531,7 @@ impl PreviewDeck {
             || self.editor.tab != Tab::Beatgrid
             || self.editor.saving
             || self.load.is_some()
+            || self.preparation().is_some_and(|prep| prep.analysis_locked)
         {
             return;
         }
@@ -488,7 +554,11 @@ impl PreviewDeck {
     }
 
     fn analyze_grid(&mut self, cx: &mut Context<Self>) {
-        if self.editor.analyzing || self.preparation().is_none_or(|prep| !prep.grid.is_empty()) {
+        if self.editor.analyzing
+            || self
+                .preparation()
+                .is_none_or(|prep| prep.analysis_locked || !prep.grid.is_empty())
+        {
             return;
         }
         let Some(loaded) = &self.loaded else { return };
@@ -521,7 +591,7 @@ impl PreviewDeck {
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));
                 match result {
                     Ok((preparation, _)) => {
-                        deck.show_saved_preparation(id, preparation);
+                        deck.show_analyzed_grid(id, preparation);
                         if is_loaded {
                             deck.reset_anchor(cx);
                             deck.editor.notice = Some("Beatgrid saved. Review beat 1.".into());
@@ -535,6 +605,15 @@ impl PreviewDeck {
         })
         .detach();
         cx.notify();
+    }
+
+    fn toggle_analysis_lock(&mut self, cx: &mut Context<Self>) {
+        let Some(preparation) = self.preparation() else {
+            return;
+        };
+        let mut edited = preparation.clone();
+        edited.analysis_locked = !edited.analysis_locked;
+        self.save_preparation(edited, SelectAfterSave::AnalysisLock, cx);
     }
 
     pub(super) fn preparation_notice(&mut self, notice: &str, cx: &mut Context<Self>) {
@@ -576,6 +655,10 @@ impl PreviewDeck {
                             before: &before.grid,
                             after: &edited.grid,
                         },
+                        SelectAfterSave::AnalysisLock => PreparationEdit::AnalysisLock {
+                            before: before.analysis_locked,
+                            after: edited.analysis_locked,
+                        },
                     };
                     let result = save_track_preparation(&path, id, edit);
                     let refreshed = if result.is_err() {
@@ -605,6 +688,7 @@ impl PreviewDeck {
                             match selection {
                                 SelectAfterSave::Cue(target) => {
                                     deck.editor.cue = target;
+                                    deck.sync_cue_details(cx);
                                     if marks_changed {
                                         deck.reset_loops();
                                     }
@@ -614,6 +698,7 @@ impl PreviewDeck {
                                 }
                                 SelectAfterSave::Loop(index) => {
                                     deck.editor.cue = CueTarget::Hot(0);
+                                    deck.sync_cue_details(cx);
                                     deck.select_saved_loop(index);
                                     if grid_changed {
                                         deck.reset_anchor(cx);
@@ -622,10 +707,16 @@ impl PreviewDeck {
                                 SelectAfterSave::Grid(index) => {
                                     if marks_changed {
                                         deck.editor.cue = CueTarget::Hot(0);
+                                        deck.sync_cue_details(cx);
                                         deck.reset_loops();
                                     }
                                     deck.editor.anchor = index;
                                     deck.sync_tempo(cx);
+                                }
+                                SelectAfterSave::AnalysisLock => {
+                                    if marks_changed || grid_changed {
+                                        deck.reset_editor(None, cx);
+                                    }
                                 }
                             }
                             deck.editor.notice = Some("Saved".into());
@@ -644,6 +735,20 @@ impl PreviewDeck {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(in crate::desktop) fn show_analyzed_grid(&mut self, id: i64, mut result: TrackPreparation) {
+        if let Some(current) = self
+            .loaded
+            .as_ref()
+            .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
+            .and_then(|loaded| loaded.preparation.as_deref())
+        {
+            // Analysis only edits the grid. A more recent preparation action can already be visible.
+            result.analysis_locked = current.analysis_locked;
+            result.marks.clone_from(&current.marks);
+        }
+        self.show_saved_preparation(id, result);
     }
 
     pub(super) fn show_saved_preparation(&mut self, id: i64, saved: TrackPreparation) {
@@ -816,14 +921,16 @@ impl PreviewDeck {
                     .gap_1()
                     .children(HOT_SLOTS.iter().enumerate().map(|(slot, label)| {
                         let target = CueTarget::Hot(slot);
-                        let assigned = cue_index(&prep.marks, target).is_some();
+                        let color = cue_index(&prep.marks, target).map_or(MUTED, |index| {
+                            prep.marks[index].color.map_or(ACCENT, cue_rgb)
+                        });
                         let id = [
                             "hot-a", "hot-b", "hot-c", "hot-d", "hot-e", "hot-f", "hot-g", "hot-h",
                         ][slot];
                         header_button(id, *label)
                             .w_8()
                             .px_0()
-                            .text_color(rgb(if assigned { ACCENT } else { MUTED }))
+                            .text_color(rgb(color))
                             .when(self.editor.cue == target, |button| {
                                 button.bg(rgb(super::SELECTED))
                             })
@@ -884,6 +991,64 @@ impl PreviewDeck {
                         })
                     }),
             )
+            .when(editable && selected.is_some(), |panel| {
+                panel.child(self.render_cue_details(cx))
+            })
+    }
+
+    fn render_cue_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = [
+            ("cue-color-pink", "Pink"),
+            ("cue-color-red", "Red"),
+            ("cue-color-orange", "Orange"),
+            ("cue-color-yellow", "Yellow"),
+            ("cue-color-green", "Green"),
+            ("cue-color-aqua", "Aqua"),
+            ("cue-color-blue", "Blue"),
+            ("cue-color-purple", "Purple"),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .flex_wrap()
+            .child(div().w(px(144.0)).child(self.editor.cue_label.clone()))
+            .child(
+                header_button("save-cue-details", "Save details")
+                    .on_click(self.edit_click(cx, |deck, cx| deck.apply_cue_details(cx))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_wrap()
+                    .child(
+                        header_button("cue-color-default", "Default")
+                            .px_2()
+                            .when(self.editor.cue_color.is_none(), |button| {
+                                button.bg(rgb(super::SELECTED))
+                            })
+                            .on_click(self.edit_click(cx, |deck, cx| {
+                                deck.editor.cue_color = None;
+                                cx.notify();
+                            })),
+                    )
+                    .children(palette.into_iter().zip(CueColor::PALETTE).map(
+                        |((id, label), color)| {
+                            header_button(id, label)
+                                .px_2()
+                                .text_color(rgb(cue_rgb(color)))
+                                .when(self.editor.cue_color == Some(color), |button| {
+                                    button.bg(rgb(super::SELECTED))
+                                })
+                                .on_click(self.edit_click(cx, move |deck, cx| {
+                                    deck.editor.cue_color = Some(color);
+                                    cx.notify();
+                                }))
+                        },
+                    )),
+            )
     }
 
     fn render_grid(&self, prep: &TrackPreparation, cx: &mut Context<Self>) -> impl IntoElement {
@@ -927,7 +1092,21 @@ impl PreviewDeck {
                             .text_color(rgb(MUTED))
                             .child(summary),
                     )
-                    .when(prep.grid.is_empty(), |row| {
+                    .child(
+                        header_button(
+                            "analysis-lock",
+                            if prep.analysis_locked {
+                                "Analysis Lock On"
+                            } else {
+                                "Analysis Lock Off"
+                            },
+                        )
+                        .when(prep.analysis_locked, |button| {
+                            button.bg(rgb(super::SELECTED))
+                        })
+                        .on_click(self.edit_click(cx, |deck, cx| deck.toggle_analysis_lock(cx))),
+                    )
+                    .when(!prep.analysis_locked && prep.grid.is_empty(), |row| {
                         row.child(
                             header_button(
                                 "analyze-grid",
@@ -940,12 +1119,14 @@ impl PreviewDeck {
                             .on_click(self.edit_click(cx, |deck, cx| deck.analyze_grid(cx))),
                         )
                     })
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("BPM"))
-                    .child(div().w(px(86.0)).child(self.editor.tempo.clone()))
-                    .child(
-                        header_button("apply-tempo", "Apply BPM")
-                            .on_click(self.edit_click(cx, |deck, cx| deck.apply_tempo(cx))),
-                    ),
+                    .when(!prep.analysis_locked, |row| {
+                        row.child(div().text_xs().text_color(rgb(MUTED)).child("BPM"))
+                            .child(div().w(px(86.0)).child(self.editor.tempo.clone()))
+                            .child(
+                                header_button("apply-tempo", "Apply BPM")
+                                    .on_click(self.edit_click(cx, |deck, cx| deck.apply_tempo(cx))),
+                            )
+                    }),
             )
             .child(
                 div()
@@ -958,12 +1139,12 @@ impl PreviewDeck {
                             self.edit_click(cx, move |deck, cx| deck.jump_to(position, cx)),
                         ))
                     })
-                    .child(
-                        header_button("add-downbeat", "Add downbeat here").on_click(
+                    .when(!prep.analysis_locked, |row| {
+                        row.child(header_button("add-downbeat", "Add downbeat here").on_click(
                             self.edit_click(cx, |deck, cx| deck.change_downbeat(false, cx)),
-                        ),
-                    )
-                    .when(anchor.is_some(), |row| {
+                        ))
+                    })
+                    .when(!prep.analysis_locked && anchor.is_some(), |row| {
                         row.child(header_button("move-anchor", "Move anchor here").on_click(
                             self.edit_click(cx, |deck, cx| deck.change_downbeat(true, cx)),
                         ))
@@ -984,6 +1165,7 @@ mod tests {
             slot: Some(1),
             start_us: 2_000_000,
             end_us: Some(3_000_000),
+            color: None,
         }];
         let loop_before = marks[0].clone();
         assert!(set_cue(&mut marks, CueTarget::Hot(1), 3_250_000).is_err());

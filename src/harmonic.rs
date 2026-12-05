@@ -21,6 +21,20 @@ impl MusicalKey {
         i32::from(self.0)
     }
 
+    pub(crate) fn parse_camelot(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let (number, suffix) = value.split_at_checked(value.len().checked_sub(1)?)?;
+        let minor = match suffix {
+            "A" | "a" => true,
+            "B" | "b" => false,
+            _ => return None,
+        };
+        let number = number.parse().ok()?;
+        (0..24)
+            .filter_map(Self::from_code)
+            .find(|key| key.camelot() == (number, minor))
+    }
+
     pub fn transposed(self, semitones: i8) -> Self {
         let root = (i16::from(self.0 % 12) + i16::from(semitones)).rem_euclid(12) as u8;
         Self(self.0 / 12 * 12 + root)

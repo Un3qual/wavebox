@@ -1,7 +1,7 @@
 use std::{cmp::Reverse, collections::BTreeSet};
 
 use super::TrackRow;
-use crate::{MusicalKey, SmartPlaylistRules, catalog::TrackFilterValues};
+use crate::{MusicalKey, SmartField, SmartPlaylistRules, catalog::TrackFilterValues};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SortColumn {
@@ -134,10 +134,20 @@ impl Browser {
     pub fn refresh_metadata(&mut self, column: SortColumn) {
         let filtered = std::iter::once(&self.filters)
             .chain(self.smart_rules.as_ref())
-            .any(|rules| match column {
-                SortColumn::Bpm => rules.min_bpm.is_some() || rules.max_bpm.is_some(),
-                SortColumn::Key => rules.key_code.is_some(),
-                _ => false,
+            .any(|rules| {
+                let field = match column {
+                    SortColumn::Bpm if rules.min_bpm.is_some() || rules.max_bpm.is_some() => {
+                        return true;
+                    }
+                    SortColumn::Bpm => SmartField::Bpm,
+                    SortColumn::Key if rules.key_code.is_some() => return true,
+                    SortColumn::Key => SmartField::Key,
+                    _ => return false,
+                };
+                rules
+                    .conditions
+                    .iter()
+                    .any(|condition| condition.field == field)
             });
         if filtered || self.sort.is_some_and(|(sorted, _)| sorted == column) {
             self.refresh();
@@ -164,6 +174,7 @@ impl Browser {
                     rating: track.rating,
                     bpm: track.bpm,
                     key: track.key,
+                    date_added: track.date_added.as_deref(),
                 };
                 if smart
                     .as_ref()
@@ -346,20 +357,6 @@ fn sort_matches<T: Ord>(matches: &mut [usize], descending: bool, key: impl Fn(us
     }
 }
 
-pub(super) fn parse_mix_key(value: &str) -> Option<MusicalKey> {
-    let value = value.trim();
-    let (number, suffix) = value.split_at_checked(value.len().checked_sub(1)?)?;
-    let minor = match suffix {
-        "A" | "a" => true,
-        "B" | "b" => false,
-        _ => return None,
-    };
-    let number = number.parse().ok()?;
-    (0..24)
-        .filter_map(MusicalKey::from_code)
-        .find(|key| key.camelot() == (number, minor))
-}
-
 pub(super) fn parse_bpm_bound(value: &str) -> Option<f64> {
     value
         .trim()
@@ -376,10 +373,13 @@ mod tests {
     fn filter_inputs_read_camelot_keys_and_positive_bpm() {
         for code in 0..24 {
             let key = MusicalKey::from_code(code).unwrap();
-            assert_eq!(parse_mix_key(&key.to_string().to_lowercase()), Some(key));
+            assert_eq!(
+                MusicalKey::parse_camelot(&key.to_string().to_lowercase()),
+                Some(key)
+            );
         }
-        assert_eq!(parse_mix_key("13A"), None);
-        assert_eq!(parse_mix_key("8é"), None);
+        assert_eq!(MusicalKey::parse_camelot("13A"), None);
+        assert_eq!(MusicalKey::parse_camelot("8é"), None);
         assert_eq!(parse_bpm_bound(" 128.5 "), Some(128.5));
         assert_eq!(parse_bpm_bound("-1"), None);
         assert_eq!(parse_bpm_bound("inf"), None);
@@ -425,9 +425,9 @@ mod tests {
             crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
         first.bpm = None;
         second.bpm = Some(105.0);
-        second.key = parse_mix_key("10A");
+        second.key = MusicalKey::parse_camelot("10A");
         third.bpm = Some(99.0);
-        third.key = parse_mix_key("2B");
+        third.key = MusicalKey::parse_camelot("2B");
         let mut browser = Browser::default();
         browser.replace(vec![first, second, third]);
         for column in [SortColumn::Bpm, SortColumn::Key] {
@@ -479,11 +479,18 @@ mod tests {
         let mut browser = Browser::default();
         browser.replace_smart(
             vec![first, second],
-            SmartPlaylistRules {
-                min_bpm: Some(118.0),
-                max_bpm: Some(124.0),
-                ..SmartPlaylistRules::default()
-            },
+            SmartPlaylistRules::from_conditions(
+                crate::SmartMatchMode::All,
+                vec![crate::SmartCondition {
+                    end: Some("124".into()),
+                    ..crate::SmartCondition::new(
+                        SmartField::Bpm,
+                        crate::SmartOperator::Between,
+                        "118",
+                    )
+                }],
+            )
+            .unwrap(),
         );
         assert_eq!(browser.matches, [0]);
         browser.filter("main");

@@ -32,7 +32,7 @@ const BEND_RANGE: f32 = 0.02;
 use filter::FilterDrag;
 use meter::Level;
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) enum Side {
     #[default]
     A,
@@ -518,6 +518,8 @@ impl PreviewDeck {
         if self.performance.active != enabled {
             self.wave_pointer = None;
             if self.performance.active {
+                #[cfg(target_os = "macos")]
+                self.midi.pause();
                 self.stop_recording();
                 self.performance.park();
             } else {
@@ -676,6 +678,31 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
+    pub(super) fn apply_performance_midi(
+        &mut self,
+        action: super::midi::Action,
+        value: f32,
+        cx: &mut Context<Self>,
+    ) {
+        use super::midi::Action;
+
+        if !self.performance.active {
+            return;
+        }
+        let fader = match action {
+            Action::Play(side) => return self.toggle_performance(side, cx),
+            Action::HotCue(side, slot) => {
+                return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
+            }
+            Action::Gain(side) => Fader::Gain(side),
+            Action::Tempo(side) => Fader::Tempo(side),
+            Action::Crossfader => Fader::Crossfader,
+        };
+        self.performance.set_fader(fader, value);
+        cx.notify();
+    }
+
     fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
         if !self.performance.active {
             return;
@@ -762,7 +789,7 @@ impl PreviewDeck {
         waveform_height: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
+        let panel = div()
             .flex_none()
             .flex()
             .flex_col()
@@ -787,17 +814,19 @@ impl PreviewDeck {
                     .child(self.render_mixer(cx))
                     .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
             )
-            .child(self.render_rehearsal(cx))
-            .when_some(self.performance.output_error.clone(), |panel, error| {
-                panel.child(
-                    div()
-                        .px_3()
-                        .pb_1()
-                        .text_xs()
-                        .text_color(rgb(WARNING))
-                        .child(error),
-                )
-            })
+            .child(self.render_rehearsal(cx));
+        #[cfg(target_os = "macos")]
+        let panel = panel.child(self.render_midi(cx));
+        panel.when_some(self.performance.output_error.clone(), |panel, error| {
+            panel.child(
+                div()
+                    .px_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .child(error),
+            )
+        })
     }
 
     fn render_wave_lane(

@@ -10,8 +10,10 @@ use std::{
 use beat_grid::neural::BeatModel;
 use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
 
+use crate::catalog::{AnalysisLocked, check_analysis_lock};
 use crate::{
-    MusicalKey, TrackPreparation, catalog_playlist_tracks, detect_audio_key, save_detected_key,
+    MusicalKey, TrackPreparation, catalog_playlist_tracks, catalog_track_preparation,
+    detect_audio_key, save_detected_key,
 };
 
 use super::PreviewDeck;
@@ -165,10 +167,12 @@ impl PreviewDeck {
             let prepared = cx.background_executor().spawn(async move {
                 let mut seen = HashSet::new();
                 let mut existing = 0;
+                let mut locked = 0;
                 let mut unavailable = 0;
                 let mut work = Vec::new();
                 for track in catalog_playlist_tracks(&prepare_catalog, playlist)? {
                     if !seen.insert(track.id) { continue; }
+                    if track.analysis_locked { locked += 1; continue; }
                     let analyzed = if keys { track.key_code.is_some() } else { track.bpm.is_some() };
                     if analyzed { existing += 1; continue; }
                     match track.local_path.map(PathBuf::from).filter(|path| path.is_file()) {
@@ -180,10 +184,10 @@ impl PreviewDeck {
                     Some(path) => Some(Box::new(BeatModel::load(&path, prepare_cancel).map_err(|e| format!("{e:#}"))?)),
                     None => None,
                 };
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, existing, unavailable, model))
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, existing, locked, unavailable, model))
             }).await;
             let status = match prepared {
-                Ok((work, existing, unavailable, mut model)) => {
+                Ok((work, existing, mut locked, unavailable, mut model)) => {
                     let total = work.len();
                     let mut saved = 0;
                     let mut failed = 0;
@@ -201,6 +205,7 @@ impl PreviewDeck {
                         let (next_model, result) = cx.background_executor().spawn(async move {
                             let result = if keys {
                                 (|| {
+                                    check_analysis_lock(catalog_track_preparation(&catalog, id)?.analysis_locked)?;
                                     let before = std::fs::metadata(&path)?;
                                     let key = detect_audio_key(&path, &worker_cancel)?;
                                     if worker_cancel.load(Ordering::Relaxed) { return Err("Analysis cancelled".into()); }
@@ -224,7 +229,7 @@ impl PreviewDeck {
                                         Analyzed::Key(key) => deck.show_saved_key(TrackId::Catalog(id), key),
                                         Analyzed::Grid(preparation, bar_aligned) => {
                                             review += usize::from(!bar_aligned);
-                                            deck.show_saved_preparation(id, preparation);
+                                            deck.show_analyzed_grid(id, preparation);
                                             if deck.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
                                                 deck.reset_anchor(cx);
                                             }
@@ -235,12 +240,13 @@ impl PreviewDeck {
                             }
                             Ok(None) => uncertain += 1,
                             Err(_) if cancel.load(Ordering::Relaxed) => break,
+                            Err(error) if error.is::<AnalysisLocked>() => locked += 1,
                             Err(error) => { failed += 1; first_error.get_or_insert_with(|| error.to_string()); }
                         }
                     }
                     let prefix = if cancel.load(Ordering::Relaxed) { "Stopped · " } else { "" };
                     let result = if keys { "keys" } else { "grids" };
-                    let mut status = format!("{prefix}{saved} {result} saved · {existing} existing · {unavailable} unavailable · {failed} failed");
+                    let mut status = format!("{prefix}{saved} {result} saved · {existing} existing · {locked} locked · {unavailable} unavailable · {failed} failed");
                     if uncertain != 0 { status.push_str(&format!(" · {uncertain} uncertain")); }
                     if review != 0 { status.push_str(&format!(" · {review} review beat 1")); }
                     if saved == 0 && let Some(error) = first_error { status.push_str(&format!(" · {error}")); }

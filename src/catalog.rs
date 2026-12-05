@@ -1,3 +1,4 @@
+mod cue_color;
 mod device;
 mod duplicates;
 mod export_snapshot;
@@ -65,6 +66,8 @@ impl MarkKind {
 
 pub(crate) const HOT_CUE_COUNT: usize = 8;
 
+pub use cue_color::CueColor;
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PositionMark {
     pub name: String,
@@ -72,6 +75,8 @@ pub struct PositionMark {
     pub slot: Option<i64>,
     pub start_us: i64,
     pub end_us: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<CueColor>,
 }
 
 impl PositionMark {
@@ -82,6 +87,7 @@ impl PositionMark {
             slot: Some(slot as i64),
             start_us: position_us,
             end_us: None,
+            color: None,
         }
     }
 }
@@ -98,6 +104,7 @@ pub struct GridAnchor {
 pub struct TrackPreparation {
     pub marks: Vec<PositionMark>,
     pub grid: Vec<GridAnchor>,
+    pub analysis_locked: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,6 +160,8 @@ pub use native::{
     create_native_playlist_in, move_playlist_entries, move_playlist_entry,
     organize_native_playlist, remove_playlist_entries,
 };
+#[cfg(feature = "desktop")]
+pub(crate) use preparation::{AnalysisLocked, ensure_analysis_unlocked as check_analysis_lock};
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
 pub use sqlite::{
     CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
@@ -171,9 +180,12 @@ pub use device::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
     browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
-    inspect_usb_device, preview_usb_playlist,
+    inspect_usb_device, inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
 };
 
 #[cfg(feature = "desktop")]
 pub(crate) use smart::TrackFilterValues;
-pub use smart::{SmartPlaylistRules, create_smart_playlist, save_smart_playlist_rules};
+pub use smart::{
+    SmartCondition, SmartField, SmartMatchMode, SmartOperator, SmartPlaylistRules,
+    create_smart_playlist, save_smart_playlist_rules,
+};

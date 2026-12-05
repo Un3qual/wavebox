@@ -36,6 +36,7 @@ pub(super) struct Library {
     pub busy: bool,
     source: TrackSource,
     import: Option<ImportPicker>,
+    playlist_search: Entity<TextField>,
     pub(super) name: Entity<TextField>,
     pub(super) organizer: local::Organizer,
     queue: queue::SetQueue,
@@ -61,6 +62,10 @@ struct ImportPicker {
 
 impl Library {
     pub fn new(path: PathBuf, cx: &mut Context<PreviewDeck>) -> Self {
+        let playlist_search =
+            cx.new(|cx| TextField::new("playlist-search", "TrackFilter", "Find playlists", cx));
+        cx.observe(&playlist_search, |_, _, cx| cx.notify())
+            .detach();
         Self {
             path,
             playlists: Vec::new(),
@@ -68,6 +73,7 @@ impl Library {
             busy: false,
             source: TrackSource::Fixture,
             import: None,
+            playlist_search,
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
             organizer: local::Organizer::default(),
             queue: queue::SetQueue::default(),
@@ -364,6 +370,15 @@ impl PreviewDeck {
     }
 
     pub(super) fn library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let playlist_query = self
+            .library
+            .playlist_search
+            .read(cx)
+            .text
+            .trim()
+            .to_lowercase();
+        let show_search =
+            self.library.import.is_none() && self.library.organizer.destination.is_none();
         let mut content = div()
             .id("library-options")
             .overflow_y_scroll()
@@ -395,6 +410,63 @@ impl PreviewDeck {
                 local::Destination::Move { .. } => "Move playlist to",
                 local::Destination::Copy { .. } => "Copy tracks to",
             }
+        } else if !playlist_query.is_empty() {
+            let mut matches = self
+                .library
+                .playlists
+                .iter()
+                .filter_map(|playlist| {
+                    let title = playlist_label(&playlist.path);
+                    let searchable = title.to_lowercase();
+                    playlist_query
+                        .split_whitespace()
+                        .all(|word| searchable.contains(word))
+                        .then_some((playlist, title))
+                })
+                .peekable();
+            if matches.peek().is_none() {
+                content = content.child(
+                    div()
+                        .p_2()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("No matching playlists"),
+                );
+            }
+            content = content.children(matches.map(|(playlist, title)| {
+                let id = playlist.id;
+                let source = if playlist.is_native() {
+                    "Wavebox".to_owned()
+                } else {
+                    Path::new(&playlist.source)
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                };
+                library_row(("playlist-search-result", id as usize), title.into())
+                    .h_10()
+                    .flex_col()
+                    .items_start()
+                    .justify_center()
+                    .gap_0()
+                    .child(
+                        div()
+                            .w_full()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(source),
+                    )
+                    .when(self.library.playlist_id() == Some(id), |row| {
+                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(move |deck, _, window, cx| {
+                        deck.open_playlist(id, cx);
+                        deck.table_focus.focus(window);
+                    }))
+            }));
+            "Playlists"
         } else {
             content = content.child(
                 library_row(("all-tracks", 0), "All Tracks".into())
@@ -546,6 +618,38 @@ impl PreviewDeck {
             )
             .when(self.library.organizer.naming(), |sidebar| {
                 sidebar.child(self.playlist_name_row(cx))
+            })
+            .when(show_search, |sidebar| {
+                sidebar.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .px_2()
+                        .pb_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.library.playlist_search.clone()),
+                        )
+                        .when(!playlist_query.is_empty(), |search| {
+                            search.child(
+                                super::icon_button(
+                                    "clear-playlist-search",
+                                    super::Icon::Close,
+                                    "Clear playlist search",
+                                )
+                                .on_click(cx.listener(
+                                    |deck, _, window, cx| {
+                                        deck.library.playlist_search.update(cx, |field, cx| {
+                                            field.set_text(String::new(), cx)
+                                        });
+                                        deck.library.playlist_search.read(cx).focus.focus(window);
+                                    },
+                                )),
+                            )
+                        }),
+                )
             })
             .child(content)
             .when(

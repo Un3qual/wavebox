@@ -10,13 +10,14 @@ use diesel::{
     sql_types::{BigInt, Nullable, Text},
 };
 use rbox::{
-    DeviceLibrary,
+    DeviceLibrary, Track,
     anlz::{Anlz, CueType},
 };
 use sha2::{Digest, Sha256};
 
 use super::{
-    HOT_CUE_COUNT, MarkKind, PositionMark, PreparationEdit, Result, TrackPreparation, invalid,
+    CueColor, HOT_CUE_COUNT, MarkKind, PositionMark, PreparationEdit, Result, TrackPreparation,
+    invalid,
     preparation::{read_preparation, save_preparation_in},
     sqlite::{
         Id, check_catalog, import_playlist_id, import_source, open_read_only,
@@ -24,10 +25,13 @@ use super::{
     },
 };
 
+use crate::UsbLibraryFormat;
+
 mod playlists;
+use playlists::{DatabaseSnapshot, read_one_library_player_edits, track_marks};
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
+    browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio, preview_usb_folder,
     preview_usb_playlist,
 };
 
@@ -61,10 +65,12 @@ impl DeviceCueReview {
     }
 }
 
-/// A read-only preview from a legacy Device Library and its ANLZ files.
+/// A read-only preview of player history and edits from one USB library format.
 #[derive(Debug)]
 pub struct DeviceReview {
     pub root: PathBuf,
+    pub format: UsbLibraryFormat,
+    pub alternate_format: Option<UsbLibraryFormat>,
     pub histories: Vec<DeviceHistoryReview>,
     pub cues: Vec<DeviceCueReview>,
     pub unmatched_cues: Vec<(String, Vec<PositionMark>)>,
@@ -98,7 +104,7 @@ impl DeviceReview {
                     .to_str()
                     .ok_or("USB path is not UTF-8")?,
             )
-            .bind::<Text, _>(serde_json::to_string(&history_path(history))?)
+            .bind::<Text, _>(serde_json::to_string(&history_path(self.format, history))?)
             .load::<Id>(&mut connection)?;
             if !history
                 .plays
@@ -123,13 +129,17 @@ impl DeviceReview {
     }
 }
 
-fn history_path(history: &DeviceHistoryReview) -> [String; 2] {
+fn history_path(format: UsbLibraryFormat, history: &DeviceHistoryReview) -> [String; 2] {
     let name = if history.name.trim().is_empty() {
         "History"
     } else {
         &history.name
     };
-    ["USB History".to_owned(), format!("{name} #{}", history.id)]
+    let folder = match format {
+        UsbLibraryFormat::DeviceLibrary => "USB History",
+        UsbLibraryFormat::OneLibrary => "OneLibrary History",
+    };
+    [folder.into(), format!("{name} #{}", history.id)]
 }
 
 #[derive(Debug, Default)]
@@ -298,27 +308,100 @@ pub(super) fn read_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
     Ok(digest.finalize().into())
 }
 
-/// Read USB history and cues without writing to the device. Compare audio by content.
+struct PlayerEdits {
+    tracks: Vec<Track>,
+    marks: HashMap<i64, Vec<PositionMark>>,
+    histories: Vec<(i64, String, Vec<i64>)>,
+}
+
+fn database_path(format: UsbLibraryFormat) -> &'static str {
+    match format {
+        UsbLibraryFormat::DeviceLibrary => "rekordbox/export.pdb",
+        UsbLibraryFormat::OneLibrary => "rekordbox/exportLibrary.db",
+    }
+}
+
+/// Read USB history and cues. A dual-format USB opens Device Library first.
 pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
     let root = root.canonicalize()?;
-    let catalog = catalog_outside_usb(&root, catalog)?;
-    let (library, database) = find_usb_library_file(&root, "rekordbox/export.pdb")?
-        .ok_or_else(|| invalid("No Device Library export.pdb at this USB root"))?;
-    let generation = crate::export::managed::history_generation(&root, library)?;
-    let history_source = match &generation {
-        Some(generation) => PathBuf::from(format!("wavebox-usb-generation:{generation}")),
-        None => PathBuf::from(format!("wavebox-usb:{}", root.display())),
+    let legacy = UsbLibraryFormat::DeviceLibrary;
+    let format = if find_usb_library_file(&root, database_path(legacy))?.is_some() {
+        legacy
+    } else {
+        UsbLibraryFormat::OneLibrary
     };
-    let mut database = DeviceLibrary::from_paths(database, None)?;
+    inspect_usb_device_format(&root, catalog, format)
+}
+
+/// Review player changes from a specific USB format, without writing to the device.
+pub fn inspect_usb_device_format(
+    root: &Path,
+    catalog: &Path,
+    format: UsbLibraryFormat,
+) -> Result<DeviceReview> {
+    let root = root.canonicalize()?;
+    let catalog = catalog_outside_usb(&root, catalog)?;
+    let filename = database_path(format);
+    let (library, path) = find_usb_library_file(&root, filename)?
+        .ok_or_else(|| invalid(format!("No {} at this USB root", format.label())))?;
+    let snapshot = DatabaseSnapshot::read(&root, library, path)?;
+    let generation = &snapshot.generation;
+    let history_source = match (format, generation) {
+        (UsbLibraryFormat::DeviceLibrary, Some(generation)) => {
+            format!("wavebox-usb-generation:{generation}")
+        }
+        (UsbLibraryFormat::DeviceLibrary, None) => format!("wavebox-usb:{}", root.display()),
+        (UsbLibraryFormat::OneLibrary, Some(generation)) => {
+            format!("wavebox-onelibrary-generation:{generation}")
+        }
+        (UsbLibraryFormat::OneLibrary, None) => format!("wavebox-onelibrary:{}", root.display()),
+    };
+    let alternate = match format {
+        UsbLibraryFormat::DeviceLibrary => UsbLibraryFormat::OneLibrary,
+        UsbLibraryFormat::OneLibrary => UsbLibraryFormat::DeviceLibrary,
+    };
+    let alternate_format = find_usb_library_file(&root, database_path(alternate))
+        .ok()
+        .flatten()
+        .map(|_| alternate);
+    let PlayerEdits {
+        tracks,
+        mut marks,
+        histories,
+    } = match format {
+        UsbLibraryFormat::DeviceLibrary => {
+            let mut database = DeviceLibrary::from_paths(&snapshot.path, None)?;
+            let mut histories = Vec::new();
+            for history in database.get_histories()? {
+                histories.push((
+                    history.id,
+                    history.name,
+                    database
+                        .get_history_entries(history.id)?
+                        .into_iter()
+                        .map(|entry| entry.content_id)
+                        .collect(),
+                ));
+            }
+            PlayerEdits {
+                tracks: database.get_tracks()?,
+                marks: HashMap::new(),
+                histories,
+            }
+        }
+        UsbLibraryFormat::OneLibrary => read_one_library_player_edits(&snapshot)?,
+    };
     let mut review = DeviceReview {
         root,
+        format,
+        alternate_format,
         histories: Vec::new(),
         cues: Vec::new(),
         unmatched_cues: Vec::new(),
         missing_analysis: 0,
         unmatched_tracks: 0,
         catalog,
-        history_source,
+        history_source: PathBuf::from(history_source),
         matched: HashMap::new(),
     };
     let mut connection = if review.catalog.try_exists()? {
@@ -330,7 +413,7 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
     let mut track_data = HashMap::new();
     let mut cue_tracks: BTreeMap<i64, (String, Vec<PositionMark>)> = BTreeMap::new();
     let mut conflicted_cue_tracks = HashSet::new();
-    for track in database.get_tracks()? {
+    for track in tracks {
         let Some(device_id) = track.id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
             continue;
         };
@@ -350,34 +433,34 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
         } else {
             review.unmatched_tracks += 1;
         }
-        if let Some(path) = track.analysis_data_path {
-            match read_device_marks(&review.root, &path, library, track.length) {
-                Ok(marks) if !marks.is_empty() => {
-                    if let Some(local) = local {
-                        let entry = cue_tracks
-                            .entry(local.id)
-                            .or_insert_with(|| (title, marks.clone()));
-                        if entry.1 != marks {
-                            conflicted_cue_tracks.insert(local.id);
-                        }
-                    } else {
-                        review.unmatched_cues.push((title, marks));
-                    }
+        let (track_marks, issue) = track_marks(
+            &review.root,
+            library,
+            &track,
+            marks.remove(&device_id).unwrap_or_default(),
+        );
+        review.missing_analysis += usize::from(issue);
+        if !track_marks.is_empty() {
+            if let Some(local) = local {
+                let entry = cue_tracks
+                    .entry(local.id)
+                    .or_insert_with(|| (title, track_marks.clone()));
+                if entry.1 != track_marks {
+                    conflicted_cue_tracks.insert(local.id);
                 }
-                Ok(_) => {}
-                Err(_) => review.missing_analysis += 1,
+            } else {
+                review.unmatched_cues.push((title, track_marks));
             }
         }
     }
-    for history in database.get_histories()? {
-        let plays = database
-            .get_history_entries(history.id)?
+    for (id, name, entries) in histories {
+        let plays = entries
             .into_iter()
-            .map(|play| {
+            .map(|content_id| {
                 let (title, catalog_id) = track_data
-                    .get(&play.content_id)
+                    .get(&content_id)
                     .cloned()
-                    .unwrap_or_else(|| (format!("Missing device track {}", play.content_id), None));
+                    .unwrap_or_else(|| (format!("Missing device track {content_id}"), None));
                 DevicePlay {
                     title,
                     matched: catalog_id.is_some(),
@@ -385,11 +468,9 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
                 }
             })
             .collect();
-        review.histories.push(DeviceHistoryReview {
-            id: history.id,
-            name: history.name,
-            plays,
-        });
+        review
+            .histories
+            .push(DeviceHistoryReview { id, name, plays });
     }
     if let Some(conn) = connection.as_mut() {
         conn.transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|conn| {
@@ -406,9 +487,7 @@ pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
             Ok(())
         })?;
     }
-    if crate::export::managed::history_generation(&review.root, library)? != generation {
-        return Err(invalid("The USB library changed during inspection. Inspect it again.").into());
-    }
+    snapshot.verify(&review.root)?;
     Ok(review)
 }
 
@@ -508,6 +587,7 @@ fn read_device_marks(
                 ) {
                     if let Some(extra) = extras.iter().find(|extra| same_mark(&mark, extra)) {
                         mark.name = extra.name.clone();
+                        mark.color = extra.color;
                     }
                     output.push(mark);
                 }
@@ -534,14 +614,20 @@ fn extended_marks(file: &mut Anlz, hot: bool) -> Result<Vec<PositionMark>> {
         .into_iter()
         .flat_map(|cues| &cues.cues)
         .filter_map(|cue| {
-            decode_mark(
+            let mut mark = decode_mark(
                 hot,
                 cue.hot_cue,
                 &cue.cue_type,
                 cue.time,
                 cue.loop_time,
                 cue.comment.as_str().to_owned(),
-            )
+            )?;
+            mark.color = if hot {
+                CueColor::from_hot_rgb(cue.hot_cue_color_rgb)
+            } else {
+                CueColor::from_memory_index(cue.color.into())
+            };
+            Some(mark)
         })
         .collect())
 }
@@ -576,6 +662,7 @@ fn decode_mark(
         slot,
         start_us: i64::from(start) * 1000,
         end_us,
+        color: None,
     })
 }
 
@@ -645,7 +732,8 @@ pub fn import_usb_device(
                 continue;
             }
             let source = import_source(connection, &review.history_source)?;
-            let playlist = import_playlist_id(connection, source, &history_path(history))?;
+            let playlist =
+                import_playlist_id(connection, source, &history_path(review.format, history))?;
             report.plays += entries.len();
             replace_playlist_entries(connection, playlist, entries)?;
             report.playlist_ids.push(playlist);
@@ -718,6 +806,7 @@ fn apply_reviewed_marks(
             };
             *slot = PositionMark {
                 name,
+                color: mark.color.or(slot.color),
                 ..mark.clone()
             };
             report.replaced_marks += 1;
@@ -948,6 +1037,73 @@ mod tests {
     }
 
     #[test]
+    fn usb_folder_import_preserves_nested_playlists_and_reuses_one_audio_copy() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let fixture = export_fixture_for_hfs_plus(parent.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let source = parent.path().join("Source.sqlite");
+        let folder = crate::create_native_folder(&source, "Saturday", &[])?;
+        let nested = crate::create_native_folder(&source, "Late", &folder)?;
+        let open = crate::create_native_playlist_in(&source, "Open", &folder)?;
+        let close = crate::create_native_playlist_in(&source, "Close", &nested)?;
+        let media = fixture.join("Contents/01 Intro.wav");
+        add_local_audio(&source, open, &[media.clone(), media.clone()])?;
+        add_local_audio(&source, close, &[media])?;
+        let source_row = catalog_playlists(&source)?
+            .into_iter()
+            .find(|row| row.id == open)
+            .ok_or("Missing fixture playlist")?;
+        let device = crate::export_catalog_tree(
+            &source,
+            &[crate::CatalogExportSelection::Folder {
+                source: source_row.source,
+                path: folder.clone(),
+            }],
+            parent.path(),
+            false,
+        )?;
+        let local = parent.path().join("Imported audio");
+        fs::create_dir(&local)?;
+        let browse = browse_usb_playlists(&device)?;
+        for format in [
+            crate::UsbLibraryFormat::DeviceLibrary,
+            crate::UsbLibraryFormat::OneLibrary,
+        ] {
+            let destination = parent
+                .path()
+                .join(format!("Destination {}.sqlite", format.label()));
+            let review = preview_usb_folder(&browse, format, &folder, &destination)?;
+            assert_eq!(review.playlist_count(), 2);
+            assert_eq!(review.entries().len(), 3);
+            assert_eq!(review.audio_to_copy().0, 1);
+            let imported = import_usb_playlist_with_audio(&review, false, &local)?;
+            assert_eq!(imported.playlist_ids.len(), 2);
+            let found = catalog_playlists(&destination)?;
+            let root = "USB Playlists";
+            assert!(
+                found
+                    .iter()
+                    .any(|entry| entry.path == [root, "Saturday", "Open"])
+            );
+            assert!(
+                found
+                    .iter()
+                    .any(|entry| entry.path == [root, "Saturday", "Late", "Close"])
+            );
+            let open = found
+                .iter()
+                .find(|entry| entry.path.last().is_some_and(|name| name == "Open"))
+                .unwrap();
+            let entries = catalog_playlist_tracks(&destination, open.id)?;
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].id, entries[1].id);
+            assert_eq!(crate::catalog_tracks(&destination)?.len(), 1);
+        }
+        assert_eq!(fs::read_dir(local)?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn one_library_only_playlist_reviews_database_hot_loop() -> Result<()> {
         let temporary = tempfile::tempdir()?;
         let usb = export_fixture_for_hfs_plus(temporary.path())
@@ -996,6 +1152,98 @@ mod tests {
                 .iter()
                 .any(|mark| mark.slot == Some(0) && mark.start_us == 1_000_000)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn one_library_history_keeps_player_order_and_reads_database_cues() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let path = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        let library = rbox::OneLibrary::from_path(&path)?;
+        let tracks = library.get_tracks()?;
+        let intro = tracks
+            .iter()
+            .find(|track| track.title.as_deref() == Some("Intro"))
+            .ok_or("Missing Intro")?;
+        let other = tracks
+            .iter()
+            .find(|track| track.id != intro.id)
+            .ok_or("Missing second track")?;
+        let history = library.create_history("Booth", rbox::core::enums::HistoryType::List)?;
+        library.create_history("Sets", rbox::core::enums::HistoryType::Folder)?;
+        for track in [other, intro] {
+            library.create_history_content(
+                history.id,
+                track.id.as_deref().ok_or("Missing track ID")?.parse()?,
+            )?;
+        }
+        drop(library);
+        let mut database =
+            rbox::onelib::establish_connection(&path, &rbox::db::ConnectionOptions::default())?;
+        sql_query(
+            "INSERT INTO cue (content_id, kind, inUsec, outUsec)
+             SELECT content_id, 1, 1750000, 2250000 FROM content WHERE title = 'Intro'",
+        )
+        .execute(&mut database)?;
+        drop(database);
+        let original = fs::read(&path)?;
+
+        let catalog = temporary.path().join("history.sqlite");
+        let local = create_native_playlist(&catalog, "Local")?;
+        let mut files = Vec::new();
+        for (name, track) in [("First.wav", other), ("Second.wav", intro)] {
+            let file = temporary.path().join(name);
+            fs::copy(rooted_file(&usb, &track.path, ".PIONEER", true)?, &file)?;
+            files.push(file);
+        }
+        add_local_audio(&catalog, local, &files)?;
+
+        let review =
+            inspect_usb_device_format(&usb, &catalog, crate::UsbLibraryFormat::OneLibrary)?;
+        assert_eq!(review.format, crate::UsbLibraryFormat::OneLibrary);
+        assert_eq!(
+            review.alternate_format,
+            Some(crate::UsbLibraryFormat::DeviceLibrary)
+        );
+        assert_eq!(review.histories.len(), 1);
+        assert_eq!(review.histories[0].name, "Booth");
+        assert_eq!(
+            review.histories[0].plays[0].title,
+            other.title.as_deref().unwrap()
+        );
+        assert_eq!(review.histories[0].plays[1].title, "Intro");
+        assert!(review.histories[0].plays.iter().all(|play| play.matched));
+        let intro_cues = review
+            .cues
+            .iter()
+            .find(|cue| cue.title == "Intro")
+            .ok_or("Missing Intro cues")?;
+        assert!(intro_cues.additions.iter().any(|mark| {
+            mark.slot == Some(0) && mark.start_us == 1_750_000 && mark.end_us == Some(2_250_000)
+        }));
+
+        let imported = import_usb_device(&review, false)?;
+        let local_entries = catalog_playlist_tracks(&catalog, local)?;
+        let imported_entries = catalog_playlist_tracks(&catalog, imported.playlist_ids[0])?;
+        assert_eq!(
+            imported_entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>(),
+            local_entries
+                .iter()
+                .map(|entry| entry.id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(&path)?, original);
+
+        fs::remove_file(usb.join(".PIONEER/rekordbox/export.pdb"))?;
+        let fallback = inspect_usb_device(&usb, &catalog)?;
+        assert_eq!(fallback.format, crate::UsbLibraryFormat::OneLibrary);
+        assert_eq!(fallback.alternate_format, None);
+        assert_eq!(fallback.histories[0].plays.len(), 2);
         Ok(())
     }
 

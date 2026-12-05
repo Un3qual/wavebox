@@ -46,6 +46,7 @@ fn store_loop(
         slot: None,
         start_us: start,
         end_us: Some(end),
+        color: None,
     });
     Some(index)
 }

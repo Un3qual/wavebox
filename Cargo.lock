@@ -6791,9 +6791,12 @@ version = "0.1.0"
 dependencies = [
  "baken-export",
  "beat-grid",
+ "block2",
+ "chrono",
  "diesel",
  "gpui",
  "hound",
+ "objc2-core-foundation",
  "rbox",
  "rodio",
  "roxmltree",

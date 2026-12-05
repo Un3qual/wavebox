@@ -213,6 +213,7 @@ fn adding_a_hot_cue_keeps_existing_cues_and_never_replaces_an_occupied_pad() {
         slot: Some(3),
         start_us: 750_000,
         end_us: None,
+        color: None,
     });
     assert_eq!(saved, expected);
     for existing in [0, 3, 7] {
@@ -245,6 +246,7 @@ fn saved_loop_is_recalled_with_its_endpoints_and_unrelated_marks() {
         slot: None,
         start_us: 1_000_000,
         end_us: Some(2_000_000),
+        color: None,
     });
     save_track_preparation(
         &fixture.catalog,

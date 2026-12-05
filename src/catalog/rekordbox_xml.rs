@@ -398,6 +398,7 @@ fn read_mark(
         slot: (slot >= 0).then_some(i64::from(slot)),
         start_us,
         end_us,
+        color: None,
     }))
 }
 
