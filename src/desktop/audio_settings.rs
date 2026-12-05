@@ -5,7 +5,8 @@ use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL,
     audio::{
-        AudioOutput, OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, buffer_label,
+        AudioOutput, InputDevice, OutputBuffer, OutputDevices, OutputPreferences, OutputRoute,
+        RecordingInput, buffer_label, pair_label, scan_inputs,
     },
     header_button,
 };
@@ -15,6 +16,8 @@ pub(super) struct AudioSettings {
     pub(super) open: bool,
     draft: OutputPreferences,
     devices: OutputDevices,
+    inputs: Vec<InputDevice>,
+    input_error: Option<String>,
     message: Option<String>,
 }
 
@@ -32,6 +35,16 @@ impl AudioSettings {
         match OutputDevices::scan() {
             Ok(devices) => self.devices = devices,
             Err(error) => self.message = Some(format!("Could not list audio devices: {error}")),
+        }
+        match scan_inputs() {
+            Ok(inputs) => {
+                self.inputs = inputs;
+                self.input_error = None;
+            }
+            Err(error) => {
+                self.inputs.clear();
+                self.input_error = Some(format!("Could not list recording inputs: {error}"));
+            }
         }
     }
 }
@@ -319,5 +332,122 @@ impl PreviewDeck {
             )
             .child(buffers)
             .child(devices)
+            .when(settings.draft.route.is_external(), |panel| {
+                panel.child(self.render_recording_input(cx))
+            })
+    }
+
+    fn render_recording_input(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = &self.audio_settings;
+        let selected = settings.draft.recording_input.as_ref();
+        let current = selected.and_then(|choice| {
+            settings
+                .inputs
+                .iter()
+                .find(|input| input.device.id == choice.device.id)
+        });
+        let devices = div()
+            .id("recording-input-devices")
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap_1()
+            .max_h(px(92.0))
+            .overflow_y_scroll()
+            .child(
+                header_button("recording-input-off", "Off")
+                    .h_6()
+                    .px_2()
+                    .text_xs()
+                    .when(selected.is_none(), |button| button.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.audio_settings.draft.recording_input = None;
+                        cx.notify();
+                    })),
+            )
+            .children(settings.inputs.iter().enumerate().map(|(index, input)| {
+                let device = input.device.clone();
+                let chosen = selected.is_some_and(|choice| choice.device.id == device.id);
+                let duplicate = settings
+                    .inputs
+                    .iter()
+                    .filter(|item| item.device.name == device.name)
+                    .count()
+                    > 1;
+                let label = if duplicate {
+                    format!("{} · {}", device.name, device.id)
+                } else {
+                    device.name.clone()
+                };
+                header_button(("recording-input-device", index), label)
+                    .h_6()
+                    .flex_none()
+                    .px_2()
+                    .text_xs()
+                    .when(chosen, |button| button.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        let recording = &mut deck.audio_settings.draft.recording_input;
+                        if recording
+                            .as_ref()
+                            .is_none_or(|choice| choice.device.id != device.id)
+                        {
+                            *recording = Some(RecordingInput {
+                                device: device.clone(),
+                                pair: 0,
+                            });
+                        }
+                        cx.notify();
+                    }))
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .pt_1()
+            .child(div().text_xs().child("Mixer return input"))
+            .child(devices)
+            .when_some(current.zip(selected), |panel, (input, selected)| {
+                panel.child(
+                    div()
+                        .id("recording-input-pairs")
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .max_h(px(58.0))
+                        .overflow_y_scroll()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("Channels"))
+                        .children((0..input.pairs).map(|pair| {
+                            header_button(
+                                ("recording-input-pair", usize::from(pair)),
+                                pair_label(pair),
+                            )
+                            .h_6()
+                            .px_2()
+                            .text_xs()
+                            .when(selected.pair == pair, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(
+                                move |deck, _, _, cx| {
+                                    if let Some(input) =
+                                        &mut deck.audio_settings.draft.recording_input
+                                    {
+                                        input.pair = pair;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                        })),
+                )
+            })
+            .when_some(selected.filter(|_| current.is_none()), |panel, input| {
+                panel.child(div().text_xs().text_color(rgb(WARNING)).child(format!(
+                    "Recording input {} is unavailable",
+                    input.device.name
+                )))
+            })
+            .when_some(settings.input_error.clone(), |panel, error| {
+                panel.child(div().text_xs().text_color(rgb(WARNING)).child(error))
+            })
     }
 }

@@ -16,7 +16,10 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     LINE, MUTED, PreviewDeck, Side, TrackId, TrackRow,
-    audio::recording::{Block, Progress, capture},
+    audio::{
+        RecordingStream,
+        recording::{Block, Progress, capture},
+    },
     clock, header_button,
 };
 use crate::{catalog::save_setlist_playlist, catalog_playlists};
@@ -52,6 +55,7 @@ struct SavedSet {
 
 struct Session {
     progress: Arc<Progress>,
+    input: Option<RecordingStream>,
     rate: u32,
     finish: Option<Sender<Vec<SetTrack>>>,
     result: Receiver<Result<SavedSet>>,
@@ -65,6 +69,7 @@ impl Session {
         if let Some(finish) = self.finish.take() {
             let _ = finish.send(std::mem::take(&mut self.tracks));
             self.progress.stop();
+            self.input = None;
         }
     }
 
@@ -265,12 +270,14 @@ impl PreviewDeck {
 
     fn begin_recording(&mut self, parent: PathBuf) -> Result<()> {
         let catalog = catalog_location(&self.library.path)?;
-        let rate = self.output.recording_rate()?;
+        let source = self.output.recording_source()?;
+        let rate = source.rate();
         let (capture, progress, blocks) = capture();
+        let input = source.start(capture)?;
         let (finish, tracks) = channel();
         let (send, result) = channel();
         let writer_progress = progress.clone();
-        std::thread::Builder::new()
+        let writer = std::thread::Builder::new()
             .name("wavebox-wav-writer".into())
             .spawn(move || {
                 let _ = send.send(write_set(
@@ -281,10 +288,14 @@ impl PreviewDeck {
                     tracks,
                     &writer_progress,
                 ));
-            })?;
-        self.output.start_recording(capture)?;
+            });
+        if let Err(error) = writer {
+            progress.stop();
+            return Err(error.into());
+        }
         self.recording.active = Some(Session {
             progress,
+            input,
             rate,
             finish: Some(finish),
             result,
@@ -356,14 +367,20 @@ impl PreviewDeck {
         if active.finish.is_none() {
             return false;
         }
+        if let Some(error) = active.input.as_ref().and_then(RecordingStream::take_error) {
+            active.input = None;
+            active.stop();
+            self.recording.message = Some(format!("Recording input failed: {error}"));
+            return true;
+        }
         if active.progress.ended() {
             active.stop();
             return true;
         }
         let elapsed = active.progress.elapsed(active.rate);
         let second = elapsed.as_secs();
-        let changed = active.observe_tracks(self.performance.recording_tracks(), elapsed)
-            || second != active.clock_second;
+        let tracks = self.performance.recording_tracks(active.input.is_some());
+        let changed = active.observe_tracks(tracks, elapsed) || second != active.clock_second;
         active.clock_second = second;
         changed
     }

@@ -29,6 +29,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <string>1</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Wavebox listens for nearby DJ equipment when you choose Find DJ Link devices.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Wavebox captures the audio input pair you select for external mixer recordings.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

@@ -405,16 +405,19 @@ impl Performance {
         changed | self.release_stopped_master() | self.sampler.tick()
     }
 
-    pub(super) fn recording_tracks(&self) -> [Option<&TrackRow>; Side::ALL.len()] {
+    pub(super) fn recording_tracks(&self, pre_fader: bool) -> [Option<&TrackRow>; Side::ALL.len()] {
         Side::ALL.map(|side| {
             let channel = &self.channels[side as usize];
+            let peak = if pre_fader {
+                channel.recorded_peak
+            } else {
+                channel.recorded_peak * self.channel_gain(side)
+            };
             channel
                 .loaded
                 .as_ref()
                 .filter(|_| {
-                    self.layout.enables(side)
-                        && channel.transport.is_playing()
-                        && channel.recorded_peak * self.channel_gain(side) > 0.0001
+                    self.layout.enables(side) && channel.transport.is_playing() && peak > 0.0001
                 })
                 .map(|loaded| &loaded.track)
         })

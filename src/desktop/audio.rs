@@ -8,6 +8,7 @@ mod eq;
 mod external;
 mod filter;
 mod headphones;
+mod input;
 mod key_lock;
 #[cfg(target_os = "macos")]
 mod link_clock;
@@ -47,7 +48,8 @@ use beat_sync::{BeatFollower, SyncInbox};
 pub(super) use beat_sync::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 use censor::{CensorFrames, CensorInbox};
 pub(super) use device::{
-    OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, buffer_label,
+    OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,
+    pair_label,
 };
 pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
@@ -55,6 +57,7 @@ use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
 pub(super) use headphones::HeadphoneMix;
 use headphones::{DeckCue, DeckOutput, DeckSource};
+pub(super) use input::{InputDevice, RecordingStream, scan_inputs};
 use key_lock::{KeyLock, StretchInput, StretchRead};
 #[cfg(target_os = "macos")]
 pub(super) use link_clock::LinkStatus;
@@ -914,7 +917,6 @@ struct OutputStream {
     _sink: timed_output::OutputSink,
     #[cfg(not(target_os = "macos"))]
     _sink: MixerDeviceSink,
-    rate: NonZeroU32,
     mix: MixOutput,
     description: ActiveOutput,
 }
@@ -936,7 +938,7 @@ pub(super) struct AudioOutput {
     link_clock: Arc<link_clock::LinkClock>,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
-    record_port: Option<mpsc::SyncSender<recording::Capture>>,
+    record_port: Option<(u32, mpsc::SyncSender<recording::Capture>)>,
 }
 
 impl AudioOutput {
@@ -956,7 +958,7 @@ impl AudioOutput {
         let (mixer, mut measured) = metered_mixer(channels, rate, Arc::default());
         let output = Self {
             test_mix: Some(MixOutput::Stereo(mixer)),
-            record_port: Some(measured.recording_port()),
+            record_port: Some((rate.get(), measured.recording_port())),
             ..Self::default()
         };
         (output, measured)
@@ -1053,6 +1055,11 @@ impl AudioOutput {
         {
             output.link_clock = self.link_clock.clone();
         }
+        if output.route().is_external()
+            && let Some(input) = &output.preferences.recording_input
+        {
+            input::prepare(input)?;
+        }
         output.open_stream()?;
         Ok(output)
     }
@@ -1074,9 +1081,8 @@ impl AudioOutput {
     }
 
     pub fn recording_unavailable_reason(&self) -> Option<&'static str> {
-        self.route()
-            .is_external()
-            .then_some("Set recording needs audio from the external mixer’s return.")
+        (self.route().is_external() && self.preferences.recording_input.is_none())
+            .then_some("Choose a mixer return input in Audio Settings to record.")
     }
 
     #[cfg(target_os = "macos")]
@@ -1175,10 +1181,9 @@ impl AudioOutput {
             output.add(measured);
             (MixOutput::Stereo(mixer), Some(recording))
         };
-        self.record_port = recording;
+        self.record_port = recording.map(|port| (rate.get(), port));
         self.stream = Some(OutputStream {
             _sink: sink,
-            rate,
             mix,
             description,
         });
@@ -1190,26 +1195,27 @@ impl AudioOutput {
         self.peak.take()
     }
 
-    pub fn recording_rate(&mut self) -> AudioResult<u32> {
+    pub fn recording_source(&mut self) -> AudioResult<RecordingSource> {
         if let Some(reason) = self.recording_unavailable_reason() {
             return Err(reason.into());
+        }
+        if self.route().is_external() {
+            let input = self
+                .preferences
+                .recording_input
+                .as_ref()
+                .ok_or("Choose a mixer return input")?;
+            return Ok(RecordingSource::External(input::prepare(input)?));
         }
         self.mix_output()?;
-        self.stream
+        let (rate, port) = self
+            .record_port
             .as_ref()
-            .map(|stream| stream.rate.get())
-            .ok_or_else(|| "Audio output unavailable".into())
-    }
-
-    pub fn start_recording(&self, capture: recording::Capture) -> AudioResult<()> {
-        if let Some(reason) = self.recording_unavailable_reason() {
-            return Err(reason.into());
-        }
-        self.record_port
-            .as_ref()
-            .ok_or("Audio output unavailable")?
-            .try_send(capture)
-            .map_err(|_| "The audio output is busy or disconnected".into())
+            .ok_or("Audio output unavailable")?;
+        Ok(RecordingSource::Master {
+            rate: *rate,
+            port: port.clone(),
+        })
     }
 
     pub fn take_error(&mut self) -> Option<String> {
@@ -1221,6 +1227,34 @@ impl AudioOutput {
         self.link_clock.enable(false);
         self.peak = Arc::default();
         Some(error)
+    }
+}
+
+pub(super) enum RecordingSource {
+    Master {
+        rate: u32,
+        port: mpsc::SyncSender<recording::Capture>,
+    },
+    External(input::PreparedInput),
+}
+
+impl RecordingSource {
+    pub fn rate(&self) -> u32 {
+        match self {
+            Self::Master { rate, .. } => *rate,
+            Self::External(input) => input.rate(),
+        }
+    }
+
+    pub fn start(self, capture: recording::Capture) -> AudioResult<Option<RecordingStream>> {
+        match self {
+            Self::Master { port, .. } => {
+                port.try_send(capture)
+                    .map_err(|_| "The audio output is busy or disconnected")?;
+                Ok(None)
+            }
+            Self::External(input) => input.start(capture).map(Some),
+        }
     }
 }
 
@@ -3838,9 +3872,7 @@ mod tests {
             assert!(!extra.is_playing());
         }
         assert!(output.sampler_mixer().is_err());
-        assert!(output.recording_rate().is_err());
-        let (capture, _, _) = recording::capture();
-        assert!(output.start_recording(capture).is_err());
+        assert!(output.recording_source().is_err());
 
         let mut preview = Transport::default();
         let mut deck_b = Transport::for_performance(Side::B);
@@ -3862,6 +3894,29 @@ mod tests {
         let rate = nz!(8_000);
         assert!(AudioOutput::with_test_external(OutputRoute::ExternalTwo, nz!(3), rate).is_err());
         assert!(AudioOutput::with_test_external(OutputRoute::ExternalFour, nz!(7), rate).is_err());
+    }
+
+    #[test]
+    fn an_unavailable_external_return_never_captures_the_internal_master() {
+        let (mut output, _) = AudioOutput::with_test_recording(nz!(2), nz!(8_000));
+        output.preferences.route = OutputRoute::ExternalTwo;
+        output.preferences.recording_input = Some(RecordingInput {
+            device: device::AudioDevice {
+                id: rodio::cpal::DeviceId(
+                    rodio::cpal::default_host().id(),
+                    "wavebox-test-missing-return".into(),
+                )
+                .to_string(),
+                name: "Mixer return".into(),
+            },
+            pair: 0,
+        });
+
+        let error = output.recording_source().err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "Recording input Mixer return is unavailable"
+        );
     }
 
     #[test]

@@ -12,9 +12,20 @@ use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink, supported_output_configs
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub(in crate::desktop) struct OutputDevice {
+pub(in crate::desktop) struct AudioDevice {
     pub id: String,
     pub name: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::desktop) struct RecordingInput {
+    pub device: AudioDevice,
+    pub pair: u16,
+}
+
+pub(in crate::desktop) fn pair_label(pair: u16) -> String {
+    let left = u32::from(pair) * 2 + 1;
+    format!("{left}/{}", left + 1)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -117,18 +128,20 @@ impl OutputRoute {
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(from = "SavedOutputPreferences")]
 pub(in crate::desktop) struct OutputPreferences {
-    pub device: Option<OutputDevice>,
+    pub device: Option<AudioDevice>,
     pub buffer: OutputBuffer,
     pub route: OutputRoute,
+    pub recording_input: Option<RecordingInput>,
 }
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct SavedOutputPreferences {
-    device: Option<OutputDevice>,
+    device: Option<AudioDevice>,
     buffer: OutputBuffer,
     route: Option<OutputRoute>,
     headphone_pair: bool,
+    recording_input: Option<RecordingInput>,
 }
 
 impl From<SavedOutputPreferences> for OutputPreferences {
@@ -142,6 +155,7 @@ impl From<SavedOutputPreferences> for OutputPreferences {
             device: saved.device,
             buffer: saved.buffer,
             route: saved.route.unwrap_or(legacy),
+            recording_input: saved.recording_input,
         }
     }
 }
@@ -254,7 +268,7 @@ pub(super) fn device_name(device: &Device) -> String {
 #[derive(Default)]
 pub(in crate::desktop) struct OutputDevices {
     pub default: Option<String>,
-    pub available: Vec<OutputDevice>,
+    pub available: Vec<AudioDevice>,
 }
 
 impl OutputDevices {
@@ -264,7 +278,7 @@ impl OutputDevices {
         let mut available = host
             .output_devices()?
             .filter_map(|device| {
-                Some(OutputDevice {
+                Some(AudioDevice {
                     id: device.id().ok()?.to_string(),
                     name: device_name(&device),
                 })
@@ -283,12 +297,13 @@ mod tests {
     #[test]
     fn absent_selection_uses_system_default_without_changing_the_preference() {
         let requested = OutputPreferences {
-            device: Some(OutputDevice {
+            device: Some(AudioDevice {
                 id: "coreaudio:external-uid".into(),
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
             route: OutputRoute::Headphones,
+            recording_input: None,
         };
         let choose = |explicit| requested.resolve(|_| explicit, || Some("internal"));
         assert_eq!(choose(None), Some(("internal", true)));
@@ -308,7 +323,7 @@ mod tests {
         };
         let default = || panic!("external routes cannot use the default output");
         assert_eq!(requested.resolve::<&str>(|_| None, default), None);
-        requested.device = Some(OutputDevice {
+        requested.device = Some(AudioDevice {
             id: "coreaudio:external-uid".into(),
             name: "USB audio".into(),
         });
@@ -347,6 +362,27 @@ mod tests {
     }
 
     #[test]
+    fn external_return_selection_survives_preferences_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let preferences_path = path.with_added_extension("audio.json");
+        fs::write(
+            &preferences_path,
+            r#"{"route":"ExternalTwo","recording_input":{"device":{"id":"coreaudio:interface-input","name":"Mixer return"},"pair":1}}"#,
+        ).unwrap();
+        let preferences = OutputPreferences::load(&path).unwrap();
+
+        preferences.save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(preferences_path).unwrap()).unwrap();
+        assert_eq!(
+            written["recording_input"]["device"]["id"],
+            "coreaudio:interface-input"
+        );
+        assert_eq!(written["recording_input"]["pair"], 1);
+    }
+
+    #[test]
     fn device_and_buffer_preferences_reopen_and_can_return_to_defaults() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.sqlite");
@@ -355,12 +391,13 @@ mod tests {
             OutputPreferences::default()
         );
         let requested = OutputPreferences {
-            device: Some(OutputDevice {
+            device: Some(AudioDevice {
                 id: "coreaudio:external-uid".into(),
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
             route: OutputRoute::Headphones,
+            recording_input: None,
         };
         requested.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), requested);
@@ -368,6 +405,7 @@ mod tests {
             device: None,
             buffer: OutputBuffer::Auto,
             route: OutputRoute::Stereo,
+            recording_input: None,
         };
         restored.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), restored);

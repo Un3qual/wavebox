@@ -65,15 +65,23 @@ pairs at the selected headphone level. Channels 5–16 stayed silent.
 
 Choose **External mixer · 2 decks** for A on 1/2 and B on 3/4.
 Choose **External mixer · 4 decks** to add C on 5/6 and D on 7/8.
+Enable **4 Decks** and select **C / D** to access those controls.
 Select a compatible output device and apply the change while playback is
 paused. Reconnect that device or choose another compatible device if it
 disconnects. Library Preview plays on 1/2.
 
 Wavebox sends each deck before the channel fader and crossfader. The
 deck EQ, filters, and effects still process its signal. Use the hardware
-mixer for levels and headphone cueing. Automix, standalone sampler
-playback, and set recording require Wavebox’s internal mix. Sample Scratch
-plays through the selected deck’s stereo pair.
+mixer for levels and headphone cueing. Automix and standalone sampler
+playback require Wavebox’s internal mix. Sample Scratch plays through the
+selected deck’s stereo pair.
+
+To record the hardware mix, connect its stereo return to an audio input
+and select that device and input pair under **Mixer return input** in
+**Audio settings**. Apply the settings, then use **Record…** as usual.
+Wavebox captures that pair to WAV. The setlist follows Wavebox deck
+activity before the hardware mixer’s faders. The return input is active
+only while recording.
 
 ## Beat FX
 

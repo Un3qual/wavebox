@@ -151,7 +151,7 @@ mod tests {
     fn link_output_remains_locked_on_blackhole() -> super::super::AudioResult<()> {
         use std::{sync::mpsc, time::Duration};
 
-        use super::super::{AudioOutput, OutputBuffer, OutputPreferences, device::OutputDevice};
+        use super::super::{AudioOutput, OutputBuffer, OutputPreferences, device::AudioDevice};
         use rodio::cpal::{
             DeviceId, SampleFormat,
             traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -192,7 +192,7 @@ mod tests {
         )?;
         capture.play()?;
         let mut output = AudioOutput::with_preferences(OutputPreferences {
-            device: Some(OutputDevice {
+            device: Some(AudioDevice {
                 id: id.to_string(),
                 name: "BlackHole 16ch".into(),
             }),

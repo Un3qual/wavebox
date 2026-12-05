@@ -254,7 +254,7 @@ mod tests {
 
         let (mut output, mut master) = AudioOutput::with_test_recording(nz!(2), nz!(8_000));
         let (capture, progress, blocks) = recording::capture();
-        output.start_recording(capture).unwrap();
+        output.recording_source().unwrap().start(capture).unwrap();
         for (side, sample) in Side::ALL.into_iter().zip([0.0625, 0.125, 0.25, 0.5]) {
             let audio = stereo_track(dir.path(), side, [sample, -sample]);
             assert!(performance.replace_track(side, track.clone(), audio, None));
@@ -269,7 +269,12 @@ mod tests {
         assert_eq!(master.next(), Some(-0.46875));
         master.by_ref().take(510).for_each(drop);
         performance.tick(0.0);
-        assert!(performance.recording_tracks().iter().all(Option::is_some));
+        assert!(
+            performance
+                .recording_tracks(false)
+                .iter()
+                .all(Option::is_some)
+        );
         assert_eq!(performance.row_status(track.id), "A + B + C + D");
         assert!(!performance.replace_track(
             Side::C,
@@ -283,6 +288,13 @@ mod tests {
         assert_eq!(master.by_ref().nth(128), Some(0.46875));
         assert_eq!(master.next(), Some(-0.46875));
         performance.set_fader(Fader::Crossfader, 0.0);
+        assert!(performance.recording_tracks(false)[Side::B as usize].is_none());
+        assert!(
+            performance
+                .recording_tracks(true)
+                .iter()
+                .all(Option::is_some)
+        );
         assert_eq!(master.by_ref().nth(128), Some(0.3125));
         assert_eq!(master.next(), Some(-0.3125));
         performance.set_fader(Fader::Crossfader, 1.0);
@@ -295,7 +307,9 @@ mod tests {
         master.by_ref().take(128).for_each(drop);
         performance.tick(0.0);
         assert_eq!(
-            performance.recording_tracks().map(|track| track.is_some()),
+            performance
+                .recording_tracks(false)
+                .map(|track| track.is_some()),
             [true, true, false, true]
         );
         assert_eq!(
