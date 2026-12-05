@@ -605,9 +605,11 @@ mod tests {
             fixture::FIXTURE_TRACKS,
         };
 
-        let mut performance = Performance::default();
-        performance.active = true;
-        performance.pad_edit = Some((Side::A, Some(2)));
+        let mut performance = Performance {
+            active: true,
+            pad_edit: Some((Side::A, Some(2))),
+            ..Performance::default()
+        };
         assert!(performance.set_pad_mode(Side::A, PadMode::KeyShift));
         assert!(performance.pad_edit.is_none());
         assert_eq!(performance.pad_action(Side::A, 0), None);
