@@ -98,7 +98,7 @@ enum Kind {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-struct Control {
+pub(in crate::desktop) struct Control {
     source: i32,
     group: u8,
     channel: u8,
@@ -202,6 +202,12 @@ impl Bindings {
 
     pub(super) fn save(&self, catalog: &Path) -> io::Result<()> {
         write_json(&catalog.with_added_extension("midi.json"), self)
+    }
+
+    fn action_for_control(&self, control: Control) -> Option<Action> {
+        self.bindings
+            .iter()
+            .find_map(|binding| (binding.control == control).then_some(binding.action))
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -362,6 +368,10 @@ fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
 pub(super) enum InputEvent {
     Learn(Binding),
     Run(Action, f32),
+    PadPress(Side, u8, Control),
+    PadRelease(Control),
+    #[cfg(target_os = "macos")]
+    ReleaseAllPads,
 }
 
 #[derive(Default)]
@@ -376,8 +386,24 @@ impl Mapper {
         self.pressed.clear();
     }
 
-    pub(super) fn forget_disconnected(&mut self, is_connected: impl Fn(i32) -> bool) {
-        self.pressed.retain(|control| is_connected(control.source));
+    pub(super) fn forget_disconnected(
+        &mut self,
+        is_connected: impl Fn(i32) -> bool,
+        events: &mut Vec<InputEvent>,
+    ) {
+        let bindings = &self.bindings;
+        self.pressed.retain(|&control| {
+            let connected = is_connected(control.source);
+            if !connected
+                && matches!(
+                    bindings.action_for_control(control),
+                    Some(Action::ActivePad(_, _))
+                )
+            {
+                events.push(InputEvent::PadRelease(control));
+            }
+            connected
+        });
     }
 
     pub(super) fn update_bindings(&mut self, bindings: Bindings) {
@@ -393,8 +419,14 @@ impl Mapper {
     pub(super) fn receive(&mut self, message: Message) -> Option<InputEvent> {
         let control = message.control;
         let pressed = message.is_pressed();
-        if !pressed {
-            self.pressed.remove(&control);
+        if !pressed
+            && self.pressed.remove(&control)
+            && matches!(
+                self.bindings.action_for_control(control),
+                Some(Action::ActivePad(_, _))
+            )
+        {
+            return Some(InputEvent::PadRelease(control));
         }
 
         if let Some(action) = self.learning {
@@ -412,12 +444,7 @@ impl Mapper {
             return None;
         }
 
-        let binding = self
-            .bindings
-            .bindings
-            .iter()
-            .find(|binding| binding.control == control)?;
-        let action = binding.action;
+        let action = self.bindings.action_for_control(control)?;
         if let Action::Jog(_, encoding) = action {
             let steps = encoding.steps(message.value);
             return (steps != 0).then_some(InputEvent::Run(action, f32::from(steps)));
@@ -432,7 +459,13 @@ impl Mapper {
             };
             return Some(InputEvent::Run(action, position));
         }
-        (pressed && self.pressed.insert(control)).then_some(InputEvent::Run(action, 1.0))
+        if !pressed || !self.pressed.insert(control) {
+            return None;
+        }
+        Some(match action {
+            Action::ActivePad(side, slot) => InputEvent::PadPress(side, slot, control),
+            _ => InputEvent::Run(action, 1.0),
+        })
     }
 }
 

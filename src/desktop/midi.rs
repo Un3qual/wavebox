@@ -5,7 +5,7 @@ mod native;
 #[cfg(target_os = "macos")]
 pub(super) use app::Midi;
 #[cfg(target_os = "macos")]
-pub(super) use model::Action;
+pub(super) use model::{Action, Control as PadControl};
 
 #[cfg(target_os = "macos")]
 mod app {
@@ -44,6 +44,7 @@ mod app {
         open: bool,
         more_mappings: bool,
         enabled: bool,
+        window_active: bool,
         saving: bool,
         profile_busy: bool,
         profile: Option<ProfileImport>,
@@ -72,6 +73,7 @@ mod app {
                 open: false,
                 more_mappings: false,
                 enabled: true,
+                window_active: false,
                 saving: false,
                 profile_busy: false,
                 profile: None,
@@ -86,6 +88,10 @@ mod app {
                 }
             }
             midi
+        }
+
+        pub(in crate::desktop) fn set_window_active(&mut self, active: bool) {
+            self.window_active = active;
         }
 
         pub(in crate::desktop) fn pause(&mut self) {
@@ -130,10 +136,14 @@ mod app {
             };
             input.active(self.enabled);
             let now = Instant::now();
+            let mut disconnected = Vec::new();
             if self.next_scan.is_none_or(|next| now >= next) {
                 self.next_scan = Some(now + Duration::from_secs(1));
-                input.refresh_sources();
-                self.mapper.forget_disconnected(|id| input.has_source(id));
+                disconnected = input.refresh_sources();
+                self.mapper.forget_disconnected(
+                    |id| input.has_source(id) && !disconnected.contains(&id),
+                    events,
+                );
                 let sources = input.sources();
                 if sources != self.sources {
                     if let Some(import) = &mut self.profile {
@@ -162,11 +172,19 @@ mod app {
                 input.messages().for_each(drop);
                 self.mapper.clear_pressed();
                 self.mapper.learning = None;
+                events.push(InputEvent::ReleaseAllPads);
                 self.message = Some("MIDI input overflowed. Try the control again.".into());
                 return true;
             }
-            for message in input.messages() {
-                if let Some(event) = self.mapper.receive(message).filter(|_| !self.saving) {
+            for message in input
+                .messages()
+                .filter(|message| !disconnected.contains(&message.source()))
+            {
+                if let Some(event) = self
+                    .mapper
+                    .receive(message)
+                    .filter(|event| !self.saving || matches!(event, InputEvent::PadRelease(_)))
+                {
                     let learned = matches!(event, InputEvent::Learn(_));
                     events.push(event);
                     if learned {
@@ -202,6 +220,19 @@ mod app {
                     }
                     InputEvent::Run(action, value) => {
                         self.apply_performance_midi(action, value, cx)
+                    }
+                    InputEvent::PadPress(side, slot, control) => {
+                        self.trigger_midi_pad(side, slot, control, self.midi.window_active, cx);
+                    }
+                    InputEvent::PadRelease(control) => {
+                        if self.performance.release_midi_slice(control) {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::ReleaseAllPads => {
+                        if self.performance.release_midi_slices() {
+                            cx.notify();
+                        }
                     }
                     InputEvent::Learn(binding) => self.save_midi_mapping(Some(binding), cx),
                 }
@@ -254,6 +285,7 @@ mod app {
             cx: &mut Context<Self>,
         ) {
             let path = self.library.path.clone();
+            self.performance.release_midi_slices();
             self.midi.saving = true;
             self.midi.message = None;
             cx.spawn(async move |view, cx| {
@@ -394,7 +426,8 @@ mod app {
             let (Some(import), Some(input)) = (&midi.profile, &mut midi.input) else {
                 return;
             };
-            input.refresh_sources();
+            self.performance.release_midi_slices();
+            let _ = input.refresh_sources();
             let result = if import.sources.values().all(|id| input.has_source(*id)) {
                 import.profile.merge(&midi.mapper.bindings, &import.sources)
             } else {
@@ -616,6 +649,7 @@ mod app {
                                         deck.midi.enabled = !deck.midi.enabled;
                                         if !deck.midi.enabled {
                                             deck.midi.pause();
+                                            deck.performance.release_midi_slices();
                                         }
                                         cx.notify();
                                     },

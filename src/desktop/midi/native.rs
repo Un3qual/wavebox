@@ -185,7 +185,8 @@ impl Input {
             .store(if enabled { self.epoch } else { 0 }, Ordering::Relaxed);
     }
 
-    pub(super) fn refresh_sources(&mut self) {
+    pub(super) fn refresh_sources(&mut self) -> Vec<i32> {
+        let mut disconnected = Vec::new();
         // SAFETY: Access is on the app thread. The system supplies object references, and all
         // result slots and property keys are valid for the calls below.
         unsafe {
@@ -201,6 +202,7 @@ impl Input {
                     true
                 } else {
                     MIDIPortDisconnectSource(self.port, source.endpoint);
+                    disconnected.push(source.id);
                     false
                 }
             });
@@ -215,6 +217,7 @@ impl Input {
                 }
             }
         }
+        disconnected
     }
 
     pub(super) fn destinations(&self) -> Vec<Destination> {
@@ -441,6 +444,9 @@ mod tests {
 
     #[test]
     fn native_event_list_forwards_messages_from_multiple_packets_in_order() {
+        use super::super::model::{Action, InputEvent, Mapper};
+        use crate::desktop::performance::Side;
+
         let mut buffer = [0u32; 64];
         let list = buffer.as_mut_ptr().cast::<EventList>();
         let words = [0x20903c7f, 0x20803c40, 0x21b26740];
@@ -466,5 +472,26 @@ mod tests {
         }
 
         assert_eq!(received, decode_packet(source, &words).collect::<Vec<_>>());
+
+        let mut mapper = Mapper::default();
+        mapper.learning = Some(Action::ActivePad(Side::C, 2));
+        let Some(InputEvent::Learn(binding)) = mapper.receive(received[0]) else {
+            panic!("CoreMIDI packet did not learn the active pad");
+        };
+        mapper.bindings.bind(binding);
+        mapper.clear_pressed();
+
+        let routed: Vec<_> = received
+            .into_iter()
+            .filter_map(|message| mapper.receive(message))
+            .collect();
+        let [
+            InputEvent::PadPress(Side::C, 2, pressed),
+            InputEvent::PadRelease(released),
+        ] = routed.as_slice()
+        else {
+            panic!("Expected one CoreMIDI press and release: {routed:?}");
+        };
+        assert_eq!(pressed, released);
     }
 }

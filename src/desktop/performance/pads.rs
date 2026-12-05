@@ -6,6 +6,9 @@ use crate::desktop::{
     style::ControlHint,
 };
 
+#[cfg(target_os = "macos")]
+use crate::desktop::midi::{Action as MidiAction, PadControl};
+
 use super::{
     Channel, Performance, Side,
     beats::{BeatAction, ManualLoopAction, grid, slicer_ranges},
@@ -25,12 +28,16 @@ pub(in crate::desktop) enum PadMode {
 pub(super) enum SlicerHold {
     Pointer(usize),
     Key(usize),
+    #[cfg(target_os = "macos")]
+    Midi(usize, PadControl),
 }
 
 impl SlicerHold {
     fn slot(self) -> usize {
         match self {
             Self::Pointer(slot) | Self::Key(slot) => slot,
+            #[cfg(target_os = "macos")]
+            Self::Midi(slot, _) => slot,
         }
     }
 }
@@ -67,6 +74,16 @@ impl Performance {
 
     pub(in crate::desktop) fn release_key_slice(&mut self, slot: usize) -> bool {
         self.release_slices(|hold| hold == SlicerHold::Key(slot))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::desktop) fn release_midi_slice(&mut self, control: PadControl) -> bool {
+        self.release_slices(|hold| matches!(hold, SlicerHold::Midi(_, held) if held == control))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::desktop) fn release_midi_slices(&mut self) -> bool {
+        self.release_slices(|hold| matches!(hold, SlicerHold::Midi(_, _)))
     }
 
     pub(in crate::desktop) fn release_all_slices(&mut self) -> bool {
@@ -201,6 +218,24 @@ impl PreviewDeck {
             self.start_slicer(side, SlicerHold::Key(slot), cx);
         } else {
             self.trigger_performance_pad(side, slot, cx);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(in crate::desktop) fn trigger_midi_pad(
+        &mut self,
+        side: Side,
+        slot: u8,
+        control: PadControl,
+        window_active: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.performance.channels[side as usize].pad_mode == PadMode::Slicer {
+            if window_active {
+                self.start_slicer(side, SlicerHold::Midi(usize::from(slot), control), cx);
+            }
+        } else {
+            self.apply_performance_midi(MidiAction::ActivePad(side, slot), 1.0, cx);
         }
     }
 

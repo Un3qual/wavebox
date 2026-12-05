@@ -162,7 +162,10 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 let deck = cx.new(|cx| {
                     let deck = PreviewDeck::new(catalog, cx);
                     cx.observe_window_activation(window, |deck, window, cx| {
-                        if !window.is_window_active() {
+                        let active = window.is_window_active();
+                        #[cfg(target_os = "macos")]
+                        deck.midi.set_window_active(active);
+                        if !active {
                             let waveform = deck.finish_wave();
                             if deck.performance.cancel_interaction() || waveform {
                                 cx.notify();
@@ -177,6 +180,10 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                     })
                     .detach();
                     deck
+                });
+                #[cfg(target_os = "macos")]
+                deck.update(cx, |deck, _| {
+                    deck.midi.set_window_active(window.is_window_active());
                 });
                 window.focus(&deck.read(cx).table_focus);
                 let deck_for_close = deck.downgrade();

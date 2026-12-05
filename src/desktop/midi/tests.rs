@@ -154,9 +154,9 @@ fn input_disconnection_and_mute_rearm_learned_buttons() {
 
     let run = Some(InputEvent::Run(action, 1.0));
     assert_eq!(mapper.receive(note), run);
-    mapper.forget_disconnected(|id| id == SOURCE);
+    mapper.forget_disconnected(|id| id == SOURCE, &mut Vec::new());
     assert_eq!(mapper.receive(note), None);
-    mapper.forget_disconnected(|_| false);
+    mapper.forget_disconnected(|_| false, &mut Vec::new());
     assert_eq!(mapper.receive(note), run);
     mapper.clear_pressed();
     assert_eq!(mapper.receive(note), run);
@@ -397,16 +397,19 @@ fn midi_learn_keeps_distinct_deck_controls_across_catalog_reload() {
         ..Mapper::default()
     };
     for (index, action) in actions.into_iter().enumerate() {
-        assert_eq!(
-            mapper.receive(note(index, 127)),
-            Some(InputEvent::Run(action, 1.0))
-        );
+        let control = note(index, 127).control;
+        let press = || {
+            Some(match action {
+                Action::ActivePad(side, slot) => InputEvent::PadPress(side, slot, control),
+                _ => InputEvent::Run(action, 1.0),
+            })
+        };
+        assert_eq!(mapper.receive(note(index, 127)), press());
         assert_eq!(mapper.receive(note(index, 127)), None);
-        assert_eq!(mapper.receive(note(index, 0)), None);
-        assert_eq!(
-            mapper.receive(note(index, 127)),
-            Some(InputEvent::Run(action, 1.0))
-        );
+        let release =
+            matches!(action, Action::ActivePad(_, _)).then_some(InputEvent::PadRelease(control));
+        assert_eq!(mapper.receive(note(index, 0)), release);
+        assert_eq!(mapper.receive(note(index, 127)), press());
     }
 }
 
@@ -420,4 +423,80 @@ fn midi_rejects_a_saved_active_pad_outside_the_pad_bank() {
     )
     .unwrap();
     assert!(Bindings::load(&catalog).is_err());
+}
+
+#[test]
+fn active_midi_pad_releases_only_the_original_note_or_cc() {
+    let note = message(NOTE_ON).control;
+    let cc = message(CC_HIGH).control;
+    let mut mapper = Mapper::default();
+    for (control, slot) in [(note, 0), (cc, 1)] {
+        mapper.bindings.bind(Binding {
+            control,
+            action: Action::ActivePad(Side::C, slot),
+        });
+    }
+
+    assert_eq!(
+        mapper.receive(message(NOTE_ON)),
+        Some(InputEvent::PadPress(Side::C, 0, note))
+    );
+    assert_eq!(mapper.receive(message(NOTE_ON)), None);
+    assert_eq!(
+        mapper.receive(decode_packet(42, &[NOTE_OFF]).next().unwrap()),
+        None
+    );
+    for wrong in [0x22823c40, 0x23833c40, 0x23823d40, 0x23b23c00] {
+        assert_eq!(mapper.receive(message(wrong)), None);
+    }
+    assert_eq!(
+        mapper.receive(message(NOTE_OFF)),
+        Some(InputEvent::PadRelease(note))
+    );
+    assert_eq!(mapper.receive(message(NOTE_ZERO)), None);
+    assert_eq!(
+        mapper.receive(message(NOTE_ON)),
+        Some(InputEvent::PadPress(Side::C, 0, note))
+    );
+    assert_eq!(
+        mapper.receive(message(NOTE_ZERO)),
+        Some(InputEvent::PadRelease(note))
+    );
+
+    assert_eq!(
+        mapper.receive(message(CC_CENTER)),
+        Some(InputEvent::PadPress(Side::C, 1, cc))
+    );
+    assert_eq!(mapper.receive(message(CC_HIGH)), None);
+    assert_eq!(
+        mapper.receive(message(CC_LOW)),
+        Some(InputEvent::PadRelease(cc))
+    );
+    assert_eq!(mapper.receive(message(CC_LOW)), None);
+}
+
+#[test]
+fn midi_disconnect_releases_only_the_held_pad_on_the_missing_source() {
+    let a = message(NOTE_ON).control;
+    let b = decode_packet(42, &[NOTE_ON]).next().unwrap().control;
+    let mut mapper = Mapper::default();
+    mapper.bindings.bind(Binding {
+        control: a,
+        action: Action::ActivePad(Side::A, 0),
+    });
+    mapper.bindings.bind(Binding {
+        control: b,
+        action: Action::ActivePad(Side::B, 0),
+    });
+    mapper.receive(message(NOTE_ON));
+    mapper.receive(decode_packet(42, &[NOTE_ON]).next().unwrap());
+
+    let mut released = Vec::new();
+    mapper.forget_disconnected(|id| id != SOURCE, &mut released);
+    assert_eq!(released, [InputEvent::PadRelease(a)]);
+    assert_eq!(
+        mapper.receive(decode_packet(42, &[NOTE_OFF]).next().unwrap()),
+        Some(InputEvent::PadRelease(b)),
+    );
+    assert_eq!(mapper.receive(message(NOTE_OFF)), None);
 }
