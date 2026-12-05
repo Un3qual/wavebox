@@ -136,6 +136,7 @@ impl PreviewDeck {
         } else {
             self.library.usb_selected.extend(ids);
         }
+        self.remember_usb_selection();
         cx.notify();
     }
 

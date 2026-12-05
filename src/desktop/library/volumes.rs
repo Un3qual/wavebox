@@ -7,6 +7,7 @@ use std::{
 use gpui::{Context, div, prelude::*, px, rgb};
 
 use super::PreviewDeck;
+use crate::catalog::usb_preferences;
 use crate::desktop::{MUTED, SELECTED, header_button};
 
 #[cfg(target_os = "macos")]
@@ -20,6 +21,7 @@ use std::{
 pub(super) struct DriveId {
     pub(super) root: PathBuf,
     device: String,
+    volume_uuid: Option<String>,
 }
 
 pub(super) struct MountedDrive {
@@ -65,6 +67,20 @@ impl DeviceWorkspace {
         let selected = self.selected.as_ref()?;
         self.roots.iter().find(|drive| &drive.id == selected)
     }
+
+    fn unique_volume(&self, uuid: &str) -> Option<&DriveId> {
+        let mut candidates = self
+            .roots
+            .iter()
+            .filter(|drive| drive.id.volume_uuid.as_deref() == Some(uuid));
+        let candidate = candidates.next()?;
+        candidates.next().is_none().then_some(&candidate.id)
+    }
+
+    fn saved_volume<'a>(&self, id: &'a DriveId) -> Option<&'a str> {
+        let uuid = id.volume_uuid.as_deref()?;
+        (self.unique_volume(uuid) == Some(id)).then_some(uuid)
+    }
 }
 
 impl PreviewDeck {
@@ -98,6 +114,20 @@ impl PreviewDeck {
                     Ok(drives) => {
                         devices.roots = drives;
                         devices.error = None;
+                        if let Some(previous) = &devices.selected
+                            && devices.drive().is_none()
+                        {
+                            if let Some(moved) = previous
+                                .volume_uuid
+                                .as_deref()
+                                .and_then(|uuid| devices.unique_volume(uuid))
+                            {
+                                devices.selected = Some(moved.clone());
+                                deck.clear_device_preview();
+                            } else {
+                                deck.select_device(None, cx);
+                            }
+                        }
                     }
                     Err(error) => {
                         devices.roots.clear();
@@ -122,15 +152,53 @@ impl PreviewDeck {
                 .playlists
                 .insert(previous, std::mem::take(&mut self.library.usb_selected));
         }
-        self.library.usb_selected = id
-            .and_then(|id| devices.playlists.remove(id))
-            .unwrap_or(default);
+        let remembered = id.map_or(Ok(None), |id| {
+            if let Some(choices) = devices.playlists.remove(id) {
+                return Ok(Some(choices));
+            }
+            devices.saved_volume(id).map_or(Ok(None), |volume| {
+                usb_preferences::load(&self.library.path, volume)
+            })
+        });
+        self.clear_device_preview();
+        self.library.usb_selected = match remembered {
+            Ok(choices) => choices.unwrap_or(default),
+            Err(error) => {
+                self.library.message =
+                    Some(format!("Could not load playlists for this USB. {error}"));
+                default
+            }
+        };
+        self.library.usb_selected.retain(|id| {
+            self.library
+                .playlists
+                .iter()
+                .any(|playlist| playlist.id == *id && !playlist.is_collection())
+        });
+        cx.notify();
+    }
+
+    fn clear_device_preview(&mut self) {
         self.library.sync_plan = None;
         self.library.device_review = None;
         self.library.usb_adoption = None;
         self.library.usb_check_issues.clear();
         self.library.message = None;
-        cx.notify();
+    }
+
+    pub(super) fn remember_usb_selection(&mut self) {
+        let devices = &self.library.devices;
+        if let Some(volume) = devices
+            .selected
+            .as_ref()
+            .and_then(|id| devices.saved_volume(id))
+            && let Err(error) =
+                usb_preferences::save(&self.library.path, volume, &self.library.usb_selected)
+        {
+            self.library.message = Some(format!(
+                "Could not remember playlists for this USB. {error}"
+            ));
+        }
     }
 
     fn eject_device(&mut self, id: DriveId, cx: &mut Context<Self>) {
@@ -348,6 +416,7 @@ fn parse_mount(line: &str) -> Option<MountedDrive> {
         id: DriveId {
             root,
             device: device.to_owned(),
+            volume_uuid: None,
         },
         filesystem,
         read_only,
@@ -358,15 +427,11 @@ fn parse_mount(line: &str) -> Option<MountedDrive> {
 pub(super) fn mounted_drives() -> io::Result<Vec<MountedDrive>> {
     #[cfg(target_os = "macos")]
     {
-        let output = checked_output(Command::new("/sbin/mount").output()?)?;
-        let mut drives: Vec<_> = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(parse_mount)
-            .filter(|drive| {
-                fs::symlink_metadata(&drive.id.root).is_ok_and(|metadata| metadata.is_dir())
-            })
-            .collect();
+        let mut drives = drive_mounts()?;
         for drive in &mut drives {
+            if matches!(drive.filesystem.as_str(), "hfs" | "msdos" | "exfat") {
+                drive.id.volume_uuid = drive.id.read_volume_uuid();
+            }
             drive.capacity = rustix::fs::statvfs(&drive.id.root).ok().map(|stats| {
                 (
                     stats.f_bavail.saturating_mul(stats.f_frsize),
@@ -381,26 +446,53 @@ pub(super) fn mounted_drives() -> io::Result<Vec<MountedDrive>> {
     Ok(Vec::new())
 }
 
+#[cfg(target_os = "macos")]
+fn drive_mounts() -> io::Result<Vec<MountedDrive>> {
+    let output = checked_output(Command::new("/sbin/mount").output()?)?;
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(parse_mount)
+        .filter(|drive| {
+            fs::symlink_metadata(&drive.id.root).is_ok_and(|metadata| metadata.is_dir())
+        })
+        .collect())
+}
+
 impl DriveId {
     pub(super) fn check_mounted(&self) -> io::Result<()> {
-        if mounted_drives()?.iter().any(|drive| &drive.id == self) {
-            Ok(())
-        } else {
-            Err(io::Error::other(
-                "This volume is no longer mounted at the same location. Refresh Devices.",
-            ))
+        #[cfg(target_os = "macos")]
+        if drive_mounts()?
+            .iter()
+            .any(|drive| drive.id.root == self.root && drive.id.device == self.device)
+            && (self.volume_uuid.is_none() || self.read_volume_uuid() == self.volume_uuid)
+        {
+            return Ok(());
         }
+        Err(io::Error::other(
+            "This volume is no longer mounted at the same location. Refresh Devices.",
+        ))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disk_info(&self) -> io::Result<Output> {
+        checked_output(
+            Command::new("/usr/sbin/diskutil")
+                .args(["info", "-plist", &self.device])
+                .output()?,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn read_volume_uuid(&self) -> Option<String> {
+        let info = self.disk_info().ok()?;
+        volume_uuid(std::str::from_utf8(&info.stdout).ok()?, &self.root)
     }
 
     pub(super) fn eject(&self) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
             self.check_mounted()?;
-            let output = checked_output(
-                Command::new("/usr/sbin/diskutil")
-                    .args(["info", "-plist", &self.device])
-                    .output()?,
-            )?;
+            let output = self.disk_info()?;
             let xml = String::from_utf8_lossy(&output.stdout);
             if !external_mount(&xml, &self.root) {
                 return Err(io::Error::other(
@@ -422,28 +514,59 @@ impl DriveId {
 }
 
 #[cfg(target_os = "macos")]
-fn external_mount(plist: &str, root: &Path) -> bool {
-    let Ok(document) = roxmltree::Document::parse_with_options(
+fn disk_plist(plist: &str) -> Result<roxmltree::Document<'_>, roxmltree::Error> {
+    roxmltree::Document::parse_with_options(
         plist,
         roxmltree::ParsingOptions {
             allow_dtd: true,
             ..Default::default()
         },
-    ) else {
-        return false;
-    };
-    let Some(dict) = document.root_element().first_element_child() else {
-        return false;
-    };
-    let value = |key| {
-        dict.children()
-            .find(|node| node.has_tag_name("key") && node.text() == Some(key))
-            .and_then(|node| node.next_sibling_element())
-    };
-    value("Internal").is_some_and(|node| node.has_tag_name("false"))
-        && value("MountPoint")
-            .and_then(|node| node.text())
-            .is_some_and(|mount| Path::new(mount) == root)
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn plist_value<'a, 'input>(
+    document: &'a roxmltree::Document<'input>,
+    key: &str,
+) -> Option<roxmltree::Node<'a, 'input>> {
+    document
+        .root_element()
+        .first_element_child()?
+        .children()
+        .find(|node| node.has_tag_name("key") && node.text() == Some(key))?
+        .next_sibling_element()
+}
+
+#[cfg(target_os = "macos")]
+fn known_mount(document: &roxmltree::Document<'_>, root: &Path) -> bool {
+    plist_value(document, "MountPoint")
+        .and_then(|node| node.text())
+        .is_some_and(|mount| Path::new(mount) == root)
+}
+
+#[cfg(target_os = "macos")]
+fn external_mount(plist: &str, root: &Path) -> bool {
+    disk_plist(plist).is_ok_and(|document| {
+        plist_value(&document, "Internal").is_some_and(|node| node.has_tag_name("false"))
+            && known_mount(&document, root)
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn volume_uuid(plist: &str, root: &Path) -> Option<String> {
+    let document = disk_plist(plist).ok()?;
+    let uuid = plist_value(&document, "VolumeUUID")?.text()?;
+    (known_mount(&document, root)
+        && uuid.len() == 36
+        && uuid != "00000000-0000-0000-0000-000000000000"
+        && uuid.bytes().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        }))
+    .then(|| uuid.to_ascii_uppercase())
 }
 
 #[cfg(target_os = "macos")]
@@ -486,5 +609,35 @@ mod tests {
             &plist("false"),
             Path::new("/Volumes/Other")
         ));
+    }
+
+    #[test]
+    fn remounted_volume_keeps_its_identity_and_clones_are_ambiguous() {
+        let mut before = parse_mount("/dev/disk4s1 on /Volumes/Set (msdos, local)").unwrap();
+        let mut after = parse_mount("/dev/disk5s1 on /Volumes/Renamed (msdos, local)").unwrap();
+        let info = |root: &Path| {
+            format!(
+                "<plist><dict><key>MountPoint</key><string>{}</string><key>VolumeUUID</key><string>4ee20d77-02cb-3c78-8974-1c090abf7dd8</string></dict></plist>",
+                root.display()
+            )
+        };
+        before.id.volume_uuid = volume_uuid(&info(&before.id.root), &before.id.root);
+        after.id.volume_uuid = volume_uuid(&info(&after.id.root), &after.id.root);
+        assert_ne!(before.id, after.id);
+        let expected = "4EE20D77-02CB-3C78-8974-1C090ABF7DD8";
+        assert_eq!(after.id.volume_uuid.as_deref(), Some(expected));
+        assert_eq!(volume_uuid(&info(&after.id.root), &before.id.root), None);
+        let mut workspace = DeviceWorkspace {
+            selected: Some(before.id.clone()),
+            roots: vec![after],
+            ..DeviceWorkspace::default()
+        };
+        assert_eq!(
+            workspace.unique_volume(expected),
+            Some(&workspace.roots[0].id)
+        );
+        workspace.roots.push(before);
+        assert_eq!(workspace.unique_volume(expected), None);
+        assert_eq!(workspace.saved_volume(&workspace.roots[0].id), None);
     }
 }

@@ -31,6 +31,8 @@ pub(crate) mod sampler;
 mod smart;
 mod sqlite;
 mod track_color;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod usb_preferences;
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
