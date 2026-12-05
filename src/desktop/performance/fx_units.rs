@@ -1,15 +1,14 @@
-use std::{
-    io,
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{io, path::Path, time::Instant};
 
 use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL,
-    audio::{EchoDivision, EffectKind, FxPreset, RackControl, ReleaseFx, ReleaseKind},
+    audio::{
+        EchoDivision, EffectKind, FxPreset, RackControl, ReleaseFx, ReleaseId, ReleaseKind,
+        ReleaseMode,
+    },
     header_button,
     style::ControlHint,
 };
@@ -157,8 +156,7 @@ pub(super) struct Units {
     pub(super) open: bool,
     enabled: [bool; 2],
     preset_slot: [usize; 2],
-    release_id: [u64; 6],
-    holds_brake: Option<(Target, u64)>,
+    holds_brake: Option<(Target, ReleaseId)>,
     taps: [TapTempo; 6],
     status: Option<String>,
     transition: Transition,
@@ -377,42 +375,42 @@ impl PreviewDeck {
     fn fire_release_fx(&mut self, index: usize, cx: &mut Context<Self>) {
         let Unit { target, preset } = self.performance.fx_units.settings.units[index];
         if preset.release.kind == ReleaseKind::VinylBrake {
-            let id = self.begin_release_fx(target, preset.release);
-            self.performance.fx_units.holds_brake = Some((target, id));
-            cx.notify();
+            self.release_held_fx();
+            self.performance.fx_units.holds_brake = self
+                .begin_release_fx(target, preset.release, ReleaseMode::Hold)
+                .map(|id| (target, id));
         } else {
-            self.release_fx_on(target, preset.release, cx);
+            self.begin_release_fx(target, preset.release, ReleaseMode::Timed);
         }
+        cx.notify();
     }
 
-    fn begin_release_fx(&mut self, target: Target, release: ReleaseFx) -> u64 {
-        if let Some(side) = target.deck() {
+    fn begin_release_fx(
+        &mut self,
+        target: Target,
+        release: ReleaseFx,
+        mode: ReleaseMode,
+    ) -> Option<ReleaseId> {
+        let running = if let Some(side) = target.deck() {
             self.performance.cancel_fx_transition(Some(side));
-            self.performance.channels[side as usize]
-                .transport
-                .set_effect_enabled(false);
-        }
+            let transport = &self.performance.channels[side as usize].transport;
+            transport.set_effect_enabled(false);
+            transport.is_playing()
+        } else {
+            self.output.active_output().is_some() && !self.output.route().is_external()
+        };
         let units = &mut self.performance.fx_units;
         for (unit, enabled) in units.settings.units.iter().zip(&mut units.enabled) {
             if unit.target == target {
                 *enabled = false;
             }
         }
-        let release_id = &mut units.release_id[target as usize];
-        *release_id = release_id.wrapping_add(1);
-        let id = *release_id;
         self.update_fx_routing();
-        if let Some(rack) = self.fx_target(target) {
-            rack.set_release(Some(release));
-        }
-        id
-    }
-
-    fn end_release_fx(&self, target: Target, id: u64) {
-        if self.performance.fx_units.release_id[target as usize] == id
-            && let Some(rack) = self.fx_target(target)
-        {
-            rack.set_release(None);
+        if running {
+            self.fx_target(target)
+                .map(|rack| rack.start_release(release, mode))
+        } else {
+            None
         }
     }
 
@@ -420,30 +418,10 @@ impl PreviewDeck {
         let Some((target, id)) = self.performance.fx_units.holds_brake.take() else {
             return false;
         };
-        self.end_release_fx(target, id);
+        if let Some(rack) = self.fx_target(target) {
+            rack.end_release(id);
+        }
         true
-    }
-
-    fn release_fx_on(&mut self, target: Target, release: ReleaseFx, cx: &mut Context<Self>) {
-        let id = self.begin_release_fx(target, release);
-        let repeats = if release.kind == ReleaseKind::Echo {
-            4.0
-        } else {
-            1.5
-        };
-        let bpm = self.performance.fx_units.taps[target as usize]
-            .bpm
-            .unwrap_or_else(|| self.fx_bpm(target));
-        let duration = Duration::from_secs_f64(release.duration_seconds(bpm) * repeats);
-        cx.spawn(async move |view, cx| {
-            cx.background_executor().timer(duration).await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.end_release_fx(target, id);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     pub(super) fn fx_units_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -498,7 +476,11 @@ impl PreviewDeck {
         let transition = &mut self.performance.fx_units.transition;
         let (stage, sound) = if let Some(side) = transition.active {
             self.performance.cancel_fx_transition(Some(side));
-            self.release_fx_on(Target::ALL[side as usize], settings.release, cx);
+            self.begin_release_fx(
+                Target::ALL[side as usize],
+                settings.release,
+                ReleaseMode::Timed,
+            );
             (1, settings.drop_sound)
         } else {
             let side = self.performance.target;
@@ -691,7 +673,12 @@ impl PreviewDeck {
         let slot = units.preset_slot[index];
         let enabled = units.enabled[index];
         let held_release = preset.release.kind == ReleaseKind::VinylBrake;
-        let brake_active = units.holds_brake.is_some_and(|(held, _)| held == target);
+        let brake_active = units.holds_brake.is_some_and(|(held, id)| {
+            held == target
+                && self
+                    .fx_target(held)
+                    .is_some_and(|rack| rack.release_is_active(id))
+        });
         let tapped_bpm = units.taps[target as usize].bpm;
         let available = target
             .deck()
@@ -964,6 +951,7 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::time::Duration;
 
     use super::*;
 

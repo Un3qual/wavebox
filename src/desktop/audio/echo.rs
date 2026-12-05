@@ -362,16 +362,22 @@ const FEEDBACK: f32 = 0.35;
 const MAX_DELAY_SECONDS: usize = 6;
 const MAX_BUFFER_SAMPLES: usize = MAX_DELAY_SECONDS * 192_000 * 2;
 const ECHO_OUT_MIX: f32 = 0.65;
-const ECHO_OUT_REPEATS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(super) struct EchoRelease {
+    pub division: EchoDivision,
+    pub repeats: usize,
+}
 
 struct EchoOut {
     tap: usize,
     elapsed: usize,
+    end: usize,
 }
 
 impl EchoOut {
     fn finished(&self) -> bool {
-        self.elapsed >= self.tap * ECHO_OUT_REPEATS
+        self.elapsed >= self.end
     }
 }
 
@@ -434,7 +440,7 @@ impl Echo {
         control: &EffectControl,
         active: Option<ActiveFx>,
         timing: FxTiming,
-        release: Option<EchoDivision>,
+        release: Option<EchoRelease>,
     ) {
         let echo_out = release.is_some();
         if !echo_out {
@@ -461,11 +467,15 @@ impl Echo {
             control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
         }
         let rate = f64::from(self.rate);
-        if let Some(division) = release {
+        if let Some(release) = release {
             let bpm = timing.release_bpm(rate, &self.tempo);
-            let tap = (60.0 * division.beats() * rate / bpm).round() as usize;
+            let tap = (60.0 * release.division.beats() * rate / bpm).round() as usize;
             let tap = tap.clamp(1, self.capacity - 1);
-            self.out = Some(EchoOut { tap, elapsed: 0 });
+            self.out = Some(EchoOut {
+                tap,
+                elapsed: 0,
+                end: tap * release.repeats,
+            });
             self.target_tap = tap;
             self.target_mix = ECHO_OUT_MIX;
             return;
@@ -494,7 +504,7 @@ impl Echo {
         control: &EffectControl,
         active: Option<ActiveFx>,
         timing: FxTiming,
-        release: Option<EchoDivision>,
+        release: Option<EchoRelease>,
     ) {
         if self.until_update == 0 || release.is_some() != self.out.is_some() {
             self.update(control, active, timing, release);
@@ -512,7 +522,7 @@ impl Echo {
         let dry_gain = if let Some(out) = &mut self.out {
             let fade = self.out_fade_frames.min(out.tap);
             let remaining = out.tap.saturating_sub(out.elapsed);
-            out.elapsed = (out.elapsed + 1).min(out.tap * ECHO_OUT_REPEATS);
+            out.elapsed = (out.elapsed + 1).min(out.end);
             remaining.min(fade) as f32 / fade as f32
         } else {
             1.0 - self.mix
@@ -541,6 +551,11 @@ impl Echo {
 
     pub fn echo_out_finished(&self) -> bool {
         self.out.as_ref().is_some_and(EchoOut::finished)
+    }
+
+    pub fn restart_tail(&mut self) {
+        self.out = None;
+        self.until_update = 0;
     }
 
     fn read(&self, channel: usize, delay: usize) -> f32 {

@@ -58,8 +58,8 @@ pub(super) use echo::{EchoDivision, EffectKind, FxPreset};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
-use fx_units::RackSource;
-pub(super) use fx_units::{RackControl, ReleaseFx, ReleaseKind};
+use fx_units::{EchoTail, RackSource};
+pub(super) use fx_units::{RackControl, ReleaseFx, ReleaseId, ReleaseKind, ReleaseMode};
 pub(super) use headphones::HeadphoneMix;
 use headphones::{DeckCue, DeckOutput, DeckSource};
 pub(super) use input::{InputDevice, RecordingStream, scan_inputs};
@@ -293,7 +293,6 @@ struct PlaybackControl {
     slice_bounds: AtomicU64,
     loop_revision: AtomicUsize,
     loop_exit: AtomicUsize,
-    echo_out: AtomicBool,
 }
 
 impl PlaybackControl {
@@ -317,7 +316,6 @@ impl PlaybackControl {
             slice_bounds: AtomicU64::new(0),
             loop_revision: AtomicUsize::new(0),
             loop_exit: AtomicUsize::new(NO_LOOP_EXIT),
-            echo_out: AtomicBool::new(false),
         }
     }
 
@@ -771,12 +769,7 @@ impl PlaybackSource {
         if was_slipping && self.slip_phase.is_none() {
             self.control.publish_slip_position(None);
         }
-        // A slipped reverse remains silent at the beginning until release.
-        !reverse
-            || !self.linear
-            || self.phase >= 0.0
-            || self.slip_phase.is_some()
-            || self.control.echo_out.load(Ordering::Relaxed)
+        true
     }
 
     fn advance_beat_follower(&mut self, exit: usize, resumed: bool) {
@@ -834,30 +827,33 @@ impl Iterator for PlaybackSource {
             let exit = self.control.loop_exit.load(Ordering::Acquire);
             let bounds = self.control.loop_bounds.load(Ordering::Acquire);
             let slice = self.control.slice_bounds.load(Ordering::Acquire);
-            if revision.is_multiple_of(2)
-                && revision == self.control.loop_revision.load(Ordering::Acquire)
-                && !self.apply_controls(command, bounds, exit, slice)
-            {
+            let controls_ready = revision.is_multiple_of(2)
+                && revision == self.control.loop_revision.load(Ordering::Acquire);
+            if controls_ready && !self.apply_controls(command, bounds, exit, slice) {
                 return None;
             }
-            if let Some(processor) = &mut self.processor {
+            let echo_tail = if let Some(processor) = &mut self.processor {
                 processor.begin_frame();
                 let speed = if self.linear {
                     self.step.abs()
                 } else {
                     self.control.speed()
                 };
-                let echo_out = self.control.echo_out.load(Ordering::Relaxed);
-                processor.effects_frame(self.phase, speed, echo_out);
-                if echo_out
-                    && self.linear
-                    && processor.echo_out_finished()
-                    && if self.reverse {
-                        self.phase < 0.0 && self.slip_phase.is_none()
-                    } else {
-                        self.phase >= self.frames as f64
+                processor.effects_frame(self.phase, speed)
+            } else {
+                EchoTail::Inactive
+            };
+            if self.linear {
+                if self.reverse {
+                    // A slipped reverse remains silent at the beginning until release.
+                    if self.phase < 0.0
+                        && self.slip_phase.is_none()
+                        && (echo_tail == EchoTail::Finished
+                            || (controls_ready && echo_tail == EchoTail::Inactive))
+                    {
+                        return None;
                     }
-                {
+                } else if self.phase >= self.frames as f64 && echo_tail == EchoTail::Finished {
                     return None;
                 }
             }
@@ -1181,6 +1177,7 @@ impl AudioOutput {
             input::prepare(input)?;
         }
         output.open_stream()?;
+        output.cancel_bus_releases();
         Ok(output)
     }
 
@@ -1351,10 +1348,16 @@ impl AudioOutput {
         self.record_port = None;
         self.sampler_bus = None;
         self.stream = None;
+        self.cancel_bus_releases();
         #[cfg(target_os = "macos")]
         self.link_clock.enable(false);
         self.peak = Arc::default();
         Some(error)
+    }
+
+    fn cancel_bus_releases(&self) {
+        self.master_fx().cancel_release();
+        self.sampler_fx().cancel_release();
     }
 }
 
@@ -1551,24 +1554,31 @@ impl Transport {
     }
 
     pub fn toggle_echo_out(&self) {
-        if self.tone.is_some()
-            && self.is_playing()
-            && let Some((_, control)) = &self.playback
-        {
-            control.echo_out.fetch_xor(true, Ordering::Relaxed);
+        if !self.is_playing() {
+            return;
+        }
+        if let Some(rack) = self.rack_control() {
+            if let Some(release) = rack
+                .release()
+                .filter(|release| release.mode == ReleaseMode::Toggle)
+            {
+                rack.end_release(release.id);
+            } else {
+                rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Toggle);
+            }
         }
     }
 
-    fn cancel_echo_out(&self) {
-        if let Some((_, control)) = &self.playback {
-            control.echo_out.store(false, Ordering::Relaxed);
+    fn cancel_release_fx(&self) {
+        if let Some(rack) = self.rack_control() {
+            rack.cancel_release();
         }
     }
 
     pub fn echo_out_active(&self) -> bool {
-        self.playback
-            .as_ref()
-            .is_some_and(|(_, control)| control.echo_out.load(Ordering::Relaxed))
+        self.rack_control()
+            .and_then(RackControl::release)
+            .is_some_and(|release| release.mode == ReleaseMode::Toggle)
     }
 
     pub fn set_censor_regions(&mut self, audio: &PreviewAudio, regions: &[CensorRegion]) {
@@ -1614,12 +1624,6 @@ impl Transport {
     pub fn set_pad_fx(&self, presets: impl IntoIterator<Item = FxPreset>) {
         if let Some(tone) = &self.tone {
             tone.effects.set_pads(presets);
-        }
-    }
-
-    pub fn release_fx(&self, enabled: bool) {
-        if let Some((_, control)) = &self.playback {
-            control.echo_out.store(enabled, Ordering::Relaxed);
         }
     }
 
@@ -1921,7 +1925,7 @@ impl Transport {
         if frame >= audio.frames {
             return Err("Cue is outside the track".into());
         }
-        self.cancel_echo_out();
+        self.cancel_release_fx();
         self.play_from(Some(frame), None, SEEK, audio, output)
     }
 
@@ -1931,7 +1935,7 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
-        self.cancel_echo_out();
+        self.cancel_release_fx();
         self.play_from(Some(range.start), Some(range), RESUME, audio, output)
     }
 
@@ -2035,7 +2039,6 @@ impl Transport {
     }
 
     pub fn park_at_cue(&mut self, frame: usize) {
-        self.cancel_echo_out();
         self.stop_at(frame);
         self.loop_frames = None;
     }
@@ -2074,6 +2077,7 @@ impl Transport {
             }
             player.stop();
         }
+        self.cancel_release_fx();
         self.anchor = frame;
     }
 
@@ -2090,7 +2094,11 @@ impl Transport {
             }
             return false;
         }
-        if player.empty() || (control.finished(frames) && !self.echo_out_active()) {
+        let draining_echo = self
+            .rack_control()
+            .and_then(RackControl::release)
+            .is_some_and(|release| release.effect.kind == ReleaseKind::Echo);
+        if player.empty() || (control.finished(frames) && !draining_echo) {
             let end = if self.reverse { 0 } else { frames };
             self.stop_at(self.loop_frames().map_or(end, |range| range.start));
         }
@@ -3857,6 +3865,27 @@ mod tests {
     }
 
     #[test]
+    fn rack_echo_out_drains_after_the_deck_reaches_eof() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let audio = PreviewAudio::new(vec![0.4; 1_200], nz!(1), rate);
+        let mut deck = Transport::for_performance(Side::A);
+        deck.start_player(&mixer, &audio);
+        mix.by_ref().take(200).for_each(drop);
+        deck.rack_control()
+            .unwrap()
+            .start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Timed);
+        mix.by_ref().take(1_100).for_each(drop);
+        assert_eq!(deck.frame(), audio.frames);
+        deck.tick(audio.frames);
+        assert!(deck.is_playing());
+        assert!((mix.by_ref().nth(900).unwrap() - 0.26).abs() < 1e-5);
+        mix.by_ref().take(16_000).for_each(drop);
+        deck.tick(audio.frames);
+        assert!(!deck.is_playing());
+    }
+
+    #[test]
     fn bass_swap_keeps_playing_and_meters_the_signal_at_both_taps() {
         let rate = nz!(48_000);
         let tone = |bass| {
@@ -4258,6 +4287,12 @@ mod tests {
             errors: Some(receiver),
             ..AudioOutput::with_preferences(preferences.clone())
         };
+        let master_release = output
+            .master_fx()
+            .start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Timed);
+        let sampler_release = output
+            .sampler_fx()
+            .start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Timed);
         let mut transport = Transport {
             anchor: 441,
             ..Transport::default()
@@ -4266,6 +4301,8 @@ mod tests {
         assert_eq!(output.take_error().as_deref(), Some("device disconnected"));
         assert_eq!(output.preferences(), &preferences);
         assert!(output.active_output().is_none());
+        assert!(!output.master_fx().release_is_active(master_release));
+        assert!(!output.sampler_fx().release_is_active(sampler_release));
         transport.park();
         assert_eq!(transport.frame(), 441);
         assert!(!transport.is_playing());

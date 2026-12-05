@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING,
-    audio::{EchoDivision, EffectKind, FxPreset},
+    audio::{EchoDivision, EffectKind, FxPreset, ReleaseFx, ReleaseId, ReleaseMode},
     header_button,
     style::ControlHint,
 };
@@ -103,6 +103,7 @@ impl FxBanks {
 pub(super) struct FxDeck {
     bank: usize,
     held: Vec<(SlicerHold, FxPad)>,
+    release: Option<ReleaseId>,
     editor: Option<usize>,
 }
 
@@ -120,8 +121,11 @@ impl Channel {
         if previous == self.fx.held.len() {
             return false;
         }
-        if end_release {
-            self.transport.release_fx(false);
+        if end_release
+            && let Some(id) = self.fx.release.take()
+            && let Some(rack) = self.transport.rack_control()
+        {
+            rack.end_release(id);
         }
         self.apply_fx_pads();
         true
@@ -146,9 +150,12 @@ impl Channel {
             return false;
         }
         if matches!(pad, FxPad::Release) {
+            let Some(rack) = self.transport.rack_control() else {
+                return false;
+            };
             self.fx.held.clear();
             self.transport.set_effect_enabled(false);
-            self.transport.release_fx(true);
+            self.fx.release = Some(rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Hold));
         } else if self
             .fx
             .held

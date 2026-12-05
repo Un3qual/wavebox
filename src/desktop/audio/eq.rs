@@ -9,7 +9,7 @@ use std::{
 use super::{
     echo::EffectControl,
     filter::{ColorKind, Crush, DeckFilter, ExtraColor},
-    fx_units::FxChain,
+    fx_units::{EchoTail, FxChain},
     meter::{Peak, PeakCapture},
 };
 
@@ -253,13 +253,9 @@ impl DeckProcessor {
         }
     }
 
-    pub fn effects_frame(&mut self, phase: f64, speed: f64, echo_out: bool) {
+    pub fn effects_frame(&mut self, phase: f64, speed: f64) -> EchoTail {
         self.effects
-            .begin_frame(&self.control.effects, phase, speed, echo_out);
-    }
-
-    pub fn echo_out_finished(&self) -> bool {
-        self.effects.echo_out_finished()
+            .begin_frame(&self.control.effects, phase, speed)
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32, mute: bool) -> f32 {

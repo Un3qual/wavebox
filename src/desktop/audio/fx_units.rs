@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     beat_effects::BeatEffects,
     echo::{
-        Echo, EchoDivision, EffectControl, EffectKind, EffectTempo, FxFrame, FxPreset, FxTiming,
+        Echo, EchoDivision, EchoRelease, EffectControl, EffectKind, EffectTempo, FxFrame, FxPreset,
+        FxTiming,
     },
     filter::DeckFilter,
     reverb::Reverb,
@@ -49,6 +50,11 @@ pub(in crate::desktop) struct ReleaseFx {
 }
 
 impl ReleaseFx {
+    pub const ECHO_OUT: Self = Self {
+        kind: ReleaseKind::Echo,
+        beats: EchoDivision::Half,
+    };
+
     pub fn duration_seconds(self, bpm: f64) -> f64 {
         let seconds = 60.0 * self.beats.beats() / bpm;
         match self.kind {
@@ -57,6 +63,42 @@ impl ReleaseFx {
         }
     }
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::desktop) enum ReleaseMode {
+    Toggle,
+    Hold,
+    Timed,
+}
+
+impl ReleaseMode {
+    const ALL: [Self; 3] = [Self::Toggle, Self::Hold, Self::Timed];
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(in crate::desktop) struct ReleaseId(u64);
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) struct ActiveRelease {
+    pub id: ReleaseId,
+    pub effect: ReleaseFx,
+    pub mode: ReleaseMode,
+}
+
+#[derive(PartialEq)]
+pub(super) enum EchoTail {
+    Inactive,
+    Playing,
+    Finished,
+}
+
+const RELEASE_PAYLOAD: u64 = 0xff;
+const RELEASE_EFFECT_BITS: u32 = 5;
+const RELEASE_EFFECT_MASK: u64 = (1 << RELEASE_EFFECT_BITS) - 1;
+const _: () =
+    assert!(ReleaseKind::ALL.len() * EchoDivision::ALL.len() <= RELEASE_EFFECT_MASK as usize);
+const _: () =
+    assert!((ReleaseMode::ALL.len() - 1) << RELEASE_EFFECT_BITS <= RELEASE_PAYLOAD as usize);
 
 const RACK_STAGES: usize = 5;
 const STAGE_DEPTHS: u64 = 100;
@@ -68,7 +110,7 @@ const _: () = assert!(STAGE_RADIX.checked_pow(RACK_STAGES as u32).is_some());
 #[derive(Default)]
 pub(in crate::desktop) struct RackControl {
     presets: AtomicU64,
-    release: AtomicU8,
+    release: AtomicU64,
     sweep: AtomicU32,
     tapped_bpm: AtomicU64,
 }
@@ -91,20 +133,55 @@ impl RackControl {
         self.presets.store(packed, Ordering::Relaxed);
     }
 
-    pub fn set_release(&self, release: Option<ReleaseFx>) {
-        let encoded = release.map_or(0, |effect| {
-            let division = effect.beats as u8;
-            // Keep the original two division bits and kind bits in place.
-            1 + ((division & 3) | ((effect.kind as u8) << 2) | ((division & 4) << 2))
-        });
-        self.release.store(encoded, Ordering::Relaxed);
+    pub fn start_release(&self, effect: ReleaseFx, mode: ReleaseMode) -> ReleaseId {
+        let preset = 1 + effect.kind as u64 * STAGE_DIVISIONS + effect.beats as u64;
+        let encoded = preset | ((mode as u64) << RELEASE_EFFECT_BITS);
+        let mut previous = self.release.load(Ordering::Relaxed);
+        loop {
+            // Advance the generation even when the same effect is triggered again.
+            let next = (previous & !RELEASE_PAYLOAD).wrapping_add(RELEASE_PAYLOAD + 1) | encoded;
+            match self.release.compare_exchange_weak(
+                previous,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return ReleaseId(next),
+                Err(current) => previous = current,
+            }
+        }
     }
 
-    fn release(&self) -> Option<ReleaseFx> {
-        let encoded = self.release.load(Ordering::Relaxed).checked_sub(1)?;
-        Some(ReleaseFx {
-            kind: ReleaseKind::ALL[usize::from((encoded >> 2) & 3)],
-            beats: EchoDivision::ALL[usize::from((encoded & 3) | ((encoded >> 2) & 4))],
+    pub fn end_release(&self, id: ReleaseId) -> bool {
+        self.release
+            .compare_exchange(
+                id.0,
+                id.0 & !RELEASE_PAYLOAD,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    pub fn cancel_release(&self) {
+        self.release.fetch_and(!RELEASE_PAYLOAD, Ordering::Relaxed);
+    }
+
+    pub fn release_is_active(&self, id: ReleaseId) -> bool {
+        self.release.load(Ordering::Relaxed) == id.0
+    }
+
+    pub(super) fn release(&self) -> Option<ActiveRelease> {
+        let current = self.release.load(Ordering::Relaxed);
+        let preset = (current & RELEASE_EFFECT_MASK).checked_sub(1)?;
+        let mode = (current & RELEASE_PAYLOAD) >> RELEASE_EFFECT_BITS;
+        Some(ActiveRelease {
+            id: ReleaseId(current),
+            effect: ReleaseFx {
+                kind: ReleaseKind::ALL[(preset / STAGE_DIVISIONS) as usize],
+                beats: EchoDivision::ALL[(preset % STAGE_DIVISIONS) as usize],
+            },
+            mode: ReleaseMode::ALL[mode as usize],
         })
     }
 
@@ -146,7 +223,7 @@ impl FxProcessor {
         control: &EffectControl,
         frame: FxFrame,
         timing: FxTiming,
-        echo_out: Option<EchoDivision>,
+        echo_out: Option<EchoRelease>,
     ) {
         self.reverb
             .begin_frame(frame.effect(EffectKind::Reverb).map_or(0.0, |fx| fx.mix()));
@@ -177,7 +254,8 @@ pub(super) struct FxChain {
     filter: DeckFilter,
     rate: f64,
     ramp_frames: usize,
-    release: Option<ReleaseFx>,
+    release: Option<ActiveRelease>,
+    release_frames: usize,
     fade_gain: f32,
     fade_step: f32,
     brake: VinylBrake,
@@ -202,6 +280,7 @@ impl FxChain {
             // Finish existing DSP mix ramps and allow the echo's 64-frame control update.
             ramp_frames: rate as usize / 50 + 64,
             release: None,
+            release_frames: 0,
             fade_gain: 1.0,
             fade_step: 0.0,
             brake: VinylBrake::new(rate, channels),
@@ -211,19 +290,19 @@ impl FxChain {
         }
     }
 
-    pub fn begin_frame(
-        &mut self,
-        control: &EffectControl,
-        phase: f64,
-        speed: f64,
-        legacy_echo_out: bool,
-    ) {
+    pub fn begin_frame(&mut self, control: &EffectControl, phase: f64, speed: f64) -> EchoTail {
         let rack = &control.rack;
         let release = rack.release();
-        let echo_out = match release {
-            Some(release) if release.kind == ReleaseKind::Echo => Some(release.beats),
-            _ => legacy_echo_out.then_some(EchoDivision::Half),
-        };
+        let echo_out = release
+            .filter(|release| release.effect.kind == ReleaseKind::Echo)
+            .map(|release| EchoRelease {
+                division: release.effect.beats,
+                repeats: if release.mode == ReleaseMode::Timed {
+                    4
+                } else {
+                    8
+                },
+            });
         let automatic = FxTiming::Deck {
             source_frame: phase,
             speed,
@@ -236,7 +315,6 @@ impl FxChain {
             self.tapped_beat = 0.0;
             automatic
         };
-        let releasing = release.is_some() || legacy_echo_out;
         let packed = rack.presets.load(Ordering::Relaxed);
         if self.packed_presets != packed {
             self.packed_presets = packed;
@@ -255,7 +333,7 @@ impl FxChain {
             });
         }
         for (stage, preset) in self.stages.iter_mut().zip(self.presets) {
-            let preset = if releasing { None } else { preset };
+            let preset = if release.is_some() { None } else { preset };
             if preset.is_some() {
                 stage.active_frames = self.ramp_frames;
             } else {
@@ -269,12 +347,20 @@ impl FxChain {
             }
         }
         self.initialized = true;
-        let manual = if releasing {
+        let manual = if release.is_some() {
             FxFrame::single(None)
         } else {
             control.frame()
         };
-        let manual_timing = if release.is_some() { timing } else { automatic };
+        // The mixer and Pad FX echoes follow deck tempo. FX Unit echoes can use tap tempo.
+        let manual_timing = if release.is_some_and(|release| release.mode == ReleaseMode::Timed) {
+            timing
+        } else {
+            automatic
+        };
+        if self.release != release && echo_out.is_some() {
+            self.manual.echo.restart_tail();
+        }
         self.manual
             .begin_frame(control, manual, manual_timing, echo_out);
         self.filter
@@ -282,12 +368,16 @@ impl FxChain {
         self.filter.begin_frame();
         if self.release != release {
             self.release = release;
-            if let Some(fx) = release.filter(|fx| fx.kind != ReleaseKind::Echo) {
+            if let Some(fx) = release
+                .map(|release| release.effect)
+                .filter(|fx| fx.kind != ReleaseKind::Echo)
+            {
                 if matches!(timing, FxTiming::Deck { .. }) {
                     control.refresh_tempo(&mut self.revision, &mut self.tempo);
                 }
                 let bpm = timing.release_bpm(self.rate, &self.tempo);
                 let frames = (fx.duration_seconds(bpm) * self.rate).max(1.0);
+                self.release_frames = (frames * 1.5).round() as usize;
                 match fx.kind {
                     ReleaseKind::Fade => self.fade_step = frames.recip() as f32,
                     ReleaseKind::VinylBrake => self.brake.start(frames.round() as usize),
@@ -295,17 +385,37 @@ impl FxChain {
                 }
             }
         }
-        self.fade_gain = if release.is_some_and(|fx| fx.kind == ReleaseKind::Fade) {
+        self.fade_gain = if release.is_some_and(|release| release.effect.kind == ReleaseKind::Fade)
+        {
             (self.fade_gain - self.fade_step).max(0.0)
         } else {
             (self.fade_gain + (self.rate * 0.01).max(1.0).recip() as f32).min(1.0)
         };
-        self.brake
-            .begin_frame(release.is_some_and(|fx| fx.kind == ReleaseKind::VinylBrake));
-    }
+        self.brake.begin_frame(
+            release.is_some_and(|release| release.effect.kind == ReleaseKind::VinylBrake),
+        );
 
-    pub fn echo_out_finished(&self) -> bool {
-        self.manual.echo.echo_out_finished()
+        let echo_tail = if echo_out.is_none() {
+            EchoTail::Inactive
+        } else if self.manual.echo.echo_out_finished() {
+            EchoTail::Finished
+        } else {
+            EchoTail::Playing
+        };
+        if let Some(release) = release.filter(|release| release.mode == ReleaseMode::Timed) {
+            let finished = match release.effect.kind {
+                ReleaseKind::Echo => echo_tail == EchoTail::Finished,
+                ReleaseKind::Fade | ReleaseKind::VinylBrake => {
+                    self.release_frames = self.release_frames.saturating_sub(1);
+                    self.release_frames == 0
+                }
+            };
+            if finished && !rack.end_release(release.id) && echo_tail == EchoTail::Finished {
+                // A newer release can still need the deck at its end boundary.
+                return EchoTail::Playing;
+            }
+        }
+        echo_tail
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
@@ -420,8 +530,7 @@ impl RackStream {
 
     pub fn sample(&mut self, sample: f32) -> f32 {
         if self.channel == 0 {
-            self.chain
-                .begin_frame(&self.effects, self.frame, 1.0, false);
+            self.chain.begin_frame(&self.effects, self.frame, 1.0);
             self.frame += 1.0;
         }
         let sample = self.chain.sample(self.channel, sample);
@@ -477,6 +586,21 @@ mod tests {
     use rodio::{buffer::SamplesBuffer, nz};
 
     #[test]
+    fn stale_release_completion_cannot_clear_a_retriggered_effect() {
+        let rack = RackControl::default();
+        let pad = rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Hold);
+        let first = rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Timed);
+        let latest = rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Timed);
+
+        rack.end_release(pad);
+        rack.end_release(first);
+        assert!(rack.release_is_active(latest));
+
+        rack.end_release(latest);
+        assert!(rack.release().is_none());
+    }
+
+    #[test]
     fn sampler_fx_only_changes_sampler_audio_and_master_fx_reaches_recordings() {
         let rate = nz!(8_000);
         let (mut output, mut master) = AudioOutput::with_test_recording(nz!(2), rate);
@@ -501,13 +625,13 @@ mod tests {
             kind: ReleaseKind::Fade,
             beats: EchoDivision::Quarter,
         };
-        output.sampler_fx().set_release(Some(fade));
+        output.sampler_fx().start_release(fade, ReleaseMode::Timed);
         master.by_ref().take(2_200).for_each(drop);
         for item in &mut sample {
             *item = master.next().unwrap();
         }
         assert_eq!(sample, [0.5; 2]);
-        output.master_fx().set_release(Some(fade));
+        output.master_fx().start_release(fade, ReleaseMode::Timed);
         master.by_ref().take(2_200).for_each(drop);
         for item in &mut sample {
             *item = master.next().unwrap();
@@ -531,7 +655,7 @@ mod tests {
         effects.set_preparation(None, Some(120.0));
         let mut processor = FxChain::new(8_000, 2);
         let render = |processor: &mut FxChain, frame| {
-            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            processor.begin_frame(&effects, f64::from(frame), 1.0);
             [processor.sample(0, 0.5), processor.sample(1, -0.5)]
         };
         assert_eq!(render(&mut processor, 0), [0.5, -0.5]);
@@ -558,12 +682,12 @@ mod tests {
         let delay = FxPreset::new(EffectKind::Echo, EchoDivision::Quarter, 50);
         effects.rack.set_presets([Some(delay), Some(delay)]);
         let mut processor = FxChain::new(8_000, 2);
-        processor.begin_frame(&effects, 0.0, 1.0, false);
+        processor.begin_frame(&effects, 0.0, 1.0);
         assert_eq!(processor.sample(0, 0.5), 0.125);
         assert_eq!(processor.sample(1, -0.5), -0.125);
         effects.rack.set_presets([]);
         for frame in 1..200 {
-            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            processor.begin_frame(&effects, f64::from(frame), 1.0);
             assert!(processor.sample(0, 0.5).is_finite());
             assert!(processor.sample(1, -0.5).is_finite());
         }
@@ -572,25 +696,29 @@ mod tests {
     }
 
     #[test]
-    fn release_fade_returns_to_unity_when_released() {
+    fn timed_release_fade_returns_to_unity_on_the_audio_clock() {
         let effects = EffectControl::default();
         let mut processor = FxChain::new(8_000, 2);
-        effects.rack.set_release(Some(ReleaseFx {
-            kind: ReleaseKind::Fade,
-            beats: EchoDivision::Quarter,
-        }));
+        let release = effects.rack.start_release(
+            ReleaseFx {
+                kind: ReleaseKind::Fade,
+                beats: EchoDivision::Quarter,
+            },
+            ReleaseMode::Timed,
+        );
         let mut render = |frames| {
             (0..frames)
                 .map(|i| {
-                    processor.begin_frame(&effects, f64::from(i), 1.0, false);
+                    processor.begin_frame(&effects, f64::from(i), 1.0);
                     [processor.sample(0, 0.3), processor.sample(1, -0.2)]
                 })
                 .last()
                 .unwrap()
         };
         assert_eq!(render(1_100), [0.0, 0.0]);
-        effects.rack.set_release(None);
-        assert_eq!(render(120), [0.3, -0.2]);
+        assert!(effects.rack.release_is_active(release));
+        assert_eq!(render(520), [0.3, -0.2]);
+        assert!(!effects.rack.release_is_active(release));
     }
 
     #[test]
@@ -603,7 +731,7 @@ mod tests {
             .rack
             .set_presets([Some(FxPreset::new(EffectKind::Echo, division, 50)); 5]);
         let mut render = |frame, input| {
-            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            processor.begin_frame(&effects, f64::from(frame), 1.0);
             [processor.sample(0, input), processor.sample(1, 0.0)]
         };
         assert_eq!(render(0, 1.0), [0.03125, 0.0]);
@@ -626,7 +754,7 @@ mod tests {
             effects.rack.set_tapped_bpm(bpm);
             let mut processor = FxChain::new(8_000, 2);
             for frame in 0..=expected_repeat {
-                processor.begin_frame(&effects, 2.0 * f64::from(frame), 2.0, false);
+                processor.begin_frame(&effects, 2.0 * f64::from(frame), 2.0);
                 let left = processor.sample(0, if frame == 0 { 0.5 } else { 0.0 });
                 assert_eq!(processor.sample(1, 0.0), 0.0);
                 assert_eq!(left, if frame == expected_repeat { 0.5 } else { 0.0 });
@@ -651,7 +779,7 @@ mod tests {
             } else {
                 80_000.0
             };
-            processor.begin_frame(&effects, source, 1.0, false);
+            processor.begin_frame(&effects, source, 1.0);
             let sample = processor.sample(0, 0.5);
             match frame {
                 990 | 2_050 => assert_eq!(sample, 0.5),
@@ -668,13 +796,13 @@ mod tests {
         effects.set_preparation(None, Some(120.0));
         let mut processor = FxChain::new(8_000, 2);
         let mut render = |frame| {
-            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            processor.begin_frame(&effects, f64::from(frame), 1.0);
             let input = frame as f32 / 2_000.0;
             [processor.sample(0, input), processor.sample(1, -input)]
         };
         let tap = 100;
         assert_eq!(render(tap - 1), [0.0495, -0.0495]);
-        effects.rack.set_release(Some(release));
+        let held = effects.rack.start_release(release, ReleaseMode::Hold);
         assert_eq!(render(tap), [0.05, -0.05]);
 
         for frame in tap + 1..tap + 1_200 {
@@ -687,7 +815,7 @@ mod tests {
             }
         }
 
-        effects.rack.set_release(None);
+        effects.rack.end_release(held);
         let live = (tap + 1_200) as f32 / 2_000.0;
         let [left, right] = render(tap + 1_200);
         assert!(left > 0.0 && left < live * 0.02);
