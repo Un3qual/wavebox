@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
     fs::{self, File},
     io,
     ops::Range,
@@ -129,6 +129,7 @@ pub struct UsbPlaylistReview {
     entries: Vec<UsbPlaylistEntry>,
     pub cues: Vec<DeviceCueReview>,
     pub analysis_issues: usize,
+    pub duplicate_playlists: usize,
     root: PathBuf,
     catalog: PathBuf,
     playlists: Vec<ReviewedPlaylist>,
@@ -511,6 +512,24 @@ fn preview_usb_playlists(
         }
     };
     snapshot.verify(&browse.root)?;
+    let mut seen_paths = HashMap::<&[String], &[i64]>::new();
+    let mut distinct = Vec::with_capacity(playlists.len());
+    for (choice, entries) in choices.iter().zip(&playlists) {
+        match seen_paths.entry(&choice.path) {
+            Entry::Vacant(slot) => {
+                slot.insert(entries);
+                distinct.push((choice, entries));
+            }
+            Entry::Occupied(slot) if *slot.get() == entries => {}
+            Entry::Occupied(_) => {
+                return Err(invalid(format!(
+                    "The USB has different playlists at {}. Open them individually and choose a version to import.",
+                    choice.path.join(" / "),
+                ))
+                .into());
+            }
+        }
+    }
     let mut conn = if catalog.try_exists()? {
         Some(open_read_only(&catalog)?)
     } else {
@@ -524,12 +543,13 @@ fn preview_usb_playlists(
         format: first.format,
         path: path.to_vec(),
         is_folder: path != first.path,
-        entries: Vec::with_capacity(playlists.iter().map(Vec::len).sum()),
+        entries: Vec::with_capacity(distinct.iter().map(|(_, entries)| entries.len()).sum()),
         cues: Vec::new(),
         analysis_issues: 0,
+        duplicate_playlists: choices.len() - distinct.len(),
         root: browse.root.clone(),
         catalog,
-        playlists: Vec::with_capacity(choices.len()),
+        playlists: Vec::with_capacity(distinct.len()),
         layout: snapshot.layout,
         copies: BTreeMap::new(),
         matched: HashMap::new(),
@@ -634,11 +654,11 @@ fn preview_usb_playlists(
             },
         );
     }
-    for (choice, entries) in choices.iter().zip(playlists) {
+    for (choice, entries) in distinct {
         let start = review.entries.len();
-        review.entries.extend(entries.into_iter().map(|id| {
+        review.entries.extend(entries.iter().map(|id| {
             track_entries
-                .get(&id)
+                .get(id)
                 .cloned()
                 .unwrap_or_else(|| UsbPlaylistEntry {
                     title: format!("Missing device track {id}"),

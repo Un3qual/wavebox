@@ -70,7 +70,7 @@ actions!(
 
 #[derive(Debug, PartialEq)]
 enum PerformanceMarkKey {
-    HotPad(usize),
+    Pad(usize),
     Loop,
 }
 
@@ -79,7 +79,7 @@ fn performance_mark_key(event: &KeyDownEvent) -> Option<PerformanceMarkKey> {
         return None;
     }
     match event.keystroke.key.as_bytes() {
-        [key @ b'1'..=b'8'] => Some(PerformanceMarkKey::HotPad(usize::from(*key - b'1'))),
+        [key @ b'1'..=b'8'] => Some(PerformanceMarkKey::Pad(usize::from(*key - b'1'))),
         b"l" => Some(PerformanceMarkKey::Loop),
         _ => None,
     }
@@ -1795,8 +1795,8 @@ impl Render for PreviewDeck {
                     return;
                 }
                 match performance_mark_key(event) {
-                    Some(PerformanceMarkKey::HotPad(slot)) => {
-                        deck.trigger_hot_pad(deck.performance.target, slot, cx);
+                    Some(PerformanceMarkKey::Pad(slot)) => {
+                        deck.trigger_performance_pad(deck.performance.target, slot, cx);
                     }
                     Some(PerformanceMarkKey::Loop) => deck.toggle_performance_loop(cx),
                     None => return,
@@ -1971,8 +1971,8 @@ mod tests {
                 is_held,
             })
         };
-        assert_eq!(key("1", false), Some(PerformanceMarkKey::HotPad(0)));
-        assert_eq!(key("8", false), Some(PerformanceMarkKey::HotPad(7)));
+        assert_eq!(key("1", false), Some(PerformanceMarkKey::Pad(0)));
+        assert_eq!(key("8", false), Some(PerformanceMarkKey::Pad(7)));
         assert_eq!(key("l", false), Some(PerformanceMarkKey::Loop));
         assert_eq!(key("8", true), None);
         assert_eq!(key("l", true), None);

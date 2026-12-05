@@ -21,7 +21,7 @@ const BEAT_COUNTS: [(i32, &str); 6] = [
     (32, "32"),
 ];
 
-fn grid(loaded: &LoadedTrack) -> &[GridAnchor] {
+pub(super) fn grid(loaded: &LoadedTrack) -> &[GridAnchor] {
     loaded.preparation.as_ref().map_or(&[], |prep| &prep.grid)
 }
 
@@ -43,7 +43,7 @@ fn grid_time_at(audio: &PreviewAudio, grid: &BeatGrid<'_>, frame: usize) -> f64 
         .unwrap_or(time)
 }
 
-fn beat_loop(channel: &Channel, loaded: &LoadedTrack) -> Option<LoopFrames> {
+fn beat_loop(channel: &Channel, loaded: &LoadedTrack, count: i32) -> Option<LoopFrames> {
     let audio = &loaded.audio;
     let grid = BeatGrid(grid(loaded));
     let frame = channel.transport.frame();
@@ -53,19 +53,18 @@ fn beat_loop(channel: &Channel, loaded: &LoadedTrack) -> Option<LoopFrames> {
     } else {
         time_at(audio, frame)
     };
-    let end = grid.offset(start, channel.beat_count, channel.quantize)?;
+    let end = grid.offset(start, count, channel.quantize)?;
     LoopFrames::new(frame_at(audio, start)?, frame_at(audio, end)?, audio.frames)
 }
 
 fn jump_target(
     channel: &Channel,
     loaded: &LoadedTrack,
-    direction: i32,
+    count: i32,
 ) -> Option<(usize, Option<LoopFrames>)> {
     let audio = &loaded.audio;
     let grid = BeatGrid(grid(loaded));
     let frame = channel.transport.frame();
-    let count = direction * channel.beat_count;
     let quantize = channel.quantize && !channel.transport.is_synced();
     let project = |frame, snap| {
         frame_at(
@@ -99,20 +98,41 @@ fn jump_target(
     (target < audio.frames).then_some((target, None))
 }
 
-#[derive(Clone, Copy)]
-enum BeatAction {
-    Loop,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BeatAction {
+    Loop(i32),
     Jump(i32),
 }
 
 #[derive(Clone, Copy)]
-enum ManualLoopAction {
+pub(super) enum ManualLoopAction {
     In,
     Out,
     Reloop,
 }
 
 impl Channel {
+    fn apply_beat_action(
+        &mut self,
+        action: BeatAction,
+        output: &mut AudioOutput,
+    ) -> Result<(), String> {
+        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+            return Ok(());
+        };
+        let result = match action {
+            BeatAction::Loop(count) => beat_loop(self, loaded, count)
+                .map(|range| self.transport.engage_loop(range, &loaded.audio, output)),
+            BeatAction::Jump(count) => jump_target(self, loaded, count).map(|(frame, range)| {
+                self.transport
+                    .beat_jump(frame, range, &loaded.audio, output)
+            }),
+        };
+        result
+            .ok_or("Beat range is outside the track")?
+            .map_err(|error| format!("Could not move deck: {error}"))
+    }
+
     fn apply_manual_loop(
         &mut self,
         action: ManualLoopAction,
@@ -150,7 +170,12 @@ impl Channel {
 }
 
 impl PreviewDeck {
-    fn apply_manual_loop(&mut self, side: Side, action: ManualLoopAction, cx: &mut Context<Self>) {
+    pub(super) fn apply_manual_loop(
+        &mut self,
+        side: Side,
+        action: ManualLoopAction,
+        cx: &mut Context<Self>,
+    ) {
         if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
             return;
         }
@@ -165,39 +190,28 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn apply_beat_action(&mut self, side: Side, action: BeatAction, cx: &mut Context<Self>) {
-        if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
+    pub(super) fn apply_beat_action(
+        &mut self,
+        side: Side,
+        action: BeatAction,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = &self.performance.channels[side as usize];
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || channel.load.is_some()
+            || channel.loaded.is_none()
+        {
             return;
         }
         self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
-        self.performance.target = side;
+        self.performance.select_deck(side);
         let channel = &mut self.performance.channels[side as usize];
-        let Some(loaded) = &channel.loaded else {
-            return;
-        };
-        let result = match action {
-            BeatAction::Loop => beat_loop(channel, loaded).map(|range| {
-                channel
-                    .transport
-                    .engage_loop(range, &loaded.audio, &mut self.output)
-            }),
-            BeatAction::Jump(direction) => {
-                jump_target(channel, loaded, direction).map(|(frame, range)| {
-                    channel
-                        .transport
-                        .beat_jump(frame, range, &loaded.audio, &mut self.output)
-                })
-            }
-        };
-        channel.error = match result {
-            Some(Ok(())) => {
-                self.performance.output_error = None;
-                None
-            }
-            Some(Err(error)) => Some(format!("Could not move deck: {error}")),
-            None => Some("Beat range is outside the track".into()),
-        };
+        channel.error = channel.apply_beat_action(action, &mut self.output).err();
+        if channel.error.is_none() {
+            self.performance.output_error = None;
+        }
         cx.notify();
     }
 
@@ -281,24 +295,24 @@ impl PreviewDeck {
             .items_center()
             .gap_1()
             .child(div().text_xs().text_color(rgb(MUTED)).child("Jump"));
-        for (id, icon, label, action) in [
+        for (id, icon, label, jump_direction) in [
             (
                 "beat-back",
                 Icon::Previous,
                 "Jump backward by selected beats",
-                BeatAction::Jump(-1),
+                Some(-1),
             ),
             (
                 "beat-forward",
                 Icon::Next,
                 "Jump forward by selected beats",
-                BeatAction::Jump(1),
+                Some(1),
             ),
             (
                 "beat-loop",
                 Icon::Loop,
                 "Loop the selected number of beats",
-                BeatAction::Loop,
+                None,
             ),
         ] {
             commands = commands.child(loop_button(
@@ -308,6 +322,10 @@ impl PreviewDeck {
                 ready,
                 cx.listener(move |deck, _, window, cx| {
                     deck.table_focus.focus(window);
+                    let count = deck.performance.channels[side as usize].beat_count;
+                    let action = jump_direction.map_or(BeatAction::Loop(count), |direction| {
+                        BeatAction::Jump(direction * count)
+                    });
                     deck.apply_beat_action(side, action, cx);
                 }),
             ));
@@ -465,6 +483,69 @@ mod tests {
     }
 
     #[test]
+    fn fixed_pads_jump_and_loop_on_c_without_changing_the_beat_selector() {
+        use rodio::nz;
+
+        use super::super::{
+            DeckLayout, Performance,
+            pads::{PadAction, PadMode},
+        };
+
+        let mut performance = Performance {
+            layout: DeckLayout::FourExtra,
+            ..Default::default()
+        };
+        let preparation = Arc::new(TrackPreparation {
+            grid: vec![GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            }],
+            ..TrackPreparation::default()
+        });
+        assert!(performance.replace_track(
+            Side::C,
+            TrackRow::fixture(FIXTURE_TRACKS[0]),
+            PreviewAudio::fixture(110),
+            Some(preparation),
+        ));
+        assert!(performance.channels[Side::A as usize].pad_mode == PadMode::HotCues);
+        let channel = &mut performance.channels[Side::C as usize];
+        channel.pad_mode = PadMode::BeatJump;
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let audio = &channel.loaded.as_ref().unwrap().audio;
+        let initial = audio.frame_at_us(1_125_000);
+        let target = audio.frame_at_us(2_000_000);
+        let loop_end = audio.frame_at_us(3_000_000);
+        channel
+            .transport
+            .seek_frame(initial, audio, &mut output)
+            .unwrap();
+
+        let Some(PadAction::Beat(jump)) = channel.pad_mode.action(5) else {
+            panic!("Pad F must jump forward two beats")
+        };
+        channel.apply_beat_action(jump, &mut output).unwrap();
+        assert_eq!(channel.transport.frame(), target);
+        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.beat_count, 4);
+
+        channel.pad_mode = PadMode::BeatLoop;
+        let Some(PadAction::Beat(loop_action)) = channel.pad_mode.action(1) else {
+            panic!("Pad B must loop two beats")
+        };
+        channel.apply_beat_action(loop_action, &mut output).unwrap();
+        let range = channel.transport.loop_frames().unwrap();
+        assert_eq!((range.start, range.end), (target, loop_end));
+        assert!(channel.transport.is_playing());
+        assert_eq!(samples.by_ref().take(44_101).count(), 44_101);
+        assert_eq!(channel.transport.frame(), target + 1);
+        assert_eq!(channel.beat_count, 4);
+    }
+
+    #[test]
     fn shifting_a_loop_keeps_its_length_when_an_anchor_rounds_down() {
         let loaded = LoadedTrack {
             track: TrackRow::fixture(FIXTURE_TRACKS[0]),
@@ -494,7 +575,7 @@ mod tests {
             .transport
             .beat_jump(audio.frame_at_us(1_250_000), None, audio, &mut output)
             .unwrap();
-        let range = beat_loop(&channel, &loaded).unwrap();
+        let range = beat_loop(&channel, &loaded, channel.beat_count).unwrap();
         assert_eq!(range.start, audio.frame_at_us(1_000_000));
         assert_eq!(range.end, audio.frame_at_us(5_000_010));
 
@@ -508,7 +589,7 @@ mod tests {
             )
             .unwrap();
         channel.beat_count = 1;
-        let (position, shifted) = jump_target(&channel, &loaded, 1).unwrap();
+        let (position, shifted) = jump_target(&channel, &loaded, channel.beat_count).unwrap();
         let shifted = shifted.unwrap();
         assert_eq!(shifted.start, audio.frame_at_us(2_000_010));
         assert_eq!(shifted.end, audio.frame_at_us(6_000_010));

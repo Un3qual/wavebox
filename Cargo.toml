@@ -10,7 +10,7 @@ default-run = "wavebox-export-fixture"
 members = ["crates/beat-grid"]
 
 [features]
-desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-foundation", "rodio/playback", "beat-grid/neural"]
+desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-foundation", "dep:rand", "rodio/playback", "beat-grid/neural"]
 
 [[bin]]
 name = "wavebox"
@@ -30,6 +30,7 @@ rbox = { version = "=0.3.2", default-features = false, features = ["device-libra
 rodio = { version = "=0.22.2", default-features = false, features = [
     "wav", "mp3", "flac", "mp4", "symphonia-alac", "symphonia-aiff",
 ] }
+rand = { version = "0.9.5", optional = true }
 roxmltree = "0.20"
 rustfft = "=6.4.1"
 same-file = "1"

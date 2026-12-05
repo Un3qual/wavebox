@@ -1098,6 +1098,79 @@ mod tests {
     }
 
     #[test]
+    fn usb_folder_import_keeps_one_identical_playlist_and_blocks_conflicting_versions() -> Result<()>
+    {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let modern = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        let mut database =
+            rbox::onelib::establish_connection(&modern, &rbox::db::ConnectionOptions::default())?;
+        sql_query(
+            "INSERT INTO playlist
+                (playlist_id, sequenceNo, name, attribute, playlist_id_parent)
+             VALUES (100001, 1, 'Set', 1, 0)",
+        )
+        .execute(&mut database)?;
+        sql_query("UPDATE playlist SET playlist_id_parent = 100001 WHERE playlist_id <> 100001")
+            .execute(&mut database)?;
+        sql_query(
+            "INSERT INTO playlist
+                (playlist_id, sequenceNo, name, attribute, playlist_id_parent)
+             SELECT 100002, sequenceNo + 1, name, attribute, playlist_id_parent
+             FROM playlist WHERE playlist_id_parent = 100001",
+        )
+        .execute(&mut database)?;
+        sql_query(
+            "INSERT INTO playlist_content (playlist_id, content_id, sequenceNo)
+             SELECT 100002, content_id, sequenceNo FROM playlist_content",
+        )
+        .execute(&mut database)?;
+        drop(database);
+
+        let format = crate::UsbLibraryFormat::OneLibrary;
+        let folder = ["Set".to_owned()];
+        let catalog = temporary.path().join("Destination.sqlite");
+        let media = temporary.path().join("Imported audio");
+        fs::create_dir(&media)?;
+        let before = fs::read(&modern)?;
+        let browse = browse_usb_playlists(&usb)?;
+        let review = preview_usb_folder(&browse, format, &folder, &catalog)?;
+        assert_eq!(review.playlist_count(), 1);
+        assert_eq!(review.duplicate_playlists, 1);
+        assert_eq!(review.entries().len(), 3);
+        assert_eq!(
+            import_usb_playlist_with_audio(&review, false, &media)?
+                .playlist_ids
+                .len(),
+            1
+        );
+        assert_eq!(fs::read(&modern)?, before);
+
+        let mut database =
+            rbox::onelib::establish_connection(&modern, &rbox::db::ConnectionOptions::default())?;
+        sql_query(
+            "UPDATE playlist_content SET sequenceNo = 100 - sequenceNo WHERE playlist_id = 100002",
+        )
+        .execute(&mut database)?;
+        drop(database);
+        let browse = browse_usb_playlists(&usb)?;
+        let error = preview_usb_folder(&browse, format, &folder, &catalog).unwrap_err();
+        assert!(error.to_string().contains("choose a version to import"));
+        for (index, playlist) in browse.playlists().iter().enumerate() {
+            if playlist.format == format {
+                assert_eq!(
+                    preview_usb_playlist(&browse, index, &catalog)?
+                        .entries()
+                        .len(),
+                    3
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn usb_folder_import_preserves_nested_playlists_and_reuses_one_audio_copy() -> Result<()> {
         let parent = tempfile::tempdir()?;
         let fixture = export_fixture_for_hfs_plus(parent.path())

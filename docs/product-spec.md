@@ -78,6 +78,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - Wavebox imports complete USB playlist subtrees from either format, sharing new local copies across playlists. Inspect USB reads OneLibrary histories and supported database cues from a temporary copy. The existing managed resync accepts recognized Device Library player writes. [USB readback and folder import](superpowers/plans/2026-12-04-wavebox-parity-storage-preparation-and-midi.md#usb-and-sd)
 
 - Dual-format USB review flags playlists with different audio paths or order, playlists present in one format, and duplicate playlist names at the same path. Import the version to keep, then use the verified adoption workflow to publish the chosen catalog playlists. [Reconciliation review](superpowers/plans/2026-12-04-wavebox-parity-local-workflows.md#usb-and-sd)
+- USB folder import skips same-path playlists with identical entries in the same order and asks the DJ to choose a version when the entries differ. [USB duplicate review](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#usb-and-sd)
 
 - Fresh transfer packages can include an explicitly selected and validated My Settings profile. The device applies the profile according to its model and firmware. [My Settings](superpowers/plans/2026-12-04-wavebox-parity-performance-and-portability.md#usb-and-sd)
 
@@ -110,6 +111,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - Performance can save and audition an outgoing and incoming mix point for an ordered pair of tracks. Auto Gain optionally matches starting deck levels while keeping manual trim. [Rehearsal and Auto Gain](superpowers/plans/2026-12-04-wavebox-usb-audio-and-desktop-parity.md#transition-rehearsal)
 
 - Four Decks adds C/D to the existing mixer, waveform view, and master recording. Switch the visible control pair without pausing the other decks. The crossfader pairs A+C against B+D. [Four-deck check](superpowers/plans/2026-12-04-wavebox-four-decks-and-managed-onelibrary.md#performance)
+- Each deck switches between Hot Cues, Beat Jump, and Beat Loop pad modes. The deck's number-key shortcuts follow the displayed mode. [Deck pad modes](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#deck-pads)
 
 - Build two- and four-deck performance with keyboard, pointer, and supported touch controls. Cover transport, load protection, cue and gate behavior, search and needle seek, tempo range and reset, pitch bend, jog and vinyl scratch, reverse and slip, hot and memory cues, manual and beat loops, reloop, beat jump, quantize, tempo and beat sync, master deck, key lock, key shift, and key sync. Include elapsed and remaining time, beat position, and configurable stacked and deck views.
 - Provide internal and external mixer routing, multichannel device selection, channel gain and auto gain, level meters, EQ and isolator, filter, faders and curves, crossfader assignment, headphone monitoring and cue mix, master and booth output where available, and computer speaker output. Support line and microphone input, talkover and mic controls where applicable, and recording from the mix or an external input including vinyl capture.
@@ -129,6 +131,7 @@ The priority is local library management, set preparation, USB and SD export, an
 - Performance includes four one-shot sampler pads with catalog-backed assignments. Clips mix into the master and WAV recording. [Sampler checks](superpowers/plans/2026-12-04-wavebox-parity-local-workflows.md#performance)
 
 - Automix runs the Set Queue on A and B with ordered playback and short crossfades. A manual transport or fader action returns control to the DJ. [Automix](superpowers/plans/2026-12-04-wavebox-parity-performance-and-portability.md#performance)
+- Automix also supports repeat and shuffle. Saved mix points set the start of a pair's transition and the incoming playhead. [Automix order and mix points](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#automix)
 
 - The sampler records one bar of pad taps, quantizes the sequence to 16 steps, and loops through the master mixer and recording path. Four catalog slots keep patterns. [Sampler sequencer](superpowers/plans/2026-12-04-wavebox-sampler-sequences-and-device-controls.md#performance)
 

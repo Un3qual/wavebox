@@ -5,6 +5,7 @@ mod filter;
 mod marks;
 mod meter;
 mod mixer;
+mod pads;
 mod pitch;
 mod rehearsal;
 mod sampler;
@@ -121,6 +122,7 @@ struct Channel {
     vinyl: bool,
     wave_scale: f64,
     selected_loop: usize,
+    pad_mode: pads::PadMode,
     manual_loop_in: Option<usize>,
     recalled_memory_cue: Option<usize>,
     beat_count: i32,
@@ -149,6 +151,7 @@ impl Default for Channel {
             vinyl: false,
             wave_scale: 1.0,
             selected_loop: 0,
+            pad_mode: pads::PadMode::default(),
             manual_loop_in: None,
             recalled_memory_cue: None,
             beat_count: 4,

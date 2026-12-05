@@ -90,8 +90,13 @@ impl DeviceMode {
                 } else {
                     String::new()
                 };
+                let duplicates = if review.duplicate_playlists > 0 {
+                    format!(" · {} identical skipped", review.duplicate_playlists)
+                } else {
+                    String::new()
+                };
                 format!(
-                    "{}{folders} · {} entries{transfer} · {} analysis issues",
+                    "{}{folders}{duplicates} · {} entries{transfer} · {} analysis issues",
                     review.format.label(),
                     review.entries().len(),
                     review.analysis_issues,

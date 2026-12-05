@@ -4,7 +4,7 @@ use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
 #[cfg(target_os = "macos")]
 use super::Performance;
-use super::{Channel, Side};
+use super::{Channel, Side, pads::PadMode};
 use crate::desktop::{
     ACCENT, Icon, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
     audio::{AudioOutput, LoopFrames},
@@ -149,15 +149,6 @@ impl PreviewDeck {
             self.performance.output_error = None;
         }
         cx.notify();
-    }
-
-    pub(in crate::desktop) fn trigger_hot_pad(
-        &mut self,
-        side: Side,
-        slot: usize,
-        cx: &mut Context<Self>,
-    ) {
-        self.trigger_performance_hot_pad(side, slot, true, cx);
     }
 
     pub(super) fn trigger_performance_hot_pad(
@@ -352,6 +343,7 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let track_id = loaded.track.id;
+        let hot_cues = channel.pad_mode == PadMode::HotCues;
         let can_launch = channel.load.is_none();
         let active = channel.transport.loop_frames();
         let count = saved_loops(loaded).count();
@@ -372,19 +364,10 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child("Hot cues"),
-                    )
-                    .children(HOT_SLOTS.into_iter().enumerate().map(|(slot, label)| {
+            .child(self.render_pad_modes(side, cx))
+            .when(hot_cues, |panel| {
+                panel.child(div().flex().items_center().gap_1().children(
+                    HOT_SLOTS.into_iter().enumerate().map(|(slot, label)| {
                         let pad = hot_pad(loaded, slot);
                         let enabled =
                             can_launch && (!matches!(pad, HotPad::Empty) || !self.editor.saving);
@@ -423,12 +406,16 @@ impl PreviewDeck {
                                             .is_some_and(|loaded| loaded.track.id == track_id)
                                         {
                                             deck.table_focus.focus(window);
-                                            deck.trigger_hot_pad(side, slot, cx);
+                                            deck.trigger_performance_pad(side, slot, cx);
                                         }
                                     }))
                             })
-                    })),
-            )
+                    }),
+                ))
+            })
+            .when(!hot_cues, |panel| {
+                panel.child(self.render_beat_pads(side, loaded, cx))
+            })
             .child(
                 div()
                     .flex()

@@ -1,8 +1,13 @@
 use std::{path::Path, sync::Arc};
 
 use gpui::{Context, IntoElement, Task, div, prelude::*, rgb};
+use rand::seq::SliceRandom;
 
-use crate::{TrackPreparation, catalog::catalog_track_by_id, catalog_track_preparation};
+use crate::{
+    TrackPreparation,
+    catalog::{catalog_track_by_id, rehearsal::read_rehearsal},
+    catalog_track_preparation,
+};
 
 use super::{
     super::{
@@ -27,6 +32,65 @@ struct Request {
 struct Pending {
     request: Request,
     ready: bool,
+    points: Option<[i64; 2]>,
+}
+
+struct Fade {
+    start: usize,
+    end: usize,
+}
+
+struct Transition {
+    start: usize,
+    entry: usize,
+    fade_frames: usize,
+    linked: bool,
+}
+
+impl Transition {
+    fn plan(outgoing: &PreviewAudio, incoming: &PreviewAudio, saved: Option<[i64; 2]>) -> Self {
+        let points = saved
+            .map(|[exit, entry]| (outgoing.frame_at_us(exit), incoming.frame_at_us(entry)))
+            .filter(|&(exit, entry)| exit < outgoing.frames && entry < incoming.frames);
+        let entry = points.map_or(0, |(_, entry)| entry);
+        let incoming_seconds =
+            (incoming.frames - entry) as f64 / f64::from(incoming.sample_rate.get());
+        let fade_seconds = MAX_FADE_SECONDS.min(incoming_seconds / 4.0);
+        let fade_frames = (fade_seconds * f64::from(outgoing.sample_rate.get())).round() as usize;
+        let fade_frames = fade_frames.min(outgoing.frames / 4);
+        Self {
+            start: points.map_or(outgoing.frames - fade_frames, |(exit, _)| exit),
+            entry,
+            fade_frames,
+            linked: points.is_some(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+enum AutomixOrder {
+    #[default]
+    Ordered,
+    Repeat,
+    Shuffle,
+}
+
+impl AutomixOrder {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ordered => "Ordered",
+            Self::Repeat => "Repeat",
+            Self::Shuffle => "Shuffle",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Ordered => Self::Repeat,
+            Self::Repeat => Self::Shuffle,
+            Self::Shuffle => Self::Ordered,
+        }
+    }
 }
 
 struct Run {
@@ -35,15 +99,20 @@ struct Run {
     next: usize,
     current: Option<Request>,
     pending: Option<Pending>,
-    fade_start: Option<usize>,
+    fade: Option<Fade>,
     previous_crossfader: f32,
     skipped: usize,
+    failed_in_a_row: usize,
+    order: AutomixOrder,
 }
 
 impl Run {
     fn next_request(&mut self) -> Option<Request> {
-        if self.pending.is_some() {
+        if self.pending.is_some() || self.failed_in_a_row == self.queue.len() {
             return None;
+        }
+        if self.order == AutomixOrder::Repeat && self.next == self.queue.len() {
+            self.next = 0;
         }
         let request = Request {
             run: self.generation,
@@ -55,6 +124,7 @@ impl Run {
         self.pending = Some(Pending {
             request,
             ready: false,
+            points: None,
         });
         Some(request)
     }
@@ -65,26 +135,29 @@ impl Run {
             .is_some_and(|pending| pending.request == request)
     }
 
-    fn ready(&self) -> Option<Request> {
+    fn ready(&self) -> Option<(Request, Option<[i64; 2]>)> {
         self.pending
             .as_ref()
             .filter(|pending| pending.ready)
-            .map(|pending| pending.request)
+            .map(|pending| (pending.request, pending.points))
     }
 
     fn exhausted(&self) -> bool {
-        self.pending.is_none() && self.next == self.queue.len()
+        self.pending.is_none()
+            && (self.failed_in_a_row == self.queue.len()
+                || (self.order != AutomixOrder::Repeat && self.next == self.queue.len()))
     }
 
     fn promote(&mut self, request: Request) {
         self.current = Some(request);
         self.pending = None;
-        self.fade_start = None;
+        self.fade = None;
     }
 }
 
 #[derive(Default)]
 pub(super) struct Automix {
+    order: AutomixOrder,
     run: Option<Run>,
     generation: usize,
     load: Option<Task<()>>,
@@ -99,7 +172,7 @@ enum Step {
 }
 
 impl Performance {
-    fn start_automix(&mut self, queue: Vec<i64>) -> Result<(), &'static str> {
+    fn start_automix(&mut self, mut queue: Vec<i64>) -> Result<(), &'static str> {
         if self.layout.four() {
             return Err("Switch to two decks to start Automix");
         }
@@ -114,6 +187,9 @@ impl Performance {
         }) {
             return Err("Pause both decks in forward mode and release Beat Sync to start Automix");
         }
+        if self.automix.order == AutomixOrder::Shuffle {
+            queue.shuffle(&mut rand::rng());
+        }
         self.cancel_rehearsal();
         self.cancel_interaction();
         self.automix.generation = self.automix.generation.wrapping_add(1);
@@ -124,9 +200,11 @@ impl Performance {
             next: 0,
             current: None,
             pending: None,
-            fade_start: None,
+            fade: None,
             previous_crossfader: self.crossfader,
             skipped: 0,
+            failed_in_a_row: 0,
+            order: self.automix.order,
         });
         Ok(())
     }
@@ -150,20 +228,23 @@ impl Performance {
         }
     }
 
-    fn loaded_automix(&mut self, request: Request, result: Result<(), String>) {
+    fn loaded_automix(&mut self, request: Request, result: Result<Option<[i64; 2]>, String>) {
         let Some(run) = self.automix.run.as_mut().filter(|run| run.matches(request)) else {
             return;
         };
         self.automix.load = None;
         match result {
-            Ok(()) => {
+            Ok(points) => {
+                run.failed_in_a_row = 0;
                 if let Some(pending) = &mut run.pending {
                     pending.ready = true;
+                    pending.points = points;
                 }
             }
             Err(error) => {
                 run.pending = None;
-                run.skipped += 1;
+                run.skipped = run.skipped.saturating_add(1);
+                run.failed_in_a_row += 1;
                 self.automix.message = Some(format!(
                     "Skipped queue track {} · {error}",
                     request.index + 1
@@ -185,7 +266,12 @@ impl Performance {
         true
     }
 
-    fn launch_automix(&mut self, side: Side, output: &mut AudioOutput) -> Result<(), String> {
+    fn launch_automix(
+        &mut self,
+        side: Side,
+        frame: usize,
+        output: &mut AudioOutput,
+    ) -> Result<(), String> {
         let channel = &mut self.channels[side as usize];
         let track = channel
             .loaded
@@ -193,7 +279,7 @@ impl Performance {
             .ok_or("Automix track was unloaded")?;
         channel
             .transport
-            .launch(0, &track.audio, output)
+            .launch(frame, &track.audio, output)
             .map_err(|error| format!("Could not play {}: {error}", track.track.title))?;
         self.output_error = None;
         Ok(())
@@ -246,9 +332,9 @@ impl Performance {
             {
                 return Err("Automix stopped · manual control".into());
             }
-            if let Some(incoming) = incoming {
+            if let Some((incoming, _)) = incoming {
                 self.move_mix(incoming.side, 1.0);
-                self.launch_automix(incoming.side, output)?;
+                self.launch_automix(incoming.side, 0, output)?;
                 self.target = incoming.side;
                 run.promote(incoming);
                 return Ok(Step::Changed);
@@ -268,14 +354,16 @@ impl Performance {
             return Err("Automix stopped · manual control".into());
         }
         let other = &self.channels[current.side.other() as usize];
-        if other.transport.is_playing() != run.fade_start.is_some() {
+        if other.transport.is_playing() != run.fade.is_some() {
             return Err("Automix stopped · manual control".into());
         }
-        if let Some(incoming) = incoming {
-            if frame >= end {
+        if let Some((incoming, points)) = incoming {
+            let next = other.loaded.as_ref().ok_or("Automix track was unloaded")?;
+            if frame >= end || run.fade.as_ref().is_some_and(|fade| frame >= fade.end) {
+                let entry = Transition::plan(&track.audio, &next.audio, points).entry;
                 self.move_mix(incoming.side, 1.0);
-                if run.fade_start.is_none() {
-                    self.launch_automix(incoming.side, output)?;
+                if run.fade.is_none() {
+                    self.launch_automix(incoming.side, entry, output)?;
                 }
                 self.channels[current.side as usize].transport.park();
                 self.target = incoming.side;
@@ -283,8 +371,9 @@ impl Performance {
                 return Ok(Step::Changed);
             }
 
-            if let Some(start) = run.fade_start {
-                let progress = frame.saturating_sub(start) as f32 / (end - start) as f32;
+            if let Some(fade) = &run.fade {
+                let progress =
+                    frame.saturating_sub(fade.start) as f32 / (fade.end - fade.start) as f32;
                 return Ok(if self.move_mix(incoming.side, progress) {
                     Step::Changed
                 } else {
@@ -292,16 +381,18 @@ impl Performance {
                 });
             }
 
-            let next = other.loaded.as_ref().ok_or("Automix track was unloaded")?;
-            let source_rate = f64::from(track.audio.sample_rate.get());
-            let incoming_seconds =
-                next.audio.frames as f64 / f64::from(next.audio.sample_rate.get());
-            let fade_seconds = MAX_FADE_SECONDS.min(incoming_seconds / 4.0);
-            let fade_frames = (fade_seconds * source_rate).round() as usize;
-            let fade_frames = fade_frames.min(end / 4);
-            if frame >= end - fade_frames {
-                self.launch_automix(incoming.side, output)?;
-                run.fade_start = Some(frame);
+            let planned = Transition::plan(&track.audio, &next.audio, points);
+            if frame >= planned.start {
+                let fade_end = if planned.linked {
+                    end.min(frame.saturating_add(planned.fade_frames.max(1)))
+                } else {
+                    end
+                };
+                self.launch_automix(incoming.side, planned.entry, output)?;
+                run.fade = Some(Fade {
+                    start: frame,
+                    end: fade_end,
+                });
                 return Ok(Step::Changed);
             }
         }
@@ -342,20 +433,25 @@ fn read_track(catalog: &Path, id: i64) -> Result<ReadyTrack, String> {
 impl PreviewDeck {
     pub(in crate::desktop) fn tick_automix(&mut self, cx: &mut Context<Self>) -> bool {
         let changed = self.performance.advance_automix(&mut self.output);
-        let Some(request) = self
-            .performance
-            .automix
-            .run
-            .as_mut()
-            .and_then(Run::next_request)
-        else {
+        let Some((request, previous)) = self.performance.automix.run.as_mut().and_then(|run| {
+            let previous = run.current.map(|current| current.track);
+            run.next_request().map(|request| (request, previous))
+        }) else {
             return changed;
         };
         let catalog = self.library.path.clone();
         let task = cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { read_track(&catalog, request.track) })
+                .spawn(async move {
+                    let ready = read_track(&catalog, request.track)?;
+                    let points = previous.and_then(|outgoing| {
+                        read_rehearsal(&catalog, [outgoing, request.track])
+                            .ok()
+                            .flatten()
+                    });
+                    Ok((ready, points))
+                })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 if !deck
@@ -367,7 +463,7 @@ impl PreviewDeck {
                 {
                     return;
                 }
-                let result = result.and_then(|ready| {
+                let result = result.and_then(|(ready, points)| {
                     if deck.accept_performance(
                         request.side,
                         ready.track,
@@ -375,7 +471,7 @@ impl PreviewDeck {
                         ready.preparation,
                         cx,
                     ) {
-                        Ok(())
+                        Ok(points)
                     } else {
                         Err(format!("{} is busy", request.side.deck()))
                     }
@@ -407,14 +503,34 @@ impl PreviewDeck {
         let hint = if running {
             "Pause the Automix decks and return the crossfader"
         } else {
-            "Mix tracks in Set queue order"
+            "Mix the tracks in Set queue"
         };
-        header_button("automix-toggle", label)
-            .h_7()
-            .text_xs()
-            .when(running, |button| button.text_color(rgb(ACCENT)))
-            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
-            .on_click(cx.listener(|deck, _, _, cx| deck.toggle_automix(cx)))
+        let order = self.performance.automix.order;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                header_button("automix-toggle", label)
+                    .h_7()
+                    .text_xs()
+                    .when(running, |button| button.text_color(rgb(ACCENT)))
+                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .on_click(cx.listener(|deck, _, _, cx| deck.toggle_automix(cx))),
+            )
+            .when(!running && !self.performance.layout.four(), |row| {
+                row.child(
+                    header_button("automix-order", order.label())
+                        .h_7()
+                        .text_xs()
+                        .tooltip(|_, cx| cx.new(|_| ControlHint("Change Automix order")).into())
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            let mode = &mut deck.performance.automix.order;
+                            *mode = mode.next();
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     pub(super) fn render_automix_status(&self) -> impl IntoElement {
@@ -483,7 +599,7 @@ mod tests {
             PreviewAudio::from_file(&path).unwrap(),
             None,
         ));
-        performance.loaded_automix(request, Ok(()));
+        performance.loaded_automix(request, Ok(None));
         request
     }
 
@@ -528,6 +644,75 @@ mod tests {
         assert_eq!(performance.crossfader, 0.5);
         performance.tick(0.0);
         assert!(!performance.channels[0].transport.is_playing());
+    }
+
+    #[test]
+    fn automix_starts_incoming_at_the_saved_pair_and_finishes_the_fade_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(8_000));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut performance = Performance::default();
+        performance.start_automix(vec![41, 17]).unwrap();
+
+        install(&mut performance, dir.path(), 0.2);
+        assert!(performance.advance_automix(&mut output));
+        let incoming = install(&mut performance, dir.path(), 0.6);
+        performance.loaded_automix(incoming, Ok(Some([375_000, 500_000])));
+
+        assert_eq!(samples.by_ref().nth(2_998), Some(0.2));
+        assert!(!performance.advance_automix(&mut output));
+        assert!(!performance.channels[1].transport.is_playing());
+        assert_eq!(samples.next(), Some(0.2));
+        assert!(performance.advance_automix(&mut output));
+        assert_eq!(performance.channels[1].transport.frame(), 4_000);
+
+        samples.by_ref().take(500).for_each(drop);
+        assert!(performance.advance_automix(&mut output));
+        assert!((performance.crossfader - 0.5).abs() < 1e-6);
+        assert!((samples.by_ref().nth(499).unwrap() - 0.4).abs() < 1e-6);
+        assert!(performance.advance_automix(&mut output));
+        assert!(!performance.channels[0].transport.is_playing());
+        assert_eq!(performance.channels[0].transport.frame(), 4_000);
+        assert_eq!(performance.crossfader, 1.0);
+        assert_eq!(samples.next(), Some(0.6));
+    }
+
+    #[test]
+    fn repeat_wraps_and_stops_after_every_entry_becomes_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mixer, _) = rodio::mixer::mixer(nz!(1), nz!(8_000));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut performance = Performance::default();
+        performance.automix.order = AutomixOrder::Repeat;
+        performance.start_automix(vec![41]).unwrap();
+
+        let first = install(&mut performance, dir.path(), 0.2);
+        assert!(performance.advance_automix(&mut output));
+        let repeated = performance
+            .automix
+            .run
+            .as_mut()
+            .unwrap()
+            .next_request()
+            .unwrap();
+        assert_eq!(
+            (repeated.side, repeated.track, repeated.index),
+            (Side::B, first.track, first.index)
+        );
+        performance.loaded_automix(repeated, Err("Missing".into()));
+        let run = performance.automix.run.as_mut().unwrap();
+        assert_eq!(run.next_request(), None);
+        assert!(run.exhausted());
+    }
+
+    #[test]
+    fn shuffle_preserves_membership_and_repeated_entries() {
+        let mut performance = Performance::default();
+        performance.automix.order = AutomixOrder::Shuffle;
+        performance.start_automix(vec![7, 15, 7, 8]).unwrap();
+        let mut order = performance.automix.run.unwrap().queue;
+        order.sort_unstable();
+        assert_eq!(order, [7, 7, 8, 15]);
     }
 
     #[test]
