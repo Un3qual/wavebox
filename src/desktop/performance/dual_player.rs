@@ -52,6 +52,7 @@ impl PreviewDeck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_preferences();
         let dual_player = mode == Workspace::DualPlayer;
         if self.performance.dual_player_active() != dual_player {
             self.switch_performance(false, window, cx);

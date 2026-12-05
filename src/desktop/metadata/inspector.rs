@@ -113,9 +113,9 @@ impl PreviewDeck {
 
     fn reload_track_tags(&mut self, id: i64, cx: &mut Context<Self>) {
         if self.library.busy
-            || !self
+            || self
                 .inspected_track()
-                .is_some_and(|track| track.id == TrackId::Catalog(id))
+                .is_none_or(|track| track.id != TrackId::Catalog(id))
         {
             return;
         }

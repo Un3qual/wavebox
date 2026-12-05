@@ -31,15 +31,10 @@ impl PreviewDeck {
     }
 
     pub(super) fn render_mixer(&self, pair: [Side; 2], cx: &mut Context<Self>) -> impl IntoElement {
-        self.render_mixer_strips(&pair, pair, cx)
+        self.render_mixer_strips(&pair, cx)
     }
 
-    pub(super) fn render_mixer_strips(
-        &self,
-        sides: &[Side],
-        pair: [Side; 2],
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    pub(super) fn render_mixer_strips(&self, sides: &[Side], cx: &mut Context<Self>) -> gpui::Div {
         let master = &self.performance.master;
         let external = self.output.route().is_external();
         let multi = sides.len() > 2;
@@ -103,8 +98,31 @@ impl PreviewDeck {
                             .map(|&side| self.render_mixer_channel(side, multi, cx)),
                     ),
             )
-            .child(self.render_effects(pair, cx))
-            .child(self.render_gain_and_echo_out(pair, cx))
+            .when(multi, |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.render_effects(sides, cx)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(self.render_gain_and_echo_out(sides, cx)),
+                        ),
+                )
+            })
+            .when(!multi, |panel| {
+                panel
+                    .child(self.render_effects(sides, cx))
+                    .child(self.render_gain_and_echo_out(sides, cx))
+            })
             .when(self.output.headphone_controls_visible(), |mixer| {
                 mixer.child(self.render_headphone_controls(cx))
             })
@@ -231,7 +249,7 @@ impl PreviewDeck {
             ))
     }
 
-    fn render_effects(&self, pair: [Side; 2], cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_effects(&self, sides: &[Side], cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.performance.channels[Side::A as usize].transport;
         let kind = settings.effect_kind();
         let division = settings.echo_division();
@@ -260,7 +278,7 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
-            .children(pair.into_iter().map(|side| {
+            .children(sides.iter().copied().map(|side| {
                 let channel = &self.performance.channels[side as usize];
                 let enabled = channel.transport.effect_enabled();
                 let available = channel.loaded.as_ref().is_some_and(|deck| {
@@ -335,11 +353,7 @@ impl PreviewDeck {
             )
     }
 
-    fn render_gain_and_echo_out(
-        &self,
-        pair: [Side; 2],
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_gain_and_echo_out(&self, sides: &[Side], cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .gap_1()
@@ -363,7 +377,7 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
-            .children(pair.into_iter().map(|side| {
+            .children(sides.iter().copied().map(|side| {
                 let transport = &self.performance.channels[side as usize].transport;
                 let active = transport.echo_out_active();
                 let playing = transport.is_playing();

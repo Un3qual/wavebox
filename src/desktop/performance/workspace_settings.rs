@@ -5,7 +5,7 @@ use crate::desktop::{
     PreviewDeck, SELECTED, header_button, preferences, wave_colors::Mode, waveform::WaveAxis,
 };
 
-use super::{DeckLayout, Performance, Side};
+use super::{DeckLayout, Performance};
 
 const FILE: &str = "workspace.json";
 
@@ -143,6 +143,7 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::performance::Side;
 
     #[test]
     fn workspace_restores_saved_panels_and_respects_two_channel_output() {

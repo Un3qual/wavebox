@@ -139,7 +139,7 @@ impl Settings {
 #[derive(Default)]
 pub(super) struct Units {
     settings: Settings,
-    open: bool,
+    pub(super) open: bool,
     enabled: [bool; 2],
     preset_slot: [usize; 2],
     release_id: [u64; 6],
@@ -359,7 +359,21 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(in crate::desktop) fn render_fx_units(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn fx_units_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        header_button("fx-units-toggle", "FX units")
+            .h_6()
+            .text_xs()
+            .when(self.performance.fx_units.open, |button| {
+                button.bg(rgb(SELECTED))
+            })
+            .on_click(cx.listener(|deck, _, _, cx| {
+                deck.performance.fx_units.open = !deck.performance.fx_units.open;
+                deck.update_fx_routing();
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn render_fx_units(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let units = &self.performance.fx_units;
         let external = self.output.route().is_external();
         div()
@@ -373,32 +387,18 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
-            .child(
-                header_button("fx-units-toggle", "FX units")
-                    .h_6()
-                    .text_xs()
-                    .when(units.open, |button| button.bg(rgb(SELECTED)))
-                    .on_click(cx.listener(|deck, _, _, cx| {
-                        deck.performance.fx_units.open = !deck.performance.fx_units.open;
-                        deck.update_fx_routing();
-                        cx.notify();
-                    })),
-            )
-            .when(units.open, |panel| {
-                panel
-                    .children([0, 1].map(|index| self.render_fx_unit(index, cx)))
-                    .child(self.render_fx_transition(cx))
-                    .when(external, |panel| {
-                        panel.child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("Master and sampler FX require internal mixing."),
-                        )
-                    })
-                    .when_some(units.status.clone(), |panel, status| {
-                        panel.child(div().text_xs().text_color(rgb(WARNING)).child(status))
-                    })
+            .children([0, 1].map(|index| self.render_fx_unit(index, cx)))
+            .child(self.render_fx_transition(cx))
+            .when(external, |panel| {
+                panel.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Master and sampler FX require internal mixing."),
+                )
+            })
+            .when_some(units.status.clone(), |panel, status| {
+                panel.child(div().text_xs().text_color(rgb(WARNING)).child(status))
             })
     }
 

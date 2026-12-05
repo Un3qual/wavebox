@@ -172,11 +172,21 @@ impl PreviewDeck {
         self.preferences.open = !self.preferences.open;
         self.preferences.capture = None;
         if self.preferences.open {
+            self.library.track_menu = None;
             self.preferences.capture_focus.focus(window);
         } else {
             self.table_focus.focus(window);
         }
         cx.notify();
+    }
+
+    pub(super) fn focus_preferences_search(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preferences.search.read(cx).focus.focus(window);
+    }
+
+    pub(super) fn close_preferences(&mut self) {
+        self.preferences.open = false;
+        self.preferences.capture = None;
     }
 
     pub(super) fn preferences_key_down(
@@ -275,10 +285,8 @@ impl PreviewDeck {
     fn release_preference_action(&mut self, side: Side, action: Action, cx: &mut Context<Self>) {
         match action {
             Action::Cue => self.release_keyboard_cue(side, cx),
-            Action::Pad(slot) => {
-                if self.performance.release_key_slice(side, usize::from(slot)) {
-                    cx.notify();
-                }
+            Action::Pad(slot) if self.performance.release_key_slice(side, usize::from(slot)) => {
+                cx.notify()
             }
             _ => {}
         }
@@ -428,7 +436,8 @@ impl PreviewDeck {
     fn preference_playback_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = &self.preferences.settings;
         let auto_cue = settings.auto_cue;
-        let toggles: [(&str, &str, bool, fn(&mut Settings) -> &mut bool); 3] = [
+        type SettingToggle = fn(&mut Settings) -> &mut bool;
+        let toggles: [(&str, &str, bool, SettingToggle); 3] = [
             (
                 "quantize-default",
                 "Quantize new tracks",

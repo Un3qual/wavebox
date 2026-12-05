@@ -846,7 +846,7 @@ mod tests {
         write_wav(&path)?;
         let audio = fs::read(&path)?;
         let playlist = create_native_playlist(&catalog, "Set")?;
-        add_local_audio(&catalog, playlist, &[path.clone()])?;
+        add_local_audio(&catalog, playlist, std::slice::from_ref(&path))?;
         let id = catalog_playlist_tracks(&catalog, playlist)?[0].id;
         crate::edit_catalog_metadata(
             &catalog,

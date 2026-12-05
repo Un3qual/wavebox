@@ -1367,6 +1367,7 @@ impl PreviewDeck {
             .when(!performance.browse_view, |row| {
                 row.children(self.workspace_panel_buttons(cx))
                     .child(self.wave_color_button(cx))
+                    .child(self.fx_units_toggle(cx))
             })
             .when_some(performance.workspace_error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
@@ -1492,11 +1493,7 @@ impl PreviewDeck {
                 .flex_col()
                 .child(self.render_browse_decks(cx))
                 .when(performance.workspace.mixer, |panel| {
-                    panel.child(self.render_mixer_strips(
-                        performance.mixer_decks(),
-                        [left, right],
-                        cx,
-                    ))
+                    panel.child(self.render_mixer_strips(performance.mixer_decks(), cx))
                 })
                 .when(all_controls, |panel| {
                     panel.child(
@@ -1528,7 +1525,9 @@ impl PreviewDeck {
                 panel.child(self.render_automix_status())
             })
             .child(self.render_rehearsal(cx))
-            .child(self.render_fx_units(cx))
+            .when(performance.fx_units.open, |panel| {
+                panel.child(self.render_fx_units(cx))
+            })
             .when(self.performance.sampler.open, |panel| {
                 panel.child(self.render_sampler(cx))
             })
