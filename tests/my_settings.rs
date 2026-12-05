@@ -145,3 +145,73 @@ fn rejects_corrupt_incomplete_and_ambiguous_profile_folders() -> Result<()> {
     assert_eq!(UsbMySettingsProfile::load(&visible)?.file_count(), 3);
     Ok(())
 }
+
+#[test]
+fn edited_player_settings_round_trip_without_changing_other_bytes_or_source_files() -> Result<()> {
+    use baken_export::settings::validate;
+    use wavebox::{UsbPlayerSetting, UsbTempoRange};
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    profile_files(&source)?;
+    fs::write(source.join(OPTIONAL), settings_file(OPTIONAL))?;
+
+    let mut original = settings_file("MYSETTING.DAT");
+    original[20] = 0xa7; // Extra data after the brand name.
+    original[111] = 0x29; // An opaque payload byte adjacent to the known settings.
+    original[146] = 0xa8; // The validator accepts this opaque trailer value.
+    original[144..146].copy_from_slice(&[0xac, 0x42]);
+    fs::write(source.join("MYSETTING.DAT"), &original)?;
+
+    let mut profile = UsbMySettingsProfile::load(&source)?;
+    assert!(profile.player_setting_is(UsbPlayerSetting::AutoCue(false)));
+    assert!(profile.player_setting_is(UsbPlayerSetting::TempoRange(UsbTempoRange::SixPercent)));
+    let edits = [
+        UsbPlayerSetting::Quantize(true),
+        UsbPlayerSetting::VinylMode(true),
+        UsbPlayerSetting::AutoCue(true),
+        UsbPlayerSetting::MasterTempo(true),
+        UsbPlayerSetting::TempoRange(UsbTempoRange::Wide),
+    ];
+    for setting in edits {
+        profile.set_player_setting(setting);
+        assert!(profile.player_setting_is(setting));
+    }
+
+    let catalog = dir.path().join("catalog.sqlite");
+    let track = dir.path().join("Track.wav");
+    audio(&track)?;
+    let id = create_native_playlist(&catalog, "Custom player settings")?;
+    add_local_audio(&catalog, id, &[track])?;
+    let package = export_catalog_tree_with_settings(
+        &catalog,
+        &[CatalogExportSelection::Playlist(id)],
+        dir.path(),
+        false,
+        &profile,
+    )?;
+    let edited = package.join("PIONEER/MYSETTING.DAT");
+    validate(&edited)?;
+
+    let mut expected = original.clone();
+    for offset in [114, 137, 138, 139] {
+        expected[offset] = 0x81;
+    }
+    expected[140] = 0x83;
+    expected[144..146].copy_from_slice(&[0xff, 0x87]);
+    assert_eq!(fs::read(edited)?, expected);
+    assert_eq!(fs::read(source.join("MYSETTING.DAT"))?, original);
+    for name in ["MYSETTING2.DAT", "DJMMYSETTING.DAT", OPTIONAL] {
+        assert_eq!(
+            fs::read(package.join("PIONEER").join(name))?,
+            fs::read(source.join(name))?,
+        );
+    }
+    let reloaded = UsbMySettingsProfile::load(&package)?;
+    assert!(
+        edits
+            .into_iter()
+            .all(|setting| reloaded.player_setting_is(setting))
+    );
+    Ok(())
+}

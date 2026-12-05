@@ -18,7 +18,7 @@ mod my_settings;
 mod onelibrary;
 mod playlist;
 pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
-pub use my_settings::UsbMySettingsProfile;
+pub use my_settings::{UsbMySettingsProfile, UsbPlayerSetting, UsbTempoRange};
 pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
     CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,

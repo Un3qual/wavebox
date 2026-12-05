@@ -7,8 +7,9 @@ use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
 
 use crate::{
     BackedUpUsbAdoption, CatalogExportSelection, UsbAdoptionPreview, UsbMySettingsProfile,
-    UsbPlaylistInventory, export_catalog_tree, export_catalog_tree_with_settings,
-    preview_catalog_tree_sync, preview_usb_adoption, recover_managed_export, sync_catalog_playlist,
+    UsbPlayerSetting, UsbPlaylistInventory, UsbTempoRange, export_catalog_tree,
+    export_catalog_tree_with_settings, preview_catalog_tree_sync, preview_usb_adoption,
+    recover_managed_export, sync_catalog_playlist,
 };
 
 use super::PreviewDeck;
@@ -215,7 +216,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn usb_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let panel = div()
             .flex()
             .flex_col()
             .gap_1()
@@ -251,7 +252,11 @@ impl PreviewDeck {
                                 cx.notify();
                             })),
                     ),
-            )
+            );
+        if self.library.usb_edit_settings && !self.library.usb_sync_mode {
+            return panel.child(self.usb_settings_controls(cx));
+        }
+        panel
             .child(
                 div()
                     .px_1()
@@ -261,38 +266,7 @@ impl PreviewDeck {
             )
             .child(self.usb_choices(cx))
             .when(!self.library.usb_sync_mode, |panel| {
-                let profile = self.library.usb_settings.as_ref();
-                let label = profile.map_or_else(
-                    || "Add My Settings…".to_owned(),
-                    |profile| format!("My Settings ({})", profile.file_count()),
-                );
-                panel.child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(
-                            header_button("usb-my-settings", label)
-                                .h_7()
-                                .px_1()
-                                .on_click(
-                                    cx.listener(|deck, _, _, cx| deck.choose_usb_settings(cx)),
-                                ),
-                        )
-                        .when(profile.is_some(), |row| {
-                            row.child(
-                                header_button("clear-usb-my-settings", "Clear")
-                                    .h_7()
-                                    .px_1()
-                                    .on_click(cx.listener(|deck, _, _, cx| {
-                                        if !deck.library.busy {
-                                            deck.library.usb_settings = None;
-                                            deck.library.message = None;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        }),
-                )
+                panel.child(self.usb_settings_controls(cx))
             })
             .child(
                 div()
@@ -335,6 +309,158 @@ impl PreviewDeck {
             })
     }
 
+    fn usb_settings_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let profile = self.library.usb_settings.as_ref();
+        let label = profile.map_or_else(
+            || "Add My Settings…".to_owned(),
+            |profile| format!("My Settings ({})", profile.file_count()),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        header_button("usb-my-settings", label)
+                            .h_7()
+                            .px_1()
+                            .text_xs()
+                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_usb_settings(cx))),
+                    )
+                    .when(profile.is_some(), |row| {
+                        row.child(
+                            header_button(
+                                "edit-usb-my-settings",
+                                if self.library.usb_edit_settings {
+                                    "Done"
+                                } else {
+                                    "Edit"
+                                },
+                            )
+                            .h_7()
+                            .px_1()
+                            .text_xs()
+                            .when(self.library.usb_edit_settings, |button| {
+                                button.bg(rgb(SELECTED))
+                            })
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.library.usb_edit_settings = !deck.library.usb_edit_settings;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            header_button("clear-usb-my-settings", "Clear")
+                                .h_7()
+                                .px_1()
+                                .text_xs()
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    if !deck.library.busy {
+                                        deck.library.usb_settings = None;
+                                        deck.library.usb_edit_settings = false;
+                                        deck.library.message = None;
+                                        cx.notify();
+                                    }
+                                })),
+                        )
+                    }),
+            )
+            .when_some(
+                profile.filter(|_| self.library.usb_edit_settings),
+                |panel, profile| panel.child(self.usb_settings_editor(profile, cx)),
+            )
+    }
+
+    fn usb_settings_editor(
+        &self,
+        profile: &UsbMySettingsProfile,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        use UsbPlayerSetting::*;
+        let fields: [(&str, &[(&str, UsbPlayerSetting)]); 5] = [
+            (
+                "Auto Cue",
+                &[("Off", AutoCue(false)), ("On", AutoCue(true))],
+            ),
+            (
+                "Quantize",
+                &[("Off", Quantize(false)), ("On", Quantize(true))],
+            ),
+            (
+                "Master Tempo",
+                &[("Off", MasterTempo(false)), ("On", MasterTempo(true))],
+            ),
+            (
+                "Jog Mode",
+                &[("CDJ", VinylMode(false)), ("Vinyl", VinylMode(true))],
+            ),
+            (
+                "Tempo Range",
+                &[
+                    ("±6%", TempoRange(UsbTempoRange::SixPercent)),
+                    ("±10%", TempoRange(UsbTempoRange::TenPercent)),
+                    ("±16%", TempoRange(UsbTempoRange::SixteenPercent)),
+                    ("Wide", TempoRange(UsbTempoRange::Wide)),
+                ],
+            ),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(
+                fields
+                    .into_iter()
+                    .enumerate()
+                    .map(|(field, (label, choices))| {
+                        let recognized = choices
+                            .iter()
+                            .any(|(_, setting)| profile.player_setting_is(*setting));
+                        div()
+                            .id(("usb-player-setting", field))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .w(px(76.0))
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .when(choices.len() > 2 || !recognized, |label| label.w_full())
+                                    .child(if recognized {
+                                        label.to_owned()
+                                    } else {
+                                        format!("{label} · Unknown")
+                                    }),
+                            )
+                            .children(choices.iter().enumerate().map(
+                                |(choice, &(label, setting))| {
+                                    header_button(("usb-setting-choice", choice), label)
+                                        .h_6()
+                                        .px_1()
+                                        .text_xs()
+                                        .when(profile.player_setting_is(setting), |button| {
+                                            button.bg(rgb(SELECTED))
+                                        })
+                                        .on_click(cx.listener(move |deck, _, _, cx| {
+                                            if !deck.library.busy
+                                                && let Some(profile) =
+                                                    &mut deck.library.usb_settings
+                                            {
+                                                profile.set_player_setting(setting);
+                                                cx.notify();
+                                            }
+                                        }))
+                                },
+                            ))
+                    }),
+            )
+    }
+
     fn select_usb_destination(&mut self, hfs_plus: bool, cx: &mut Context<Self>) {
         if self.library.usb_sync_mode {
             self.choose_sync_drive(Some(hfs_plus), cx);
@@ -374,6 +500,7 @@ impl PreviewDeck {
                 match result {
                     Ok(Some(profile)) => {
                         deck.library.usb_settings = Some(profile);
+                        deck.library.usb_edit_settings = false;
                         deck.library.message =
                             Some("My Settings will be included in USB packages".into());
                     }

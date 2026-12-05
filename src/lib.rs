@@ -63,7 +63,9 @@ pub use catalog::{
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
-pub use export::{UsbMySettingsProfile, export_catalog_tree_with_settings};
+pub use export::{
+    UsbMySettingsProfile, UsbPlayerSetting, UsbTempoRange, export_catalog_tree_with_settings,
+};
 
 pub use catalog::{
     SmartCondition, SmartField, SmartMatchMode, SmartOperator, SmartPlaylistRules,
