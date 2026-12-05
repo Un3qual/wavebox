@@ -254,6 +254,9 @@ impl PreviewDeck {
     }
 
     pub(super) fn finish_wave_for(&mut self, deck: WaveDeck) {
+        if matches!(deck, WaveDeck::Performance(_)) {
+            self.performance.cancel_rehearsal();
+        }
         if self.waveform_grabbed(deck) {
             self.finish_wave();
         }

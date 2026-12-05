@@ -6,6 +6,8 @@ mod metadata;
 mod migration;
 mod native;
 mod preparation;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod rehearsal;
 mod rekordbox_xml;
 mod smart;
 mod sqlite;
@@ -163,13 +165,13 @@ pub(crate) use native::save_setlist_playlist;
 pub use harmonic::save_detected_key;
 pub use metadata::{TrackMetadataEdit, edit_catalog_metadata};
 #[cfg(feature = "desktop")]
-pub(crate) use sqlite::catalog_metadata_rows;
+pub(crate) use sqlite::{catalog_metadata_rows, catalog_track_by_id};
 
 pub use device::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_device, import_usb_playlist, inspect_usb_device,
-    preview_usb_playlist,
+    browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
+    inspect_usb_device, preview_usb_playlist,
 };
 
 #[cfg(feature = "desktop")]

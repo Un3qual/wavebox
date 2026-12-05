@@ -40,11 +40,22 @@ impl EqBand {
     }
 }
 
-#[derive(Default)]
 pub(super) struct DeckTone {
     db: [AtomicU32; 3],
     filter: AtomicU32,
+    auto_gain: AtomicU32,
     pub(super) effects: EffectControl,
+}
+
+impl Default for DeckTone {
+    fn default() -> Self {
+        Self {
+            db: Default::default(),
+            filter: AtomicU32::new(0),
+            auto_gain: AtomicU32::new(1.0_f32.to_bits()),
+            effects: EffectControl::default(),
+        }
+    }
 }
 
 impl DeckTone {
@@ -65,6 +76,14 @@ impl DeckTone {
 
     pub fn filter(&self) -> f32 {
         f32::from_bits(self.filter.load(Ordering::Relaxed))
+    }
+
+    pub fn set_auto_gain(&self, gain: f32) {
+        self.auto_gain.store(gain.to_bits(), Ordering::Relaxed);
+    }
+
+    fn auto_gain(&self) -> f32 {
+        f32::from_bits(self.auto_gain.load(Ordering::Relaxed))
     }
 }
 
@@ -128,6 +147,9 @@ pub(super) struct DeckProcessor {
     states: Vec<[[f64; 2]; 3]>,
     ramp: u32,
     until_update: u32,
+    auto_gain: f32,
+    auto_gain_target: f32,
+    auto_gain_ramp: u32,
     active: bool,
     filter: DeckFilter,
     echo: Echo,
@@ -138,6 +160,7 @@ impl DeckProcessor {
     pub fn new(control: Arc<DeckTone>, peak: Arc<Peak>, rate: u32, channels: usize) -> Self {
         let db = EqBand::ALL.map(|band| control.get(band));
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
+        let auto_gain = control.auto_gain();
         Self {
             echo: Echo::new(rate, channels),
             reverb: Reverb::new(rate, channels),
@@ -151,6 +174,9 @@ impl DeckProcessor {
             states: vec![[[0.0; 2]; 3]; channels],
             ramp: 0,
             until_update: UPDATE_FRAMES,
+            auto_gain,
+            auto_gain_target: auto_gain,
+            auto_gain_ramp: 0,
             active: db != [0.0; 3],
         }
     }
@@ -160,12 +186,24 @@ impl DeckProcessor {
         if self.until_update == 0 {
             self.until_update = UPDATE_FRAMES;
             self.filter.set_position(self.control.filter());
+            let gain = self.control.auto_gain();
+            if gain != self.auto_gain_target {
+                self.auto_gain_target = gain;
+                self.auto_gain_ramp = (self.rate / 100).max(1);
+            }
             let db = EqBand::ALL.map(|band| self.control.get(band));
             if db != self.db {
                 self.db = db;
                 self.target = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], self.rate));
                 self.ramp = (self.rate / 100).max(1);
                 self.active = true;
+            }
+        }
+        if self.auto_gain_ramp > 0 {
+            self.auto_gain += (self.auto_gain_target - self.auto_gain) / self.auto_gain_ramp as f32;
+            self.auto_gain_ramp -= 1;
+            if self.auto_gain_ramp == 0 {
+                self.auto_gain = self.auto_gain_target;
             }
         }
         self.filter.begin_frame();
@@ -207,7 +245,7 @@ impl DeckProcessor {
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
-        let mut sample = f64::from(sample);
+        let mut sample = f64::from(sample) * f64::from(self.auto_gain);
         if self.active {
             for (coefficients, state) in self.current.iter().zip(&mut self.states[channel]) {
                 let [b0, b1, b2, a1, a2] = *coefficients;

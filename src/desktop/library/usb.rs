@@ -19,6 +19,13 @@ pub(in crate::desktop) enum AdoptionReview {
     BackedUp(BackedUpUsbAdoption),
 }
 
+enum UsbCheck {
+    Cancelled,
+    Ready(Box<crate::CatalogSyncPlan>),
+    Blocked(Vec<String>),
+    Recovered,
+}
+
 impl PreviewDeck {
     pub(super) fn choose_restore_usb(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
@@ -88,6 +95,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
+        self.library.usb_check_issues.clear();
         self.library.usb_options = !self.library.usb_options;
         if self.library.usb_options {
             self.library.usb_selected = self
@@ -308,6 +316,7 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let changes = plan.changes();
         let player_edits = plan.has_player_edits();
+        let playlists = plan.playlists();
         div()
             .flex()
             .items_center()
@@ -334,6 +343,22 @@ impl PreviewDeck {
                         changes.added, changes.changed, changes.removed, changes.unchanged,
                         changes.bytes_to_copy as f64 / 1_048_576.0
                     )))
+                    .when_some(plan.free_bytes(), |summary, free| {
+                        summary.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "{:.1} MiB available before staging library and analysis files",
+                            free as f64 / 1_048_576.0
+                        )))
+                    })
+                    .child(
+                        div()
+                            .id("usb-sync-contents")
+                            .overflow_y_scroll()
+                            .max_h(px(68.0))
+                            .text_xs()
+                            .children(playlists.iter().map(|playlist| {
+                                div().truncate().child(adoption_playlist_label(playlist))
+                            })),
+                    )
                     .when(player_edits, |summary| {
                         summary.child(div().text_xs().child(
                             "Player edits are in the catalog. Resync rebuilds both libraries and clears device history.",
@@ -359,6 +384,46 @@ impl PreviewDeck {
             )
     }
 
+    pub(in crate::desktop) fn usb_check_issues(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .px_3()
+            .py_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().text_sm().child("USB sync is blocked"))
+                    .child(
+                        header_button("dismiss-usb-check", "Close").on_click(cx.listener(
+                            |deck, _, _, cx| {
+                                deck.library.usb_check_issues.clear();
+                                cx.notify();
+                            },
+                        )),
+                    ),
+            )
+            .child(
+                div()
+                    .id("usb-check-issues")
+                    .overflow_y_scroll()
+                    .max_h(px(128.0))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .children(
+                        self.library
+                            .usb_check_issues
+                            .iter()
+                            .cloned()
+                            .map(|issue| div().child(issue)),
+                    ),
+            )
+    }
+
     fn choose_sync_drive(&mut self, hfs_plus: Option<bool>, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
@@ -373,6 +438,7 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
+        self.library.usb_check_issues.clear();
         self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
@@ -407,32 +473,43 @@ impl PreviewDeck {
                         cx.background_executor()
                             .spawn(async move {
                                 if let Some(hfs_plus) = hfs_plus {
-                                    preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus)
-                                        .map(|plan| (Some(plan), None))
-                                        .map_err(|error| error.to_string())
+                                    match preview_catalog_tree_sync(
+                                        &catalog, &selection, &root, hfs_plus,
+                                    ) {
+                                        Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
+                                        Err(error) => {
+                                            match error.downcast_ref::<crate::UsbMediaIssues>() {
+                                                Some(issues) => Ok(UsbCheck::Blocked(
+                                                    issues.messages().to_vec(),
+                                                )),
+                                                None => Err(error.to_string()),
+                                            }
+                                        }
+                                    }
                                 } else {
                                     recover_managed_export(&root)
-                                        .map(|()| {
-                                            (None, Some("USB recovery check finished".to_owned()))
-                                        })
+                                        .map(|()| UsbCheck::Recovered)
                                         .map_err(|error| error.to_string())
                                 }
                             })
                             .await
                     }
-                    None => Ok((None, None)),
+                    None => Ok(UsbCheck::Cancelled),
                 },
-                Ok(Ok(None)) => Ok((None, None)),
+                Ok(Ok(None)) => Ok(UsbCheck::Cancelled),
                 Ok(Err(error)) => Err(error.to_string()),
                 Err(error) => Err(error.to_string()),
             };
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
+                deck.library.message = None;
                 match result {
-                    Ok((plan, message)) => {
-                        deck.library.sync_plan = plan;
-                        deck.library.message = message;
+                    Ok(UsbCheck::Ready(plan)) => deck.library.sync_plan = Some(*plan),
+                    Ok(UsbCheck::Blocked(issues)) => deck.library.usb_check_issues = issues,
+                    Ok(UsbCheck::Recovered) => {
+                        deck.library.message = Some("USB recovery check finished".into());
                     }
+                    Ok(UsbCheck::Cancelled) => {}
                     Err(error) => deck.library.message = Some(format!("USB check failed: {error}")),
                 }
                 cx.notify();
@@ -460,7 +537,10 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 deck.library.message = Some(match result {
-                    Ok(()) => format!("Both USB libraries synced at {}", target.display()),
+                    Ok(()) => format!(
+                        "Both USB libraries synced and verified at {}",
+                        target.display()
+                    ),
                     Err(error) => format!("USB sync failed: {error}"),
                 });
                 cx.notify();
@@ -483,6 +563,7 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
+        self.library.usb_check_issues.clear();
         self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
@@ -665,6 +746,7 @@ impl PreviewDeck {
         self.library.busy = true;
         self.library.usb_options = false;
         self.library.sync_plan = None;
+        self.library.usb_check_issues.clear();
         self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;

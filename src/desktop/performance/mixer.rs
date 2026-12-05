@@ -58,7 +58,7 @@ impl PreviewDeck {
                     .child(self.render_mixer_channel(Side::B, cx)),
             )
             .child(self.render_effects(cx))
-            .child(self.render_echo_out(cx))
+            .child(self.render_gain_and_echo_out(cx))
             .child(
                 div()
                     .flex()
@@ -193,10 +193,30 @@ impl PreviewDeck {
             )
     }
 
-    fn render_echo_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_gain_and_echo_out(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
             .gap_1()
+            .child(
+                header_button("auto-gain", "Auto Gain")
+                    .h_5()
+                    .flex_1()
+                    .justify_center()
+                    .px_1()
+                    .text_size(px(11.0))
+                    .whitespace_nowrap()
+                    .when(self.performance.auto_gain, |button| {
+                        button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
+                    })
+                    .tooltip(|_, cx| {
+                        cx.new(|_| ControlHint("Match deck levels with headroom for mixing"))
+                            .into()
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.performance.set_auto_gain(!deck.performance.auto_gain);
+                        cx.notify();
+                    })),
+            )
             .children(Side::ALL.into_iter().map(|side| {
                 let transport = &self.performance.channels[side as usize].transport;
                 let active = transport.echo_out_active();
@@ -216,7 +236,9 @@ impl PreviewDeck {
                     .h_5()
                     .flex_1()
                     .justify_center()
+                    .px_1()
                     .text_size(px(11.0))
+                    .whitespace_nowrap()
                     .when(active, |button| {
                         button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
                     })

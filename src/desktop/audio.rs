@@ -1,3 +1,4 @@
+mod auto_gain;
 mod beat_sync;
 mod echo;
 mod eq;
@@ -51,6 +52,7 @@ pub(super) struct PreviewAudio {
     samples: Arc<[f32]>,
     attacks: Arc<[usize]>,
     channels: rodio::ChannelCount,
+    auto_gain: f32,
     pub frames: usize,
     pub sample_rate: NonZeroU32,
     pub waveform: Arc<Waveform>,
@@ -89,12 +91,17 @@ impl PreviewAudio {
         ));
         Self {
             attacks: key_lock::attacks(&samples, channel_count, sample_rate.get()),
+            auto_gain: auto_gain::estimate(&samples, channel_count, sample_rate.get()),
             samples: samples.into(),
             channels,
             frames,
             sample_rate,
             waveform,
         }
+    }
+
+    pub fn auto_gain(&self) -> f32 {
+        self.auto_gain
     }
 
     pub fn duration_at(&self, frame: usize) -> Duration {
@@ -946,6 +953,12 @@ impl Transport {
     pub fn set_eq(&self, band: EqBand, db: f32) {
         if let Some(tone) = &self.tone {
             tone.set(band, db);
+        }
+    }
+
+    pub fn set_auto_gain(&self, gain: f32) {
+        if let Some(tone) = &self.tone {
+            tone.set_auto_gain(gain);
         }
     }
 
@@ -2863,6 +2876,28 @@ mod tests {
             &*PreviewAudio::from_file(&path).unwrap().samples,
             &[0.5, 0.0, 0.0, -0.5]
         );
+    }
+
+    #[test]
+    fn auto_gain_reserves_peak_headroom_for_quiet_audio_with_a_loud_transient() {
+        let rate = nz!(48_000);
+        let mut samples = vec![0.04; 48_000];
+        samples[4_000] = -0.5;
+        let audio = PreviewAudio::new(samples, nz!(1), rate);
+        let peak_after_gain = 0.5 * audio.auto_gain();
+        assert!((peak_after_gain - 0.708).abs() < 0.001, "{peak_after_gain}");
+    }
+
+    #[test]
+    fn auto_gain_ignores_silent_lead_in_and_leaves_silence_neutral() {
+        let rate = nz!(48_000);
+        let mut samples = vec![0.0; 48_000];
+        let silent = PreviewAudio::new(samples.clone(), nz!(1), rate);
+        assert_eq!(silent.auto_gain(), 1.0);
+
+        samples.extend([0.1; 4_800]);
+        let with_lead_in = PreviewAudio::new(samples, nz!(1), rate);
+        assert!((with_lead_in.auto_gain() - 1.259).abs() < 0.001);
     }
 
     #[test]

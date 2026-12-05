@@ -11,8 +11,8 @@ use super::super::managed::{
     adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
 };
 use super::{
-    CatalogExportSelection, ExportTree, Result, SourceTrack, copy_media, invalid, probe_audio,
-    read_media, transfer_path,
+    CatalogExportSelection, ExportTree, Result, SourceTrack, copy_media, invalid, read_media,
+    transfer_path,
 };
 
 /// Audio changes for a managed sync. Both libraries are rebuilt from the selected playlist.
@@ -35,6 +35,7 @@ pub struct CatalogSyncPlan {
     audio: BTreeMap<String, SyncAudio>,
     inventory: Tree,
     changes: CatalogSyncChanges,
+    free_bytes: Option<u64>,
 }
 
 /// The exact USB and selected playlists reviewed for adoption.
@@ -126,23 +127,7 @@ pub fn preview_usb_adoption(
             "Selected catalog audio is inside the USB library that adoption will replace".into(),
         );
     }
-    let mut replacement = Vec::new();
-    for playlist in &plan.tree.playlists {
-        if let Some(entries) = &playlist.entries {
-            let mut path = vec![playlist.name.clone()];
-            let mut parent = playlist.parent;
-            while let Some(index) = parent {
-                let folder = &plan.tree.playlists[index];
-                path.push(folder.name.clone());
-                parent = folder.parent;
-            }
-            path.reverse();
-            replacement.push(UsbPlaylistInventory {
-                path,
-                track_count: entries.len(),
-            });
-        }
-    }
+    let replacement = plan.playlists();
     Ok(UsbAdoptionPreview {
         original,
         plan,
@@ -170,6 +155,33 @@ impl CatalogSyncPlan {
 
     pub fn changes(&self) -> &CatalogSyncChanges {
         &self.changes
+    }
+
+    pub fn free_bytes(&self) -> Option<u64> {
+        self.free_bytes
+    }
+
+    /// Playlists whose tracks and preparation will be published to both formats.
+    pub fn playlists(&self) -> Vec<UsbPlaylistInventory> {
+        self.tree
+            .playlists
+            .iter()
+            .filter_map(|playlist| {
+                let entries = playlist.entries.as_ref()?;
+                let mut path = vec![playlist.name.clone()];
+                let mut parent = playlist.parent;
+                while let Some(index) = parent {
+                    let folder = &self.tree.playlists[index];
+                    path.push(folder.name.clone());
+                    parent = folder.parent;
+                }
+                path.reverse();
+                Some(UsbPlaylistInventory {
+                    path,
+                    track_count: entries.len(),
+                })
+            })
+            .collect()
     }
 
     /// This sync will rebuild a Device Library that has imported player edits.
@@ -236,10 +248,6 @@ fn preview(
             continue;
         };
         let relative = media_path(&path)?;
-        // Verify the header before offering the sync. Measurement and export
-        // still happen in staging, before any live content moves.
-        probe_audio(&source.path, source.format)
-            .map_err(|error| invalid(format!("{}: {error}", source.title())))?;
         let (digest, size) = digest_media(&source.path)?;
         let old = previous.and_then(|tree| tree.get(relative));
         let unchanged = old == Some(&Some(digest));
@@ -266,6 +274,7 @@ fn preview(
             .filter(|(path, digest)| digest.is_some() && !inventory.contains_key(*path))
             .count();
     }
+    let free_bytes = verify_transfer_space(target.path(), changes.bytes_to_copy)?;
     Ok(CatalogSyncPlan {
         target,
         catalog,
@@ -275,6 +284,7 @@ fn preview(
         audio,
         inventory,
         changes,
+        free_bytes,
     })
 }
 
@@ -293,8 +303,10 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
         tree,
         audio,
         inventory,
+        changes,
         ..
     } = plan;
+    verify_transfer_space(target.path(), changes.bytes_to_copy)?;
     if !tree.matches(&ExportTree::load(&catalog, &selection, preserve_folders)?) {
         return Err("The playlist changed since preview. Preview the sync again.".into());
     }
@@ -336,6 +348,26 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
         None => target.publish(inventory, build),
     }
     .map_err(|error| std::io::Error::other(error.to_string()).into())
+}
+
+fn verify_transfer_space(destination: &Path, audio: u64) -> Result<Option<u64>> {
+    #[cfg(unix)]
+    let free = {
+        let stats = rustix::fs::statvfs(destination)?;
+        Some(stats.f_bavail.saturating_mul(stats.f_frsize))
+    };
+    #[cfg(not(unix))]
+    let free: Option<u64> = None;
+
+    if let Some(free) = free
+        && free < audio
+    {
+        return Err(invalid(format!(
+            "{} has {:.1} MiB available. The audio copy alone needs {:.1} MiB, plus library and analysis files.",
+            destination.display(), free as f64 / 1_048_576.0, audio as f64 / 1_048_576.0
+        )).into());
+    }
+    Ok(free)
 }
 
 fn verify_player_import(target: &SyncTarget, catalog: &Path) -> Result<()> {

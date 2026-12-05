@@ -3,6 +3,55 @@ use crate::{PreparationEdit, catalog_playlist_tracks, catalog_track_preparation}
 use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz};
 
 #[test]
+fn sync_check_lists_all_unavailable_or_unsupported_tracks_before_writing() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let files = [
+        dir.path().join("missing.wav"),
+        dir.path().join("unsupported.ogg"),
+        dir.path().join("damaged.wav"),
+    ];
+    fs::write(&files[1], b"unsupported")?;
+    fs::write(&files[2], b"damaged waveform")?;
+    let uri = |index| url::Url::from_file_path(&files[index]).map_err(|_| "Invalid fixture path");
+    let xml = dir.path().join("collection.xml");
+    fs::write(
+        &xml,
+        format!(
+            r#"<DJ_PLAYLISTS><COLLECTION>
+           <TRACK TrackID="1" Name="Missing audio" Location="{}"/>
+           <TRACK TrackID="2" Name="Unsupported extension" Location="{}"/>
+           <TRACK TrackID="3" Name="Damaged media" Location="{}"/>
+           </COLLECTION><PLAYLISTS><NODE Type="0" Name="ROOT">
+           <NODE Type="1" Name="Check" KeyType="0" Entries="3">
+           <TRACK Key="1"/><TRACK Key="2"/><TRACK Key="3"/>
+           </NODE></NODE></PLAYLISTS></DJ_PLAYLISTS>"#,
+            uri(0)?,
+            uri(1)?,
+            uri(2)?
+        ),
+    )?;
+    let catalog = dir.path().join("catalog.sqlite");
+    let playlist = crate::import_rekordbox_playlist(&xml, &catalog, &["Check".into()])?.playlist_id;
+    let usb = tempfile::tempdir()?;
+    let error = preview_catalog_tree_sync(
+        &catalog,
+        &[CatalogExportSelection::Playlist(playlist)],
+        usb.path(),
+        false,
+    )
+    .err()
+    .ok_or("Expected incompatible tracks to block sync")?
+    .to_string();
+    for title in ["Missing audio", "Unsupported extension", "Damaged media"] {
+        assert!(error.contains(title), "{error}");
+    }
+    assert!(!usb.path().join(".wavebox").exists());
+    assert!(!usb.path().join("PIONEER").exists());
+    assert!(!usb.path().join("Contents").exists());
+    Ok(())
+}
+
+#[test]
 fn exported_catalog_uses_saved_preparation_and_preserves_repeated_entries() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let audio = dir.path().join("Élan.wav");

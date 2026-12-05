@@ -441,6 +441,10 @@ impl LocalTrack {
     }
 }
 
+pub(super) fn can_decode_audio(path: &Path) -> bool {
+    LocalTrack::probe(path.to_owned()).is_some()
+}
+
 fn collect_tracks(paths: &[PathBuf], skipped: &mut usize) -> Vec<LocalTrack> {
     // Follow explicitly selected paths. Ignore links found during the folder walk.
     let mut pending = paths

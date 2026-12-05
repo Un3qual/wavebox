@@ -42,6 +42,24 @@ pub use sync::{
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+/// Track-specific problems that prevent a USB export.
+#[derive(Debug)]
+pub struct UsbMediaIssues(Vec<String>);
+
+impl UsbMediaIssues {
+    pub fn messages(&self) -> &[String] {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for UsbMediaIssues {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0.join("\n"))
+    }
+}
+
+impl std::error::Error for UsbMediaIssues {}
+
 /// Stage and verify Device Library and OneLibrary for one saved playlist, then
 /// publish a new transfer-ready directory under `output_parent`.
 ///
@@ -163,11 +181,17 @@ impl ExportTree {
         } else {
             format!("{playlist_count} playlists")
         };
-        let sources = snapshot
-            .tracks
-            .into_iter()
-            .map(|(track, preparation)| SourceTrack::new(track, preparation))
-            .collect::<Result<_>>()?;
+        let mut sources = Vec::with_capacity(snapshot.tracks.len());
+        let mut issues = Vec::new();
+        for (track, preparation) in snapshot.tracks {
+            match SourceTrack::new(track, preparation) {
+                Ok(source) => sources.push(source),
+                Err(error) => issues.push(error.to_string()),
+            }
+        }
+        if !issues.is_empty() {
+            return Err(UsbMediaIssues(issues).into());
+        }
         Ok(Self {
             name,
             playlist_count,
@@ -330,6 +354,7 @@ impl SourceTrack {
             ))
             .into());
         }
+        probe_audio(&path, format).map_err(|error| invalid(format!("{label}: {error}")))?;
         Ok(Self {
             id: row.id,
             path,

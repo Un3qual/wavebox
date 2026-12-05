@@ -3,6 +3,7 @@ mod device;
 mod duplicates;
 mod local;
 mod migration;
+mod queue;
 mod usb;
 
 use std::{
@@ -10,7 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, Entity, PathPromptOptions, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Entity, FocusHandle, PathPromptOptions, SharedString, div, prelude::*, px, rgb,
+};
 
 use crate::{
     CatalogPlaylist, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
@@ -35,10 +38,13 @@ pub(super) struct Library {
     import: Option<ImportPicker>,
     pub(super) name: Entity<TextField>,
     pub(super) organizer: local::Organizer,
+    queue: queue::SetQueue,
+    queue_focus: FocusHandle,
     usb_options: bool,
     usb_sync_mode: bool,
     usb_selected: HashSet<i64>,
     pub sync_plan: Option<crate::CatalogSyncPlan>,
+    pub(super) usb_check_issues: Vec<String>,
     pub(super) usb_adoption: Option<usb::AdoptionReview>,
     pub exported: Option<PathBuf>,
     pub missing: Option<Vec<crate::MissingMediaTrack>>,
@@ -64,10 +70,13 @@ impl Library {
             import: None,
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
             organizer: local::Organizer::default(),
+            queue: queue::SetQueue::default(),
+            queue_focus: cx.focus_handle(),
             usb_options: false,
             usb_sync_mode: false,
             usb_selected: HashSet::new(),
             sync_plan: None,
+            usb_check_issues: Vec::new(),
             usb_adoption: None,
             exported: None,
             missing: None,
@@ -100,6 +109,7 @@ impl Library {
         self.duplicates = None;
         self.usb_options = false;
         self.sync_plan = None;
+        self.usb_check_issues.clear();
         self.usb_adoption = None;
         self.exported = None;
         self.message = None;

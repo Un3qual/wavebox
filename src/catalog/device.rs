@@ -27,7 +27,8 @@ use super::{
 mod playlists;
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_playlist, preview_usb_playlist,
+    browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
+    preview_usb_playlist,
 };
 
 #[derive(Debug)]
@@ -193,15 +194,22 @@ impl MediaMatcher {
         let Ok(metadata) = audio.metadata() else {
             return MediaMatch::Unreadable;
         };
-        let Some(candidates) = self.by_size.get(&metadata.len()) else {
+        if !self.by_size.contains_key(&metadata.len()) {
             return MediaMatch::Unlinked;
-        };
+        }
         let Some(digest) = *self
             .device_hashes
             .entry(audio.clone())
             .or_insert_with(|| read_fingerprint(&audio).ok())
         else {
             return MediaMatch::Unreadable;
+        };
+        self.match_fingerprint(metadata.len(), digest)
+    }
+
+    fn match_fingerprint(&mut self, bytes: u64, digest: [u8; 32]) -> MediaMatch {
+        let Some(candidates) = self.by_size.get(&bytes) else {
+            return MediaMatch::Unlinked;
         };
         let mut matching = candidates.iter().filter(|candidate| {
             let path = candidate.local_path.as_deref().unwrap_or_default();
@@ -765,6 +773,16 @@ mod tests {
             playlist,
             &[source_tracks[0].id, source_tracks[0].id],
         )?;
+        crate::edit_catalog_metadata(
+            &source,
+            &[source_tracks[1].id],
+            &crate::TrackMetadataEdit {
+                genre: Some("House".into()),
+                comment: Some("Opening set".into()),
+                rating: Some(4),
+                ..Default::default()
+            },
+        )?;
         let usb = export_catalog_playlist(&source, playlist, temporary.path(), true)?;
         let legacy = usb.join(".PIONEER/rekordbox/export.pdb");
         let modern = usb.join(".PIONEER/rekordbox/exportLibrary.db");
@@ -788,6 +806,44 @@ mod tests {
         }));
         assert!(import_usb_playlist(&incomplete, true).is_err());
         assert_eq!(catalog_playlists(&catalog)?.len(), 1);
+
+        let mixed = temporary.path().join("mixed.sqlite");
+        let mixed_local = create_native_playlist(&mixed, "Mixed local audio")?;
+        add_local_audio(&mixed, mixed_local, &files[..1])?;
+        let mixed_review = preview_usb_playlist(&browse, 0, &mixed)?;
+        let folder = temporary.path().join("Imported mixed audio");
+        fs::create_dir(&folder)?;
+        assert_eq!(mixed_review.audio_to_copy().0, 1);
+        assert!(mixed_review.can_import_with_audio());
+        assert!(import_usb_playlist_with_audio(&mixed_review, false, &usb).is_err());
+        let audio = mixed_review
+            .entries()
+            .iter()
+            .find(|entry| entry.link == UsbPlaylistLink::NoCatalogMatch)
+            .and_then(|entry| entry.path.as_ref())
+            .ok_or("Expected a USB audio copy")?;
+        let bytes = fs::read(audio)?;
+        fs::write(audio, b"changed since review")?;
+        assert!(import_usb_playlist_with_audio(&mixed_review, false, &folder).is_err());
+        assert_eq!(catalog_playlists(&mixed)?.len(), 1);
+        assert!(fs::read_dir(&folder)?.next().is_none());
+        fs::write(audio, bytes)?;
+        let imported = import_usb_playlist_with_audio(&mixed_review, false, &folder)?;
+        let tracks = catalog_playlist_tracks(&mixed, imported.playlist_ids[0])?;
+        assert_eq!(tracks.len(), 4);
+        assert_eq!(
+            [tracks[0].id, tracks[2].id, tracks[3].id],
+            [tracks[0].id; 3]
+        );
+        assert_ne!(tracks[0].id, tracks[1].id);
+        assert_eq!(tracks[1].genre.as_deref(), Some("House"));
+        assert_eq!(tracks[1].comment.as_deref(), Some("Opening set"));
+        assert_eq!(tracks[1].rating, Some(4));
+        assert_eq!(
+            import_usb_playlist_with_audio(&mixed_review, false, &folder)?.playlist_ids,
+            imported.playlist_ids
+        );
+
         add_local_audio(&catalog, local, &files[1..2])?;
         let local_tracks = catalog_playlist_tracks(&catalog, local)?;
         let conflicting_cue = PositionMark::hot_cue(0, 2_000_000);
@@ -838,6 +894,56 @@ mod tests {
             crate::catalog_track_preparation(&catalog, local_tracks[0].id)?.marks[0].start_us,
             1_000_000
         );
+        Ok(())
+    }
+
+    #[test]
+    fn usb_playlist_copies_missing_audio_with_metadata_and_marks() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let folder = temporary.path().join("Imported audio");
+        fs::create_dir(&folder)?;
+        let browse = browse_usb_playlists(&usb)?;
+        for index in 0..browse.playlists().len() {
+            let catalog = temporary.path().join(format!("local-{index}.sqlite"));
+            let preview = preview_usb_playlist(&browse, index, &catalog)?;
+            assert!(!preview.can_import());
+            assert!(preview.can_import_with_audio());
+            let imported = import_usb_playlist_with_audio(&preview, false, &folder)?;
+            let tracks = catalog_playlist_tracks(&catalog, imported.playlist_ids[0])?;
+            assert_eq!(tracks.len(), 3);
+            assert_eq!(tracks[0].title.as_deref(), Some("Finale"));
+            let imported_audio = Path::new(tracks[0].local_path.as_deref().ok_or("Missing copy")?);
+            assert!(imported_audio.starts_with(folder.canonicalize()?));
+            let original = fs::read_dir(usb.join("Contents"))?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<io::Result<Vec<_>>>()?
+                .into_iter()
+                .find(|path| {
+                    path.file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .contains("Finale")
+                })
+                .ok_or("Missing fixture audio")?;
+            assert_eq!(fs::read(imported_audio)?, fs::read(original)?);
+            let preparation = crate::catalog_track_preparation(&catalog, tracks[0].id)?;
+            assert!(
+                preparation
+                    .marks
+                    .iter()
+                    .any(|mark| mark.kind == MarkKind::Loop)
+            );
+            assert_eq!(preparation.grid.first().map(|point| point.bpm), Some(120.0));
+            let again = preview_usb_playlist(&browse, index, &catalog)?;
+            assert!(again.can_import());
+            assert_eq!(
+                import_usb_playlist(&again, false)?.playlist_ids,
+                imported.playlist_ids
+            );
+            assert_eq!(crate::catalog_tracks(&catalog)?.len(), 3);
+        }
         Ok(())
     }
 

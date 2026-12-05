@@ -123,7 +123,7 @@ impl Browser {
         }
     }
 
-    fn visible_position(&self, index: usize) -> Option<usize> {
+    pub(super) fn visible_position(&self, index: usize) -> Option<usize> {
         self.visible_positions.get(index).copied().flatten()
     }
 

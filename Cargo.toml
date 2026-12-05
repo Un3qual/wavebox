@@ -38,6 +38,9 @@ symphonia = { version = "=0.5.5", default-features = false }
 tempfile = "3.27"
 url = "2.5"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
 [profile.dev.package.rten]
 opt-level = 3
 

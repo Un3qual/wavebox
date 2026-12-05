@@ -94,9 +94,9 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 TogglePlayback,
                 Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !PlaylistName"),
             ),
-            KeyBinding::new("enter", LoadTrack, Some("TrackTable")),
-            KeyBinding::new("up", PreviousTrack, Some("TrackTable")),
-            KeyBinding::new("down", NextTrack, Some("TrackTable")),
+            KeyBinding::new("enter", LoadTrack, Some("TrackTable || SetQueue")),
+            KeyBinding::new("up", PreviousTrack, Some("TrackTable || SetQueue")),
+            KeyBinding::new("down", NextTrack, Some("TrackTable || SetQueue")),
             KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
             KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
@@ -587,7 +587,7 @@ impl PreviewDeck {
         let master_peak = self.output.take_master_peak();
         let Some(error) = self.output.take_error() else {
             return if self.performance.active {
-                self.performance.tick(master_peak)
+                self.tick_performance(master_peak)
             } else {
                 self.loaded
                     .as_ref()
@@ -688,12 +688,16 @@ impl PreviewDeck {
             self.load_performance(self.performance.target, cx);
             return;
         }
-        if self.editor.saving {
-            return;
-        }
         let Some(track) = self.selected_track() else {
             return;
         };
+        self.load_preview_track(track, cx);
+    }
+
+    fn load_preview_track(&mut self, track: TrackRow, cx: &mut Context<Self>) {
+        if self.editor.saving {
+            return;
+        }
         self.load = None;
         match &track.media {
             Media::Fixture(tone) => {
@@ -1193,6 +1197,7 @@ impl PreviewDeck {
                             .child(self.playlist.clone()),
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .child(self.queue_toggle(cx))
                     .child(
                         header_button("track-filters", "Filters")
                             .px_2()
@@ -1438,23 +1443,27 @@ impl PreviewDeck {
             );
         }
         table = table.child(rows);
-        table.child(
-            div()
-                .flex_none()
-                .h_6()
-                .px_3()
-                .flex()
-                .items_center()
-                .border_t_1()
-                .border_color(rgb(LINE))
-                .text_xs()
-                .text_color(rgb(MUTED))
-                .child(if tracks == matches {
-                    format!("{tracks} tracks")
-                } else {
-                    format!("{matches} of {tracks} tracks")
-                }),
-        )
+        table
+            .child(
+                div()
+                    .flex_none()
+                    .h_6()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(if tracks == matches {
+                        format!("{tracks} tracks")
+                    } else {
+                        format!("{matches} of {tracks} tracks")
+                    }),
+            )
+            .when(self.queue_is_open(), |table| {
+                table.child(self.queue_panel(cx))
+            })
     }
 
     fn render_track_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -1755,6 +1764,10 @@ impl Render for PreviewDeck {
                     .as_ref()
                     .filter(|_| !self.performance.active),
                 |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
+            )
+            .when(
+                !self.performance.active && !self.library.usb_check_issues.is_empty(),
+                |workspace| workspace.child(self.usb_check_issues(cx)),
             )
             .when(
                 !self.performance.active && self.library.usb_adoption.is_some(),

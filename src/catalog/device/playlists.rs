@@ -1,12 +1,15 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet},
-    fs, io,
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
 };
 
 use diesel::{Connection, SqliteConnection, prelude::*};
 use rbox::{
     DeviceLibrary, OneLibrary, Track,
+    anlz::Anlz,
     core::enums::PlaylistType,
     db::{ConnectionOptions, OpenMode},
     onelib::{
@@ -16,7 +19,11 @@ use rbox::{
 };
 
 use crate::{
-    catalog::sqlite::write_catalog,
+    catalog::{
+        GridAnchor, ImportedTrack,
+        metadata::ensure_source_metadata,
+        sqlite::{refresh_track, write_catalog},
+    },
     export::{
         UsbLibraryFormat,
         managed::{
@@ -72,6 +79,8 @@ pub enum UsbPlaylistLink {
     AmbiguousCatalogMatch,
     MissingAudio,
     MissingDeviceTrack,
+    ConflictingUsbAudio,
+    UnsupportedAudio,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +89,16 @@ pub struct UsbPlaylistEntry {
     pub path: Option<PathBuf>,
     pub link: UsbPlaylistLink,
     catalog_id: Option<i64>,
+    copy: Option<[u8; 32]>,
+}
+
+#[derive(Debug)]
+struct UsbAudioCopy {
+    device_path: PathBuf,
+    metadata: Track,
+    marks: Vec<PositionMark>,
+    grid: Vec<GridAnchor>,
+    bytes: u64,
 }
 
 #[derive(Debug)]
@@ -92,6 +111,8 @@ pub struct UsbPlaylistReview {
     root: PathBuf,
     catalog: PathBuf,
     source: PathBuf,
+    layout: &'static str,
+    copies: BTreeMap<[u8; 32], UsbAudioCopy>,
     matched: HashMap<i64, (CatalogMedia, [u8; 32])>,
 }
 
@@ -103,6 +124,37 @@ impl UsbPlaylistReview {
     /// Every occurrence must have a single verified catalog track.
     pub fn can_import(&self) -> bool {
         self.entries.iter().all(|entry| entry.catalog_id.is_some())
+    }
+
+    /// All remaining occurrences have readable audio available to copy from the USB.
+    pub fn can_import_with_audio(&self) -> bool {
+        self.entries
+            .iter()
+            .all(|entry| entry.catalog_id.is_some() || entry.copy.is_some())
+    }
+
+    /// Number of unique audio files and bytes needed for this playlist.
+    pub fn audio_to_copy(&self) -> (usize, u64) {
+        (
+            self.copies.len(),
+            self.copies
+                .values()
+                .map(|copy| copy.bytes)
+                .fold(0, u64::saturating_add),
+        )
+    }
+
+    /// Cues and loops that will be added to newly copied tracks.
+    pub fn new_audio_marks(&self) -> impl Iterator<Item = (&str, &[PositionMark])> {
+        self.copies
+            .values()
+            .filter(|copy| !copy.marks.is_empty())
+            .map(|copy| {
+                (
+                    copy.metadata.title.as_deref().unwrap_or("USB track"),
+                    copy.marks.as_slice(),
+                )
+            })
     }
 }
 
@@ -298,6 +350,8 @@ pub fn preview_usb_playlist(
             choice.format.label(),
             choice.id,
         )),
+        layout: snapshot.layout,
+        copies: BTreeMap::new(),
         matched: HashMap::new(),
     };
     let mut matcher = MediaMatcher::new(conn.as_mut())?;
@@ -317,7 +371,8 @@ pub fn preview_usb_playlist(
             .as_ref()
             .cloned()
             .unwrap_or_else(|_| track.path.clone());
-        let (catalog_id, link) = match audio.map(|audio| matcher.find(audio)) {
+        let mut copy = None;
+        let (catalog_id, link) = match audio.as_ref().map(|audio| matcher.find(audio.clone())) {
             Ok(MediaMatch::Exact(media, fingerprint)) => {
                 let id = media.id;
                 review.matched.insert(id, (media, fingerprint));
@@ -338,7 +393,53 @@ pub fn preview_usb_playlist(
                 }
                 (Some(id), UsbPlaylistLink::Matched)
             }
-            Ok(MediaMatch::Unlinked) => (None, UsbPlaylistLink::NoCatalogMatch),
+            Ok(MediaMatch::Unlinked)
+                if !crate::catalog::native::can_decode_audio(&display_path) =>
+            {
+                (None, UsbPlaylistLink::UnsupportedAudio)
+            }
+            Ok(MediaMatch::Unlinked) => {
+                let (marks, analysis_issue) = track_marks(
+                    &browse.root,
+                    snapshot.layout,
+                    &track,
+                    modern_cues.remove(&device_id).unwrap_or_default(),
+                );
+                review.analysis_issues += usize::from(analysis_issue);
+                if let (Ok(digest), Ok(metadata)) =
+                    (read_fingerprint(&display_path), display_path.metadata())
+                {
+                    let grid =
+                        fixed_usb_grid(&browse.root, snapshot.layout, &track).unwrap_or_default();
+                    use std::collections::btree_map::Entry;
+                    match review.copies.entry(digest) {
+                        Entry::Vacant(entry) => {
+                            entry.insert(UsbAudioCopy {
+                                device_path: track.path.clone(),
+                                metadata: track,
+                                marks,
+                                grid,
+                                bytes: metadata.len(),
+                            });
+                            copy = Some(digest);
+                        }
+                        Entry::Occupied(entry) if entry.get().matches(&track, &marks, &grid) => {
+                            copy = Some(digest);
+                        }
+                        Entry::Occupied(_) => {
+                            review.analysis_issues += 1;
+                        }
+                    }
+                    let link = if copy.is_some() {
+                        UsbPlaylistLink::NoCatalogMatch
+                    } else {
+                        UsbPlaylistLink::ConflictingUsbAudio
+                    };
+                    (None, link)
+                } else {
+                    (None, UsbPlaylistLink::MissingAudio)
+                }
+            }
             Ok(MediaMatch::Ambiguous) => (None, UsbPlaylistLink::AmbiguousCatalogMatch),
             Ok(MediaMatch::Unreadable) | Err(_) => (None, UsbPlaylistLink::MissingAudio),
         };
@@ -349,6 +450,7 @@ pub fn preview_usb_playlist(
                 path: Some(display_path),
                 link,
                 catalog_id,
+                copy,
             },
         );
     }
@@ -361,6 +463,7 @@ pub fn preview_usb_playlist(
                 path: None,
                 link: UsbPlaylistLink::MissingDeviceTrack,
                 catalog_id: None,
+                copy: None,
             })
     }));
     if let Some(connection) = conn.as_mut() {
@@ -445,20 +548,187 @@ fn track_marks(
     }
 }
 
+fn fixed_usb_grid(root: &Path, layout: &str, track: &Track) -> Option<Vec<GridAnchor>> {
+    let path = rooted_file(root, track.analysis_data_path.as_deref()?, layout, false).ok()?;
+    let mut analysis = Anlz::load(path).ok()?;
+    let grid = analysis.get_beat_grid().ok()??;
+    let first = grid.beats.first()?;
+    if first.tempo == 0 || !(1..=4).contains(&first.beat_number) {
+        return None;
+    }
+    let interval_ms = 6_000_000.0 / f64::from(first.tempo);
+    if grid.beats.iter().enumerate().any(|(index, beat)| {
+        let measured = f64::from(beat.time) - f64::from(first.time);
+        let beat_number = (usize::from(first.beat_number) - 1 + index) % 4 + 1;
+        beat.tempo != first.tempo
+            || usize::from(beat.beat_number) != beat_number
+            || (measured - index as f64 * interval_ms).abs() > 2.0
+    }) {
+        return None;
+    }
+    Some(vec![GridAnchor {
+        start_us: (i64::from(first.time) + i64::from(grid.grid_offset())) * 1_000,
+        bpm: f64::from(first.tempo) / 100.0,
+        meter: "4/4".into(),
+        beat: i64::from(first.beat_number),
+    }])
+}
+
+impl UsbAudioCopy {
+    fn matches(&self, track: &Track, marks: &[PositionMark], grid: &[GridAnchor]) -> bool {
+        let existing = &self.metadata;
+        self.marks == marks
+            && self.grid == grid
+            && existing.title == track.title
+            && existing.artist == track.artist
+            && existing.album == track.album
+            && existing.genre == track.genre
+            && existing.commnt == track.commnt
+            && existing.rating == track.rating
+    }
+
+    fn catalog_track(&self, path: &Path) -> Result<ImportedTrack> {
+        let location =
+            url::Url::from_file_path(path).map_err(|()| invalid("Invalid audio destination"))?;
+        let track = &self.metadata;
+        Ok(ImportedTrack {
+            title: Some(track_title(track)),
+            artist: track.artist.clone(),
+            album: track.album.clone(),
+            genre: track.genre.clone(),
+            comment: track.commnt.clone(),
+            rating: track.rating.filter(|rating| (1..=5).contains(rating)),
+            location: location.into(),
+            local_path: Some(path.to_owned()),
+            position_marks: self.marks.clone(),
+            grid_anchors: self.grid.clone(),
+        })
+    }
+}
+
+struct StagedAudio {
+    destination: PathBuf,
+    pending: RefCell<Option<tempfile::NamedTempFile>>,
+}
+
+impl StagedAudio {
+    fn copy_from(source: &Path, folder: &Path, key: &str, digest: &[u8; 32]) -> Result<Self> {
+        let extension = source
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .filter(|ext| {
+                !ext.is_empty() && ext.len() <= 8 && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .ok_or_else(|| invalid("USB audio is missing a usable file extension"))?
+            .to_ascii_lowercase();
+        let destination = folder.join(format!("{key}.{extension}"));
+        let pending = if existing_verified_copy(&destination, digest)? {
+            if read_fingerprint(source)? != *digest {
+                return Err(invalid("USB audio changed. Review the playlist again.").into());
+            }
+            None
+        } else {
+            let mut pending = tempfile::Builder::new()
+                .prefix(".wavebox-usb-")
+                .suffix(&format!(".{extension}"))
+                .tempfile_in(folder)?;
+            io::copy(&mut File::open(source)?, pending.as_file_mut())?;
+            pending.as_file().sync_all()?;
+            if read_fingerprint(pending.path())? != *digest {
+                return Err(invalid("USB audio changed. Review the playlist again.").into());
+            }
+            Some(pending)
+        };
+        Ok(Self {
+            destination,
+            pending: RefCell::new(pending),
+        })
+    }
+
+    fn publish(&self, digest: &[u8; 32]) -> Result<()> {
+        if let Some(pending) = self.pending.borrow_mut().take() {
+            match pending.persist_noclobber(&self.destination) {
+                Ok(_) => {
+                    #[cfg(unix)]
+                    File::open(
+                        self.destination
+                            .parent()
+                            .ok_or("Missing audio destination folder")?,
+                    )?
+                    .sync_all()?;
+                }
+                Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.error.into()),
+            }
+        }
+        if !existing_verified_copy(&self.destination, digest)? {
+            return Err(invalid("The verified audio copy disappeared").into());
+        }
+        Ok(())
+    }
+}
+
+fn existing_verified_copy(path: &Path, digest: &[u8; 32]) -> Result<bool> {
+    match path.symlink_metadata() {
+        Ok(metadata) if metadata.is_file() && &read_fingerprint(path)? == digest => Ok(true),
+        Ok(_) => Err(invalid(format!(
+            "Choose another folder. {} already exists with different contents",
+            path.display()
+        ))
+        .into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Apply a complete playlist and the reviewed preparation edits in one catalog transaction.
 pub fn import_usb_playlist(
     review: &UsbPlaylistReview,
     replace_conflicting_hot_cues: bool,
 ) -> Result<DeviceImportReport> {
-    let tracks = review
-        .entries
-        .iter()
-        .map(|entry| entry.catalog_id)
-        .collect::<Option<Vec<_>>>()
-        .ok_or("Link every USB track to one local catalog track before importing")?;
+    import_reviewed_playlist(review, replace_conflicting_hot_cues, None)
+}
+
+/// Import a reviewed playlist, copying unmatched media into the selected folder.
+pub fn import_usb_playlist_with_audio(
+    review: &UsbPlaylistReview,
+    replace_conflicting_hot_cues: bool,
+    folder: &Path,
+) -> Result<DeviceImportReport> {
+    import_reviewed_playlist(review, replace_conflicting_hot_cues, Some(folder))
+}
+
+fn import_reviewed_playlist(
+    review: &UsbPlaylistReview,
+    replace_conflicting_hot_cues: bool,
+    folder: Option<&Path>,
+) -> Result<DeviceImportReport> {
+    if !review.can_import() && (folder.is_none() || !review.can_import_with_audio()) {
+        return Err(invalid("Resolve every USB track before importing the playlist").into());
+    }
     if catalog_outside_usb(&review.root, &review.catalog)? != review.catalog {
         return Err(invalid("The catalog path changed. Review the USB playlist again.").into());
     }
+
+    let mut staged = Vec::new();
+    if let Some(folder) = folder
+        && !review.copies.is_empty()
+    {
+        let folder = folder.canonicalize()?;
+        if !folder.is_dir() || folder.starts_with(&review.root) {
+            return Err(invalid("Choose an audio folder outside the source USB").into());
+        }
+        for (digest, copy) in &review.copies {
+            let audio = rooted_file(&review.root, &copy.device_path, review.layout, true)?;
+            let key = digest
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let audio = StagedAudio::copy_from(&audio, &folder, &key, digest)?;
+            staged.push((digest, key, copy, audio));
+        }
+    }
+
     write_catalog(&review.catalog, |connection| {
         for (media, digest) in review.matched.values() {
             let path = media
@@ -479,12 +749,53 @@ pub fn import_usb_playlist(
         let mut path = vec!["USB Playlists".to_owned()];
         path.extend(review.path.iter().cloned());
         let playlist = import_playlist_id(connection, source, &path)?;
-        replace_playlist_entries(connection, playlist, tracks.iter().copied())?;
         let mut report = DeviceImportReport {
             playlist_ids: vec![playlist],
-            plays: tracks.len(),
+            plays: review.entries.len(),
             ..DeviceImportReport::default()
         };
+        let mut copied = HashMap::new();
+        if !staged.is_empty() {
+            ensure_source_metadata(connection)?;
+            let source = import_source(connection, Path::new("wavebox-usb-audio"))?;
+            let mut matcher = MediaMatcher::new(Some(connection))?;
+            for (digest, key, copy, audio) in &staged {
+                let id = match matcher.match_fingerprint(copy.bytes, **digest) {
+                    MediaMatch::Exact(media, _)
+                        if media.local_path.as_deref().map(Path::new)
+                            == Some(audio.destination.as_path()) =>
+                    {
+                        media.id
+                    }
+                    MediaMatch::Unlinked => {
+                        let track = copy.catalog_track(&audio.destination)?;
+                        report.added_marks += track.position_marks.len();
+                        refresh_track(connection, source, key, &track)?
+                    }
+                    _ => {
+                        return Err(invalid(
+                            "Catalog audio matches changed. Review the USB playlist again.",
+                        )
+                        .into());
+                    }
+                };
+                copied.insert(**digest, id);
+            }
+            for (digest, _, _, audio) in &staged {
+                audio.publish(digest)?;
+            }
+        }
+        let tracks = review
+            .entries
+            .iter()
+            .map(|entry| {
+                entry
+                    .catalog_id
+                    .or_else(|| entry.copy.and_then(|hash| copied.get(&hash).copied()))
+            })
+            .collect::<Option<Vec<_>>>()
+            .ok_or("Missing reviewed audio")?;
+        replace_playlist_entries(connection, playlist, tracks)?;
         for edits in &review.cues {
             apply_reviewed_marks(
                 connection,

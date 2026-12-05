@@ -4,6 +4,7 @@ mod marks;
 mod meter;
 mod mixer;
 mod pitch;
+mod rehearsal;
 mod sync;
 
 use std::{sync::Arc, time::Instant};
@@ -134,6 +135,15 @@ impl Default for Channel {
 }
 
 impl Channel {
+    fn apply_auto_gain(&self, enabled: bool) {
+        let gain = self
+            .loaded
+            .as_ref()
+            .filter(|_| enabled)
+            .map_or(1.0, |loaded| loaded.audio.auto_gain());
+        self.transport.set_auto_gain(gain);
+    }
+
     fn allow_load(&mut self) -> bool {
         if self.transport.is_playing() {
             self.error = Some("Pause deck before loading".into());
@@ -149,12 +159,14 @@ pub(super) struct Performance {
     pub target: Side,
     channels: [Channel; 2],
     crossfader: f32,
+    auto_gain: bool,
     master: Level,
     sync_master: Option<Side>,
     drag: Option<MixerDrag>,
     filter_click: Option<Side>,
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
+    rehearsal: rehearsal::Rehearsal,
 }
 
 impl Default for Performance {
@@ -164,12 +176,14 @@ impl Default for Performance {
             target: Side::A,
             channels: std::array::from_fn(|_| Channel::default()),
             crossfader: 0.5,
+            auto_gain: false,
             master: Level::default(),
             sync_master: None,
             drag: None,
             filter_click: None,
             bending: None,
             output_error: None,
+            rehearsal: rehearsal::Rehearsal::default(),
         };
         performance.update_volumes();
         performance
@@ -193,6 +207,7 @@ impl Performance {
     }
 
     pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
+        self.cancel_rehearsal();
         let channel = &mut self.channels[side as usize];
         Some(WaveDeckAudio {
             audio: &channel.loaded.as_ref()?.audio,
@@ -247,7 +262,15 @@ impl Performance {
         }
     }
 
+    fn set_auto_gain(&mut self, enabled: bool) {
+        self.auto_gain = enabled;
+        for channel in &self.channels {
+            channel.apply_auto_gain(enabled);
+        }
+    }
+
     pub fn park(&mut self) {
+        self.cancel_rehearsal();
         self.cancel_interaction();
         self.release_all_sync();
         self.master = Level::default();
@@ -303,6 +326,7 @@ impl Performance {
         if !self.channels[side as usize].allow_load() {
             return false;
         }
+        self.cancel_rehearsal();
         self.update_sync_preparation(side);
         if self.bending.is_some_and(|(deck, _)| deck == side) {
             self.release_bend();
@@ -324,6 +348,7 @@ impl Performance {
             audio,
             preparation,
         });
+        channel.apply_auto_gain(self.auto_gain);
         channel.error = None;
         self.update_sync_preparation(side);
         true
@@ -506,11 +531,20 @@ impl PreviewDeck {
     }
 
     pub(super) fn load_performance(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.load_performance_track(side, self.selected_track(), cx);
+    }
+
+    pub(super) fn load_performance_track(
+        &mut self,
+        side: Side,
+        track: Option<TrackRow>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.performance.active {
             return;
         }
         self.performance.target = side;
-        let Some(track) = self.selected_track() else {
+        let Some(track) = track else {
             cx.notify();
             return;
         };
@@ -753,6 +787,7 @@ impl PreviewDeck {
                     .child(self.render_mixer(cx))
                     .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
             )
+            .child(self.render_rehearsal(cx))
             .when_some(self.performance.output_error.clone(), |panel, error| {
                 panel.child(
                     div()
@@ -1448,5 +1483,84 @@ mod tests {
         assert_eq!(mix_gains([1.0, 0.75], 0.0), [1.0, 0.0]);
         assert_eq!(mix_gains([1.0, 0.75], 0.5), [0.5, 0.375]);
         assert_eq!(mix_gains([1.0, 0.75], 1.0), [0.0, 0.75]);
+    }
+
+    #[test]
+    fn auto_gain_levels_loaded_tracks_and_preserves_manual_trim() {
+        use rodio::nz;
+
+        let dir = tempfile::tempdir().unwrap();
+        let audio = |name: &str, sample: f32| {
+            let path = dir.path().join(name);
+            let mut writer = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 2,
+                    sample_rate: 48_000,
+                    bits_per_sample: 32,
+                    sample_format: hound::SampleFormat::Float,
+                },
+            )
+            .unwrap();
+            for _ in 0..4_800 {
+                writer.write_sample(sample).unwrap();
+                writer.write_sample(-sample).unwrap();
+            }
+            writer.finalize().unwrap();
+            PreviewAudio::from_file(&path).unwrap()
+        };
+        let mut performance = Performance::default();
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(2), nz!(48_000));
+        let mut output = super::super::audio::AudioOutput::with_test_mixer(mixer);
+        let mut rendered = |frames: usize| {
+            samples.by_ref().take((frames - 1) * 2).for_each(drop);
+            [samples.next().unwrap(), samples.next().unwrap()]
+        };
+        let fixture = crate::fixture::FIXTURE_TRACKS[0];
+        let expected = |frame: [f32; 2], level: f32| {
+            assert!((frame[0] - level).abs() < 1e-6, "{frame:?} != {level}");
+            assert!((frame[1] + level).abs() < 1e-6, "{frame:?} != -{level}");
+        };
+
+        performance.set_fader(Fader::Crossfader, 0.0);
+        performance.set_fader(Fader::Gain(Side::A), 0.5);
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::fixture(fixture),
+            audio("quiet.wav", 0.04),
+            None,
+        ));
+        let channel = &mut performance.channels[0];
+        channel
+            .transport
+            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        expected(rendered(1), 0.02);
+
+        performance.set_auto_gain(true);
+        let [left, right] = rendered(300);
+        assert!(left > 0.03 && left < 0.06 && (left + right).abs() < 1e-6);
+        expected(rendered(400), 0.06294627);
+        assert_eq!(performance.channels[0].transport.frame(), 701);
+        performance.set_auto_gain(false);
+        expected(rendered(700), 0.02);
+
+        performance.set_auto_gain(true);
+        performance.set_fader(Fader::Crossfader, 1.0);
+        expected(rendered(300), 0.0);
+        assert!(performance.replace_track(
+            Side::B,
+            TrackRow::fixture(fixture),
+            audio("hot.wav", 0.7),
+            None,
+        ));
+        let channel = &mut performance.channels[1];
+        channel
+            .transport
+            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        expected(rendered(1), 0.12589254);
+        performance.set_auto_gain(false);
+        expected(rendered(700), 0.7);
     }
 }

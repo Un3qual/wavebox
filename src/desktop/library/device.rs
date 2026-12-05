@@ -5,7 +5,7 @@ use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 use crate::{
     DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbPlaylistLink, UsbPlaylistReview,
     UsbPlaylists, browse_usb_playlists, catalog_playlists, import_usb_device, import_usb_playlist,
-    inspect_usb_device, preview_usb_playlist,
+    import_usb_playlist_with_audio, inspect_usb_device, preview_usb_playlist,
 };
 
 use super::PreviewDeck;
@@ -64,12 +64,23 @@ impl DeviceMode {
                 review.unmatched_tracks, review.missing_analysis
             ),
             Self::Browse(_) => "Choose a playlist to review".into(),
-            Self::Playlist(_, review) => format!(
-                "{} · {} entries · {} analysis issues",
-                review.format.label(),
-                review.entries().len(),
-                review.analysis_issues,
-            ),
+            Self::Playlist(_, review) => {
+                let (copies, bytes) = review.audio_to_copy();
+                let transfer = if copies == 0 {
+                    String::new()
+                } else {
+                    format!(
+                        " · {copies} files to copy · {:.1} MiB",
+                        bytes as f64 / 1_048_576.0
+                    )
+                };
+                format!(
+                    "{} · {} entries{transfer} · {} analysis issues",
+                    review.format.label(),
+                    review.entries().len(),
+                    review.analysis_issues,
+                )
+            }
         }
     }
 }
@@ -166,20 +177,10 @@ impl DeviceView {
     }
 
     fn playlist(browse: Arc<UsbPlaylists>, review: UsbPlaylistReview) -> Self {
-        let can_import = review.can_import();
+        let can_import = review.can_import_with_audio();
         let mut lines = Vec::new();
         if !can_import {
             lines.push(Line::section("Link every entry before importing".into()));
-            if review
-                .entries()
-                .iter()
-                .any(|entry| entry.link == UsbPlaylistLink::NoCatalogMatch)
-            {
-                lines.push(Line::text(
-                    "Add a local copy of the audio to Wavebox, then review the playlist again."
-                        .into(),
-                ));
-            }
             if review
                 .entries()
                 .iter()
@@ -194,10 +195,14 @@ impl DeviceView {
         for (index, entry) in review.entries().iter().enumerate() {
             let status = match entry.link {
                 UsbPlaylistLink::Matched => "",
-                UsbPlaylistLink::NoCatalogMatch => " · No exact catalog match",
+                UsbPlaylistLink::NoCatalogMatch => " · Copy from USB",
                 UsbPlaylistLink::AmbiguousCatalogMatch => " · Multiple exact catalog matches",
                 UsbPlaylistLink::MissingAudio => " · USB audio unavailable",
                 UsbPlaylistLink::MissingDeviceTrack => " · USB track unavailable",
+                UsbPlaylistLink::UnsupportedAudio => " · Unsupported audio",
+                UsbPlaylistLink::ConflictingUsbAudio => {
+                    " · Identical USB audio has conflicting preparation or metadata"
+                }
             };
             lines.push(Line::text(format!(
                 "{}. {}{status}",
@@ -210,10 +215,18 @@ impl DeviceView {
                 lines.push(Line::text(path.display().to_string()));
             }
         }
-        if !review.cues.is_empty() {
+        if !review.cues.is_empty() || review.new_audio_marks().next().is_some() {
             lines.push(Line::section("Cues and loops".into()));
         }
         let (_, conflicts) = append_cue_lines(&mut lines, &review.cues);
+        for (title, marks) in review.new_audio_marks() {
+            lines.push(Line::section(title.to_owned()));
+            lines.extend(
+                marks
+                    .iter()
+                    .map(|mark| Line::text(format!("Add · {}", mark_label(mark)))),
+            );
+        }
         Self {
             review: DeviceMode::Playlist(browse, Arc::new(review)),
             lines,
@@ -408,6 +421,18 @@ impl PreviewDeck {
             DeviceMode::Browse(_) => return,
         };
         let playlist = matches!(review, DeviceMode::Playlist(..));
+        let chooser = match &review {
+            DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0 => {
+                Some(cx.prompt_for_paths(PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Copy USB audio into this folder".into()),
+                }))
+            }
+            _ => None,
+        };
+
         self.library.busy = true;
         self.library.message = Some(
             if playlist {
@@ -420,26 +445,43 @@ impl PreviewDeck {
         let replacements = device.replacements;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = match review {
-                        DeviceMode::History(review) => import_usb_device(&review, replacements),
-                        DeviceMode::Playlist(_, review) => {
-                            import_usb_playlist(&review, replacements)
-                        }
-                        DeviceMode::Browse(_) => return Err("Choose a USB playlist".into()),
-                    }?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        report,
-                        catalog_playlists(&catalog)?,
-                    ))
-                })
-                .await;
+            let result = async {
+                let folder = if let Some(chooser) = chooser {
+                    let choice = chooser
+                        .await
+                        .map_err(|error| error.to_string())?
+                        .map_err(|error| error.to_string())?;
+                    let Some(folder) = choice.and_then(|paths| paths.into_iter().next()) else {
+                        return Ok(None);
+                    };
+                    Some(folder)
+                } else {
+                    None
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        let report = match review {
+                            DeviceMode::History(review) => import_usb_device(&review, replacements),
+                            DeviceMode::Playlist(_, review) => match folder.as_deref() {
+                                Some(folder) => {
+                                    import_usb_playlist_with_audio(&review, replacements, folder)
+                                }
+                                None => import_usb_playlist(&review, replacements),
+                            },
+                            DeviceMode::Browse(_) => return Err("Choose a USB playlist".into()),
+                        }?;
+                        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
+                            report,
+                            catalog_playlists(&catalog)?,
+                        )))
+                    })
+                    .await
+            }
+            .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok((report, playlists)) => {
+                    Ok(Some((report, playlists))) => {
                         deck.library.playlists = playlists;
                         for (id, prep) in report.updated_tracks {
                             deck.show_saved_preparation(id, prep);
@@ -461,6 +503,7 @@ impl PreviewDeck {
                             report.added_marks, report.replaced_marks, report.skipped_conflicts
                         ));
                     }
+                    Ok(None) => deck.library.message = None,
                     Err(error) => {
                         deck.library.message = Some(format!("USB import failed: {error}"))
                     }
@@ -478,6 +521,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let playlist = matches!(device.review, DeviceMode::Playlist(..));
+        let needs_audio = matches!(&device.review, DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0);
         div()
             .flex()
             .flex_col()
@@ -529,7 +573,9 @@ impl PreviewDeck {
                         row.child(
                             header_button(
                                 "import-usb-matches",
-                                if playlist {
+                                if needs_audio {
+                                    "Copy audio and import…"
+                                } else if playlist {
                                     "Import playlist"
                                 } else {
                                     "Import matches"

@@ -19,8 +19,8 @@ mod playlist;
 pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
 pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
-    CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, export_catalog_tree,
-    preview_catalog_sync, preview_catalog_tree_sync, sync_catalog_playlist,
+    CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,
+    export_catalog_tree, preview_catalog_sync, preview_catalog_tree_sync, sync_catalog_playlist,
 };
 
 /// One catalog playlist or all playlists below a source-specific folder.

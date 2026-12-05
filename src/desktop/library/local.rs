@@ -8,7 +8,8 @@ use crate::catalog::{
     PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio,
     append_catalog_tracks, catalog_native_folders, catalog_playlists, create_native_folder,
     create_native_playlist_in, create_smart_playlist, move_playlist_entries,
-    organize_native_playlist, remove_playlist_entries, save_smart_playlist_rules,
+    organize_native_playlist, remove_playlist_entries, save_setlist_playlist,
+    save_smart_playlist_rules,
 };
 
 use super::{
@@ -42,6 +43,7 @@ impl Organizer {
 #[derive(Clone)]
 enum NameEdit {
     Playlist(Vec<String>),
+    SetQueue,
     SmartPlaylist {
         folder: Vec<String>,
         rules: SmartPlaylistRules,
@@ -97,6 +99,14 @@ impl PreviewDeck {
     pub(super) fn start_playlist_name(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let folder = self.library.organizer.selected_folder.clone();
         self.edit_name(NameEdit::Playlist(folder), String::new(), window, cx);
+    }
+
+    pub(super) fn start_queue_playlist_name(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.edit_name(NameEdit::SetQueue, String::new(), window, cx);
     }
 
     pub(in crate::desktop) fn start_smart_playlist_name(
@@ -171,6 +181,7 @@ impl PreviewDeck {
     pub(super) fn playlist_name_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let title = match &self.library.organizer.name_edit {
             Some(NameEdit::Playlist(folder)) => creation_label("New playlist", folder),
+            Some(NameEdit::SetQueue) => "Save set queue as playlist".into(),
             Some(NameEdit::SmartPlaylist { folder, .. }) => {
                 creation_label("New smart playlist", folder)
             }
@@ -180,7 +191,7 @@ impl PreviewDeck {
         };
         let submit = if matches!(
             self.library.organizer.name_edit,
-            Some(NameEdit::Rename { .. })
+            Some(NameEdit::Rename { .. } | NameEdit::SetQueue)
         ) {
             "Save"
         } else {
@@ -233,11 +244,17 @@ impl PreviewDeck {
         };
         let name = self.library.name.read(cx).text.clone();
         let active = self.library.playlist_id();
+        let queue_ids = matches!(edit, NameEdit::SetQueue).then(|| self.library.queue.track_ids());
         self.change_playlist(cx, move |catalog| {
             prepare_catalog(&catalog)?;
             match edit {
                 NameEdit::Playlist(folder) => Ok(Change::open(create_native_playlist_in(
                     &catalog, &name, &folder,
+                )?)),
+                NameEdit::SetQueue => Ok(Change::open(save_setlist_playlist(
+                    &catalog,
+                    &name,
+                    queue_ids.as_deref().unwrap_or_default(),
                 )?)),
                 NameEdit::SmartPlaylist { folder, rules } => Ok(Change::open(
                     create_smart_playlist(&catalog, &name, &folder, &rules)?,

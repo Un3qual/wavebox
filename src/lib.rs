@@ -23,8 +23,8 @@ pub use catalog::{
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};
 pub use export::{
-    CatalogSyncChanges, CatalogSyncPlan, export_catalog_playlist, managed::recover_managed_export,
-    preview_catalog_sync, sync_catalog_playlist,
+    CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,
+    managed::recover_managed_export, preview_catalog_sync, sync_catalog_playlist,
 };
 pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
@@ -42,8 +42,8 @@ pub use catalog::{
 pub use catalog::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
     UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_device, import_usb_playlist, inspect_usb_device,
-    preview_usb_playlist,
+    browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
+    inspect_usb_device, preview_usb_playlist,
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};

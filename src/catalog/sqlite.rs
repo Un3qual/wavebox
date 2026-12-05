@@ -267,6 +267,16 @@ pub(crate) fn catalog_metadata_rows(path: &Path, ids: &[i64]) -> Result<Vec<Cata
     })
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn catalog_track_by_id(path: &Path, id: i64) -> Result<Option<CatalogTrack>> {
+    let mut connection = open_read_only(path)?;
+    connection.transaction(|connection| {
+        let version = check_catalog(connection)?;
+        let id = super::duplicates::resolve_duplicate_id(connection, id)?;
+        Ok(catalog_rows_in(connection, &[id], version)?.pop())
+    })
+}
+
 fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
     let path = std::path::absolute(path)?;
     let file_name = path
