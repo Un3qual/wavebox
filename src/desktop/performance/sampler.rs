@@ -2,12 +2,12 @@ mod sequence;
 
 use std::{path::Path, time::Instant};
 
-use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
+use gpui::{Context, IntoElement, Task, div, prelude::*, px, rgb};
 use rodio::{Player, buffer::SamplesBuffer};
 
 use crate::catalog::{
     Result, catalog_track_by_id,
-    sampler::{PAD_COUNT, assign, read},
+    sampler::{BANK_COUNT, PAD_COUNT, assign, read},
 };
 
 use super::{
@@ -35,8 +35,8 @@ fn load_assignment(path: &Path, id: i64) -> Result<Assignment> {
     Ok(Assignment { title, clip })
 }
 
-fn restore(path: &Path) -> Result<[Option<Assignment>; PAD_COUNT]> {
-    Ok(read(path)?.map(|track| {
+fn restore(path: &Path, bank: usize) -> Result<[Option<Assignment>; PAD_COUNT]> {
+    Ok(read(path, bank)?.map(|track| {
         track.map(|id| {
             load_assignment(path, id).unwrap_or_else(|error| Assignment {
                 title: "Unavailable track".into(),
@@ -67,6 +67,9 @@ impl Pad {
 
 pub(super) struct Sampler {
     pads: [Pad; PAD_COUNT],
+    bank: usize,
+    bank_generation: usize,
+    bank_task: Option<Task<()>>,
     sequence: sequence::Sequencer,
     level: f32,
     pub(super) open: bool,
@@ -79,6 +82,9 @@ impl Default for Sampler {
     fn default() -> Self {
         Self {
             pads: Default::default(),
+            bank: 0,
+            bank_generation: 0,
+            bank_task: None,
             sequence: sequence::Sequencer::default(),
             level: 0.5,
             open: false,
@@ -90,6 +96,49 @@ impl Default for Sampler {
 }
 
 impl Sampler {
+    fn can_load_bank(&self, bank: usize) -> bool {
+        bank < BANK_COUNT
+            && (bank != self.bank || (!self.restored && !self.restoring))
+            && self.pads.iter().all(|pad| !pad.busy)
+    }
+
+    fn begin_bank_load(&mut self, bank: usize) -> Option<usize> {
+        if !self.can_load_bank(bank) {
+            return None;
+        }
+        self.park();
+        self.bank_task = None;
+        self.pads = Default::default();
+        self.bank = bank;
+        self.bank_generation = self.bank_generation.wrapping_add(1);
+        self.restored = false;
+        self.restoring = true;
+        self.message = None;
+        Some(self.bank_generation)
+    }
+
+    fn finish_bank_load(
+        &mut self,
+        generation: usize,
+        result: Result<[Option<Assignment>; PAD_COUNT]>,
+    ) -> bool {
+        if generation != self.bank_generation || !self.restoring {
+            return false;
+        }
+        self.bank_task = None;
+        self.restoring = false;
+        match result {
+            Ok(assignments) => {
+                self.restored = true;
+                for (pad, assignment) in self.pads.iter_mut().zip(assignments) {
+                    pad.assignment = assignment;
+                }
+            }
+            Err(error) => self.message = Some(format!("Could not read sampler bank: {error}")),
+        }
+        true
+    }
+
     pub(super) fn park(&mut self) {
         self.sequence.park();
         for pad in &mut self.pads {
@@ -123,34 +172,33 @@ impl PreviewDeck {
     fn toggle_sampler(&mut self, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
         sampler.open = !sampler.open;
-        if sampler.open && !sampler.restored && !sampler.restoring {
-            let catalog = self.library.path.clone();
-            sampler.restoring = true;
-            sampler.message = None;
-            cx.spawn(async move |view, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { restore(&catalog) })
-                    .await;
-                let _ = view.update(cx, |deck, cx| {
-                    let sampler = &mut deck.performance.sampler;
-                    sampler.restoring = false;
-                    match result {
-                        Ok(assignments) => {
-                            sampler.restored = true;
-                            for (pad, assignment) in sampler.pads.iter_mut().zip(assignments) {
-                                pad.assignment = assignment;
-                            }
-                        }
-                        Err(error) => {
-                            sampler.message = Some(format!("Could not read sampler: {error}"))
-                        }
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+        let bank = sampler.bank;
+        if sampler.open {
+            self.load_sampler_bank(bank, cx);
         }
+        cx.notify();
+    }
+
+    fn load_sampler_bank(&mut self, bank: usize, cx: &mut Context<Self>) {
+        let Some(generation) = self.performance.sampler.begin_bank_load(bank) else {
+            return;
+        };
+        let catalog = self.library.path.clone();
+        self.performance.sampler.bank_task = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { restore(&catalog, bank) })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                if deck
+                    .performance
+                    .sampler
+                    .finish_bank_load(generation, result)
+                {
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -167,6 +215,8 @@ impl PreviewDeck {
 
     fn assign_sampler_pad(&mut self, index: usize, track: Option<i64>, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
+        let bank = sampler.bank;
+        let generation = sampler.bank_generation;
         let pad = &mut sampler.pads[index];
         if !sampler.restored || pad.busy {
             return;
@@ -184,12 +234,15 @@ impl PreviewDeck {
                             format!("Could not decode {}: {error}", assignment.title)
                         })?;
                     }
-                    assign(&catalog, index, track)?;
+                    assign(&catalog, bank, index, track)?;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(assignment)
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 let sampler = &mut deck.performance.sampler;
+                if sampler.bank_generation != generation {
+                    return;
+                }
                 let pad = &mut sampler.pads[index];
                 pad.busy = false;
                 match result {
@@ -213,6 +266,9 @@ impl PreviewDeck {
     fn play_sampler_pad(&mut self, index: usize, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
         let pad = &mut sampler.pads[index];
+        if !sampler.restored || pad.busy {
+            return;
+        }
         let Some(Ok(clip)) = pad.assignment.as_ref().map(|assignment| &assignment.clip) else {
             return;
         };
@@ -251,14 +307,36 @@ impl PreviewDeck {
         let sampler = &self.performance.sampler;
         let has_selection = self.sampler_selection().is_some();
         let message = if sampler.restoring {
-            Some("Loading saved pads…".into())
+            Some(format!("Loading Bank {}…", sampler.bank + 1))
         } else {
             sampler.message.clone()
         };
+        let banks = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children((0..BANK_COUNT).map(|bank| {
+                let ready = sampler.can_load_bank(bank);
+                header_button(("sampler-bank", bank), format!("Bank {}", bank + 1))
+                    .h_6()
+                    .px_1p5()
+                    .text_xs()
+                    .flex_none()
+                    .when(sampler.bank == bank, |button| button.bg(rgb(SELECTED)))
+                    .when(!ready && sampler.bank != bank, |button| {
+                        button.opacity(0.45)
+                    })
+                    .when(ready, |button| {
+                        button.on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.load_sampler_bank(bank, cx);
+                        }))
+                    })
+            }));
         let controls = div()
             .flex()
             .items_center()
             .gap_2()
+            .child(banks)
             .child(div().text_xs().text_color(rgb(MUTED)).child("Level"))
             .child(
                 div()
@@ -416,4 +494,40 @@ fn pad_button(
         .when(enabled, |button| {
             button.on_click(cx.listener(move |deck, _, _, cx| on_click(deck, cx)))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_banks_stops_pads_and_discards_a_late_load() {
+        let mut sampler = Sampler::default();
+        let (voice, _source) = Player::new();
+        sampler.pads[0].voice = Some(voice);
+        sampler.pads[0].busy = true;
+        assert!(sampler.begin_bank_load(1).is_none());
+        assert!(sampler.pads[0].voice.is_some());
+        sampler.pads[0].busy = false;
+        let second_bank = sampler.begin_bank_load(1).unwrap();
+        let fourth_bank = sampler.begin_bank_load(3).unwrap();
+        assert!(sampler.pads[0].voice.is_none());
+        assert!(!sampler.finish_bank_load(second_bank, Err("Old bank failed".into())));
+        assert!(!sampler.finish_bank_load(second_bank, Ok(std::array::from_fn(|_| None))));
+        assert!(sampler.restoring);
+        assert!(sampler.message.is_none());
+        let mut pads = std::array::from_fn(|_| None);
+        pads[0] = Some(Assignment {
+            title: "Fourth bank clip".into(),
+            clip: Err("fixture".into()),
+        });
+        assert!(sampler.finish_bank_load(fourth_bank, Ok(pads)));
+        assert_eq!(
+            sampler.pads[0].assignment.as_ref().unwrap().title,
+            "Fourth bank clip"
+        );
+        assert_eq!(sampler.bank, 3);
+        assert!(sampler.restored);
+        assert!(!sampler.restoring);
+    }
 }

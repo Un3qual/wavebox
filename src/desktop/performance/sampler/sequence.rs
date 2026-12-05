@@ -147,6 +147,9 @@ impl PreviewDeck {
     }
 
     fn toggle_pattern_capture(&mut self, cx: &mut Context<Self>) {
+        if !self.performance.sampler.restored {
+            return;
+        }
         let sequence = &mut self.performance.sampler.sequence;
         if sequence.catalog_busy {
             return;
@@ -295,7 +298,7 @@ impl PreviewDeck {
                         .child(pad_button(
                             "pattern-play",
                             if playing { "Stop" } else { "Play" },
-                            "Loop the current pattern through the sampler",
+                            "Loop the current pattern using pads in the active bank",
                             playing || (sampler.restored && used && editable),
                             |deck, cx| deck.toggle_pattern_playback(cx),
                             cx,

@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use diesel::{
-    OptionalExtension, QueryableByName, RunQueryDsl,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
     sql_types::{BigInt, Binary},
@@ -11,10 +11,12 @@ use diesel::{
 
 use super::{
     Result, invalid,
+    metadata::table_exists,
     sqlite::{Id, open_read_only, update_catalog},
 };
 
 pub(crate) const PAD_COUNT: usize = 4;
+pub(crate) const BANK_COUNT: usize = 4;
 
 #[derive(QueryableByName)]
 struct Assignment {
@@ -24,50 +26,48 @@ struct Assignment {
     track_id: i64,
 }
 
-pub(crate) fn read(path: &Path) -> Result<[Option<i64>; PAD_COUNT]> {
+pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<i64>; PAD_COUNT]> {
+    let bank = bank_index(bank)?;
     let mut pads = [None; PAD_COUNT];
     if !path.try_exists()? {
         return Ok(pads);
     }
-    let connection = &mut open_read_only(path)?;
-    let exists = sql_query(
-        "SELECT EXISTS(
-            SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sampler_pads'
-        ) AS id",
-    )
-    .get_result::<Id>(connection)?;
-    if exists.id != 0 {
-        for assignment in
+    open_read_only(path)?.transaction(|connection| {
+        let assignments = if table_exists(connection, "sampler_bank_pads")? {
+            sql_query("SELECT pad, track_id FROM sampler_bank_pads WHERE bank = ?")
+                .bind::<BigInt, _>(bank)
+                .load::<Assignment>(connection)?
+        } else if bank == 0 && table_exists(connection, "sampler_pads")? {
             sql_query("SELECT pad, track_id FROM sampler_pads").load::<Assignment>(connection)?
-        {
+        } else {
+            return Ok(pads);
+        };
+        for assignment in assignments {
             let slot = pads
                 .get_mut(usize::try_from(assignment.pad)?)
                 .ok_or_else(|| invalid("Invalid sampler pad in catalog"))?;
             *slot = Some(assignment.track_id);
         }
-    }
-    Ok(pads)
+        Ok(pads)
+    })
 }
 
-pub(crate) fn assign(path: &Path, pad: usize, track_id: Option<i64>) -> Result<()> {
+pub(crate) fn assign(path: &Path, bank: usize, pad: usize, track_id: Option<i64>) -> Result<()> {
+    let bank = bank_index(bank)?;
     if pad >= PAD_COUNT {
         return Err(invalid("Invalid sampler pad").into());
     }
     let pad = i64::try_from(pad)?;
     update_catalog(path, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS sampler_pads (
-                pad INTEGER PRIMARY KEY CHECK (pad BETWEEN 0 AND 3),
-                track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE
-            )",
-        )?;
+        ensure_bank_table(connection)?;
         if let Some(track_id) = track_id {
             let track_id = super::duplicates::resolve_duplicate_id(connection, track_id)?;
             let changed = sql_query(
-                "INSERT INTO sampler_pads (pad, track_id)
-                 SELECT ?, id FROM tracks WHERE id = ? AND local_path IS NOT NULL
-                 ON CONFLICT (pad) DO UPDATE SET track_id = excluded.track_id",
+                "INSERT INTO sampler_bank_pads (bank, pad, track_id)
+                 SELECT ?, ?, id FROM tracks WHERE id = ? AND local_path IS NOT NULL
+                 ON CONFLICT (bank, pad) DO UPDATE SET track_id = excluded.track_id",
             )
+            .bind::<BigInt, _>(bank)
             .bind::<BigInt, _>(pad)
             .bind::<BigInt, _>(track_id)
             .execute(connection)?;
@@ -75,12 +75,39 @@ pub(crate) fn assign(path: &Path, pad: usize, track_id: Option<i64>) -> Result<(
                 return Err(invalid("Sampler pads require a local catalog track").into());
             }
         } else {
-            sql_query("DELETE FROM sampler_pads WHERE pad = ?")
+            sql_query("DELETE FROM sampler_bank_pads WHERE bank = ? AND pad = ?")
+                .bind::<BigInt, _>(bank)
                 .bind::<BigInt, _>(pad)
                 .execute(connection)?;
         }
         Ok(())
     })
+}
+
+fn bank_index(bank: usize) -> Result<i64> {
+    if bank >= BANK_COUNT {
+        return Err(invalid("Invalid sampler bank").into());
+    }
+    Ok(i64::try_from(bank)?)
+}
+
+fn ensure_bank_table(connection: &mut SqliteConnection) -> Result<()> {
+    if table_exists(connection, "sampler_bank_pads")? {
+        return Ok(());
+    }
+    connection.batch_execute(
+        "CREATE TABLE sampler_bank_pads (
+            bank INTEGER NOT NULL CHECK (bank BETWEEN 0 AND 3),
+            pad INTEGER NOT NULL CHECK (pad BETWEEN 0 AND 3),
+            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+            PRIMARY KEY (bank, pad)
+        )",
+    )?;
+    if table_exists(connection, "sampler_pads")? {
+        sql_query("INSERT INTO sampler_bank_pads (bank, pad, track_id) SELECT 0, pad, track_id FROM sampler_pads")
+            .execute(connection)?;
+    }
+    Ok(())
 }
 
 pub(crate) const PATTERN_SLOTS: usize = 4;
@@ -243,12 +270,28 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(read(&path).unwrap(), [None; 4]);
-        assign(&path, 0, Some(11)).unwrap();
-        assign(&path, 3, Some(11)).unwrap();
-        assert_eq!(read(&path).unwrap(), [Some(11), None, None, Some(11)]);
-        assert!(assign(&path, 0, Some(99)).is_err());
-        assign(&path, 3, None).unwrap();
-        assert_eq!(read(&path).unwrap(), [Some(11), None, None, None]);
+        assert_eq!(read(&path, 0).unwrap(), [None; 4]);
+        update_catalog(&path, |connection| {
+            connection.batch_execute(
+                "CREATE TABLE sampler_pads (pad INTEGER PRIMARY KEY, track_id INTEGER NOT NULL REFERENCES tracks(id));
+                 INSERT INTO sampler_pads VALUES (0, 11), (3, 11);",
+            )?;
+            Ok(())
+        }).unwrap();
+
+        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, Some(11)]);
+        assert_eq!(read(&path, 1).unwrap(), [None; 4]);
+        assert!(assign(&path, 1, 0, Some(99)).is_err());
+        assign(&path, 1, 0, Some(11)).unwrap();
+        assign(&path, 3, 3, Some(11)).unwrap();
+        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, Some(11)]);
+        assert_eq!(read(&path, 1).unwrap(), [Some(11), None, None, None]);
+        assert_eq!(read(&path, 2).unwrap(), [None; 4]);
+        assert_eq!(read(&path, 3).unwrap(), [None, None, None, Some(11)]);
+        assign(&path, 0, 3, None).unwrap();
+        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, None]);
+        assert_eq!(read(&path, 3).unwrap(), [None, None, None, Some(11)]);
+        assert!(read(&path, 4).is_err());
+        assert!(assign(&path, 4, 0, None).is_err());
     }
 }

@@ -128,7 +128,7 @@ The priority is local library management, set preparation, USB and SD export, an
 
 ### 6. Advanced performance and effects
 
-- Performance includes four one-shot sampler pads with catalog-backed assignments. Clips mix into the master and WAV recording. [Sampler checks](superpowers/plans/2026-12-04-wavebox-parity-local-workflows.md#performance)
+- Performance includes four banks of four one-shot sampler pads with catalog-backed assignments. Clips mix into the master and WAV recording. [Sampler controls](superpowers/plans/2026-12-04-wavebox-sampler-sequences-and-device-controls.md#performance)
 
 - Automix runs the Set Queue on A and B with ordered playback and short crossfades. A manual transport or fader action returns control to the DJ. [Automix](superpowers/plans/2026-12-04-wavebox-parity-performance-and-portability.md#performance)
 - Automix also supports repeat and shuffle. Saved mix points set the start of a pair's transition and the incoming playhead. [Automix order and mix points](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#automix)

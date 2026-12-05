@@ -11,12 +11,16 @@ across the catalog. Track search and ordinary filters refine the list.
 
 ## Performance
 
+Open **Sampler** to choose one of four banks. Each bank has four pads
+and keeps its own catalog track assignments. Existing assignments appear
+in Bank 1. Changing banks stops active samples and sequence playback.
+
 Open **Sampler → Sequence**, choose 60–200 BPM, and arm **Record**.
 The first pad hit starts a four-beat bar. Pad taps are quantized to
 16 steps and capture ends after the bar. **Play** loops the pattern,
 using the audio sample clock for event placement. Choose one of four
-catalog slots to **Save** or **Recall**. Patterns use the current clips
-in their recorded pad numbers. Sequenced playback mixes into the master
+catalog slots to **Save** or **Recall**. Patterns use the current bank's
+clips in their recorded pad numbers. Sequenced playback mixes into the master
 and WAV recording.
 
 ## Hardware
@@ -65,7 +69,14 @@ client independently of the first physical RX3 run.
   pad, saved it to slot 1, and played the pattern. The master meter
   showed the sequenced signal, and the catalog retained the saved hit
   and its 120 BPM tempo after quitting.
+- The macOS desktop opened the existing Élan assignment in Bank 1,
+  saved Finale to the same pad in Bank 2, and played the existing
+  pattern through Bank 2. Switching to Bank 1 stopped playback
+  and restored the Élan pad. The catalog retained both assignments and
+  the original pattern after quitting.
 - The locked workspace passed 113 headless and 229 desktop tests on
   macOS. Formatting and strict desktop Clippy passed. Opt-in hardware
   protocol checks use a disposable virtual MIDI output and a UDP
   loopback sender.
+- The sampler bank build passed 115 headless and 241 desktop tests.
+  Strict Clippy, formatting, and both opt-in protocol tests passed.
