@@ -30,6 +30,8 @@ mod rekordbox_xml;
 pub(crate) mod sampler;
 mod smart;
 mod sqlite;
+#[cfg(feature = "desktop")]
+pub(crate) mod structure;
 mod track_color;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod usb_preferences;

@@ -46,6 +46,30 @@ selected hot or memory cue’s label and palette color.
 Catalog tests cover lock persistence, skipped analysis, and the
 supported cue palette, labels, and saved loops in both USB formats.
 
+In **Preferences**, enable **BPM**, **Key**, or both under **Analyze
+after import**. Analysis fills missing values for the imported local
+tracks and skips tracks protected by **Analysis Lock**.
+
+In **Dual Player**, turn on **Link movement** to move both waveforms
+by the same amount of track time and jump by the same beat count
+on each deck’s grid. **Play both** and **Pause both** are available
+with either link setting.
+
+In **Preparation → Phrases**, review 32-beat guides based on the current
+beatgrid. **Import labels…** accepts UTF-8 text with three tab-separated
+columns per row. Enter the start and end in seconds and begin the label
+with `Phrase:` or `Vocal:`. For a point, use the same time in both
+columns.
+
+```tsv
+0.500	0.500	Phrase: Intro
+13.250	29.000	Vocal: First verse
+```
+
+Wavebox stores these labels with the catalog track. Choose **Preview**
+to listen from a suggested position, then **Save memory cue** to save
+that individual cue.
+
 ## Controllers
 
 In macOS Performance, open **MIDI**. Select a target and move the

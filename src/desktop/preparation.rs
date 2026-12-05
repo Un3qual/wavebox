@@ -1,7 +1,9 @@
 mod censor;
+mod structure;
 
 use censor::CensorEditor;
 pub(super) use censor::paint_censor_regions;
+use structure::StructureEditor;
 
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -31,6 +33,7 @@ enum Tab {
     Cues,
     Loops,
     Beatgrid,
+    Phrases,
     Censor,
 }
 
@@ -61,6 +64,7 @@ pub(super) struct Editor {
     pub(super) saving: bool,
     analyzing: bool,
     censor: CensorEditor,
+    structure: StructureEditor,
     generation: u64,
     pub(super) loops: LoopEditor,
     notice: Option<String>,
@@ -79,6 +83,7 @@ impl Editor {
             saving: false,
             analyzing: false,
             censor: CensorEditor::default(),
+            structure: StructureEditor::default(),
             generation: 0,
             loops: LoopEditor::default(),
             notice: None,
@@ -128,6 +133,26 @@ fn set_cue(
         (CueTarget::Memory(_), None) => return Err("Select a memory cue to move it"),
     }
     Ok(())
+}
+
+fn ensure_memory_cue(marks: &mut Vec<PositionMark>, position: i64, name: String) -> usize {
+    marks
+        .iter()
+        .position(|mark| {
+            mark.kind == MarkKind::Cue && mark.slot.is_none() && mark.start_us == position
+        })
+        .unwrap_or_else(|| {
+            let index = marks.len();
+            marks.push(PositionMark {
+                name,
+                kind: MarkKind::Cue,
+                slot: None,
+                start_us: position,
+                end_us: None,
+                color: None,
+            });
+            index
+        })
 }
 
 fn place_anchor(
@@ -288,6 +313,10 @@ impl PreviewDeck {
         self.editor.generation = self.editor.generation.wrapping_add(1);
         self.editor.cue = CueTarget::Hot(0);
         self.editor.notice = notice;
+        self.editor.structure = StructureEditor::default();
+        if self.editor.tab == Tab::Phrases {
+            self.load_structure(cx);
+        }
         self.select_censor(Some(0));
         self.reset_loops();
         self.sync_mark_details(cx);
@@ -359,7 +388,7 @@ impl PreviewDeck {
                     .get(index)
                     .is_some_and(|mark| mark.kind == MarkKind::Loop)
             }),
-            Tab::Beatgrid | Tab::Censor => None,
+            Tab::Beatgrid | Tab::Phrases | Tab::Censor => None,
         }
     }
 
@@ -445,24 +474,7 @@ impl PreviewDeck {
             return;
         };
         let mut edited = preparation.clone();
-        let index = edited
-            .marks
-            .iter()
-            .position(|mark| {
-                mark.kind == MarkKind::Cue && mark.slot.is_none() && mark.start_us == position
-            })
-            .unwrap_or_else(|| {
-                let index = edited.marks.len();
-                edited.marks.push(PositionMark {
-                    name: String::new(),
-                    kind: MarkKind::Cue,
-                    slot: None,
-                    start_us: position,
-                    end_us: None,
-                    color: None,
-                });
-                index
-            });
+        let index = ensure_memory_cue(&mut edited.marks, position, String::new());
         self.save_preparation(edited, SelectAfterSave::Cue(CueTarget::Memory(index)), cx);
     }
 
@@ -940,6 +952,19 @@ impl PreviewDeck {
                     })),
             )
             .child(
+                header_button("prepare-phrases", "Phrases")
+                    .h_7()
+                    .when(self.editor.tab == Tab::Phrases, |tab| {
+                        tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, window, cx| {
+                        deck.editor.tab = Tab::Phrases;
+                        deck.table_focus.focus(window);
+                        deck.load_structure(cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
                 header_button("prepare-censor", "Active Censor")
                     .h_7()
                     .when(self.editor.tab == Tab::Censor, |tab| {
@@ -977,6 +1002,7 @@ impl PreviewDeck {
             Tab::Cues => panel.child(self.render_cues(prep, cx)),
             Tab::Loops => panel.child(self.render_loops(prep, cx)),
             Tab::Beatgrid => panel.child(self.render_grid(prep, cx)),
+            Tab::Phrases => panel.child(self.render_structure(prep, cx)),
             Tab::Censor => panel.child(self.render_censor(prep, cx)),
         }
     }
