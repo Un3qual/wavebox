@@ -13,18 +13,28 @@ the device. Copies at separate paths are reported as different.
 
 ## Collection
 
-Use **Import M3U…** and choose an M3U or M3U8 file. Relative media paths
-resolve beside the playlist. Open a saved playlist and use **Organize
-playlist → Export M3U…**. Both directions preserve entry order and
-repeated entries. Import lists skipped entries and their reasons.
-Export validates all audio before publishing a new file.
+Use **Import Playlist File…** to select an M3U, M3U8, or PLS file.
+Relative media paths resolve beside the playlist. Use **Organize playlist
+→ Export M3U…** to export a saved playlist. Import preserves entry order
+and repeated entries and lists any skipped paths. Export validates all
+audio before publishing the file.
+
+Use **Import Apple Music XML…** with a library or playlist exported from
+Apple Music or iTunes. Local media stays in place. Wavebox reports
+unavailable references, including streaming entries.
+
+Use **Columns** above the library to show or hide metadata in Preparation
+and Performance. **Date added** and **Comments** are available from the
+same control. Click a column heading to sort, or **#** to return to
+playlist order. **Reset** restores the initial layout.
 
 Choose **Catalog backup… → Back up…** to copy the current SQLite
 collection, including committed writes in its WAL. **Restore…** verifies
 the selected backup and writes a new catalog file. The copy retains
 existing media paths, and a destination file is published only after
 verification. Open the result with `wavebox --catalog <path>`.
-Audio and the separate MIDI mappings file are outside this backup.
+The backup contains SQLite. The audio, MIDI mappings, and column settings
+are stored separately.
 
 ## Preparation
 

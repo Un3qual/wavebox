@@ -34,7 +34,7 @@ use crate::{
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
-use browser::{Browser, SelectGesture, SortColumn, parse_bpm_bound};
+use browser::{Browser, SelectGesture, SortColumn, TableColumns, parse_bpm_bound};
 use library::Library;
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
@@ -522,6 +522,7 @@ struct PreviewDeck {
     cue_banks: cue_banks::CueBanks,
     playlist: String,
     browser: Browser,
+    columns: TableColumns,
     harmonic_enabled: bool,
     filters: TrackFilters,
     metadata: metadata::MetadataEditor,
@@ -566,6 +567,11 @@ impl PreviewDeck {
         let performance = Performance::default();
         let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
         let output = output.with_headphone_controls(performance.headphone_controls());
+        let columns = TableColumns::load(&catalog).unwrap_or_else(|error| {
+            let mut columns = TableColumns::default();
+            columns.error = Some(format!("Could not read columns: {error}"));
+            columns
+        });
         let mut deck = Self {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
@@ -573,6 +579,7 @@ impl PreviewDeck {
             cue_banks: cue_banks::CueBanks::new(cx),
             playlist: "Fixture tracks".into(),
             browser,
+            columns,
             harmonic_enabled: false,
             filters: TrackFilters::new(cx),
             metadata: metadata::MetadataEditor::new(cx),
@@ -1290,6 +1297,16 @@ impl PreviewDeck {
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
                     .child(self.queue_toggle(cx))
                     .child(
+                        header_button("track-columns", "Columns")
+                            .px_2()
+                            .text_xs()
+                            .when(self.columns.open, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.columns.open = !deck.columns.open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
                         header_button("track-filters", "Filters")
                             .px_2()
                             .text_xs()
@@ -1414,6 +1431,9 @@ impl PreviewDeck {
             .when(self.filters.open, |table| {
                 table.child(self.track_filters(cx))
             })
+            .when(self.columns.open, |table| {
+                table.child(self.render_column_controls(cx))
+            })
             .when(related, |table| {
                 table.child(self.related_track_controls(cx))
             })
@@ -1443,30 +1463,18 @@ impl PreviewDeck {
                             .w(px(TRACK_NUMBER_WIDTH))
                             .flex_none(),
                     )
-                    .child(track_columns(
-                        self.sort_heading(Some(SortColumn::Title), "Title", cx),
-                        self.sort_heading(Some(SortColumn::Artist), "Artist", cx),
-                        self.sort_heading(Some(SortColumn::Album), "Album", cx),
-                    ))
-                    .child(
-                        self.sort_heading(Some(SortColumn::Genre), "Genre", cx)
-                            .w(px(86.0))
-                            .flex_none(),
-                    )
-                    .child(
-                        self.sort_heading(Some(SortColumn::Rating), "Rating", cx)
-                            .w(px(55.0))
-                            .flex_none(),
-                    )
-                    .child(
-                        self.sort_heading(Some(SortColumn::Key), "Key", cx)
-                            .w(px(42.0))
-                            .flex_none(),
-                    )
-                    .child(
-                        self.sort_heading(Some(SortColumn::Bpm), "BPM", cx)
-                            .w(px(48.0))
-                            .flex_none(),
+                    .child(track_columns(&self.columns, |column| {
+                        self.sort_heading(Some(column), column.label(), cx)
+                    }))
+                    .children(
+                        SortColumn::FIXED
+                            .into_iter()
+                            .filter(|&(column, _)| self.columns.visible(column))
+                            .map(|(column, width)| {
+                                self.sort_heading(Some(column), column.label(), cx)
+                                    .w(px(width))
+                                    .flex_none()
+                            }),
                     )
                     .child(div().w(px(78.0)).child("Status")),
             );
@@ -1605,51 +1613,21 @@ impl PreviewDeck {
                     .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
                     .child(self.browser.row_number(index).to_string()),
             )
-            .child(track_columns(
-                track.title.clone(),
-                track.artist.clone().unwrap_or_default(),
-                track.album.clone().unwrap_or_default(),
-            ))
-            .child(
-                div()
-                    .w(px(86.0))
-                    .flex_none()
-                    .pr_2()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(track.genre.clone().unwrap_or_default()),
-            )
-            .child(
-                div()
-                    .w(px(55.0))
-                    .flex_none()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(
-                        track
-                            .rating
-                            .map(|stars| format!("{stars} ★"))
-                            .unwrap_or_default(),
-                    ),
-            )
-            .child(
-                div()
-                    .w(px(42.0))
-                    .flex_none()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(track.key.map(|key| key.to_string()).unwrap_or_default()),
-            )
-            .child(
-                div()
-                    .w(px(48.0))
-                    .flex_none()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(track.bpm.map(|bpm| format!("{bpm:.2}")).unwrap_or_default()),
+            .child(track_columns(&self.columns, |column| column.text(track)))
+            .children(
+                SortColumn::FIXED
+                    .into_iter()
+                    .filter(|&(column, _)| self.columns.visible(column))
+                    .map(|(column, width)| {
+                        div()
+                            .w(px(width))
+                            .flex_none()
+                            .pr_2()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(column.text(track))
+                    }),
             )
             .child(
                 div()
@@ -1695,11 +1673,12 @@ fn show_filter_error(row: gpui::Div, message: &str) -> gpui::Div {
     )
 }
 
-fn track_columns(
-    title: impl IntoElement,
-    artist: impl IntoElement,
-    album: impl IntoElement,
+fn track_columns<E: IntoElement>(
+    columns: &TableColumns,
+    mut cell: impl FnMut(SortColumn) -> E,
 ) -> impl IntoElement {
+    let artist = columns.visible(SortColumn::Artist);
+    let album = columns.visible(SortColumn::Album);
     div()
         .flex_1()
         .min_w_0()
@@ -1707,30 +1686,36 @@ fn track_columns(
         .items_center()
         .child(
             div()
-                .w(relative(0.46))
+                .when(artist && album, |title| title.w(relative(0.46)))
+                .when(!(artist && album), |title| title.flex_1())
                 .min_w_0()
                 .pr_3()
                 .truncate()
-                .child(title),
+                .child(cell(SortColumn::Title)),
         )
-        .child(
-            div()
-                .w(relative(0.26))
-                .min_w_0()
-                .pr_3()
-                .truncate()
-                .text_color(rgb(MUTED))
-                .child(artist),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .pr_3()
-                .truncate()
-                .text_color(rgb(MUTED))
-                .child(album),
-        )
+        .when(artist, |row| {
+            row.child(
+                div()
+                    .w(relative(if album { 0.26 } else { 0.36 }))
+                    .min_w_0()
+                    .pr_3()
+                    .truncate()
+                    .text_color(rgb(MUTED))
+                    .child(cell(SortColumn::Artist)),
+            )
+        })
+        .when(album, |row| {
+            row.child(
+                div()
+                    .when(artist, |column| column.flex_1())
+                    .when(!artist, |column| column.w(relative(0.36)))
+                    .min_w_0()
+                    .pr_3()
+                    .truncate()
+                    .text_color(rgb(MUTED))
+                    .child(cell(SortColumn::Album)),
+            )
+        })
 }
 
 impl Render for PreviewDeck {

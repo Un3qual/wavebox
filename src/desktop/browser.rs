@@ -1,9 +1,15 @@
+mod columns;
+
 use std::{cmp::Reverse, collections::BTreeSet};
+
+use serde::{Deserialize, Serialize};
 
 use super::{TrackId, TrackRow};
 use crate::{MusicalKey, SmartField, SmartPlaylistRules, catalog::TrackFilterValues};
+pub(super) use columns::TableColumns;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum SortColumn {
     Title,
     Artist,
@@ -12,6 +18,50 @@ pub(super) enum SortColumn {
     Rating,
     Key,
     Bpm,
+    DateAdded,
+    Comment,
+}
+
+impl SortColumn {
+    pub const FIXED: [(Self, f32); 6] = [
+        (Self::Genre, 86.0),
+        (Self::Rating, 55.0),
+        (Self::Key, 42.0),
+        (Self::Bpm, 48.0),
+        (Self::DateAdded, 98.0),
+        (Self::Comment, 138.0),
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Title => "Title",
+            Self::Artist => "Artist",
+            Self::Album => "Album",
+            Self::Genre => "Genre",
+            Self::Rating => "Rating",
+            Self::Key => "Key",
+            Self::Bpm => "BPM",
+            Self::DateAdded => "Date added",
+            Self::Comment => "Comments",
+        }
+    }
+
+    pub fn text(self, track: &TrackRow) -> String {
+        match self {
+            Self::Title => track.title.clone(),
+            Self::Artist => track.artist.clone().unwrap_or_default(),
+            Self::Album => track.album.clone().unwrap_or_default(),
+            Self::Genre => track.genre.clone().unwrap_or_default(),
+            Self::Rating => track
+                .rating
+                .map(|stars| format!("{stars} ★"))
+                .unwrap_or_default(),
+            Self::Key => track.key.map(|key| key.to_string()).unwrap_or_default(),
+            Self::Bpm => track.bpm.map(|bpm| format!("{bpm:.2}")).unwrap_or_default(),
+            Self::DateAdded => track.date_added.clone().unwrap_or_default(),
+            Self::Comment => track.comment.clone().unwrap_or_default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +196,10 @@ impl Browser {
         }
     }
 
+    pub fn sort_column(&self) -> Option<SortColumn> {
+        self.sort.map(|(column, _)| column)
+    }
+
     pub fn sort_arrow(&self, column: SortColumn) -> &'static str {
         match self.sort {
             Some((sorted, false)) if sorted == column => " ↑",
@@ -257,6 +311,15 @@ impl Browser {
                 SortColumn::Rating => {
                     sort_matches(matches, descending, |index| tracks[index].rating)
                 }
+                SortColumn::DateAdded => sort_matches(matches, descending, |index| {
+                    tracks[index].date_added.as_deref()
+                }),
+                SortColumn::Comment => sort_matches(matches, descending, |index| {
+                    tracks[index]
+                        .comment
+                        .as_ref()
+                        .map(|comment| comment.to_lowercase())
+                }),
                 SortColumn::Key => sort_matches(matches, descending, |index| {
                     tracks[index].key.map(|key| {
                         let (number, minor) = key.camelot();
@@ -641,6 +704,43 @@ mod tests {
         browser.tracks[0].comment = Some("Opening set".into());
         browser.refresh();
         assert_eq!(browser.matches, [2]);
+    }
+
+    #[test]
+    fn optional_columns_persist_per_catalog_and_sort_without_changing_the_playlist()
+    -> std::io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let catalog = temp.path().join("catalog.sqlite");
+        let other = temp.path().join("backup.sqlite");
+        std::fs::write(&catalog, [])?;
+        let mut layout = TableColumns::load(&catalog)?;
+        assert!(layout.visible(SortColumn::Artist));
+        assert!(!layout.visible(SortColumn::DateAdded));
+        layout.toggle(SortColumn::Artist);
+        layout.toggle(SortColumn::DateAdded);
+        layout.toggle(SortColumn::Title);
+        layout.save(&catalog)?;
+        let layout = TableColumns::load(&catalog)?;
+        assert!(!layout.visible(SortColumn::Artist));
+        assert!(layout.visible(SortColumn::DateAdded));
+        assert!(layout.visible(SortColumn::Title));
+        assert!(TableColumns::load(&other)?.visible(SortColumn::Artist));
+
+        let mut browser = Browser::default();
+        let [mut first, mut second, mut third] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.date_added = Some("2026-09-01".into());
+        second.date_added = Some("2026-08-25".into());
+        first.comment = Some("late set".into());
+        third.comment = Some("B2B".into());
+        browser.replace(vec![first, second, third]);
+        browser.sort(Some(SortColumn::DateAdded));
+        assert_eq!(browser.matches, [1, 0, 2]);
+        browser.sort(Some(SortColumn::Comment));
+        assert_eq!(browser.matches, [2, 0, 1]);
+        browser.sort(None);
+        assert_eq!(browser.matches, [0, 1, 2]);
+        Ok(())
     }
 
     #[test]
