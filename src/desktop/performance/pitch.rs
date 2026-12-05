@@ -24,7 +24,7 @@ impl Performance {
         Some(key.transposed(shift))
     }
 
-    fn set_key_shift(&mut self, side: Side, shift: Option<i8>) {
+    pub(super) fn set_key_shift(&mut self, side: Side, shift: Option<i8>) {
         let channel = &mut self.channels[side as usize];
         if channel.loaded.is_some() && channel.load.is_none() {
             channel.transport.set_key_shift(shift);

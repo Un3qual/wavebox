@@ -2,8 +2,8 @@ use gpui::{Context, Div, IntoElement, MouseButton, Window, div, prelude::*, px, 
 
 use crate::catalog::performance_pads::{self, Layout, PadOrders};
 use crate::desktop::{
-    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, header_button, preparation::HOT_SLOTS,
-    style::ControlHint,
+    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, audio::MAX_KEY_SHIFT, header_button,
+    preparation::HOT_SLOTS, style::ControlHint,
 };
 
 #[cfg(target_os = "macos")]
@@ -22,6 +22,7 @@ pub(in crate::desktop) enum PadMode {
     BeatJump,
     BeatLoop,
     Slicer,
+    KeyShift,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -50,6 +51,30 @@ impl Channel {
 }
 
 impl Performance {
+    fn set_pad_mode(&mut self, side: Side, mode: PadMode) -> bool {
+        if !self.active || !self.layout.enables(side) {
+            return false;
+        }
+        self.select_deck(side);
+        let channel = &mut self.channels[side as usize];
+        if channel.pad_mode != mode {
+            channel.release_slice();
+            channel.pad_mode = mode;
+        }
+        self.pad_edit = None;
+        true
+    }
+
+    fn pad_action(&self, side: Side, slot: usize) -> Option<PadAction> {
+        let channel = &self.channels[side as usize];
+        let loaded = channel.loaded.as_ref()?;
+        channel
+            .pad_mode
+            .configured_assignment(&self.pad_orders, slot)
+            .filter(|assignment| assignment.enabled(channel, loaded))
+            .map(|assignment| assignment.action)
+    }
+
     fn can_slice(&self, side: Side) -> bool {
         let channel = &self.channels[side as usize];
         channel.transport.can_slice()
@@ -96,6 +121,7 @@ pub(super) enum PadAction {
     Beat(BeatAction),
     Reloop,
     Exit,
+    KeyShift(Option<i8>),
 }
 
 #[derive(Clone, Copy)]
@@ -112,22 +138,30 @@ impl Assignment {
                 PadAction::Beat(_) => !grid(loaded).is_empty(),
                 PadAction::Reloop => channel.transport.can_reloop(),
                 PadAction::Exit => channel.transport.loop_frames().is_some(),
+                PadAction::KeyShift(_) => true,
             }
+    }
+
+    fn key_shift_selected(self, channel: &Channel) -> bool {
+        matches!(self.action, PadAction::KeyShift(shift) if channel.transport.key_shift() == shift)
     }
 }
 
 impl PadMode {
     fn layout(self) -> Option<Layout> {
         match self {
-            Self::HotCues | Self::Slicer => None,
+            Self::HotCues | Self::Slicer | Self::KeyShift => None,
             Self::BeatJump => Some(Layout::Jump),
             Self::BeatLoop => Some(Layout::Loop),
         }
     }
 
     fn configured_assignment(self, orders: &PadOrders, slot: usize) -> Option<Assignment> {
-        let order = &orders[self.layout()? as usize];
-        self.assignment(usize::from(*order.get(slot)?))
+        let slot = match self.layout() {
+            Some(layout) => usize::from(*orders[layout as usize].get(slot)?),
+            None => slot,
+        };
+        self.assignment(slot)
     }
 
     fn assignment(self, slot: usize) -> Option<Assignment> {
@@ -158,6 +192,32 @@ impl PadMode {
                 (PadAction::Exit, "Exit", "Exit the active loop"),
             ]
             .get(slot)?,
+            Self::KeyShift => {
+                let (shift, label, hint) = *[
+                    (
+                        Some(-MAX_KEY_SHIFT),
+                        "−6",
+                        "Lower the original key by six semitones",
+                    ),
+                    (Some(-2), "−2", "Lower the original key by two semitones"),
+                    (Some(-1), "−1", "Lower the original key by one semitone"),
+                    (Some(0), "0", "Hold the original pitch as tempo changes"),
+                    (Some(1), "+1", "Raise the original key by one semitone"),
+                    (Some(2), "+2", "Raise the original key by two semitones"),
+                    (
+                        Some(MAX_KEY_SHIFT),
+                        "+6",
+                        "Raise the original key by six semitones",
+                    ),
+                    (
+                        None,
+                        "Off",
+                        "Release Key Shift and keep the deck’s Key Lock setting",
+                    ),
+                ]
+                .get(slot)?;
+                (PadAction::KeyShift(shift), label, hint)
+            }
         };
         Some(Assignment {
             action,
@@ -290,20 +350,18 @@ impl PreviewDeck {
         {
             return;
         }
-        let Some(loaded) = channel.loaded.as_ref() else {
+        let Some(action) = self.performance.pad_action(side, slot) else {
             return;
         };
-        let Some(pad) = channel
-            .pad_mode
-            .configured_assignment(&self.performance.pad_orders, slot)
-            .filter(|pad| pad.enabled(channel, loaded))
-        else {
-            return;
-        };
-        match pad.action {
+        match action {
             PadAction::Beat(action) => self.apply_beat_action(side, action, cx),
             PadAction::Reloop => self.apply_manual_loop(side, ManualLoopAction::Reloop, cx),
             PadAction::Exit => self.exit_performance_loop(side, cx),
+            PadAction::KeyShift(shift) => {
+                self.performance.select_deck(side);
+                self.performance.set_key_shift(side, shift);
+                cx.notify();
+            }
         }
     }
 
@@ -313,17 +371,9 @@ impl PreviewDeck {
         mode: PadMode,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
-            return;
+        if self.performance.set_pad_mode(side, mode) {
+            cx.notify();
         }
-        self.performance.select_deck(side);
-        let channel = &mut self.performance.channels[side as usize];
-        if channel.pad_mode != mode {
-            channel.release_slice();
-            channel.pad_mode = mode;
-        }
-        self.performance.pad_edit = None;
-        cx.notify();
     }
 
     pub(super) fn render_pad_modes(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
@@ -345,6 +395,7 @@ impl PreviewDeck {
                     ("pad-mode-beat-jump", "Beat jump", PadMode::BeatJump),
                     ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
                     ("pad-mode-slicer", "Slicer", PadMode::Slicer),
+                    ("pad-mode-key-shift", "Key Shift", PadMode::KeyShift),
                 ]
                 .map(|(id, label, choice)| {
                     header_button(id, label)
@@ -445,7 +496,7 @@ impl PreviewDeck {
             }))
     }
 
-    pub(super) fn render_beat_pads(
+    pub(super) fn render_assigned_pads(
         &self,
         side: Side,
         loaded: &LoadedTrack,
@@ -465,7 +516,8 @@ impl PreviewDeck {
                 let enabled = edit.is_some() || pad.enabled(channel, loaded);
                 let queued_exit =
                     pad.action == PadAction::Exit && channel.transport.loop_exit_pending();
-                let selected = edit.is_some_and(|(_, first)| first == Some(slot));
+                let selected = pad.key_shift_selected(channel)
+                    || edit.is_some_and(|(_, first)| first == Some(slot));
                 let hint = if edit.is_some() {
                     "Choose this pad to swap its action"
                 } else if no_grid && matches!(pad.action, PadAction::Beat(_)) {
@@ -541,6 +593,94 @@ mod tests {
         assert_eq!(PadMode::BeatLoop.action(6), Some(PadAction::Reloop));
         assert_eq!(PadMode::BeatLoop.action(7), Some(PadAction::Exit));
         assert_eq!(PadMode::BeatLoop.action(8), None);
+    }
+
+    #[test]
+    fn key_shift_pads_follow_the_live_shift_and_leave_it_active_when_switching_modes() {
+        use crate::{
+            desktop::{
+                TrackRow,
+                audio::{MAX_KEY_SHIFT, PreviewAudio},
+            },
+            fixture::FIXTURE_TRACKS,
+        };
+
+        let mut performance = Performance::default();
+        performance.active = true;
+        performance.pad_edit = Some((Side::A, Some(2)));
+        assert!(performance.set_pad_mode(Side::A, PadMode::KeyShift));
+        assert!(performance.pad_edit.is_none());
+        assert_eq!(performance.pad_action(Side::A, 0), None);
+        assert!(performance.replace_track(
+            Side::A,
+            TrackRow::fixture(FIXTURE_TRACKS[0]),
+            PreviewAudio::fixture(110),
+            None,
+        ));
+
+        let presets = [
+            Some(-MAX_KEY_SHIFT),
+            Some(-2),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(2),
+            Some(MAX_KEY_SHIFT),
+            None,
+        ];
+        for (slot, shift) in presets.into_iter().enumerate() {
+            let Some(PadAction::KeyShift(value)) = performance.pad_action(Side::A, slot) else {
+                panic!("missing Key Shift pad {slot}");
+            };
+            assert_eq!(value, shift);
+            performance.set_key_shift(Side::A, value);
+            let channel = &performance.channels[Side::A as usize];
+            assert_eq!(channel.transport.key_shift(), shift);
+            let selected = (0..presets.len()).find(|&slot| {
+                PadMode::KeyShift
+                    .configured_assignment(&performance.pad_orders, slot)
+                    .unwrap()
+                    .key_shift_selected(channel)
+            });
+            assert_eq!(selected, Some(slot));
+        }
+        assert_eq!(performance.pad_action(Side::A, 8), None);
+        assert!(PadMode::KeyShift.layout().is_none());
+        performance.set_key_shift(Side::A, Some(MAX_KEY_SHIFT + 2));
+        assert!(performance.set_pad_mode(Side::A, PadMode::HotCues));
+        assert_eq!(performance.pad_action(Side::A, 0), None);
+        assert_eq!(
+            performance.channels[0].transport.key_shift(),
+            Some(MAX_KEY_SHIFT)
+        );
+        assert!(performance.set_pad_mode(Side::A, PadMode::KeyShift));
+        assert!(
+            PadMode::KeyShift
+                .assignment(6)
+                .unwrap()
+                .key_shift_selected(&performance.channels[0])
+        );
+        assert!(!performance.set_pad_mode(Side::C, PadMode::KeyShift));
+    }
+
+    #[test]
+    fn key_shift_midi_mode_preserves_the_existing_pad_action_encoding() {
+        use crate::desktop::midi::Action;
+
+        for (encoded, action) in [
+            (
+                r#"{"set_pad_mode":["A","beat_loop"]}"#,
+                Action::SetPadMode(Side::A, PadMode::BeatLoop),
+            ),
+            (
+                r#"{"set_pad_mode":["A","key_shift"]}"#,
+                Action::SetPadMode(Side::A, PadMode::KeyShift),
+            ),
+            (r#"{"active_pad":["A",7]}"#, Action::ActivePad(Side::A, 7)),
+        ] {
+            assert_eq!(serde_json::from_str::<Action>(encoded).unwrap(), action);
+            assert_eq!(serde_json::to_string(&action).unwrap(), encoded);
+        }
     }
 
     #[test]

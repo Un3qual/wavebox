@@ -433,8 +433,11 @@ impl PreviewDeck {
                 panel.child(self.render_slicer_pads(side, loaded, cx))
             })
             .when(
-                matches!(channel.pad_mode, PadMode::BeatJump | PadMode::BeatLoop),
-                |panel| panel.child(self.render_beat_pads(side, loaded, cx)),
+                matches!(
+                    channel.pad_mode,
+                    PadMode::BeatJump | PadMode::BeatLoop | PadMode::KeyShift
+                ),
+                |panel| panel.child(self.render_assigned_pads(side, loaded, cx)),
             )
             .child(
                 div()

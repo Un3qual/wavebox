@@ -570,6 +570,10 @@ mod app {
                     "Beat loop mode",
                     Action::SetPadMode(side, PadMode::BeatLoop),
                 ),
+                (
+                    "Key Shift mode",
+                    Action::SetPadMode(side, PadMode::KeyShift),
+                ),
             ];
             div()
                 .flex()
