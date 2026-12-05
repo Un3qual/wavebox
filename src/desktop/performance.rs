@@ -40,7 +40,7 @@ use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
-    audio::{EqBand, HeadphoneMix, OutputRoute, PreviewAudio, Transport, WaveMotion},
+    audio::{EqBand, HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
@@ -138,6 +138,7 @@ struct Channel {
     trim_db: f32,
     tempo: f32,
     tempo_range: f32,
+    sync_rate: SyncRate,
     vinyl: bool,
     wave_scale: f64,
     wave_colors: WaveColors,
@@ -179,6 +180,7 @@ impl Channel {
             trim_db: 0.0,
             tempo: 0.0,
             tempo_range: TEMPO_RANGE,
+            sync_rate: SyncRate::default(),
             vinyl: false,
             wave_scale: 1.0,
             wave_colors: WaveColors::default(),
@@ -596,7 +598,7 @@ impl Performance {
         if reverse {
             self.release_sync(side);
             if self.sync_master == Some(side) {
-                self.release_sync(side.other());
+                self.release_all_sync();
                 self.sync_master = None;
             }
         }

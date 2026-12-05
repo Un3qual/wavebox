@@ -2,7 +2,7 @@ use gpui::{Context, div, prelude::*, rgb};
 
 use crate::desktop::{
     PreviewDeck, SELECTED, WARNING,
-    audio::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED},
+    audio::{BeatLink, SyncRate},
     beatgrid::bpm_at,
     header_button,
 };
@@ -18,12 +18,13 @@ pub(super) fn grid_bpm(channel: &Channel) -> Option<f64> {
 
 impl Performance {
     fn sync_ratio(&self, side: Side) -> Option<f32> {
-        let follow = grid_bpm(&self.channels[side as usize])?;
+        let channel = &self.channels[side as usize];
+        let follow = grid_bpm(channel)? / channel.sync_rate.factor();
         #[cfg(target_os = "macos")]
         if let Some(link) = self.link {
             return Some((link.bpm / follow) as f32);
         }
-        let master = self.sync_master.filter(|&master| master == side.other())?;
+        let master = self.sync_master.filter(|&master| master != side)?;
         let lead = grid_bpm(&self.channels[master as usize])?;
         Some((lead / follow) as f32 * self.manual_speed(master))
     }
@@ -33,13 +34,15 @@ impl Performance {
     }
 
     pub(super) fn speed(&self, side: Side) -> f32 {
-        let transport = &self.channels[side as usize].transport;
+        let channel = &self.channels[side as usize];
+        let transport = &channel.transport;
+        let limits = channel.sync_rate.limits();
         if transport.is_synced() {
             return transport
                 .synced_speed()
                 .or_else(|| {
                     self.sync_ratio(side)
-                        .map(|ratio| ratio.clamp(MIN_SYNC_SPEED, MAX_SYNC_SPEED))
+                        .map(|ratio| ratio.clamp(*limits.start(), *limits.end()))
                 })
                 .unwrap_or_else(|| self.manual_speed(side));
         }
@@ -66,16 +69,28 @@ impl Performance {
 
     pub(super) fn release_stopped_master(&mut self) -> bool {
         self.sync_master.is_some_and(|master| {
-            let follower = master.other();
             let leader = &self.channels[master as usize].transport;
-            let partner = &self.channels[follower as usize].transport;
-            (!leader.is_playing() || !partner.follows_source(leader)) && self.release_sync(follower)
+            let release = Side::ALL.map(|side| {
+                side != master
+                    && self.following(side)
+                    && (!leader.is_playing()
+                        || !self.channels[side as usize]
+                            .transport
+                            .follows_source(leader))
+            });
+            let mut changed = false;
+            for (side, release) in Side::ALL.into_iter().zip(release) {
+                if release {
+                    changed |= self.release_sync(side);
+                }
+            }
+            changed
         })
     }
 
     pub(super) fn update_sync_preparation(&mut self, side: Side) {
         if self.sync_master == Some(side) {
-            self.release_sync(side.other());
+            self.release_all_sync();
             if grid_bpm(&self.channels[side as usize]).is_none() {
                 self.sync_master = None;
             }
@@ -92,14 +107,16 @@ impl Performance {
         let follower_grid = channel.loaded.as_ref()?.preparation.clone()?;
         #[cfg(target_os = "macos")]
         if self.link.is_some() {
-            return Some(BeatLink::output_link(follower_grid));
+            return Some(BeatLink::output_link(follower_grid).with_rate(channel.sync_rate));
         }
-        let leader = &self.channels[side.other() as usize];
+        let master = self.sync_master.filter(|&master| master != side)?;
+        let leader = &self.channels[master as usize];
         let master = leader.loaded.as_ref()?;
         let master_grid = master.preparation.clone()?;
         leader
             .transport
             .beat_link(&master.audio, master_grid, follower_grid)
+            .map(|link| link.with_rate(channel.sync_rate))
     }
 
     fn can_follow(&self, side: Side) -> bool {
@@ -139,9 +156,24 @@ impl Performance {
         if self.drag == Some(super::MixerDrag::Slider(super::Fader::Tempo(side))) {
             self.drag = None;
         }
-        self.channels[side as usize]
+        self.apply_sync(side, link, speed);
+    }
+
+    fn apply_sync(&mut self, side: Side, link: BeatLink, speed: f32) {
+        let channel = &mut self.channels[side as usize];
+        let limits = channel.sync_rate.limits();
+        channel
             .transport
-            .set_beat_sync(Some(link), speed.clamp(MIN_SYNC_SPEED, MAX_SYNC_SPEED));
+            .set_beat_sync(Some(link), speed.clamp(*limits.start(), *limits.end()));
+    }
+
+    fn set_sync_rate(&mut self, side: Side, rate: SyncRate) {
+        self.channels[side as usize].sync_rate = rate;
+        if self.following(side)
+            && let Some((link, speed)) = self.sync_link(side).zip(self.sync_ratio(side))
+        {
+            self.apply_sync(side, link, speed);
+        }
     }
 
     pub(super) fn reset_tempo(&mut self, side: Side) {
@@ -162,6 +194,7 @@ impl PreviewDeck {
         let can_lead = self.performance.can_lead(side);
         let following = self.performance.following(side);
         let can_follow = following || self.performance.can_follow(side);
+        let rate = self.performance.channels[side as usize].sync_rate;
         let limited = following
             && self.performance.channels[side as usize]
                 .transport
@@ -169,7 +202,7 @@ impl PreviewDeck {
                 .unwrap_or_else(|| {
                     self.performance
                         .sync_ratio(side)
-                        .is_some_and(|ratio| !(MIN_SYNC_SPEED..=MAX_SYNC_SPEED).contains(&ratio))
+                        .is_some_and(|ratio| !rate.limits().contains(&ratio))
                 });
 
         div()
@@ -207,6 +240,26 @@ impl PreviewDeck {
                         }))
                     }),
             )
+            .when(can_follow, |row| {
+                row.child(
+                    header_button("sync-rate", rate.label())
+                        .h_6()
+                        .px_1()
+                        .text_xs()
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                crate::desktop::style::ControlHint(
+                                    "Cycle Sync rate through normal, double, and half tempo",
+                                )
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.performance.set_sync_rate(side, rate.next());
+                            cx.notify();
+                        })),
+                )
+            })
     }
 }
 
@@ -226,6 +279,50 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn four_decks_follow_one_master_at_half_and_double_tempo() {
+        let mut performance = Performance::default();
+        performance.set_four_decks(true);
+        let grid = Arc::new(TrackPreparation {
+            grid: vec![GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            }],
+            ..TrackPreparation::default()
+        });
+        for side in [Side::A, Side::B, Side::C] {
+            performance.channels[side as usize].loaded = Some(LoadedTrack {
+                track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+                audio: PreviewAudio::fixture(110),
+                preparation: Some(grid.clone()),
+            });
+        }
+        let (mixer, mut samples) = mixer(nz!(1), nz!(44_100));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        performance.select_master(Side::A);
+        performance.set_sync_rate(Side::B, SyncRate::Double);
+        performance.set_sync_rate(Side::C, SyncRate::Half);
+        for side in [Side::A, Side::B, Side::C] {
+            if side != Side::A {
+                performance.toggle_sync(side);
+            }
+            let channel = &mut performance.channels[side as usize];
+            channel
+                .transport
+                .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+                .unwrap();
+        }
+        samples.by_ref().take(512).for_each(drop);
+        assert!(performance.following(Side::B) && performance.following(Side::C));
+        assert_eq!(performance.speed(Side::B), 2.0);
+        assert_eq!(performance.speed(Side::C), 0.5);
+        performance.channels[0].transport.park();
+        assert!(performance.release_stopped_master());
+        assert!(!performance.following(Side::B) && !performance.following(Side::C));
+    }
 
     #[test]
     fn sync_survives_a_cue_refresh_and_releases_when_the_master_stops() {

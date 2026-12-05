@@ -80,9 +80,10 @@ impl Performance {
     fn can_slice(&self, side: Side) -> bool {
         let channel = &self.channels[side as usize];
         channel.transport.can_slice()
-            && !self.channels[side.other() as usize]
-                .transport
-                .follows_source(&channel.transport)
+            && !self
+                .channels
+                .iter()
+                .any(|other| other.transport.follows_source(&channel.transport))
     }
 
     fn release_slices(&mut self, matches: impl Fn(SlicerHold) -> bool) -> bool {

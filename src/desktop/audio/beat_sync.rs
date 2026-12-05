@@ -8,8 +8,65 @@ use crate::TrackPreparation;
 use super::{LoopFrames, PlaybackControl};
 use crate::desktop::beatgrid::BeatGrid;
 
-pub(in crate::desktop) const MIN_SYNC_SPEED: f32 = 0.5;
-pub(in crate::desktop) const MAX_SYNC_SPEED: f32 = 1.5;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::desktop) enum SyncRate {
+    Half,
+    #[default]
+    One,
+    Double,
+}
+
+impl SyncRate {
+    pub fn factor(self) -> f64 {
+        match self {
+            Self::Half => 0.5,
+            Self::One => 1.0,
+            Self::Double => 2.0,
+        }
+    }
+
+    pub fn limits(self) -> std::ops::RangeInclusive<f32> {
+        match self {
+            Self::Half => 0.25..=1.5,
+            Self::One => 0.5..=1.5,
+            Self::Double => 0.5..=2.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Half => "×½",
+            Self::One => "×1",
+            Self::Double => "×2",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Half => Self::One,
+            Self::One => Self::Double,
+            Self::Double => Self::Half,
+        }
+    }
+
+    fn phase(self, progress: f64, ordinal: i64) -> f64 {
+        let group = if self == Self::Half {
+            ordinal.rem_euclid(2) as f64
+        } else {
+            0.0
+        };
+        ((group + progress) * self.factor()).rem_euclid(1.0)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn half_and_double_sync_keep_the_leaders_beat_boundaries() {
+    assert_eq!(SyncRate::Half.phase(0.5, 0), 0.25);
+    assert_eq!(SyncRate::Half.phase(0.5, 1), 0.75);
+    assert_eq!(SyncRate::Double.phase(0.75, 7), 0.5);
+    assert_eq!(SyncRate::One.phase(0.75, 7), 0.75);
+}
 
 // The GUI replaces the pending configuration. The audio thread only tries
 // the lock when a new configuration is waiting, and retries on a later frame
@@ -44,6 +101,7 @@ impl SyncInbox {
 pub(in crate::desktop) struct BeatLink {
     leader: Leader,
     follower_grid: Arc<TrackPreparation>,
+    rate: SyncRate,
 }
 
 #[derive(Clone)]
@@ -66,7 +124,7 @@ struct ReferenceBeat {
 }
 
 impl Leader {
-    fn beat(&self) -> Option<ReferenceBeat> {
+    fn beat(&self, rate: SyncRate) -> Option<ReferenceBeat> {
         match self {
             Self::Deck {
                 control,
@@ -79,9 +137,15 @@ impl Leader {
                 if control.command.load(Ordering::Acquire) != 0 || phase >= *frames as f64 {
                     return None;
                 }
-                let beat = BeatPosition::at(&BeatGrid(&grid.grid), phase * frame_us)?;
+                let grid = BeatGrid(&grid.grid);
+                let beat = BeatPosition::at(&grid, phase * frame_us)?;
+                let ordinal = if rate == SyncRate::Half {
+                    grid.ordinal_at(beat.start)?
+                } else {
+                    0
+                };
                 Some(ReferenceBeat {
-                    progress: beat.progress,
+                    progress: rate.phase(beat.progress, ordinal),
                     span_us: beat.span,
                     speed: control.speed(),
                     epoch: control.seek_epoch.load(Ordering::Relaxed),
@@ -91,7 +155,7 @@ impl Leader {
             Self::OutputLink => {
                 let frame = super::link_clock::link_frame()?;
                 Some(ReferenceBeat {
-                    progress: frame.beat.rem_euclid(1.0),
+                    progress: rate.phase(frame.beat.rem_euclid(1.0), frame.beat.floor() as i64),
                     span_us: frame.span_us,
                     speed: 1.0,
                     epoch: 0,
@@ -117,6 +181,7 @@ impl BeatLink {
                 frames: master_frames,
             },
             follower_grid,
+            rate: SyncRate::default(),
         }
     }
 
@@ -125,12 +190,18 @@ impl BeatLink {
         Self {
             leader: Leader::OutputLink,
             follower_grid,
+            rate: SyncRate::default(),
         }
     }
 
     pub(super) fn points_to(&self, master: &Arc<PlaybackControl>) -> bool {
         matches!(&self.leader, Leader::Deck { control, .. }
             if std::ptr::eq(control.as_ptr(), Arc::as_ptr(master)))
+    }
+
+    pub fn with_rate(mut self, rate: SyncRate) -> Self {
+        self.rate = rate;
+        self
     }
 }
 
@@ -167,7 +238,8 @@ impl Follower {
         end: usize,
         looping: Option<LoopFrames>,
     ) -> Option<(f64, Option<f64>)> {
-        let Some(lead) = self.link.leader.beat() else {
+        let rate = self.link.rate;
+        let Some(lead) = self.link.leader.beat(rate) else {
             self.realign = true;
             return None;
         };
@@ -176,8 +248,11 @@ impl Follower {
 
         let follower_grid = BeatGrid(&self.link.follower_grid.grid);
         let follow = BeatPosition::at(&follower_grid, phase * frame_us)?;
-        let speed = lead.speed * (follow.span / lead.span_us);
-        let nominal = speed.clamp(f64::from(MIN_SYNC_SPEED), f64::from(MAX_SYNC_SPEED));
+        let speed = lead.speed * (follow.span / lead.span_us) * rate.factor();
+        let limits = rate.limits();
+        let min = f64::from(*limits.start());
+        let max = f64::from(*limits.end());
+        let nominal = speed.clamp(min, max);
         let valid = nominal == speed;
         self.realign |= !valid;
         let delta = lead.progress - follow.progress;
@@ -224,7 +299,7 @@ impl Follower {
             // chasing the mixer's sub-millisecond resampling lookahead.
             corrected += (error_us / 180_000.0).clamp(-nominal * 0.03, nominal * 0.03);
         }
-        self.speed = Some(corrected.clamp(f64::from(MIN_SYNC_SPEED), f64::from(MAX_SYNC_SPEED)));
+        self.speed = Some(corrected.clamp(min, max));
         // The rate is always positive. Use its sign bit to publish the
         // out-of-range indicator alongside the reported tempo.
         Some((if valid { nominal } else { -nominal }, target))

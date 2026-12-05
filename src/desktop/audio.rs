@@ -46,7 +46,7 @@ use crate::{
 use super::{performance::Side, waveform::Waveform};
 
 use beat_sync::{BeatFollower, SyncInbox};
-pub(super) use beat_sync::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED};
+pub(super) use beat_sync::{BeatLink, SyncRate};
 use censor::{CensorFrames, CensorInbox};
 pub(super) use device::{
     OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,

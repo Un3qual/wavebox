@@ -99,6 +99,11 @@ impl BeatGrid<'_> {
         if width <= 0 {
             return None;
         }
+        let position = self.ordinal_at(time)?.rem_euclid(i64::from(width)) as i32;
+        self.offset(time, -position, true)
+    }
+
+    pub fn ordinal_at(&self, time: f64) -> Option<i64> {
         let segment = self.segment(time);
         let mut ordinal = self.0.first()?.beat - 1;
         for pair in self.0[..=segment].windows(2) {
@@ -118,9 +123,7 @@ impl BeatGrid<'_> {
             return None;
         }
         let elapsed = ((time - anchor.start_us as f64) / period + BEAT_EPSILON).floor();
-        ordinal = ordinal.checked_add(elapsed as i64)?;
-        let position = ordinal.rem_euclid(i64::from(width)) as i32;
-        self.offset(time, -position, true)
+        ordinal.checked_add(elapsed as i64)
     }
 
     pub fn offset(&self, time: f64, count: i32, snap: bool) -> Option<f64> {

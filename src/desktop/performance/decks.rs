@@ -65,12 +65,11 @@ impl Performance {
     pub(in crate::desktop) fn select_deck(&mut self, side: Side) {
         if self.layout.enables(side) {
             if self.layout.four() && !self.layout.pair().contains(&side) {
-                let layout = if Side::MAIN.contains(&side) {
+                self.layout = if Side::MAIN.contains(&side) {
                     DeckLayout::FourMain
                 } else {
                     DeckLayout::FourExtra
                 };
-                self.select_control_pair(layout);
             }
             self.target = side;
         }
@@ -98,6 +97,7 @@ impl Performance {
                 .sync_master
                 .is_some_and(|side| Side::EXTRA.contains(&side))
             {
+                self.release_all_sync();
                 self.sync_master = None;
             }
             self.layout = DeckLayout::Two;
