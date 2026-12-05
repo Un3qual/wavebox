@@ -42,7 +42,12 @@ save publishes the file only after writing the complete XML.
 
 Automated checks parse the XML and import it back into Wavebox,
 including escaped Unicode paths, repeated tracks, and saved
-preparation. Import into the Rekordbox desktop app remains unverified.
+preparation. An independent XML reader also checked a local fixture with
+two playable WAVs, opposite playlist orders, fixed grids, hot cues, memory
+cues, and loops against the published element definitions. The desktop
+round trip still needs an isolated Rekordbox library to test changing the
+Imported Library preference and adding the test tracks.
+[AlphaTheta XML format](https://cdn.rekordbox.com/files/20200410160904/xml_format_list.pdf)
 
 ## Native database import
 
@@ -56,10 +61,12 @@ copy. Reimport applies the same catalog refresh rules as XML.
 Supported fields include track titles, artists, albums, genre,
 comments, rating, color, BPM, key, cue and loop timing, cue colors,
 and nearby fixed analysis grids. A track can retain BPM without a grid.
-Regular playlists preserve their nested paths and entry order. Flat play histories become ordered playlists
-under **Rekordbox History**, including repeated plays. Wavebox reports
-unsupported history folders, unavailable analysis, and playlist rules
-it cannot convert.
+Regular playlists preserve their nested paths and entry order. Flat play
+histories become ordered playlists under **Rekordbox History**, including
+repeated plays. After a native import, **Rekordbox import details** lists
+smart playlists saved as static and skipped history folders and nested lists.
+Each row gives the source path and ID, plus the saved membership or skipped
+play count where applicable. The report counts readable rule conditions.
 
 The ZIP importer reads the root database and matching analysis files
 under `PIONEER/USBANLZ` or `share/PIONEER/USBANLZ`. Use **Missing**

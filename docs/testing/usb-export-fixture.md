@@ -64,6 +64,17 @@ cues, loops, and history with a catalog and 75-second tracks.
 
 ## Check a managed re-export
 
+In **Preparation → Devices**, select a mounted volume and its playlists, then
+choose **Preview sync**. The preview lists audio to add, update, or remove and
+playlists whose membership or order will change. Applying rebuilds both
+libraries with the selected tracks and their preparation. On macOS, Wavebox
+remembers playlist choices for a volume with a unique filesystem UUID.
+
+Disposable FAT32 and journaled HFS+ disk images passed the managed catalog
+checks. The FAT32 check reordered a playlist while keeping its audio unchanged.
+The HFS+ check added, updated, and removed audio and read both rewritten
+libraries back. Both images were detached after the checks.
+
 On mounted journaled HFS+ and FAT32 disk images, both revisions passed independent legacy, OneLibrary, and analysis reads. The audio stayed at the same paths with unchanged bytes and file identity. Recovery restored the last complete revision after an interruption between installing the replacement and recording its commit.
 
 The December 4 parity build repeated those checks on new disk images. The independent readers verified playlist order, the revised Intro hot cue, and all nine analysis files in each revision. Both images recovered the prior library after an interrupted publication.
