@@ -146,6 +146,10 @@ pub struct CatalogTrack {
     #[diesel(sql_type = Nullable<Text>)]
     pub artist: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
+    pub label: Option<String>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    pub play_count: Option<i32>,
+    #[diesel(sql_type = Nullable<Text>)]
     pub album: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     pub genre: Option<String>,
@@ -170,7 +174,7 @@ pub struct CatalogTrack {
     pub key_code: Option<i32>,
     #[diesel(sql_type = Bool)]
     pub analysis_locked: bool,
-    /// The UTC day this track first entered Wavebox, when known.
+    /// The imported addition date, or the UTC day it entered Wavebox.
     #[diesel(sql_type = Nullable<Text>)]
     pub date_added: Option<String>,
 }
@@ -217,23 +221,34 @@ pub(super) fn playlist_tracks_in(
     id: i64,
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
-    if let Some(rules) = read_rules(connection, id)? {
-        let matcher = rules.matcher();
-        let mut tracks = catalog_tracks_in(connection, version)?;
-        tracks.retain(|track| matcher.matches_catalog_track(track));
-        return Ok(tracks);
-    }
+    let rules = read_rules(connection, id)?;
+    let entries_id = if rules.is_some() {
+        let Some(scope) = super::smart::imported_rules_scope(connection, id)? else {
+            let mut tracks = catalog_tracks_in(connection, version)?;
+            let matcher = rules.as_ref().unwrap().matcher();
+            tracks.retain(|track| matcher.matches_catalog_track(track));
+            return Ok(tracks);
+        };
+        scope
+    } else {
+        id
+    };
     let query = track_query(
         connection,
         version,
         "JOIN playlist_entries e ON e.track_id = t.id",
     )?;
     let active = active_tracks_filter(connection)?;
-    Ok(sql_query(format!(
+    let mut tracks = sql_query(format!(
         "{query} WHERE e.playlist_id = ? {active} ORDER BY e.position"
     ))
-    .bind::<BigInt, _>(id)
-    .load(connection)?)
+    .bind::<BigInt, _>(entries_id)
+    .load(connection)?;
+    if let Some(rules) = rules {
+        let matcher = rules.matcher();
+        tracks.retain(|track| matcher.matches_catalog_track(track));
+    }
+    Ok(tracks)
 }
 
 fn track_query(
@@ -283,6 +298,17 @@ fn track_query(
     } else {
         ("NULL", "")
     };
+    let (date, label, plays, rb_join) =
+        if super::metadata::table_exists(connection, "rekordbox_track_metadata")? {
+            (
+                format!("CASE WHEN rb.track_id IS NULL THEN {date} ELSE rb.date_added END"),
+                "rb.label",
+                "rb.play_count",
+                "LEFT JOIN rekordbox_track_metadata rb ON rb.track_id = t.id",
+            )
+        } else {
+            (date.to_owned(), "NULL", "NULL", "")
+        };
     let locked = if analysis_lock_table_exists(connection)? {
         "EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = t.id)"
     } else {
@@ -290,8 +316,9 @@ fn track_query(
     };
     Ok(format!(
         "SELECT t.id, {metadata}, t.location, t.local_path, coalesce({bpm}, {tagged_bpm}) AS bpm,
-          {tagged_bpm} AS source_bpm, {key} AS key_code, {date} AS date_added, {locked} AS analysis_locked
-         FROM tracks t {entry_join} {edits} {metadata_joins} {date_join}"
+          {tagged_bpm} AS source_bpm, {key} AS key_code, {date} AS date_added, {locked} AS analysis_locked,
+          {label} AS label, {plays} AS play_count
+         FROM tracks t {entry_join} {edits} {metadata_joins} {date_join} {rb_join}"
     ))
 }
 

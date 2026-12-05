@@ -174,12 +174,16 @@ fn write_track(
         ("Artist", &track.artist),
         ("Album", &track.album),
         ("Genre", &track.genre),
+        ("Label", &track.label),
         ("Comments", &track.comment),
         ("DateAdded", &track.date_added),
     ] {
         if let Some(value) = value {
             element.push_attribute((name, xml_text(value, report)));
         }
+    }
+    if let Some(plays) = track.play_count {
+        element.push_attribute(("PlayCount", plays.to_string().as_str()));
     }
     if let Some(stars) = track.rating.filter(|v| (0..=5).contains(v)) {
         element.push_attribute(("Rating", (stars * 51).to_string().as_str()));

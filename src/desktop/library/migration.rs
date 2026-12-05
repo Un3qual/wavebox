@@ -203,8 +203,10 @@ impl PreviewDeck {
                         ),
                 )
                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
-                    "{} smart playlists saved as static · {} history items skipped",
-                    report.smart_playlists_snapshotted, report.history_items_skipped
+                    "{} editable smart playlists · {} saved copies · {} history items skipped",
+                    report.smart_playlists_translated,
+                    report.smart_playlists_snapshotted,
+                    report.history_items_skipped
                 )))
                 .child(
                     div()
@@ -214,6 +216,10 @@ impl PreviewDeck {
                         .children(report.items.iter().map(|item| {
                             use RekordboxMigrationAction::*;
                             let outcome = match item.action {
+                                SmartPlaylistTranslated => format!(
+                                    "{} editable rules",
+                                    item.rule_count.unwrap_or_default()
+                                ),
                                 SmartPlaylistSnapshot => {
                                     let rules = item.rule_count.map_or_else(
                                         || "dynamic rules skipped".into(),
@@ -221,15 +227,11 @@ impl PreviewDeck {
                                     );
                                     format!("{} playlist entries kept · {rules}", item.entries)
                                 }
-                                SkippedHistoryFolder => "History folder skipped".into(),
-                                SkippedNestedHistory => format!(
-                                    "Nested history skipped · {} stored plays",
-                                    item.entries
-                                ),
-                                SkippedHistoryType => format!(
-                                    "Unsupported history type skipped · {} stored plays",
-                                    item.entries
-                                ),
+                                SkippedHistoryFolder
+                                | SkippedDisconnectedHistory
+                                | SkippedHistoryType => {
+                                    format!("History skipped · {} stored plays", item.entries)
+                                }
                             };
                             div()
                                 .flex()
@@ -243,6 +245,9 @@ impl PreviewDeck {
                                         item.source_id
                                     )),
                                 )
+                                .when_some(item.reason.clone(), |line, reason| {
+                                    line.child(div().text_color(rgb(MUTED)).child(reason))
+                                })
                         })),
                 )
                 .when(report.omitted_items > 0, |panel| {

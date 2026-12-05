@@ -5,7 +5,7 @@ use diesel::{
     OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Text},
+    sql_types::{BigInt, Nullable, Text},
 };
 use serde::{Deserialize, Serialize};
 
@@ -511,12 +511,7 @@ pub fn create_smart_playlist(
     rules.validate()?;
     let rules = serde_json::to_string(rules)?;
     write_catalog(catalog, |connection| {
-        connection.batch_execute(
-            "CREATE TABLE IF NOT EXISTS smart_playlist_rules (
-                playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
-                rules_json TEXT NOT NULL
-            )",
-        )?;
+        ensure_rules_table(connection)?;
         let id = create_local_playlist(connection, name, folder, &[])?;
         sql_query("INSERT INTO smart_playlist_rules (playlist_id, rules_json) VALUES (?, ?)")
             .bind::<BigInt, _>(id)
@@ -524,6 +519,78 @@ pub fn create_smart_playlist(
             .execute(connection)?;
         Ok(id)
     })
+}
+
+fn ensure_rules_table(connection: &mut SqliteConnection) -> Result<()> {
+    connection.batch_execute(
+        "CREATE TABLE IF NOT EXISTS smart_playlist_rules (
+             playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+             rules_json TEXT NOT NULL
+         )",
+    )?;
+    Ok(())
+}
+
+pub(super) fn refresh_imported_rules(
+    connection: &mut SqliteConnection,
+    id: i64,
+    rules: Option<&SmartPlaylistRules>,
+) -> Result<()> {
+    if rules.is_none() && !super::metadata::table_exists(connection, "rekordbox_smart_rules")? {
+        return Ok(());
+    }
+    ensure_rules_table(connection)?;
+    connection.batch_execute(
+        "CREATE TABLE IF NOT EXISTS rekordbox_smart_rules (
+             playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+             rules_json TEXT
+         )",
+    )?;
+    let next = rules.map(serde_json::to_string).transpose()?;
+    // Keep edits when the current rules differ from the last source version.
+    if let Some(next) = &next {
+        sql_query("INSERT INTO smart_playlist_rules (playlist_id, rules_json) VALUES (?, ?)
+                   ON CONFLICT (playlist_id) DO UPDATE SET rules_json = excluded.rules_json
+                   WHERE smart_playlist_rules.rules_json = (
+                       SELECT rules_json FROM rekordbox_smart_rules WHERE playlist_id = excluded.playlist_id)")
+            .bind::<BigInt, _>(id)
+            .bind::<Text, _>(next)
+            .execute(connection)?;
+    } else {
+        sql_query("DELETE FROM smart_playlist_rules WHERE playlist_id = ? AND rules_json = (
+                       SELECT rules_json FROM rekordbox_smart_rules WHERE playlist_id = smart_playlist_rules.playlist_id)")
+            .bind::<BigInt, _>(id)
+            .execute(connection)?;
+    }
+    sql_query(
+        "INSERT INTO rekordbox_smart_rules (playlist_id, rules_json)
+               SELECT ?, ? WHERE EXISTS (SELECT 1 FROM smart_playlist_rules WHERE playlist_id = ?)
+               ON CONFLICT (playlist_id) DO UPDATE SET rules_json = excluded.rules_json",
+    )
+    .bind::<BigInt, _>(id)
+    .bind::<Nullable<Text>, _>(next.as_deref())
+    .bind::<BigInt, _>(id)
+    .execute(connection)?;
+    Ok(())
+}
+
+pub(super) fn imported_rules_scope(
+    connection: &mut SqliteConnection,
+    id: i64,
+) -> Result<Option<i64>> {
+    if !super::metadata::table_exists(connection, "rekordbox_smart_rules")? {
+        return Ok(None);
+    }
+    Ok(sql_query(
+        "SELECT c.id FROM rekordbox_smart_rules r
+                 JOIN playlists p ON p.id = r.playlist_id
+                 JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
+                 WHERE r.playlist_id = ?",
+    )
+    .bind::<BigInt, _>(id)
+    .get_result::<Id>(connection)
+    .optional()?
+    .map(|scope| scope.id))
 }
 
 /// Replace the rules of a saved smart playlist without changing its name or position.

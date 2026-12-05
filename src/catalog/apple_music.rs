@@ -48,6 +48,7 @@ pub fn import_apple_music_xml(source: &Path, catalog: &Path) -> Result<AppleMusi
     let mut imported = CollectionImport {
         source,
         tracks: Vec::new(),
+        rekordbox_metadata: Default::default(),
         playlists: Vec::new(),
         warnings: Vec::new(),
         omitted_warnings: 0,
@@ -267,6 +268,7 @@ fn read_playlists(
         if !playlist.folder {
             path.reverse();
             imported.push(CollectionPlaylist {
+                smart_rules: None,
                 path,
                 entry_keys: playlist.entry_keys.clone(),
             });

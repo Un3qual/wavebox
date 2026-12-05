@@ -8,12 +8,12 @@ use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Nullable, Text},
+    sql_types::{BigInt, Integer, Nullable, Text},
 };
 use serde::Serialize;
 
 use super::{
-    ImportWarning, ImportedTrack, Result,
+    ImportWarning, ImportedTrack, Result, SmartPlaylistRules,
     duplicates::verify_relinked_audio,
     invalid,
     rekordbox_xml::{local_file_path, read_collection},
@@ -29,6 +29,7 @@ pub(super) const MAX_MIGRATION_WARNINGS: usize = 100;
 pub(super) struct CollectionImport {
     pub source: PathBuf,
     pub tracks: Vec<(String, ImportedTrack)>,
+    pub rekordbox_metadata: HashMap<String, RekordboxTrackMetadata>,
     pub playlists: Vec<CollectionPlaylist>,
     pub warnings: Vec<ImportWarning>,
     pub omitted_warnings: usize,
@@ -39,6 +40,25 @@ pub(super) struct CollectionImport {
 pub(super) struct CollectionPlaylist {
     pub path: Vec<String>,
     pub entry_keys: Vec<String>,
+    pub smart_rules: Option<SmartPlaylistRules>,
+}
+
+#[derive(Debug)]
+pub(super) struct RekordboxTrackMetadata {
+    pub date_added: Option<String>,
+    pub label: Option<String>,
+    pub play_count: Option<i32>,
+}
+
+impl RekordboxTrackMetadata {
+    pub(super) fn date(value: &str) -> Option<String> {
+        let date = value.get(..10)?;
+        if value.len() != 10 && !matches!(value.as_bytes()[10], b' ' | b'T') {
+            return None;
+        }
+        let parsed = chrono::NaiveDate::parse_from_str(date, "%Y-%m-%d").ok()?;
+        (parsed.to_string() == date).then(|| date.to_owned())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -56,6 +76,8 @@ pub struct CollectionImportReport {
 
 #[derive(Debug, Default, Serialize)]
 pub struct RekordboxMigrationReport {
+    /// Smart playlists whose native conditions were translated into editable rules.
+    pub smart_playlists_translated: usize,
     /// Smart playlists whose saved membership was imported as an ordinary playlist.
     pub smart_playlists_snapshotted: usize,
     /// Unsupported history folders, nested lists and history types from the source.
@@ -73,20 +95,25 @@ pub struct RekordboxMigrationItem {
     pub entries: usize,
     /// Condition elements found in a readable native smart playlist rule document.
     pub rule_count: Option<usize>,
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RekordboxMigrationAction {
+    SmartPlaylistTranslated,
     SmartPlaylistSnapshot,
     SkippedHistoryFolder,
-    SkippedNestedHistory,
+    SkippedDisconnectedHistory,
     SkippedHistoryType,
 }
 
 impl RekordboxMigrationReport {
     pub(super) fn record(&mut self, item: RekordboxMigrationItem) {
         match item.action {
+            RekordboxMigrationAction::SmartPlaylistTranslated => {
+                self.smart_playlists_translated += 1
+            }
             RekordboxMigrationAction::SmartPlaylistSnapshot => {
                 self.smart_playlists_snapshotted += 1
             }
@@ -118,9 +145,8 @@ pub fn import_rekordbox_collection(
 
 /// Import a Rekordbox 6 or 7 master database from a file, backup folder, or Backup Library ZIP.
 /// ZIP input uses the root `master.db` and matching DAT analysis. Audio remains in place.
-/// Flat history lists are included under a Rekordbox History folder.
-/// Source files are read-only. Native smart rules, cloud state, empty folders,
-/// and variable grids are outside Wavebox's native migration support.
+/// History lists keep their source folder paths under Rekordbox History.
+/// Source files are read-only. Unsupported smart rules retain their saved entries.
 pub fn import_rekordbox_database(
     source: &Path,
     catalog_path: &Path,
@@ -156,8 +182,27 @@ pub(super) fn write_collection(
         set_order(connection, collection_id, 0)?;
         let mut keys = HashMap::with_capacity(imported.tracks.len());
         let mut entries = Vec::with_capacity(imported.tracks.len());
+        let has_rb_metadata = !imported.rekordbox_metadata.is_empty();
+        if has_rb_metadata {
+            connection.batch_execute(
+                "CREATE TABLE IF NOT EXISTS rekordbox_track_metadata (
+                    track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
+                    date_added TEXT, label TEXT, play_count INTEGER CHECK (play_count >= 0)
+                )",
+            )?;
+        }
         for (key, track) in &imported.tracks {
             let id = refresh_track(connection, source_id, key, track)?;
+            if let Some(metadata) = imported.rekordbox_metadata.get(key) {
+                sql_query("INSERT INTO rekordbox_track_metadata (track_id, date_added, label, play_count)
+                           VALUES (?, ?, ?, ?) ON CONFLICT (track_id) DO UPDATE SET
+                           date_added = excluded.date_added, label = excluded.label, play_count = excluded.play_count")
+                    .bind::<BigInt, _>(id)
+                    .bind::<Nullable<Text>, _>(metadata.date_added.as_deref())
+                    .bind::<Nullable<Text>, _>(metadata.label.as_deref())
+                    .bind::<Nullable<Integer>, _>(metadata.play_count)
+                    .execute(connection)?;
+            }
             entries.push(id);
             keys.insert(key, id);
         }
@@ -169,6 +214,7 @@ pub(super) fn write_collection(
                 id,
                 playlist.entry_keys.iter().map(|key| keys[key]),
             )?;
+            super::smart::refresh_imported_rules(connection, id, playlist.smart_rules.as_ref())?;
             set_order(connection, id, index + 1)?;
         }
         let missing = missing_media_in(connection, collection_id)?;

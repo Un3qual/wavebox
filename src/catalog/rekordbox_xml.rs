@@ -8,7 +8,9 @@ use url::Url;
 use super::{
     GridAnchor, ImportWarning, ImportedTrack, MarkKind, PlaylistImport, PositionMark, Result,
     invalid,
-    migration::{CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS},
+    migration::{
+        CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS, RekordboxTrackMetadata,
+    },
 };
 
 type XmlNode<'a> = Node<'a, 'a>;
@@ -139,6 +141,7 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
     let mut imported = CollectionImport {
         source,
         tracks: Vec::with_capacity(by_id.len()),
+        rekordbox_metadata: Default::default(),
         playlists: Vec::new(),
         warnings: Vec::new(),
         omitted_warnings: 0,
@@ -160,6 +163,24 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
         imported
             .warnings
             .extend(warnings.into_iter().take(remaining));
+        let date_added = node
+            .attribute("DateAdded")
+            .and_then(RekordboxTrackMetadata::date);
+        let label = node.attribute("Label").map(str::to_owned);
+        let play_count = node
+            .attribute("PlayCount")
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|value| *value >= 0);
+        if date_added.is_some() || label.is_some() || play_count.is_some() {
+            imported.rekordbox_metadata.insert(
+                id.to_owned(),
+                RekordboxTrackMetadata {
+                    date_added,
+                    label,
+                    play_count,
+                },
+            );
+        }
         imported.tracks.push((id.to_owned(), track));
     }
     if children(document.root_element(), "PLAYLISTS")
@@ -176,6 +197,7 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
             }
             let entries = resolve_entries(node, &path, &by_id, &by_location)?;
             imported.playlists.push(CollectionPlaylist {
+                smart_rules: None,
                 path,
                 entry_keys: entries.into_iter().map(|(id, _)| id.to_owned()).collect(),
             });

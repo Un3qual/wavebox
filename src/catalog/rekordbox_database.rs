@@ -16,19 +16,20 @@ use url::Url;
 
 use super::{
     CueColor, GridAnchor, HOT_CUE_COUNT, ImportWarning, ImportedTrack, MarkKind, PositionMark,
-    Result, TrackColor,
+    Result, SmartPlaylistRules, TrackColor,
     device::read_fingerprint,
     invalid,
     metadata::table_exists,
     migration::{
         CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS, RekordboxMigrationAction,
-        RekordboxMigrationItem,
+        RekordboxMigrationItem, RekordboxTrackMetadata,
     },
     preparation::read_fixed_anlz_grid,
     rekordbox_xml::local_file_path,
 };
 
 mod backup;
+mod smart_rules;
 
 #[derive(QueryableByName)]
 struct TrackRow {
@@ -56,6 +57,12 @@ struct TrackRow {
     location: Option<String>,
     #[diesel(sql_type = Nullable<Text>)]
     analysis_path: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    date_added: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    label: Option<String>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    play_count: Option<i32>,
 }
 
 #[derive(QueryableByName)]
@@ -215,23 +222,60 @@ fn read_snapshot(
     let mut imported = CollectionImport {
         source,
         tracks: Vec::new(),
+        rekordbox_metadata: Default::default(),
         playlists: Vec::new(),
         warnings: Vec::new(),
         omitted_warnings: 0,
         rekordbox: Default::default(),
     };
     let mut marks = read_cues(connection, &mut imported)?;
-    let tracks = sql_query(
+    let has_date = has_column(connection, "djmdContent", "StockDate")?;
+    let has_plays = has_column(connection, "djmdContent", "DJPlayCount")?;
+    let has_label =
+        table_exists(connection, "djmdLabel")? && has_column(connection, "djmdContent", "LabelID")?;
+    let date_added = if has_date { "c.StockDate" } else { "NULL" };
+    let play_count = if has_plays { "c.DJPlayCount" } else { "NULL" };
+    let (label, label_join) = if has_label {
+        ("l.Name", "LEFT JOIN djmdLabel l ON l.ID = c.LabelID")
+    } else {
+        ("NULL", "")
+    };
+    let tracks = sql_query(format!(
         "SELECT CAST(c.ID AS TEXT) AS id, c.Title AS title, a.Name AS artist, b.Name AS album, g.Name AS genre,
            c.Commnt AS comment, k.ScaleName AS key_name, c.BPM AS bpm_hundredths, c.Rating AS rating,
            CAST(c.ColorID AS TEXT) AS color_id,
-           c.FolderPath AS location, c.AnalysisDataPath AS analysis_path
+           c.FolderPath AS location, c.AnalysisDataPath AS analysis_path,
+           {date_added} AS date_added, {label} AS label, {play_count} AS play_count
          FROM djmdContent c LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
          LEFT JOIN djmdAlbum b ON b.ID = c.AlbumID LEFT JOIN djmdGenre g ON g.ID = c.GenreID
-         LEFT JOIN djmdKey k ON k.ID = c.KeyID WHERE coalesce(c.rb_local_deleted, 0) = 0 ORDER BY c.rowid",
-    ).load::<TrackRow>(connection)?;
+         LEFT JOIN djmdKey k ON k.ID = c.KeyID {label_join}
+         WHERE coalesce(c.rb_local_deleted, 0) = 0 ORDER BY c.rowid"
+    )).load::<TrackRow>(connection)?;
     for row in tracks {
         let id = row.id;
+        if has_date || has_plays || has_label {
+            let date_added = row
+                .date_added
+                .as_deref()
+                .and_then(RekordboxTrackMetadata::date);
+            if date_added.is_none() && row.date_added.as_ref().is_some_and(|date| !date.is_empty())
+            {
+                warn(
+                    &mut imported,
+                    &id,
+                    "invalid_date_added",
+                    "The stored track addition date could not be represented",
+                );
+            }
+            imported.rekordbox_metadata.insert(
+                id.clone(),
+                RekordboxTrackMetadata {
+                    date_added,
+                    label: row.label,
+                    play_count: row.play_count.filter(|count| *count >= 0),
+                },
+            );
+        }
         let (location, local_path) = media_path(row.location.unwrap_or_default());
         let grid = match row.analysis_path.as_deref().filter(|path| !path.is_empty()) {
             Some(path) => read_grid(path)?,
@@ -291,7 +335,7 @@ fn read_snapshot(
             },
         ));
     }
-    read_playlists(connection, &mut imported)?;
+    read_playlists(connection, &mut imported, has_date)?;
     read_history(connection, &mut imported)?;
     Ok(imported)
 }
@@ -434,6 +478,7 @@ fn read_cues(
 fn read_playlists(
     connection: &mut SqliteConnection,
     imported: &mut CollectionImport,
+    has_date: bool,
 ) -> Result<()> {
     let ids: HashSet<_> = imported.tracks.iter().map(|(id, _)| id.clone()).collect();
     let mut memberships = HashMap::<String, Vec<String>>::new();
@@ -448,11 +493,7 @@ fn read_playlists(
         }
     }
     let mut children = HashMap::<String, Vec<PlaylistRow>>::new();
-    let rules = if sql_query("SELECT 1 AS id FROM pragma_table_info('djmdPlaylist') WHERE name = 'SmartList' COLLATE NOCASE")
-        .get_result::<super::sqlite::Id>(connection)
-        .optional()?
-        .is_some()
-    {
+    let rules = if has_column(connection, "djmdPlaylist", "SmartList")? {
         "SmartList"
     } else {
         "NULL"
@@ -475,7 +516,7 @@ fn read_playlists(
         if row.name.is_empty() {
             return Err(invalid("A Rekordbox playlist or folder has an empty name").into());
         }
-        path.push(row.name);
+        path.push(row.name.clone());
         if !visited_paths.insert(path.clone()) {
             return Err(invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into());
         }
@@ -488,24 +529,14 @@ fn read_playlists(
             },
             0 | 4 => {
                 let entry_keys = memberships.remove(&row.id).unwrap_or_default();
-                if row.kind == 4 {
-                    imported.rekordbox.record(RekordboxMigrationItem {
-                        action: RekordboxMigrationAction::SmartPlaylistSnapshot,
-                        source_id: row.id.clone(),
-                        path: path.clone(),
-                        entries: entry_keys.len(),
-                        rule_count: row.rules.as_deref().and_then(count_smart_rules),
-                    });
-                    warn(
-                        imported,
-                        &row.id,
-                        "unsupported_smart_playlist_rules",
-                        format!("{} uses saved entries only", path.join(" › ")),
-                    );
-                }
-                imported
-                    .playlists
-                    .push(CollectionPlaylist { path, entry_keys });
+                let smart_rules = (row.kind == 4)
+                    .then(|| read_smart_rules(imported, &row, &path, entry_keys.len(), has_date))
+                    .flatten();
+                imported.playlists.push(CollectionPlaylist {
+                    path,
+                    entry_keys,
+                    smart_rules,
+                });
             }
             _ => warn(
                 imported,
@@ -521,14 +552,47 @@ fn read_playlists(
     Ok(())
 }
 
-fn count_smart_rules(rules: &str) -> Option<usize> {
-    let document = roxmltree::Document::parse(rules).ok()?;
-    let root = document.root_element();
-    root.has_tag_name("NODE").then(|| {
-        root.children()
-            .filter(|node| node.has_tag_name("CONDITION"))
-            .count()
-    })
+fn has_column(connection: &mut SqliteConnection, table: &str, column: &str) -> Result<bool> {
+    Ok(
+        sql_query("SELECT 1 AS id FROM pragma_table_info(?) WHERE name = ? COLLATE NOCASE")
+            .bind::<Text, _>(table)
+            .bind::<Text, _>(column)
+            .get_result::<super::sqlite::Id>(connection)
+            .optional()?
+            .is_some(),
+    )
+}
+
+fn read_smart_rules(
+    imported: &mut CollectionImport,
+    row: &PlaylistRow,
+    path: &[String],
+    entries: usize,
+    has_date: bool,
+) -> Option<SmartPlaylistRules> {
+    use RekordboxMigrationAction::{SmartPlaylistSnapshot, SmartPlaylistTranslated};
+    let (rule_count, rules) = smart_rules::translate(row.rules.as_deref(), has_date);
+    let (action, reason) = match &rules {
+        Ok(_) => (SmartPlaylistTranslated, None),
+        Err(reason) => {
+            warn(
+                imported,
+                &row.id,
+                "unsupported_smart_playlist_rules",
+                format!("{}: {reason}", path.join(" › ")),
+            );
+            (SmartPlaylistSnapshot, Some(reason.clone()))
+        }
+    };
+    imported.rekordbox.record(RekordboxMigrationItem {
+        action,
+        source_id: row.id.clone(),
+        path: path.to_owned(),
+        entries,
+        rule_count,
+        reason,
+    });
+    rules.ok()
 }
 
 fn read_history(connection: &mut SqliteConnection, imported: &mut CollectionImport) -> Result<()> {
@@ -566,58 +630,81 @@ fn read_history(connection: &mut SqliteConnection, imported: &mut CollectionImpo
         .iter()
         .filter_map(|playlist| playlist.path.first().cloned())
         .collect();
-    let mut titles = HashSet::new();
     let folder = unused_history_name("Rekordbox History", &used_folders);
     let track_ids: HashSet<_> = imported.tracks.iter().map(|(id, _)| id.clone()).collect();
     let history_nodes: HashMap<_, _> = histories.iter().map(|row| (row.id.as_str(), row)).collect();
+    let mut children = HashMap::<&str, Vec<&PlaylistRow>>::new();
     for row in &histories {
-        let mut plays = entries.remove(&row.id).unwrap_or_default();
-        if row.kind != 0 || row.parent != "root" {
-            let action = match row.kind {
-                1 => RekordboxMigrationAction::SkippedHistoryFolder,
-                0 => RekordboxMigrationAction::SkippedNestedHistory,
-                _ => RekordboxMigrationAction::SkippedHistoryType,
-            };
-            let path = history_path(row, &history_nodes);
-            warn(
-                imported,
-                &row.id,
-                "unsupported_history_shape",
-                format!("Skipped history item {}", path.join(" › ")),
-            );
-            imported.rekordbox.record(RekordboxMigrationItem {
-                action,
-                source_id: row.id.clone(),
-                path,
-                entries: plays.len(),
-                rule_count: None,
-            });
+        children.entry(&row.parent).or_default().push(row);
+    }
+    let mut visited = HashSet::new();
+    let mut stack = history_children(&[folder], children.remove("root").unwrap_or_default());
+    while let Some((path, row)) = stack.pop() {
+        if !visited.insert(row.id.as_str()) {
             continue;
         }
-        plays.retain(|id| {
-            if track_ids.contains(id) {
-                true
-            } else {
-                warn(
-                    imported,
-                    id,
-                    "unavailable_history_entry",
-                    format!("History {} references an absent track", row.name),
-                );
-                false
+        let mut plays = entries.remove(&row.id).unwrap_or_default();
+        match row.kind {
+            0 => {
+                plays.retain(|id| {
+                    if track_ids.contains(id) {
+                        return true;
+                    }
+                    warn(
+                        imported,
+                        id,
+                        "unavailable_history_entry",
+                        format!("History {} references an absent track", path.join(" › ")),
+                    );
+                    false
+                });
+                imported.playlists.push(CollectionPlaylist {
+                    path,
+                    entry_keys: plays,
+                    smart_rules: None,
+                });
             }
-        });
-        let label = if row.name.trim().is_empty() {
-            "History"
-        } else {
-            &row.name
-        };
-        let name = unused_history_name(label, &titles);
-        titles.insert(name.clone());
-        imported.playlists.push(CollectionPlaylist {
-            path: vec![folder.clone(), name],
-            entry_keys: plays,
-        });
+            1 => {
+                let nested = children.remove(row.id.as_str()).unwrap_or_default();
+                if !plays.is_empty() || nested.is_empty() {
+                    skipped_history(
+                        imported,
+                        row,
+                        &history_nodes,
+                        plays.len(),
+                        RekordboxMigrationAction::SkippedHistoryFolder,
+                        if plays.is_empty() {
+                            "The history folder has no child lists"
+                        } else {
+                            "The source attached track entries directly to a history folder"
+                        },
+                    );
+                }
+                stack.extend(history_children(&path, nested));
+            }
+            _ => skipped_history(
+                imported,
+                row,
+                &history_nodes,
+                plays.len(),
+                RekordboxMigrationAction::SkippedHistoryType,
+                &format!("Unsupported native history type {}", row.kind),
+            ),
+        }
+    }
+    for row in histories
+        .iter()
+        .filter(|row| !visited.contains(row.id.as_str()))
+    {
+        let plays = entries.remove(&row.id).unwrap_or_default();
+        skipped_history(
+            imported,
+            row,
+            &history_nodes,
+            plays.len(),
+            RekordboxMigrationAction::SkippedDisconnectedHistory,
+            "The parent history folder is missing, unsupported, or cyclic",
+        );
     }
     let mut orphaned: Vec<_> = entries.into_keys().collect();
     orphaned.sort_unstable();
@@ -630,6 +717,55 @@ fn read_history(connection: &mut SqliteConnection, imported: &mut CollectionImpo
         );
     }
     Ok(())
+}
+
+fn history_children<'a>(
+    parent: &[String],
+    rows: Vec<&'a PlaylistRow>,
+) -> Vec<(Vec<String>, &'a PlaylistRow)> {
+    let mut names = HashSet::new();
+    let mut items: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            let label = if row.name.trim().is_empty() {
+                "History"
+            } else {
+                &row.name
+            };
+            let name = unused_history_name(label, &names);
+            names.insert(name.clone());
+            let mut path = parent.to_owned();
+            path.push(name);
+            (path, row)
+        })
+        .collect();
+    items.reverse();
+    items
+}
+
+fn skipped_history(
+    imported: &mut CollectionImport,
+    row: &PlaylistRow,
+    nodes: &HashMap<&str, &PlaylistRow>,
+    entries: usize,
+    action: RekordboxMigrationAction,
+    reason: &str,
+) {
+    let path = history_path(row, nodes);
+    warn(
+        imported,
+        &row.id,
+        "unsupported_history_shape",
+        format!("{}: {reason}", path.join(" › ")),
+    );
+    imported.rekordbox.record(RekordboxMigrationItem {
+        action,
+        source_id: row.id.clone(),
+        path,
+        entries,
+        rule_count: None,
+        reason: Some(reason.to_owned()),
+    });
 }
 
 fn history_path<'a>(row: &'a PlaylistRow, nodes: &HashMap<&str, &'a PlaylistRow>) -> Vec<String> {
