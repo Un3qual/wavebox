@@ -308,7 +308,8 @@ impl PreviewDeck {
         let visible = self.library.playlist_id() == Some(target);
         self.change_playlist(cx, move |catalog| {
             append_catalog_tracks(&catalog, target, &tracks)?;
-            let message = format!("Copied {} tracks to {title}", tracks.len());
+            let unit = if tracks.len() == 1 { "track" } else { "tracks" };
+            let message = format!("Copied {} {unit} to {title}", tracks.len());
             if visible {
                 let mut change = super::local::Change::open(target);
                 change.message = Some(message);

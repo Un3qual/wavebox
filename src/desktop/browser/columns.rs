@@ -5,8 +5,9 @@ use std::{
 };
 
 use gpui::{
-    Context, Div, IntoElement, MouseButton, Render, ScrollStrategy, Stateful, Window, div,
-    prelude::*, px, rgb,
+    Context, DispatchPhase, Div, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Pixels, Render, ScrollStrategy, Stateful, Window, canvas, div, prelude::*, px,
+    rgb,
 };
 use serde::{Deserialize, Serialize};
 
@@ -55,35 +56,32 @@ enum SavedColumns {
 }
 
 #[derive(Clone, Copy)]
-enum ColumnDrag {
-    Move(SortColumn),
-    Resize(SortColumn),
-}
+struct ColumnDrag(SortColumn);
 
 impl Render for ColumnDrag {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        div().when_some(
-            match self {
-                Self::Move(column) => Some(column.label()),
-                Self::Resize(_) => None,
-            },
-            |label, column| {
-                label
-                    .bg(rgb(SELECTED))
-                    .rounded_sm()
-                    .px_2()
-                    .py_1()
-                    .text_xs()
-                    .child(column)
-            },
-        )
+        div()
+            .bg(rgb(SELECTED))
+            .rounded_sm()
+            .px_2()
+            .py_1()
+            .text_xs()
+            .child(self.0.label())
     }
+}
+
+#[derive(Clone, Copy)]
+struct ColumnResize {
+    column: SortColumn,
+    start: Pixels,
+    width: Pixels,
 }
 
 #[derive(Default)]
 pub(in crate::desktop) struct TableColumns {
     layout: Layout,
     resize_dirty: bool,
+    resizing: Option<ColumnResize>,
     pub open: bool,
     pub error: Option<String>,
 }
@@ -154,6 +152,19 @@ impl TableColumns {
             .filter(|&column| self.visible(column))
     }
 
+    pub(in crate::desktop) fn table_columns(
+        &self,
+        compact: bool,
+    ) -> impl Iterator<Item = SortColumn> + '_ {
+        self.ordered_visible().filter(move |column| {
+            !compact
+                || matches!(
+                    column,
+                    SortColumn::Title | SortColumn::Artist | SortColumn::Key | SortColumn::Bpm
+                )
+        })
+    }
+
     fn width(&self, column: SortColumn) -> Option<f32> {
         let width = *self.layout.widths.get(&column)?;
         width.is_finite().then(|| width.clamp(32.0, 720.0))
@@ -197,7 +208,11 @@ impl TableColumns {
         });
         div()
             .w(px(width))
-            .min_w_0()
+            .min_w(if column == SortColumn::Title {
+                px(72.0)
+            } else {
+                px(0.0)
+            })
             .when(saved.is_none() && flexible, |cell| cell.flex_grow())
             .when(flexible || saved.is_some(), |cell| cell.flex_shrink())
             .when(!flexible && saved.is_none(), |cell| cell.flex_none())
@@ -233,67 +248,135 @@ impl PreviewDeck {
         column: SortColumn,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let entity = cx.weak_entity();
         self.columns
             .cell(column)
             .id(("track-column", column as usize))
+            .relative()
             .flex()
             .items_center()
             .child(
                 self.sort_heading(Some(column), column.label(), cx)
                     .flex_1()
                     .min_w_0()
-                    .on_drag(ColumnDrag::Move(column), |drag, _, _, cx| cx.new(|_| *drag)),
+                    .on_drag(ColumnDrag(column), |drag, _, _, cx| cx.new(|_| *drag)),
             )
             .child(
                 div()
-                    .id(("resize-track-column", column as usize))
                     .w_2()
                     .h_5()
                     .flex_none()
                     .cursor_col_resize()
                     .border_r_1()
-                    .border_color(rgb(LINE))
-                    .hover(|handle| handle.bg(rgb(SELECTED)))
-                    .on_drag(ColumnDrag::Resize(column), |drag, _, _, cx| {
-                        cx.new(|_| *drag)
-                    }),
+                    .border_color(rgb(LINE)),
             )
-            .on_drag_move::<ColumnDrag>(cx.listener(
-                move |deck, event: &gpui::DragMoveEvent<ColumnDrag>, _, cx| {
-                    if matches!(event.drag(cx), ColumnDrag::Resize(resized) if *resized == column)
-                        && deck.columns.resize(
-                            column,
-                            f32::from(event.event.position.x - event.bounds.left()),
-                        )
-                    {
-                        cx.notify();
-                    }
-                },
-            ))
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let entity = entity.clone();
+                        window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Capture
+                                && event.button == MouseButton::Left
+                                && bounds.contains(&event.position)
+                                && event.position.x >= bounds.right() - px(8.0)
+                            {
+                                let _ = entity.update(cx, |deck, cx| {
+                                    deck.columns.resizing = Some(ColumnResize {
+                                        column,
+                                        start: event.position.x,
+                                        width: bounds.size.width,
+                                    });
+                                    cx.stop_propagation();
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .drag_over::<ColumnDrag>(move |style, drag, _, _| {
-                if matches!(drag, ColumnDrag::Move(from) if *from != column) {
+                if drag.0 != column {
                     style.bg(rgb(SELECTED))
                 } else {
                     style
                 }
             })
             .on_drop(cx.listener(move |deck, drag: &ColumnDrag, _, cx| {
-                if let ColumnDrag::Move(from) = *drag
-                    && from != column
-                {
-                    deck.columns.move_to(from, column);
+                if drag.0 != column {
+                    deck.columns.move_to(drag.0, column);
                     deck.save_columns();
                     cx.notify();
                 }
             }))
     }
 
-    pub(in crate::desktop) fn finish_column_resize(
-        &mut self,
-        button: MouseButton,
+    pub(in crate::desktop) fn track_column_resize_events(
+        &self,
         cx: &mut Context<Self>,
-    ) {
-        if button == MouseButton::Left && std::mem::take(&mut self.columns.resize_dirty) {
+    ) -> impl IntoElement {
+        let entity = cx.weak_entity();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let pointer = entity.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    if let Some(view) = pointer.upgrade()
+                        && view.read(cx).columns.resizing.is_some()
+                    {
+                        view.update(cx, |deck, cx| {
+                            if event.dragging() {
+                                deck.drag_track_column(event.position.x, cx);
+                            } else {
+                                deck.finish_column_resize(cx);
+                            }
+                        });
+                    }
+                });
+                let pointer = entity.clone();
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture
+                        && event.button == MouseButton::Left
+                        && let Some(view) = pointer.upgrade()
+                        && view.read(cx).columns.resizing.is_some()
+                    {
+                        view.update(cx, |deck, cx| {
+                            deck.drag_track_column(event.position.x, cx);
+                            deck.finish_column_resize(cx);
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    fn drag_track_column(&mut self, position: Pixels, cx: &mut Context<Self>) {
+        let Some(drag) = self.columns.resizing else {
+            return;
+        };
+        let delta = position - drag.start;
+        if (f32::from(delta).abs() >= 1.0 || self.columns.resize_dirty)
+            && self
+                .columns
+                .resize(drag.column, f32::from(drag.width + delta))
+        {
+            cx.notify();
+        }
+    }
+
+    fn finish_column_resize(&mut self, cx: &mut Context<Self>) {
+        self.columns.resizing = None;
+        if std::mem::take(&mut self.columns.resize_dirty) {
             self.save_columns();
             cx.notify();
         }
@@ -346,6 +429,7 @@ impl PreviewDeck {
                             ..Layout::default()
                         };
                         deck.columns.resize_dirty = false;
+                        deck.columns.resizing = None;
                         deck.save_columns();
                         cx.notify();
                     })),

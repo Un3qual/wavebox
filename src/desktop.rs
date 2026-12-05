@@ -1307,12 +1307,14 @@ impl PreviewDeck {
             }))
     }
 
-    fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_tracks(&self, viewport_width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.track_count();
-        let split = self.library.split.open()
-            || self.local_files_visible()
-            || self.track_inspector_visible();
+        let secondary = self.library.split.open() || self.local_files_visible();
+        let inspector = self.track_inspector_visible();
+        let split = secondary || inspector;
+        let compact = secondary && inspector && viewport_width < px(1370.0);
+        let number_width = px(if compact { 23.0 } else { TRACK_NUMBER_WIDTH });
         let smart = self
             .library
             .active_playlist()
@@ -1364,7 +1366,7 @@ impl PreviewDeck {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(self.playlist.clone()),
                             )
-                            .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                            .child(div().w_1_4().min_w_0().child(self.search.clone()))
                     })
                     .child(self.queue_toggle(cx))
                     .child(self.split_browser_toggle(cx))
@@ -1533,20 +1535,15 @@ impl PreviewDeck {
                     .bg(rgb(SURFACE))
                     .border_b_1()
                     .border_color(rgb(LINE))
-                    .child(
-                        self.sort_heading(None, "#", cx)
-                            .w(px(TRACK_NUMBER_WIDTH))
-                            .flex_none(),
-                    )
-                    .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
-                        deck.finish_column_resize(event.button, cx);
-                    }))
+                    .relative()
+                    .child(self.track_column_resize_events(cx))
+                    .child(self.sort_heading(None, "#", cx).w(number_width).flex_none())
                     .children(
                         self.columns
-                            .ordered_visible()
+                            .table_columns(compact)
                             .map(|column| self.resizable_track_heading(column, cx)),
                     )
-                    .when(self.inline_preview_visible(), |row| {
+                    .when(!compact && self.inline_preview_visible(), |row| {
                         row.child(
                             div()
                                 .w(px(library::STRIP_WIDTH))
@@ -1554,7 +1551,7 @@ impl PreviewDeck {
                                 .child("Preview"),
                         )
                     })
-                    .child(div().w(px(78.0)).child("Status"))
+                    .when(!compact, |row| row.child(div().w(px(78.0)).child("Status")))
                     .child(div().w_6().flex_none()),
             );
         let mut rows = div()
@@ -1603,11 +1600,13 @@ impl PreviewDeck {
                 uniform_list(
                     "tracks",
                     matches,
-                    cx.processor(|deck, range: std::ops::Range<usize>, _, cx| {
-                        deck.request_inline_previews(range.clone(), cx);
+                    cx.processor(move |deck, range: std::ops::Range<usize>, _, cx| {
+                        if !compact {
+                            deck.request_inline_previews(range.clone(), cx);
+                        }
                         range
                             .filter_map(|visible| deck.browser.matches.get(visible).copied())
-                            .map(|index| deck.render_track_row(index, cx))
+                            .map(|index| deck.render_track_row(index, compact, number_width, cx))
                             .collect()
                     }),
                 )
@@ -1645,7 +1644,13 @@ impl PreviewDeck {
             })
     }
 
-    fn render_track_row(&self, index: usize, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn render_track_row(
+        &self,
+        index: usize,
+        compact: bool,
+        number_width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let track = &self.browser.tracks[index];
         let selected = self.browser.is_selected(index);
         let generation = self.browser.generation;
@@ -1690,14 +1695,14 @@ impl PreviewDeck {
             .hover(|row| row.bg(rgb(if selected { SELECTED } else { HOVER })))
             .child(
                 div()
-                    .w(px(TRACK_NUMBER_WIDTH))
+                    .w(number_width)
                     .flex_none()
                     .truncate()
                     .text_xs()
                     .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
                     .child(self.browser.row_number(index).to_string()),
             )
-            .children(self.columns.ordered_visible().map(|column| {
+            .children(self.columns.table_columns(compact).map(|column| {
                 self.columns
                     .cell(column)
                     .pr_2()
@@ -1707,16 +1712,18 @@ impl PreviewDeck {
                     })
                     .child(column.text(track))
             }))
-            .when(self.inline_preview_visible(), |row| {
+            .when(!compact && self.inline_preview_visible(), |row| {
                 row.child(self.render_inline_preview(index, cx))
             })
-            .child(
-                div()
-                    .w(px(78.0))
-                    .text_xs()
-                    .text_color(rgb(if loaded { ACCENT } else { WARNING }))
-                    .child(status),
-            )
+            .when(!compact, |row| {
+                row.child(
+                    div()
+                        .w(px(78.0))
+                        .text_xs()
+                        .text_color(rgb(if loaded { ACCENT } else { WARNING }))
+                        .child(status),
+                )
+            })
             .on_click(
                 cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
                     let modifiers = event.modifiers();
@@ -1995,7 +2002,7 @@ impl Render for PreviewDeck {
                         || self.performance.active,
                     |library| {
                         library
-                            .child(self.render_tracks(cx))
+                            .child(self.render_tracks(window.viewport_size().width, cx))
                             .when(self.library.split.open(), |browser| {
                                 browser.child(self.render_split_browser(cx))
                             })

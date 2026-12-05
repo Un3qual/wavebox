@@ -740,7 +740,8 @@ impl PreviewDeck {
         }
         self.change_playlist(cx, move |catalog| {
             let report = add_local_audio(&catalog, playlist, &paths)?;
-            let mut message = format!("Added {} tracks", report.added);
+            let unit = if report.added == 1 { "track" } else { "tracks" };
+            let mut message = format!("Added {} {unit}", report.added);
             if report.skipped != 0 {
                 message.push_str(&format!(" · {} skipped", report.skipped));
             }
