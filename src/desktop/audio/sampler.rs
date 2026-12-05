@@ -1,3 +1,5 @@
+pub(in crate::desktop) mod sequence;
+
 use std::{fs::File, path::Path};
 
 use rodio::{Decoder, Player, Source, buffer::SamplesBuffer};
@@ -41,9 +43,17 @@ pub(in crate::desktop) fn play(
     output: &mut AudioOutput,
     level: f32,
 ) -> AudioResult<Player> {
+    play_source(clip.clone(), output, level)
+}
+
+pub(in crate::desktop) fn play_source(
+    clip: impl Source + Send + 'static,
+    output: &mut AudioOutput,
+    level: f32,
+) -> AudioResult<Player> {
     let (voice, source) = Player::new();
     voice.set_volume(level);
-    voice.append(clip.clone());
+    voice.append(clip);
     output.mixer()?.add(source);
     Ok(voice)
 }

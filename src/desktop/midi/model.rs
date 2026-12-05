@@ -4,6 +4,9 @@ mod tests;
 
 use std::{collections::HashSet, fs, io, path::Path};
 
+#[cfg(target_os = "macos")]
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::performance::Side;
@@ -16,11 +19,43 @@ pub(in crate::desktop) enum Action {
     Gain(Side),
     Tempo(Side),
     Crossfader,
+    Jog(Side, RelativeCc),
 }
 
 impl Action {
     fn continuous(self) -> bool {
-        matches!(self, Self::Gain(_) | Self::Tempo(_) | Self::Crossfader)
+        matches!(
+            self,
+            Self::Gain(_) | Self::Tempo(_) | Self::Crossfader | Self::Jog(_, _)
+        )
+    }
+
+    pub(super) fn same_target(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Jog(a, _), Self::Jog(b, _)) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::desktop) enum RelativeCc {
+    TwosComplement,
+    BinaryOffset,
+    SignMagnitude,
+}
+
+impl RelativeCc {
+    fn steps(self, value: u8) -> i16 {
+        let value = i16::from(value);
+        match self {
+            Self::TwosComplement if value >= 64 => value - 128,
+            Self::TwosComplement => value,
+            Self::BinaryOffset => value - 64,
+            Self::SignMagnitude if value >= 64 => 64 - value,
+            Self::SignMagnitude => value,
+        }
     }
 }
 
@@ -161,17 +196,25 @@ impl Bindings {
     }
 
     pub(super) fn contains(&self, action: Action) -> bool {
-        self.bindings.iter().any(|binding| binding.action == action)
+        self.action_for(action).is_some()
+    }
+
+    pub(super) fn action_for(&self, action: Action) -> Option<Action> {
+        self.bindings
+            .iter()
+            .find_map(|binding| binding.action.same_target(action).then_some(binding.action))
     }
 
     pub(super) fn bind(&mut self, binding: Binding) {
-        self.bindings
-            .retain(|old| old.action != binding.action && old.control != binding.control);
+        self.bindings.retain(|old| {
+            !old.action.same_target(binding.action) && old.control != binding.control
+        });
         self.bindings.push(binding);
     }
 
     pub(super) fn unbind(&mut self, action: Action) {
-        self.bindings.retain(|binding| binding.action != action);
+        self.bindings
+            .retain(|binding| !binding.action.same_target(action));
     }
 }
 
@@ -215,11 +258,14 @@ impl Mapper {
         }
 
         if let Some(action) = self.learning {
-            if if action.continuous() {
-                control.kind == Kind::Cc
-            } else {
-                pressed && self.pressed.insert(control)
-            } {
+            let matches_control = match action {
+                Action::Jog(_, encoding) => {
+                    control.kind == Kind::Cc && encoding.steps(message.value) != 0
+                }
+                _ if action.continuous() => control.kind == Kind::Cc,
+                _ => pressed && self.pressed.insert(control),
+            };
+            if matches_control {
                 self.learning = None;
                 return Some(InputEvent::Learn(Binding { control, action }));
             }
@@ -232,6 +278,10 @@ impl Mapper {
             .iter()
             .find(|binding| binding.control == control)?;
         let action = binding.action;
+        if let Action::Jog(_, encoding) = action {
+            let steps = encoding.steps(message.value);
+            return (steps != 0).then_some(InputEvent::Run(action, f32::from(steps)));
+        }
         if action.continuous() {
             let value = f32::from(message.value);
             // Preserve both endpoints and the usual hardware center detent at 64.
@@ -243,5 +293,80 @@ impl Mapper {
             return Some(InputEvent::Run(action, position));
         }
         (pressed && self.pressed.insert(control)).then_some(InputEvent::Run(action, 1.0))
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum NoteRelease {
+    #[default]
+    ZeroVelocity,
+    Explicit,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+pub(super) struct Feedback {
+    lights: BTreeMap<u32, bool>,
+}
+
+#[cfg(target_os = "macos")]
+impl Feedback {
+    pub(super) fn update(
+        &mut self,
+        bindings: &Bindings,
+        note_off: NoteRelease,
+        state: impl Fn(Action) -> bool,
+    ) -> Vec<u32> {
+        let mut candidates = BTreeMap::new();
+        for binding in &bindings.bindings {
+            if !matches!(binding.action, Action::Play(_) | Action::HotCue(_, _)) {
+                continue;
+            }
+            let control = binding.control;
+            let status = if control.kind == Kind::Note {
+                0x90
+            } else {
+                0xb0
+            };
+            let address = u32::from_be_bytes([
+                0x20 | control.group,
+                status | control.channel,
+                control.number,
+                0,
+            ]);
+            // One output address cannot represent two independently mapped states.
+            candidates
+                .entry(address)
+                .and_modify(|light| *light = None)
+                .or_insert_with(|| Some(state(binding.action)));
+        }
+        let lights: BTreeMap<_, _> = candidates
+            .into_iter()
+            .filter_map(|(address, light)| Some((address, light?)))
+            .collect();
+        let mut updates = Vec::new();
+        for (&address, &was_lit) in &self.lights {
+            if was_lit && !lights.contains_key(&address) {
+                updates.push(Self::word(address, false, note_off));
+            }
+        }
+        for (&address, &is_lit) in &lights {
+            if self.lights.get(&address) != Some(&is_lit) {
+                updates.push(Self::word(address, is_lit, note_off));
+            }
+        }
+        self.lights = lights;
+        updates
+    }
+
+    fn word(address: u32, lit: bool, note_off: NoteRelease) -> u32 {
+        if lit {
+            address | 127
+        } else if (address >> 20) & 0xf == 9 && note_off == NoteRelease::Explicit {
+            address & !(1 << 20)
+        } else {
+            address
+        }
     }
 }

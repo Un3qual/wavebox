@@ -115,7 +115,7 @@ impl PreviewDeck {
                     let report = merge_catalog_duplicates(&catalog, &group, keep)?;
                     let rows = match source {
                         TrackSource::Fixture => Ok(None),
-                        TrackSource::AllTracks => catalog_tracks(&catalog)
+                        TrackSource::AllTracks | TrackSource::Related => catalog_tracks(&catalog)
                             .map(|tracks| Some(tracks.into_iter().map(TrackRow::from).collect())),
                         TrackSource::Playlist(id) => {
                             load_playlist_rows(&catalog, id, smart).map(Some)
@@ -152,7 +152,12 @@ impl PreviewDeck {
                             report.playlist_entries,
                         ));
                         match rows {
-                            Ok(Some(rows)) => deck.replace_tracks(deck.playlist.clone(), rows, cx),
+                            Ok(Some(rows)) => {
+                                if let Some(related) = &mut deck.library.related {
+                                    related.remap_reference(&ids, keep);
+                                }
+                                deck.replace_tracks(deck.playlist.clone(), rows, cx);
+                            }
                             Ok(None) => {}
                             Err(error) => {
                                 deck.library.message = Some(format!(

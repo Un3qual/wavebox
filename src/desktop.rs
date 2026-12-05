@@ -660,7 +660,10 @@ impl PreviewDeck {
         self.metadata.close();
         self.playlist = playlist;
         self.filters.editor = None;
-        if let Some(rules) = self
+        if let Some(related) = self.library.related_tracks() {
+            self.browser
+                .replace_related(tracks, related.reference_id(), related.rules());
+        } else if let Some(rules) = self
             .library
             .active_playlist()
             .and_then(|entry| entry.smart_rules.clone())
@@ -674,8 +677,18 @@ impl PreviewDeck {
         } else {
             self.browser.replace(tracks);
         }
-        if !self.browser.matches.is_empty() {
-            self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+        if let Some(id) = self.library.take_related_selection()
+            && let Some(row) = self
+                .browser
+                .matches
+                .iter()
+                .copied()
+                .find(|&row| self.browser.tracks[row].id == id)
+        {
+            self.browser.select_positions(&[row]);
+        }
+        if let Some(row) = self.browser.selected_visible() {
+            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -1142,35 +1155,40 @@ impl PreviewDeck {
                                 })),
                         )
                     })
-                    .when(smart_rules.is_none() && !self.performance.active, |row| {
-                        row.when_some(rules.as_ref().ok(), |row, _| {
-                            row.child(
-                                header_button(
-                                    "save-smart-playlist",
-                                    if has_filters {
-                                        "Save as smart playlist…"
-                                    } else {
-                                        "New smart playlist…"
-                                    },
+                    .when(
+                        smart_rules.is_none()
+                            && !self.performance.active
+                            && self.library.related_tracks().is_none(),
+                        |row| {
+                            row.when_some(rules.as_ref().ok(), |row, _| {
+                                row.child(
+                                    header_button(
+                                        "save-smart-playlist",
+                                        if has_filters {
+                                            "Save as smart playlist…"
+                                        } else {
+                                            "New smart playlist…"
+                                        },
+                                    )
+                                    .px_2()
+                                    .on_click(cx.listener(
+                                        |deck, _, window, cx| {
+                                            if !deck.library.busy
+                                                && !deck.search.read(cx).composing()
+                                                && !deck.filters.composing(cx)
+                                                && let Ok(rules) = deck.current_smart_rules(cx)
+                                            {
+                                                deck.filters.editor = Some(SmartRuleEditor::open(
+                                                    &rules, true, window, cx,
+                                                ));
+                                                cx.notify();
+                                            }
+                                        },
+                                    )),
                                 )
-                                .px_2()
-                                .on_click(cx.listener(
-                                    |deck, _, window, cx| {
-                                        if !deck.library.busy
-                                            && !deck.search.read(cx).composing()
-                                            && !deck.filters.composing(cx)
-                                            && let Ok(rules) = deck.current_smart_rules(cx)
-                                        {
-                                            deck.filters.editor = Some(SmartRuleEditor::open(
-                                                &rules, true, window, cx,
-                                            ));
-                                            cx.notify();
-                                        }
-                                    },
-                                )),
-                            )
-                        })
-                    })
+                            })
+                        },
+                    )
                     .when_some(rules.err(), show_filter_error),
             )
             .child(self.filters.fields.render_metadata())
@@ -1212,6 +1230,7 @@ impl PreviewDeck {
             .library
             .active_playlist()
             .is_some_and(|playlist| playlist.smart_rules.is_some());
+        let related = self.library.related_tracks().is_some();
         let mut table = div()
             .flex_1()
             .min_w_0()
@@ -1361,6 +1380,9 @@ impl PreviewDeck {
             .when(self.filters.open, |table| {
                 table.child(self.track_filters(cx))
             })
+            .when(related, |table| {
+                table.child(self.related_track_controls(cx))
+            })
             .when(
                 !self.performance.active && self.metadata.is_open(),
                 |table| table.child(self.metadata_panel(cx)),
@@ -1443,7 +1465,9 @@ impl PreviewDeck {
                     .justify_center()
                     .text_color(rgb(MUTED))
                     .text_sm()
-                    .child(if tracks == 0 && smart {
+                    .child(if tracks == 0 && related {
+                        "No tracks meet the related criteria"
+                    } else if tracks == 0 && smart {
                         "No tracks match these rules"
                     } else if tracks == 0 && self.library.playlist_id().is_some() {
                         "This playlist is empty"

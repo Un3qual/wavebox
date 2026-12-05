@@ -1,0 +1,52 @@
+# Related Tracks, sampler sequences, and device controls
+
+## Collection
+
+Open **Related Tracks** from the library sidebar in Preparation or
+Performance. The view starts from the loaded deck or the selected
+track. **Use deck** and **Use selected** let you change the reference.
+Choose tempo tolerance, compatible key, and same genre to find matches
+across the catalog. Track search and ordinary filters refine the list.
+**Back** returns to the previous library source.
+
+## Performance
+
+Open **Sampler → Sequence**, choose 60–200 BPM, and arm **Record**.
+The first pad hit starts a four-beat bar. Pad taps are quantized to
+16 steps and capture ends after the bar. **Play** loops the pattern,
+using the audio sample clock for event placement. Choose one of four
+catalog slots to **Save** or **Recall**. Patterns use the current clips
+in their recorded pad numbers. Sequenced playback mixes into the master
+and WAV recording.
+
+## Hardware
+
+In macOS **Performance → MIDI**, select **Jog** and use the encoding
+the controller sends. Learn relative CC in two's complement, binary
+offset, or sign/magnitude form. A step moves the transport by 5 ms.
+Open **Feedback off** and choose a named output to enable play and pad
+LED state using the learned Note or CC addresses. The output menu can
+send zero-velocity Note On or explicit Note Off as needed. Feedback
+starts off and disables on disconnect or leaving Performance.
+
+In Preparation, open the USB panel and choose **Find DJ Link devices…**.
+Wavebox listens briefly for IPv4 device announcements and lists the
+reported names and addresses. A separate feature is needed to browse
+Wavebox from a player or send tracks. For the RX3, check discovery on
+its supported USB-B connection. The Ethernet packet format comes from
+the [DJ Link Ecosystem Analysis](https://djl-analysis.deepsymmetry.org/djl-analysis/startup.html).
+The listed RX3 connection comes from the [official connection table](https://rekordbox.com/en/support/faq/connecting-to-dj-units/).
+
+## Verification
+
+- The macOS desktop filtered the full catalog around a pinned 120 BPM
+  track and returned both other fixture tracks within five percent.
+  Back restored the original playlist.
+- With both decks empty, the macOS desktop recorded a hit with the Élan
+  pad, saved it to slot 1, and played the pattern. The master meter
+  showed the sequenced signal, and the catalog retained the saved hit
+  and its 120 BPM tempo after quitting.
+- The locked workspace passed 113 headless and 229 desktop tests on
+  macOS. Formatting and strict desktop Clippy passed. Opt-in hardware
+  protocol checks use a disposable virtual MIDI output and a UDP
+  loopback sender.

@@ -27,6 +27,8 @@ cat > "$bundle/Contents/Info.plist" <<'PLIST'
     <string>APPL</string>
     <key>CFBundleVersion</key>
     <string>1</string>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Wavebox listens for nearby DJ equipment when you choose Find DJ Link devices.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

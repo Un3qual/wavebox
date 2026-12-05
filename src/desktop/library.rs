@@ -2,11 +2,13 @@ mod analysis;
 mod backup;
 mod device;
 mod duplicates;
+mod link;
 mod local;
 mod m3u;
 mod migration;
 mod palette;
 mod queue;
+mod related;
 mod usb;
 
 use std::{
@@ -23,13 +25,14 @@ use crate::{
     import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackRow};
+use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackId, TrackRow};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSource {
     Fixture,
     AllTracks,
     Playlist(i64),
+    Related,
 }
 
 pub(super) struct Library {
@@ -38,6 +41,8 @@ pub(super) struct Library {
     pub message: Option<String>,
     pub busy: bool,
     source: TrackSource,
+    pub(super) related: Option<related::RelatedTracks>,
+    restore_related_selection: Option<(TrackSource, TrackId)>,
     import: Option<ImportPicker>,
     m3u_issues: Vec<crate::M3uIssue>,
     playlist_search: Entity<TextField>,
@@ -46,6 +51,7 @@ pub(super) struct Library {
     palette: palette::PlaylistPalette,
     queue: queue::SetQueue,
     queue_focus: FocusHandle,
+    link: link::LinkDiscovery,
     usb_options: bool,
     usb_sync_mode: bool,
     usb_settings: Option<crate::UsbMySettingsProfile>,
@@ -78,6 +84,8 @@ impl Library {
             message: None,
             busy: false,
             source: TrackSource::Fixture,
+            related: None,
+            restore_related_selection: None,
             import: None,
             m3u_issues: Vec::new(),
             playlist_search,
@@ -86,6 +94,7 @@ impl Library {
             palette: palette::PlaylistPalette::default(),
             queue: queue::SetQueue::default(),
             queue_focus: cx.focus_handle(),
+            link: link::LinkDiscovery::default(),
             usb_options: false,
             usb_sync_mode: false,
             usb_settings: None,
@@ -117,6 +126,9 @@ impl Library {
 
     fn open(&mut self, source: TrackSource) {
         self.source = source;
+        if source != TrackSource::Related {
+            self.related = None;
+        }
         self.import = None;
         self.m3u_issues.clear();
         self.organizer.cancel_edit();
@@ -129,6 +141,17 @@ impl Library {
         self.usb_adoption = None;
         self.exported = None;
         self.message = None;
+    }
+
+    pub(super) fn take_related_selection(&mut self) -> Option<TrackId> {
+        let (source, id) = self.restore_related_selection.take()?;
+        (self.source == source).then_some(id)
+    }
+
+    pub(super) fn related_tracks(&self) -> Option<&related::RelatedTracks> {
+        self.related
+            .as_ref()
+            .filter(|_| self.source == TrackSource::Related)
     }
 }
 
@@ -159,6 +182,16 @@ fn load_playlist_rows(
         catalog_playlist_tracks(catalog, id)?
     };
     Ok(tracks.into_iter().map(TrackRow::from).collect())
+}
+
+fn load_collection_rows(catalog: &Path) -> crate::catalog::Result<Vec<TrackRow>> {
+    if !catalog.try_exists()? {
+        return Ok(Vec::new());
+    }
+    Ok(catalog_tracks(catalog)?
+        .into_iter()
+        .map(TrackRow::from)
+        .collect())
 }
 
 fn playlist_label(path: &[String]) -> String {
@@ -286,17 +319,7 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    if !catalog.try_exists()? {
-                        return Ok(Vec::new());
-                    }
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                        catalog_tracks(&catalog)?
-                            .into_iter()
-                            .map(TrackRow::from)
-                            .collect(),
-                    )
-                })
+                .spawn(async move { load_collection_rows(&catalog) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
@@ -473,16 +496,18 @@ impl PreviewDeck {
             }));
             "Playlists"
         } else {
-            content = content.child(
-                library_row(("all-tracks", 0), "All Tracks".into())
-                    .when(self.library.source == TrackSource::AllTracks, |row| {
-                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                    })
-                    .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.open_all_tracks(cx);
-                        deck.table_focus.focus(window);
-                    })),
-            );
+            content = content
+                .child(
+                    library_row(("all-tracks", 0), "All Tracks".into())
+                        .when(self.library.source == TrackSource::AllTracks, |row| {
+                            row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                        })
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            deck.open_all_tracks(cx);
+                            deck.table_focus.focus(window);
+                        })),
+                )
+                .child(self.related_tracks_row(cx));
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
@@ -665,7 +690,9 @@ impl PreviewDeck {
                 |sidebar| sidebar.child(self.duplicate_review_button(cx)),
             )
             .when(self.library.usb_options, |sidebar| {
-                sidebar.child(self.usb_options(cx))
+                sidebar
+                    .child(self.usb_options(cx))
+                    .child(self.link_discovery_panel(cx))
             })
             .when(
                 !self.performance.active && self.library.import.is_none(),

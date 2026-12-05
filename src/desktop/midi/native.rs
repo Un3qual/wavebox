@@ -9,7 +9,7 @@ use std::{
 };
 
 use block2::{Block, RcBlock};
-use objc2_core_foundation::CFString;
+use objc2_core_foundation::{CFRetained, CFString};
 
 use super::model::{Message, decode_packet};
 
@@ -51,6 +51,28 @@ unsafe extern "C" {
         receive: *mut ReceiveBlock,
     ) -> i32;
     fn MIDIPortDispose(port: MidiObject) -> i32;
+    fn MIDIOutputPortCreate(
+        client: MidiObject,
+        name: *const CFString,
+        port: *mut MidiObject,
+    ) -> i32;
+    fn MIDIGetNumberOfDestinations() -> usize;
+    fn MIDIGetDestination(index: usize) -> MidiObject;
+    fn MIDISendEventList(port: MidiObject, destination: MidiObject, list: *const EventList) -> i32;
+    fn MIDIEventListInit(list: *mut EventList, protocol: u32) -> *mut EventPacket;
+    fn MIDIEventListAdd(
+        list: *mut EventList,
+        capacity: usize,
+        packet: *mut EventPacket,
+        timestamp: u64,
+        count: usize,
+        words: *const u32,
+    ) -> *mut EventPacket;
+    fn MIDIObjectGetStringProperty(
+        object: MidiObject,
+        name: *const CFString,
+        out: *mut *mut CFString,
+    ) -> i32;
     fn MIDIGetNumberOfSources() -> usize;
     fn MIDIGetSource(index: usize) -> MidiObject;
     fn MIDIPortConnectSource(port: MidiObject, source: MidiObject, context: *mut c_void) -> i32;
@@ -61,6 +83,7 @@ unsafe extern "C" {
         out: *mut i32,
     ) -> i32;
 
+    static kMIDIPropertyDisplayName: *const CFString;
     static kMIDIPropertyOffline: *const CFString;
     static kMIDIPropertyUniqueID: *const CFString;
 }
@@ -71,8 +94,21 @@ struct Source {
     id: i32,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct DestinationId {
+    endpoint: MidiObject,
+    unique_id: i32,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Destination {
+    pub(super) id: DestinationId,
+    pub(super) name: String,
+}
+
 pub(super) struct Input {
     client: MidiObject,
+    output: MidiObject,
     port: MidiObject,
     sources: Vec<Source>,
     active_epoch: Arc<AtomicU64>,
@@ -93,6 +129,7 @@ impl Input {
         let (sender, messages) = mpsc::sync_channel(QUEUE_SIZE);
         let mut input = Self {
             client,
+            output: 0,
             port: 0,
             sources: Vec::new(),
             active_epoch: Arc::new(AtomicU64::new(0)),
@@ -149,20 +186,7 @@ impl Input {
             let available: Vec<_> = (0..MIDIGetNumberOfSources())
                 .filter_map(|index| {
                     let endpoint = MIDIGetSource(index);
-                    let mut offline = 0;
-                    let mut id = 0;
-                    if endpoint == 0
-                        || (MIDIObjectGetIntegerProperty(
-                            endpoint,
-                            kMIDIPropertyOffline,
-                            &mut offline,
-                        ) == 0
-                            && offline != 0)
-                        || MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, &mut id)
-                            != 0
-                    {
-                        return None;
-                    }
+                    let id = online_id(endpoint)?;
                     Some(Source { endpoint, id })
                 })
                 .collect();
@@ -183,6 +207,77 @@ impl Input {
                 if MIDIPortConnectSource(self.port, source.endpoint, context) == 0 {
                     self.sources.push(source);
                 }
+            }
+        }
+    }
+
+    pub(super) fn destinations(&self) -> Vec<Destination> {
+        // SAFETY: CoreMIDI enumerates live endpoint handles. Its property getter returns
+        // an owned CFString when successful, which CFRetained releases after copying.
+        unsafe {
+            (0..MIDIGetNumberOfDestinations())
+                .filter_map(|index| {
+                    let endpoint = MIDIGetDestination(index);
+                    let unique_id = online_id(endpoint)?;
+                    let mut name = ptr::null_mut();
+                    let name = if MIDIObjectGetStringProperty(
+                        endpoint,
+                        kMIDIPropertyDisplayName,
+                        &mut name,
+                    ) == 0
+                    {
+                        ptr::NonNull::new(name).map(|name| CFRetained::from_raw(name).to_string())
+                    } else {
+                        None
+                    };
+                    Some(Destination {
+                        id: DestinationId {
+                            endpoint,
+                            unique_id,
+                        },
+                        name: name.unwrap_or_else(|| format!("MIDI output {unique_id}")),
+                    })
+                })
+                .collect()
+        }
+    }
+
+    pub(super) fn send_feedback(
+        &mut self,
+        destination: DestinationId,
+        words: &[u32],
+    ) -> Result<(), String> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        if online_id(destination.endpoint) != Some(destination.unique_id) {
+            return Err("MIDI feedback output disconnected".into());
+        }
+
+        // SAFETY: CoreMIDI accesses the selected live handle and the stack-backed list
+        // only during these calls. There are at most 36 current and 36 previous lights.
+        unsafe {
+            if self.output == 0 {
+                let name = CFString::from_static_str("Wavebox feedback");
+                let status = MIDIOutputPortCreate(self.client, &*name, &mut self.output);
+                if status != 0 {
+                    return Err(format!("Could not open MIDI feedback output ({status})"));
+                }
+            }
+            let mut buffer = [0u32; 128];
+            let list = buffer.as_mut_ptr().cast::<EventList>();
+            let mut packet = MIDIEventListInit(list, MIDI_1);
+            for word in words {
+                packet = MIDIEventListAdd(list, size_of_val(&buffer), packet, 0, 1, word);
+                if packet.is_null() {
+                    return Err("MIDI feedback exceeds its event buffer".into());
+                }
+            }
+            let status = MIDISendEventList(self.output, destination.endpoint, list);
+            if status == 0 {
+                Ok(())
+            } else {
+                Err(format!("Could not send MIDI feedback ({status})"))
             }
         }
     }
@@ -217,8 +312,29 @@ impl Drop for Input {
             if self.port != 0 {
                 MIDIPortDispose(self.port);
             }
+            if self.output != 0 {
+                MIDIPortDispose(self.output);
+            }
             MIDIClientDispose(self.client);
         }
+    }
+}
+
+fn online_id(endpoint: MidiObject) -> Option<i32> {
+    if endpoint == 0 {
+        return None;
+    }
+    let mut offline = 0;
+    let mut id = 0;
+    // SAFETY: These functions validate the opaque CoreMIDI handle. Output slots
+    // are valid and the property names are supplied by the framework.
+    unsafe {
+        if MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyOffline, &mut offline) == 0
+            && offline != 0
+        {
+            return None;
+        }
+        (MIDIObjectGetIntegerProperty(endpoint, kMIDIPropertyUniqueID, &mut id) == 0).then_some(id)
     }
 }
 
@@ -246,15 +362,66 @@ mod tests {
     use super::*;
 
     unsafe extern "C" {
-        fn MIDIEventListInit(list: *mut EventList, protocol: u32) -> *mut EventPacket;
-        fn MIDIEventListAdd(
-            list: *mut EventList,
-            capacity: usize,
-            packet: *mut EventPacket,
-            timestamp: u64,
-            count: usize,
-            words: *const u32,
-        ) -> *mut EventPacket;
+        fn MIDIDestinationCreateWithProtocol(
+            client: MidiObject,
+            name: *const CFString,
+            protocol: u32,
+            destination: *mut MidiObject,
+            receive: *mut ReceiveBlock,
+        ) -> i32;
+        fn MIDIEndpointDispose(endpoint: MidiObject) -> i32;
+    }
+
+    #[test]
+    #[ignore = "opens and writes only to a disposable virtual CoreMIDI destination"]
+    fn feedback_reaches_only_the_selected_virtual_destination() {
+        use std::time::Duration;
+
+        let mut input = Input::open().expect("CoreMIDI client");
+        let (sender, receiver) = mpsc::sync_channel(4);
+        let receive = RcBlock::new(move |list: *const c_void, _: *mut c_void| {
+            // SAFETY: The event list is owned by CoreMIDI for this callback.
+            unsafe {
+                for_each_message(1, list.cast(), |message| {
+                    let _ = sender.try_send(message);
+                });
+            }
+        });
+        let name = format!("Wavebox feedback test {}", std::process::id());
+        let name = CFString::from_str(&name);
+        let mut endpoint = 0;
+        // SAFETY: The client and CFString are live; CoreMIDI retains the block until disposal.
+        let status = unsafe {
+            MIDIDestinationCreateWithProtocol(
+                input.client,
+                &*name,
+                MIDI_1,
+                &mut endpoint,
+                RcBlock::as_ptr(&receive),
+            )
+        };
+        assert_eq!(status, 0);
+        let destination = input
+            .destinations()
+            .into_iter()
+            .find(|destination| destination.id.endpoint == endpoint)
+            .expect("enumerated disposable virtual destination");
+        let words = [0x20903c7f, 0x20b00700];
+        input
+            .send_feedback(destination.id, &words)
+            .expect("send feedback");
+
+        let messages: Vec<_> = (0..words.len())
+            .map(|_| {
+                receiver
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("feedback packet")
+            })
+            .collect();
+        // SAFETY: Only the virtual endpoint created by this test is disposed.
+        assert_eq!(unsafe { MIDIEndpointDispose(endpoint) }, 0);
+        assert_eq!(messages, decode_packet(1, &words).collect::<Vec<_>>());
+        assert!(input.send_feedback(destination.id, &words).is_err());
     }
 
     #[test]

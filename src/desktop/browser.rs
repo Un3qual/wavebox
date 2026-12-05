@@ -1,6 +1,6 @@
 use std::{cmp::Reverse, collections::BTreeSet};
 
-use super::TrackRow;
+use super::{TrackId, TrackRow};
 use crate::{MusicalKey, SmartField, SmartPlaylistRules, catalog::TrackFilterValues};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub(super) struct Browser {
     filters: SmartPlaylistRules,
     sort: Option<(SortColumn, bool)>,
     smart_rules: Option<SmartPlaylistRules>,
+    related_reference: Option<TrackId>,
     track_count: usize,
     pub tracks: Vec<TrackRow>,
     pub matches: Vec<usize>,
@@ -40,13 +41,32 @@ pub(super) struct Browser {
 impl Browser {
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
         self.smart_rules = None;
+        self.related_reference = None;
         self.replace_rows(tracks);
     }
 
     pub fn replace_smart(&mut self, tracks: Vec<TrackRow>, rules: SmartPlaylistRules) {
         self.smart_rules = Some(rules);
+        self.related_reference = None;
         self.filters = SmartPlaylistRules::default();
         self.replace_rows(tracks);
+    }
+
+    pub fn replace_related(
+        &mut self,
+        tracks: Vec<TrackRow>,
+        id: TrackId,
+        rules: SmartPlaylistRules,
+    ) {
+        self.smart_rules = Some(rules);
+        self.related_reference = Some(id);
+        self.replace_rows(tracks);
+    }
+
+    pub fn filter_related(&mut self, id: TrackId, rules: SmartPlaylistRules) {
+        self.smart_rules = Some(rules);
+        self.related_reference = Some(id);
+        self.refresh();
     }
 
     pub fn track_count(&self) -> usize {
@@ -165,6 +185,9 @@ impl Browser {
             .iter()
             .enumerate()
             .filter_map(|(index, track)| {
+                if Some(track.id) == self.related_reference {
+                    return None;
+                }
                 let values = TrackFilterValues {
                     title: &track.title,
                     artist: track.artist.as_deref(),
@@ -370,6 +393,47 @@ pub(super) fn parse_bpm_bound(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn related_tracks_exclude_the_reference_and_compose_with_the_current_search() {
+        let [mut reference, mut compatible, mut too_fast] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        reference.title = "Reference".into();
+        reference.key = MusicalKey::parse_camelot("8A");
+        compatible.title = "Compatible".into();
+        compatible.key = MusicalKey::parse_camelot("9A");
+        compatible.bpm = Some(126.0);
+        too_fast.title = "Too fast".into();
+        too_fast.key = MusicalKey::parse_camelot("9A");
+        too_fast.bpm = Some(126.1);
+        let id = reference.id;
+        let mut browser = Browser::default();
+        browser.filter("compatible");
+        browser.replace_related(
+            vec![reference.clone(), compatible.clone(), too_fast.clone()],
+            id,
+            SmartPlaylistRules {
+                min_bpm: Some(114.0),
+                max_bpm: Some(126.0),
+                key_code: reference.key.map(MusicalKey::code),
+                ..Default::default()
+            },
+        );
+        assert_eq!(browser.matches, [1]);
+        assert_eq!(browser.track_count(), 1);
+        browser.filter("");
+        assert_eq!(browser.matches, [1]);
+        browser.filter_related(
+            id,
+            SmartPlaylistRules {
+                max_bpm: Some(127.0),
+                ..Default::default()
+            },
+        );
+        assert_eq!(browser.matches, [1, 2]);
+        browser.replace(vec![reference, compatible, too_fast]);
+        assert_eq!(browser.matches, [0, 1, 2]);
+    }
 
     #[test]
     fn filter_inputs_read_camelot_keys_and_positive_bpm() {

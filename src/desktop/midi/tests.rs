@@ -161,3 +161,92 @@ fn input_disconnection_and_mute_rearm_learned_buttons() {
     mapper.clear_pressed();
     assert_eq!(mapper.receive(note), run);
 }
+
+#[test]
+fn jog_encodings_are_directional_and_ignore_neutral_cc() {
+    for (encoding, neutral, positive, negative) in [
+        (RelativeCc::TwosComplement, 0, 1, 127),
+        (RelativeCc::BinaryOffset, 64, 65, 63),
+        (RelativeCc::SignMagnitude, 0, 1, 65),
+    ] {
+        let action = Action::Jog(Side::A, encoding);
+        let mut mapper = Mapper {
+            learning: Some(action),
+            ..Mapper::default()
+        };
+        let send = |value| message(CC_LOW | value);
+        assert_eq!(mapper.receive(send(neutral)), None);
+        let Some(InputEvent::Learn(binding)) = mapper.receive(send(positive)) else {
+            panic!("relative movement did not create a binding");
+        };
+        mapper.bindings.bind(binding);
+        assert_eq!(
+            mapper.receive(send(positive)),
+            Some(InputEvent::Run(action, 1.0))
+        );
+        assert_eq!(
+            mapper.receive(send(negative)),
+            Some(InputEvent::Run(action, -1.0))
+        );
+        assert_eq!(mapper.receive(send(neutral)), None);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn feedback_is_deduplicated_tracks_changes_and_releases_removed_addresses() {
+    let mut bindings = Bindings::default();
+    let mut feedback = Feedback::default();
+    let note = message(NOTE_ON).control;
+    let cc = message(CC_HIGH).control;
+    let play = Action::Play(Side::A);
+    let pad = Action::HotCue(Side::A, 1);
+    bindings.bind(Binding {
+        control: note,
+        action: play,
+    });
+    bindings.bind(Binding {
+        control: cc,
+        action: pad,
+    });
+
+    let level = |action| action == play;
+    assert_eq!(
+        feedback.update(&bindings, NoteRelease::Explicit, level),
+        [NOTE_ON, CC_LOW]
+    );
+    assert!(
+        feedback
+            .update(&bindings, NoteRelease::Explicit, level)
+            .is_empty()
+    );
+    assert_eq!(
+        feedback.update(&bindings, NoteRelease::Explicit, |_| true),
+        [CC_HIGH]
+    );
+    assert_eq!(
+        feedback.update(&bindings, NoteRelease::ZeroVelocity, |_| false),
+        [NOTE_ZERO, CC_LOW]
+    );
+    assert_eq!(
+        feedback.update(&bindings, NoteRelease::Explicit, level),
+        [NOTE_ON]
+    );
+
+    bindings.bind(Binding {
+        control: Control {
+            source: 555,
+            ..note
+        },
+        action: Action::Play(Side::B),
+    });
+    assert_eq!(
+        feedback.update(&bindings, NoteRelease::Explicit, |_| true),
+        [0x23823c00, CC_HIGH]
+    );
+    assert!(
+        feedback
+            .update(&bindings, NoteRelease::Explicit, |_| true)
+            .is_empty()
+    );
+}

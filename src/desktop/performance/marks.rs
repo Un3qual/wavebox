@@ -2,6 +2,8 @@ use gpui::{App, ClickEvent, Context, Div, Stateful, Window, div, prelude::*, px,
 
 use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
+#[cfg(target_os = "macos")]
+use super::Performance;
 use super::{Channel, Side};
 use crate::desktop::{
     ACCENT, Icon, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
@@ -105,6 +107,31 @@ impl Channel {
             self.recalled_memory_cue = Some(frame);
         }
         Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Performance {
+    pub(in crate::desktop) fn midi_feedback_state(
+        &self,
+        action: crate::desktop::midi::Action,
+    ) -> bool {
+        use crate::desktop::midi::Action;
+
+        match action {
+            Action::Play(side) => {
+                self.layout.enables(side) && self.channels[side as usize].transport.is_playing()
+            }
+            Action::HotCue(side, slot) => {
+                let channel = &self.channels[side as usize];
+                self.layout.enables(side)
+                    && channel.load.is_none()
+                    && channel.loaded.as_ref().is_some_and(|loaded| {
+                        matches!(hot_pad(loaded, usize::from(slot)), HotPad::Assigned(_))
+                    })
+            }
+            _ => false,
+        }
     }
 }
 

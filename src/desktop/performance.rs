@@ -220,6 +220,15 @@ impl Default for Performance {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn midi_jog_frame(frame: usize, frames: usize, rate: u32, steps: isize, playing: bool) -> usize {
+    let step_frames = (u64::from(rate) * 5).div_ceil(1_000) as isize;
+    let upper = frames.saturating_sub(usize::from(playing));
+    frame
+        .saturating_add_signed(steps.saturating_mul(step_frames))
+        .min(upper)
+}
+
 fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation> {
     preparation.grid.sort_by_key(|anchor| anchor.start_us);
     Arc::new(preparation)
@@ -410,6 +419,13 @@ impl Performance {
         self.sounding_key(self.target)
     }
 
+    pub(super) fn selected_deck_track(&self) -> Option<&TrackRow> {
+        self.channels[self.target as usize]
+            .loaded
+            .as_ref()
+            .map(|loaded| &loaded.track)
+    }
+
     pub(super) fn refresh_key(&mut self, id: TrackId, key: MusicalKey) {
         for channel in &mut self.channels {
             if let Some(loaded) = channel
@@ -575,7 +591,10 @@ impl PreviewDeck {
             self.wave_pointer = None;
             if self.performance.active {
                 #[cfg(target_os = "macos")]
-                self.midi.pause();
+                {
+                    self.midi.pause();
+                    self.midi.stop_feedback();
+                }
                 self.stop_recording();
                 self.performance.park();
             } else {
@@ -824,6 +843,23 @@ impl PreviewDeck {
             Action::HotCue(side, slot) => {
                 return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
             }
+            Action::Jog(side, _) => {
+                if self.performance.channels[side as usize].load.is_none()
+                    && !self.waveform_grabbed(WaveDeck::Performance(side))
+                    && self.performance.channels[side as usize].loaded.is_some()
+                {
+                    self.seek_performance_with(side, cx, |transport, audio| {
+                        midi_jog_frame(
+                            transport.frame(),
+                            audio.frames,
+                            audio.sample_rate.get(),
+                            value as isize,
+                            transport.is_playing(),
+                        )
+                    });
+                }
+                return;
+            }
             Action::Gain(side) if self.performance.layout.enables(side) => Fader::Gain(side),
             Action::Tempo(side) if self.performance.layout.enables(side) => Fader::Tempo(side),
             Action::Gain(_) | Action::Tempo(_) => return,
@@ -834,6 +870,17 @@ impl PreviewDeck {
     }
 
     fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
+        self.seek_performance_with(side, cx, |_, audio| {
+            super::audio::frame_at(fraction, audio.frames)
+        });
+    }
+
+    fn seek_performance_with(
+        &mut self,
+        side: Side,
+        cx: &mut Context<Self>,
+        frame: impl FnOnce(&Transport, &PreviewAudio) -> usize,
+    ) {
         if !self.performance.active || !self.performance.layout.enables(side) {
             return;
         }
@@ -842,9 +889,10 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if let Some(loaded) = &channel.loaded {
+            let target = frame(&channel.transport, &loaded.audio);
             channel.error = channel
                 .transport
-                .seek(fraction, &loaded.audio, &mut self.output)
+                .seek_frame(target, &loaded.audio, &mut self.output)
                 .err()
                 .map(|error| format!("Seek failed: {error}"));
             self.performance.release_stopped_master();
@@ -1559,6 +1607,15 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn midi_jog_seeks_five_ms_per_step_and_keeps_playing_inside_the_track() {
+        assert_eq!(midi_jog_frame(480, 10_000, 48_000, 2, true), 960);
+        assert_eq!(midi_jog_frame(480, 10_000, 48_000, -3, true), 0);
+        assert_eq!(midi_jog_frame(480, 600, 48_000, 1, true), 599);
+        assert_eq!(midi_jog_frame(480, 600, 48_000, 1, false), 600);
+    }
 
     #[test]
     fn playing_decks_reject_starting_or_finishing_a_load() {

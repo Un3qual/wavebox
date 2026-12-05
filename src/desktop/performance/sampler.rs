@@ -1,4 +1,6 @@
-use std::path::Path;
+mod sequence;
+
+use std::{path::Path, time::Instant};
 
 use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 use rodio::{Player, buffer::SamplesBuffer};
@@ -65,6 +67,7 @@ impl Pad {
 
 pub(super) struct Sampler {
     pads: [Pad; PAD_COUNT],
+    sequence: sequence::Sequencer,
     level: f32,
     pub(super) open: bool,
     restored: bool,
@@ -76,6 +79,7 @@ impl Default for Sampler {
     fn default() -> Self {
         Self {
             pads: Default::default(),
+            sequence: sequence::Sequencer::default(),
             level: 0.5,
             open: false,
             restored: false,
@@ -87,13 +91,14 @@ impl Default for Sampler {
 
 impl Sampler {
     pub(super) fn park(&mut self) {
+        self.sequence.park();
         for pad in &mut self.pads {
             pad.stop();
         }
     }
 
     pub(super) fn tick(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.sequence.tick(Instant::now());
         for pad in &mut self.pads {
             if pad.voice.as_ref().is_some_and(Player::empty) {
                 pad.voice = None;
@@ -105,6 +110,7 @@ impl Sampler {
 
     pub(super) fn set_level(&mut self, level: f32) {
         self.level = level;
+        self.sequence.set_level(level);
         for pad in &self.pads {
             if let Some(voice) = &pad.voice {
                 voice.set_volume(level);
@@ -190,6 +196,7 @@ impl PreviewDeck {
                     Ok(assignment) => {
                         pad.stop();
                         pad.assignment = assignment;
+                        sampler.sequence.park();
                     }
                     Err(error) => {
                         sampler.message =
@@ -213,6 +220,7 @@ impl PreviewDeck {
             Ok(voice) => {
                 pad.stop();
                 pad.voice = Some(voice);
+                sampler.sequence.hit(index, Instant::now());
                 self.performance.output_error = None;
                 sampler.message = None;
             }
@@ -222,7 +230,15 @@ impl PreviewDeck {
     }
 
     pub(super) fn render_sampler_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        header_button("sampler-toggle", "Sampler")
+        let sequence = &self.performance.sampler.sequence;
+        let label = if sequence.playing() {
+            "Sampler · Playing"
+        } else if sequence.recording() {
+            "Sampler · Recording"
+        } else {
+            "Sampler"
+        };
+        header_button("sampler-toggle", label)
             .h_6()
             .text_xs()
             .when(self.performance.sampler.open, |button| {
@@ -260,7 +276,9 @@ impl PreviewDeck {
                 "sampler-stop-all",
                 "Stop all",
                 "Stop all sampler pads",
-                sampler.pads.iter().any(Pad::playing),
+                sampler.sequence.playing()
+                    || sampler.sequence.recording()
+                    || sampler.pads.iter().any(Pad::playing),
                 |deck, cx| {
                     deck.performance.sampler.park();
                     cx.notify();
@@ -288,6 +306,7 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .child(controls)
             .child(div().flex().gap_2().children(pads))
+            .child(self.render_sequence(cx))
     }
 
     fn render_sampler_pad(

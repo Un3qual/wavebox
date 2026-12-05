@@ -4,6 +4,8 @@ mod desktop;
 mod export;
 mod fixture;
 mod harmonic;
+#[cfg(any(feature = "desktop", test))]
+mod link;
 
 pub use catalog::{
     ArtworkEdit, ArtworkFormat, ArtworkImage, catalog_track_artwork, edit_track_artwork,
