@@ -54,6 +54,9 @@ ORDER BY pc.sequenceNo;
 
 ## Check on the XDJ-RX3
 
+Use the [managed RX3 round trip](rx3-managed-round-trip.md) to test booth
+cues, loops, and history with a catalog and 75-second tracks.
+
 1. Use an empty spare USB that the RX3 recognizes. Choose the fixture for its filesystem and copy both top-level folders to the root. On HFS+, press Command–Shift–Period in Finder to show `.PIONEER`. Record the filesystem and the RX3 firmware version.
 2. Safely eject the drive, plug it into the RX3, and open `PLAYLIST`. Check that `Wavebox USB Test` appears, then load each track and check its title, BPM, and both waveforms.
 3. Check hot cue A, advance to the saved memory cue, verify the loop boundaries, and verify that the 120 BPM grid aligns with the pulses. Confirm that the active loop repeats and can be exited.

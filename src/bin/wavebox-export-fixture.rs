@@ -19,12 +19,20 @@ fn main() -> ExitCode {
             let result = wavebox::export_managed_fixture(target, hfs_plus, revision);
             (target, result.map(|()| target.to_owned()))
         }
+        [mode, parent] if mode == "--rx3-catalog" && !hfs_plus => {
+            let target = Path::new(parent);
+            (
+                target,
+                wavebox::prepare_rx3_test_catalog(target)
+                    .map_err(|error| error as Box<dyn std::error::Error>),
+            )
+        }
         [mode, destination] if mode == "--recover" && !hfs_plus => {
             let target = Path::new(destination);
             let result = wavebox::recover_managed_export(target);
             (target, result.map(|()| target.to_owned()))
         }
-        [parent] if parent != "--recover" && parent != "--managed" => {
+        [parent] if parent != "--recover" && parent != "--managed" && parent != "--rx3-catalog" => {
             let target = Path::new(parent);
             let result = if hfs_plus {
                 wavebox::export_fixture_for_hfs_plus(target)
@@ -53,5 +61,6 @@ fn usage() -> ExitCode {
         "       wavebox-export-fixture [--hfs-plus] --managed <original|edited> <destination>"
     );
     eprintln!("       wavebox-export-fixture --recover <destination>");
+    eprintln!("       wavebox-export-fixture --rx3-catalog <output-parent>");
     ExitCode::FAILURE
 }

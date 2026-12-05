@@ -38,6 +38,7 @@ pub use export::{
 };
 pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
+    prepare_rx3_test_catalog,
 };
 
 pub use catalog::{

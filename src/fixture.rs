@@ -126,7 +126,97 @@ fn write_fixture(
     write_libraries(root, library_dir, "Wavebox USB Test", &tracks)
 }
 
+/// Create a disposable catalog and local audio for the XDJ-RX3 managed USB check.
+pub fn prepare_rx3_test_catalog(parent: &Path) -> crate::catalog::Result<PathBuf> {
+    use crate::{
+        CueColor, GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackMetadataEdit,
+        add_local_audio, append_catalog_tracks, catalog_playlist_tracks, create_native_folder,
+        create_native_playlist_in, edit_catalog_metadata, save_track_preparation,
+    };
+
+    let directory = tempfile::Builder::new()
+        .prefix("wavebox-rx3-test-")
+        .tempdir_in(parent.canonicalize()?)?;
+    let catalog = directory.path().join("catalog.sqlite");
+    let paths = [
+        directory.path().join("RX3 Intro.wav"),
+        directory.path().join("RX3 Finale.wav"),
+    ];
+    for (path, tone) in paths.iter().zip([220, 330]) {
+        write_wav_for(path, tone, 75)?;
+    }
+    let folder = create_native_folder(&catalog, "RX3 Test", &[])?;
+    let a = create_native_playlist_in(&catalog, "Set A", &folder)?;
+    let b = create_native_playlist_in(&catalog, "Set B", &folder)?;
+    add_local_audio(&catalog, a, &paths)?;
+    let tracks = catalog_playlist_tracks(&catalog, a)?;
+    let [intro, finale] = tracks.as_slice() else {
+        return Err("Both test WAVs must be available in the catalog".into());
+    };
+    append_catalog_tracks(&catalog, b, &[finale.id, intro.id])?;
+    edit_catalog_metadata(
+        &catalog,
+        &[intro.id, finale.id],
+        &TrackMetadataEdit {
+            artist: Some("Wavebox".into()),
+            album: Some("RX3 Test".into()),
+            ..Default::default()
+        },
+    )?;
+    let mut hot_cue = PositionMark::hot_cue(0, 1_000_000);
+    hot_cue.name = "Hot Cue A".into();
+    hot_cue.color = Some(CueColor::Blue);
+    let marks = [
+        hot_cue,
+        PositionMark {
+            name: "Memory cue".into(),
+            kind: MarkKind::Cue,
+            slot: None,
+            start_us: 1_500_000,
+            end_us: None,
+            color: None,
+        },
+        PositionMark {
+            name: "Four-beat loop".into(),
+            kind: MarkKind::Loop,
+            slot: None,
+            start_us: 2_000_000,
+            end_us: Some(4_000_000),
+            color: None,
+        },
+    ];
+    let grid = [GridAnchor {
+        start_us: 500_000,
+        bpm: 120.0,
+        meter: "4/4".into(),
+        beat: 1,
+    }];
+    for track in [intro, finale] {
+        save_track_preparation(
+            &catalog,
+            track.id,
+            PreparationEdit::Marks {
+                before: &[],
+                after: &marks,
+            },
+        )?;
+        save_track_preparation(
+            &catalog,
+            track.id,
+            PreparationEdit::Grid {
+                before: &[],
+                after: &grid,
+            },
+        )?;
+    }
+    Ok(directory.keep().join("catalog.sqlite"))
+}
+
 fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
+    write_wav_for(path, tone_hz, DURATION_SECS)
+}
+
+fn write_wav_for(path: &Path, tone_hz: u16, seconds: u32) -> Result<(), hound::Error> {
     let spec = WavSpec {
         channels: CHANNELS,
         sample_rate: SAMPLE_RATE,
@@ -134,15 +224,20 @@ fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
         sample_format: SampleFormat::Int,
     };
     let mut wav = WavWriter::create(path, spec)?;
-    for sample in fixture_samples(tone_hz) {
+    for sample in fixture_samples_for(tone_hz, seconds) {
         wav.write_sample(sample)?;
         wav.write_sample(sample)?;
     }
     wav.finalize()
 }
 
+#[cfg(feature = "desktop")]
 pub(crate) fn fixture_samples(tone_hz: u16) -> impl Iterator<Item = i16> {
-    (0..SAMPLE_RATE * DURATION_SECS).map(move |frame| {
+    fixture_samples_for(tone_hz, DURATION_SECS)
+}
+
+fn fixture_samples_for(tone_hz: u16, seconds: u32) -> impl Iterator<Item = i16> {
+    (0..SAMPLE_RATE * seconds).map(move |frame| {
         let pulse_time = (frame % (SAMPLE_RATE / 2)) as f32 / SAMPLE_RATE as f32;
         let envelope = (-25.0 * pulse_time).exp();
         ((TAU * f32::from(tone_hz) * pulse_time).sin() * envelope * 16_000.0) as i16
@@ -153,6 +248,49 @@ pub(crate) fn fixture_samples(tone_hz: u16) -> impl Iterator<Item = i16> {
 mod tests {
     use super::*;
     use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz};
+
+    #[test]
+    fn rx3_catalog_has_long_shared_tracks_and_round_trips_to_both_usb_libraries() {
+        let parent = tempfile::tempdir().unwrap();
+        let catalog = prepare_rx3_test_catalog(parent.path()).unwrap();
+        let playlists = crate::catalog_playlists(&catalog).unwrap();
+        let tracks = |playlist| crate::catalog_playlist_tracks(&catalog, playlist).unwrap();
+        let [a, b] = playlists.as_slice() else {
+            panic!("expected two playlists")
+        };
+        assert_eq!(a.path, ["RX3 Test", "Set A"]);
+        assert_eq!(b.path, ["RX3 Test", "Set B"]);
+        let a_tracks = tracks(a.id);
+        let b_tracks = tracks(b.id);
+        assert_eq!(
+            [a_tracks[0].id, a_tracks[1].id],
+            [b_tracks[1].id, b_tracks[0].id]
+        );
+        for track in a_tracks {
+            let audio = hound::WavReader::open(track.local_path.unwrap()).unwrap();
+            assert_eq!(audio.duration(), 75 * SAMPLE_RATE);
+            let preparation = crate::catalog_track_preparation(&catalog, track.id).unwrap();
+            assert_eq!(preparation.grid[0].bpm, 120.0);
+            assert_eq!(preparation.marks[2].end_us, Some(4_000_000));
+        }
+        let usb = tempfile::tempdir().unwrap();
+        let plan = crate::preview_catalog_tree_sync(
+            &catalog,
+            &[crate::CatalogExportSelection::Folder {
+                source: a.source.clone(),
+                path: a.path[..1].to_vec(),
+            }],
+            usb.path(),
+            false,
+        )
+        .unwrap();
+        crate::sync_catalog_playlist(plan).unwrap();
+        let libraries = usb.path().join("PIONEER/rekordbox");
+        let mut legacy = DeviceLibrary::new(&libraries).unwrap();
+        let modern = OneLibrary::from_path(libraries.join("exportLibrary.db")).unwrap();
+        assert_eq!(legacy.get_playlists().unwrap().len(), 3);
+        assert_eq!(modern.get_playlists().unwrap().len(), 3);
+    }
 
     #[test]
     fn fixture_revisions_change_order_and_cue() -> Result<(), Box<dyn Error>> {
