@@ -1297,6 +1297,7 @@ impl PreviewDeck {
                     )
                     .child(div().w_1_3().min_w_0().child(self.search.clone()))
                     .child(self.queue_toggle(cx))
+                    .child(self.split_browser_toggle(cx))
                     .child(
                         header_button("track-columns", "Columns")
                             .px_2()
@@ -1767,6 +1768,7 @@ impl Render for PreviewDeck {
             )
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck.search.read(cx).focus.is_focused(window)
+                    || deck.library.split.search_focused(window, cx)
                     || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.editor.cue_label.read(cx).focus.is_focused(window)
@@ -1783,6 +1785,7 @@ impl Render for PreviewDeck {
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
                 if deck.search.read(cx).composing()
+                    || deck.library.split.search_composing(cx)
                     || deck.filters.composing(cx)
                     || deck.editor.tempo.read(cx).composing()
                     || deck.editor.cue_label.read(cx).composing()
@@ -1829,6 +1832,7 @@ impl Render for PreviewDeck {
                 }
                 if !deck.performance.active
                     || deck.search.read(cx).focus.is_focused(window)
+                    || deck.library.split.search_focused(window, cx)
                     || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.editor.cue_label.read(cx).focus.is_focused(window)
@@ -1951,7 +1955,13 @@ impl Render for PreviewDeck {
                             && self.library.device_review.is_none()
                             && self.library.duplicates.is_none())
                             || self.performance.active,
-                        |library| library.child(self.render_tracks(cx)),
+                        |library| {
+                            library
+                                .child(self.render_tracks(cx))
+                                .when(self.library.split.open(), |browser| {
+                                    browser.child(self.render_split_browser(cx))
+                                })
+                        },
                     ),
             )
     }

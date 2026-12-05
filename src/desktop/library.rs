@@ -9,6 +9,7 @@ mod migration;
 mod palette;
 mod queue;
 mod related;
+mod split;
 mod track_actions;
 mod usb;
 
@@ -66,6 +67,7 @@ pub(super) struct Library {
     pub device_review: Option<device::DeviceView>,
     pub(in crate::desktop) duplicates: Option<duplicates::DuplicateReview>,
     pub analysis: analysis::BatchAnalysis,
+    pub(super) split: split::SplitBrowser,
     pub(super) track_menu: Option<track_actions::TrackMenu>,
     collapsed_folders: HashSet<(String, Vec<String>)>,
 }
@@ -111,6 +113,7 @@ impl Library {
             device_review: None,
             duplicates: None,
             analysis: analysis::BatchAnalysis::default(),
+            split: split::SplitBrowser::new(cx),
             track_menu: None,
             collapsed_folders: HashSet::new(),
         }

@@ -274,6 +274,7 @@ impl PreviewDeck {
                         deck.library.message = Some(match rows {
                             Ok(rows) => {
                                 deck.apply_metadata_rows(rows);
+                                deck.refresh_split_browser(cx);
                                 if let Some(position) = deck.browser.selected_visible() {
                                     deck.scroll.scroll_to_item(position, ScrollStrategy::Center);
                                 }

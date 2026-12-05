@@ -798,6 +798,7 @@ impl PreviewDeck {
                             deck.library.source = TrackSource::Playlist(id);
                         }
                         deck.library.playlists = playlists;
+                        deck.refresh_split_browser(cx);
                         deck.library.message = change.message;
                         deck.library.organizer.folders = folders;
                         deck.library.organizer.cancel_edit();
