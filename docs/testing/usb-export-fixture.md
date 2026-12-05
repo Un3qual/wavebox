@@ -80,6 +80,11 @@ The cleanup requires a Wavebox-managed dual-format library. Both formats
 must agree on the retained order. Use the USB reconciliation review for
 different versions. Cleanup retains audio, preparation, and player history.
 
+The duplicate cleanup fixture passed on mounted disposable FAT32 and
+journaled HFS+ images. It checked the surviving playlist order and history
+in both formats, unchanged audio and analysis files, and rejection of a stale
+review. Both images were detached after the checks.
+
 Disposable FAT32 and journaled HFS+ disk images passed the managed catalog
 checks. The FAT32 check reordered a playlist while keeping its audio unchanged.
 The HFS+ check added, updated, and removed audio and read both rewritten
