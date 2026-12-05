@@ -20,7 +20,10 @@ struct Point {
     time_us: i64,
 }
 
+#[derive(Clone, Copy)]
 struct PendingEntry {
+    pair: [Side; 2],
+    tracks: [TrackId; 2],
     exit_frame: usize,
     entry_frame: usize,
 }
@@ -28,10 +31,17 @@ struct PendingEntry {
 #[derive(Default)]
 pub(super) struct Rehearsal {
     open: bool,
-    points: [Option<Point>; 2],
+    pair: Option<[Side; 2]>,
+    points: [Option<Point>; Side::ALL.len()],
     entry: Option<PendingEntry>,
     catalog_busy: bool,
     message: Option<String>,
+}
+
+impl Rehearsal {
+    pub(super) fn active(&self) -> bool {
+        self.entry.is_some()
+    }
 }
 
 impl Channel {
@@ -59,6 +69,29 @@ impl Channel {
 }
 
 impl Performance {
+    fn rehearsal_pair(&self) -> [Side; 2] {
+        self.rehearsal
+            .pair
+            .filter(|pair| pair.iter().all(|&side| self.layout.enables(side)))
+            .unwrap_or_else(|| self.shown_decks())
+    }
+
+    fn cycle_rehearsal_side(&mut self, role: usize) {
+        if self.rehearsal.entry.is_some() || self.rehearsal.catalog_busy {
+            return;
+        }
+        let mut pair = self.rehearsal_pair();
+        let decks = self.available_decks();
+        let next = decks[(pair[role] as usize + 1) % decks.len()];
+        if next == pair[1 - role] {
+            pair.swap(0, 1);
+        } else {
+            pair[role] = next;
+        }
+        self.rehearsal.pair = Some(pair);
+        self.rehearsal.message = None;
+    }
+
     fn rehearsal_point(&self, side: Side) -> Option<Point> {
         let i = side as usize;
         let track = self.channels[i].rehearsal_track()?.track.id;
@@ -74,73 +107,122 @@ impl Performance {
     }
 
     fn rehearsal_positions(&self) -> Option<[i64; 2]> {
-        let [exit, entry] = Side::MAIN.map(|side| self.rehearsal_point(side));
+        let [exit, entry] = self.rehearsal_pair().map(|side| self.rehearsal_point(side));
         Some([exit?.time_us, entry?.time_us])
     }
 
     fn rehearsal_frames(&self, [exit_us, entry_us]: [i64; 2]) -> Option<[usize; 2]> {
+        let [outgoing, incoming] = self.rehearsal_pair();
         Some([
-            self.channels[0].rehearsal_frame(exit_us)?,
-            self.channels[1].rehearsal_frame(entry_us)?,
+            self.channels[outgoing as usize].rehearsal_frame(exit_us)?,
+            self.channels[incoming as usize].rehearsal_frame(entry_us)?,
         ])
     }
 
     fn rehearsal_catalog_pair(&self) -> Option<[i64; 2]> {
-        let [a, b] = Side::MAIN.map(|side| {
+        let [a, b] = self.rehearsal_pair().map(|side| {
             self.channels[side as usize]
                 .rehearsal_track()
                 .map(|loaded| loaded.track.id)
         });
         match (a?, b?) {
-            (TrackId::Catalog(a), TrackId::Catalog(b)) => Some([a, b]),
+            (TrackId::Catalog(a), TrackId::Catalog(b)) if a != b => Some([a, b]),
             _ => None,
         }
     }
 
-    fn rehearsal_ready(&self) -> bool {
-        self.channels[..Side::MAIN.len()].iter().all(|channel| {
-            channel.rehearsal_track().is_some()
-                && !channel.transport.is_playing()
+    fn rehearsal_decks_ready(&self, pair: [Side; 2]) -> bool {
+        pair.iter().all(|&side| {
+            let channel = &self.channels[side as usize];
+            self.layout.enables(side)
+                && channel.rehearsal_track().is_some()
                 && !channel.transport.reversing()
                 && !channel.transport.is_synced()
         })
+    }
+
+    fn rehearsal_ready(&self) -> bool {
+        let pair = self.rehearsal_pair();
+        self.rehearsal_decks_ready(pair)
+            && pair
+                .iter()
+                .all(|&side| !self.channels[side as usize].transport.is_playing())
+    }
+
+    fn planned_entry(&self) -> Result<PendingEntry, &'static str> {
+        let positions = self
+            .rehearsal_positions()
+            .ok_or("Set an exit and an entry on the selected decks")?;
+        let [exit_frame, entry_frame] = self
+            .rehearsal_frames(positions)
+            .ok_or("A mix point is outside the loaded audio")?;
+        let pair = self.rehearsal_pair();
+        let [outgoing, incoming] = pair.map(|side| self.channels[side as usize].rehearsal_track());
+        Ok(PendingEntry {
+            pair,
+            tracks: [
+                outgoing.ok_or("Load the outgoing deck")?.track.id,
+                incoming.ok_or("Load the incoming deck")?.track.id,
+            ],
+            exit_frame,
+            entry_frame,
+        })
+    }
+
+    fn live_entry_ready(&self) -> bool {
+        let pair = self.rehearsal_pair();
+        let [outgoing, incoming] = pair.map(|side| &self.channels[side as usize].transport);
+        self.rehearsal_decks_ready(pair)
+            && outgoing.is_playing()
+            && !incoming.is_playing()
+            && outgoing.loop_frames().is_none()
+            && self
+                .planned_entry()
+                .is_ok_and(|entry| entry.exit_frame > outgoing.frame())
+    }
+
+    fn arm_live_entry(&mut self) -> Result<(), &'static str> {
+        if self.rehearsal.entry.is_some() || !self.live_entry_ready() {
+            return Err("Play toward the exit in forward mode and pause the incoming deck");
+        }
+        let entry = self.planned_entry()?;
+        self.handoff_automix();
+        self.rehearsal.entry = Some(entry);
+        self.rehearsal.message = None;
+        Ok(())
     }
 
     fn start_rehearsal(&mut self, output: &mut AudioOutput) -> Result<(), String> {
         if !self.rehearsal_ready() {
             return Err("Pause both decks in forward mode and release Beat Sync".into());
         }
-        let positions = self
-            .rehearsal_positions()
-            .ok_or("Set an exit on Deck A and an entry on Deck B")?;
-        let [exit_frame, entry_frame] = self
-            .rehearsal_frames(positions)
-            .ok_or("A mix point is outside the loaded audio")?;
+        let entry = self.planned_entry()?;
         self.handoff_automix();
-        let channel = &mut self.channels[0];
-        let audio = &channel.loaded.as_ref().ok_or("Load Deck A")?.audio;
+        let channel = &mut self.channels[entry.pair[0] as usize];
+        let audio = &channel
+            .loaded
+            .as_ref()
+            .ok_or("Load the outgoing deck")?
+            .audio;
         let preroll = audio.sample_rate.get() as usize * PREROLL_SECONDS;
         channel
             .transport
-            .launch(exit_frame.saturating_sub(preroll), audio, output)
+            .launch(entry.exit_frame.saturating_sub(preroll), audio, output)
             .map_err(|error| format!("Could not start rehearsal: {error}"))?;
 
         channel.error = None;
         self.output_error = None;
-        self.rehearsal.entry = Some(PendingEntry {
-            exit_frame,
-            entry_frame,
-        });
+        self.rehearsal.entry = Some(entry);
         self.rehearsal.message = None;
         Ok(())
     }
 
     fn advance_rehearsal(&mut self, output: &mut AudioOutput) -> bool {
-        let Some(entry) = &self.rehearsal.entry else {
+        let Some(entry) = self.rehearsal.entry else {
             return false;
         };
-        let [outgoing, incoming, ..] = &self.channels;
-        // The source frame tracks Deck A through tempo changes during the preroll.
+        let [outgoing, incoming] = entry.pair.map(|side| &self.channels[side as usize]);
+        // The source position follows the outgoing deck through tempo changes.
         let frame = outgoing.transport.frame();
         let outgoing_finished = outgoing
             .loaded
@@ -149,11 +231,15 @@ impl Performance {
         if outgoing_finished
             || !outgoing.transport.is_playing()
             || incoming.transport.is_playing()
-            || self.channels[..Side::MAIN.len()].iter().any(|channel| {
-                channel.rehearsal_track().is_none()
-                    || channel.transport.reversing()
-                    || channel.transport.is_synced()
-            })
+            || outgoing.transport.loop_frames().is_some()
+            || !self.rehearsal_decks_ready(entry.pair)
+            || [outgoing, incoming]
+                .into_iter()
+                .zip(entry.tracks)
+                .any(|(deck, id)| {
+                    deck.rehearsal_track()
+                        .is_none_or(|loaded| loaded.track.id != id)
+                })
         {
             return self.cancel_rehearsal();
         }
@@ -163,7 +249,8 @@ impl Performance {
 
         let entry_frame = entry.entry_frame;
         self.rehearsal.entry = None;
-        let incoming = &mut self.channels[1];
+        let incoming_side = entry.pair[1];
+        let incoming = &mut self.channels[incoming_side as usize];
         if let Some(loaded) = &incoming.loaded {
             self.rehearsal.message =
                 match incoming
@@ -174,15 +261,18 @@ impl Performance {
                         incoming.error = None;
                         None
                     }
-                    Err(error) => Some(format!("Could not launch Deck B: {error}")),
+                    Err(error) => Some(format!(
+                        "Could not launch {}: {error}",
+                        incoming_side.deck()
+                    )),
                 };
         }
         true
     }
 
     pub(in crate::desktop) fn cancel_rehearsal(&mut self) -> bool {
-        if self.rehearsal.entry.take().is_some() {
-            self.rehearsal.message = Some("Deck B entry canceled".into());
+        if let Some(entry) = self.rehearsal.entry.take() {
+            self.rehearsal.message = Some(format!("{} entry canceled", entry.pair[1].deck()));
             return true;
         }
         false
@@ -196,6 +286,7 @@ impl PreviewDeck {
 
     fn save_or_recall_rehearsal(&mut self, save: bool, cx: &mut Context<Self>) {
         let performance = &mut self.performance;
+        let sides = performance.rehearsal_pair();
         let Some(pair) = performance.rehearsal_catalog_pair() else {
             return;
         };
@@ -229,17 +320,21 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 let performance = &mut deck.performance;
                 performance.rehearsal.catalog_busy = false;
-                if performance.rehearsal_catalog_pair() == Some(pair) {
+                if performance.rehearsal_pair() == sides
+                    && performance.rehearsal_catalog_pair() == Some(pair)
+                {
                     performance.rehearsal.message = Some(match result {
                         Ok(Some(positions))
                             if performance.rehearsal_frames(positions).is_some() =>
                         {
-                            performance.rehearsal.points = std::array::from_fn(|i| {
-                                Some(Point {
-                                    track: TrackId::Catalog(pair[i]),
-                                    time_us: positions[i],
-                                })
-                            });
+                            for ((side, track), time_us) in
+                                sides.into_iter().zip(pair).zip(positions)
+                            {
+                                performance.rehearsal.points[side as usize] = Some(Point {
+                                    track: TrackId::Catalog(track),
+                                    time_us,
+                                });
+                            }
                             "Saved mix points recalled".into()
                         }
                         Ok(Some(_)) => "A saved mix point is outside the loaded audio".into(),
@@ -259,6 +354,7 @@ impl PreviewDeck {
         let performance = &self.performance;
         let rehearsal = &performance.rehearsal;
         let waiting = rehearsal.entry.is_some();
+        let pair = performance.rehearsal_pair();
         let ready = !rehearsal.catalog_busy && !waiting;
         let has_pair = performance.rehearsal_catalog_pair().is_some();
         let has_points = performance
@@ -266,6 +362,7 @@ impl PreviewDeck {
             .is_some_and(|positions| performance.rehearsal_frames(positions).is_some());
         div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap_2()
             .px_3()
@@ -275,6 +372,7 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .child(self.render_deck_layout_controls(cx))
             .child(self.render_sampler_toggle(cx))
+            .child(self.render_audio_settings_toggle(cx))
             .child(
                 header_button("rehearsal-toggle", "Rehearsal")
                     .h_6()
@@ -286,61 +384,77 @@ impl PreviewDeck {
                     })),
             )
             .when(rehearsal.open, |row| {
-                row.children(Side::MAIN.map(|side| {
-                    let (id, name) = [
-                        ("rehearsal-exit", "Set A exit"),
-                        ("rehearsal-entry", "Set B entry"),
-                    ][side as usize];
-                    let label = performance.rehearsal_point(side).map_or_else(
-                        || name.into(),
-                        |point| {
-                            format!(
-                                "{name} · {}",
-                                clock(Duration::from_micros(point.time_us as u64), true)
-                            )
-                        },
-                    );
-                    rehearsal_button(
-                        id,
-                        label,
-                        "Use the paused deck’s current position",
-                        ready
-                            && performance.channels[side as usize]
-                                .capture_position()
-                                .is_some(),
+                row.children(pair.into_iter().enumerate().map(|(role, side)| {
+                    let direction = ["Out", "In"][role];
+                    let side_button = rehearsal_button(
+                        ["rehearsal-outgoing-deck", "rehearsal-incoming-deck"][role],
+                        format!("{direction} {}", side.label()),
+                        "Choose the deck for this mix point",
+                        ready,
                         move |deck, cx| {
-                            deck.finish_wave_for(WaveDeck::Performance(side));
-                            deck.performance.rehearsal.message = deck
-                                .performance
-                                .capture_rehearsal_point(side)
-                                .err()
-                                .map(str::to_owned);
+                            deck.performance.cycle_rehearsal_side(role);
                             cx.notify();
                         },
                         cx,
-                    )
+                    );
+                    let label = performance.rehearsal_point(side).map_or_else(
+                        || ["Set exit", "Set entry"][role].into(),
+                        |point| clock(Duration::from_micros(point.time_us as u64), true),
+                    );
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(side_button)
+                        .child(rehearsal_button(
+                            ["rehearsal-exit", "rehearsal-entry"][role],
+                            label,
+                            "Use the paused deck’s current position",
+                            ready
+                                && performance.channels[side as usize]
+                                    .capture_position()
+                                    .is_some(),
+                            move |deck, cx| {
+                                deck.finish_wave_for(WaveDeck::Performance(side));
+                                deck.performance.rehearsal.message = deck
+                                    .performance
+                                    .capture_rehearsal_point(side)
+                                    .err()
+                                    .map(str::to_owned);
+                                cx.notify();
+                            },
+                            cx,
+                        ))
                 }))
                 .child(rehearsal_button(
                     "rehearsal-audition",
+                    if waiting { "Cancel entry" } else { "Audition" },
                     if waiting {
-                        "Cancel B entry"
+                        "Leave the incoming deck paused"
                     } else {
-                        "Audition"
-                    },
-                    if waiting {
-                        "Leave Deck B paused"
-                    } else {
-                        "Start Deck A before its exit and bring in Deck B at its entry"
+                        "Start the outgoing deck before the exit and launch the incoming deck"
                     },
                     waiting || (ready && has_points && performance.rehearsal_ready()),
                     |deck, cx| {
                         if !deck.performance.cancel_rehearsal() {
-                            for side in Side::MAIN {
+                            for side in deck.performance.rehearsal_pair() {
                                 deck.finish_wave_for(WaveDeck::Performance(side));
                             }
                             if let Err(error) = deck.performance.start_rehearsal(&mut deck.output) {
                                 deck.performance.rehearsal.message = Some(error);
                             }
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+                .child(rehearsal_button(
+                    "rehearsal-arm-live",
+                    "Arm live entry",
+                    "Launch the incoming deck while the outgoing deck keeps playing",
+                    ready && performance.live_entry_ready(),
+                    |deck, cx| {
+                        if let Err(error) = deck.performance.arm_live_entry() {
+                            deck.performance.rehearsal.message = Some(error.into());
                         }
                         cx.notify();
                     },
@@ -364,8 +478,8 @@ impl PreviewDeck {
                 ))
             })
             .when_some(
-                if waiting {
-                    Some("Deck B entry queued".to_owned())
+                if let Some(entry) = rehearsal.entry {
+                    Some(format!("{} entry queued", entry.pair[1].deck()))
                 } else if rehearsal.open {
                     rehearsal.message.clone()
                 } else {
@@ -433,6 +547,58 @@ mod tests {
         assert!(performance.channels[1].transport.is_playing());
         assert_eq!(performance.channels[1].transport.frame(), 44_100);
         assert!(!performance.advance_rehearsal(&mut output));
+        assert_eq!(performance.crossfader, 0.3);
+    }
+
+    #[test]
+    fn live_entry_keeps_the_outgoing_deck_running_and_launches_a_selected_deck() {
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut performance = rehearsal_fixture(&mut output);
+        performance.layout = super::super::DeckLayout::FourMain;
+        performance.rehearsal.pair = Some([Side::A, Side::C]);
+        let fixture = FIXTURE_TRACKS[1];
+        performance.replace_track(
+            Side::C,
+            TrackRow::fixture(fixture),
+            crate::desktop::audio::PreviewAudio::fixture(fixture.tone_hz),
+            None,
+        );
+        let incoming = &mut performance.channels[Side::C as usize];
+        incoming
+            .transport
+            .seek_frame(
+                22_050,
+                &incoming.loaded.as_ref().unwrap().audio,
+                &mut output,
+            )
+            .unwrap();
+        performance.capture_rehearsal_point(Side::C).unwrap();
+        let outgoing = &mut performance.channels[0];
+        outgoing
+            .transport
+            .launch(
+                44_100,
+                &outgoing.loaded.as_ref().unwrap().audio,
+                &mut output,
+            )
+            .unwrap();
+        samples.by_ref().take(44_100).for_each(drop);
+        let before = performance.channels[0].transport.frame();
+        performance.arm_live_entry().unwrap();
+        assert_eq!(performance.channels[0].transport.frame(), before);
+        assert!(!performance.advance_rehearsal(&mut output));
+        samples.by_ref().take(44_100 * 3).for_each(drop);
+        assert!(performance.advance_rehearsal(&mut output));
+        assert!(performance.channels[0].transport.is_playing());
+        assert!(
+            !performance.channels[Side::B as usize]
+                .transport
+                .is_playing()
+        );
+        let target = &performance.channels[Side::C as usize].transport;
+        assert!(target.is_playing());
+        assert_eq!(target.frame(), 22_050);
         assert_eq!(performance.crossfader, 0.3);
     }
 

@@ -90,7 +90,7 @@ impl Performance {
             && leader.transport.is_playing()
     }
 
-    fn select_master(&mut self, side: Side) {
+    pub(super) fn select_master(&mut self, side: Side) {
         let channel = &self.channels[side as usize];
         if channel.transport.reversing() || grid_bpm(channel).is_none() {
             return;
@@ -100,9 +100,12 @@ impl Performance {
         self.target = side;
     }
 
-    fn toggle_sync(&mut self, side: Side) {
+    pub(super) fn toggle_sync(&mut self, side: Side) {
+        if !self.following(side) && !self.can_follow(side) {
+            return;
+        }
         self.target = side;
-        if self.release_sync(side) || !self.can_follow(side) {
+        if self.release_sync(side) {
             return;
         }
 

@@ -1,4 +1,4 @@
-use gpui::{Context, Div, IntoElement, div, prelude::*, px, rgb};
+use gpui::{Context, Div, IntoElement, MouseButton, Window, div, prelude::*, px, rgb};
 
 use crate::catalog::performance_pads::{self, Layout, PadOrders};
 use crate::desktop::{
@@ -7,16 +7,71 @@ use crate::desktop::{
 };
 
 use super::{
-    Channel, Side,
-    beats::{BeatAction, ManualLoopAction, grid},
+    Channel, Performance, Side,
+    beats::{BeatAction, ManualLoopAction, grid, slicer_ranges},
 };
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
-pub(super) enum PadMode {
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::desktop) enum PadMode {
     #[default]
     HotCues,
     BeatJump,
     BeatLoop,
+    Slicer,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SlicerHold {
+    Pointer(usize),
+    Key(usize),
+}
+
+impl SlicerHold {
+    fn slot(self) -> usize {
+        match self {
+            Self::Pointer(slot) | Self::Key(slot) => slot,
+        }
+    }
+}
+
+impl Channel {
+    pub(super) fn release_slice(&mut self) -> bool {
+        self.slice_hold = None;
+        self.transport.stop_slice()
+    }
+}
+
+impl Performance {
+    fn can_slice(&self, side: Side) -> bool {
+        let channel = &self.channels[side as usize];
+        channel.transport.can_slice()
+            && !self.channels[side.other() as usize]
+                .transport
+                .follows_source(&channel.transport)
+    }
+
+    fn release_slices(&mut self, matches: impl Fn(SlicerHold) -> bool) -> bool {
+        let mut changed = false;
+        for channel in &mut self.channels {
+            if channel.slice_hold.is_some_and(&matches) {
+                changed |= channel.release_slice();
+            }
+        }
+        changed
+    }
+
+    pub(in crate::desktop) fn release_pointer_slices(&mut self) -> bool {
+        self.release_slices(|hold| matches!(hold, SlicerHold::Pointer(_)))
+    }
+
+    pub(in crate::desktop) fn release_key_slice(&mut self, slot: usize) -> bool {
+        self.release_slices(|hold| hold == SlicerHold::Key(slot))
+    }
+
+    pub(in crate::desktop) fn release_all_slices(&mut self) -> bool {
+        self.release_slices(|_| true)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -47,7 +102,7 @@ impl Assignment {
 impl PadMode {
     fn layout(self) -> Option<Layout> {
         match self {
-            Self::HotCues => None,
+            Self::HotCues | Self::Slicer => None,
             Self::BeatJump => Some(Layout::Jump),
             Self::BeatLoop => Some(Layout::Loop),
         }
@@ -60,7 +115,7 @@ impl PadMode {
 
     fn assignment(self, slot: usize) -> Option<Assignment> {
         let (action, label, hint) = match self {
-            Self::HotCues => return None,
+            Self::HotCues | Self::Slicer => return None,
             Self::BeatJump => {
                 let (count, label, hint) = *[
                     (-8, "−8", "Jump back 8 beats"),
@@ -134,6 +189,51 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    pub(in crate::desktop) fn trigger_keyboard_pad(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let side = self.performance.target;
+        if self.performance.channels[side as usize].pad_mode == PadMode::Slicer {
+            self.table_focus.focus(window);
+            self.start_slicer(side, SlicerHold::Key(slot), cx);
+        } else {
+            self.trigger_performance_pad(side, slot, cx);
+        }
+    }
+
+    fn start_slicer(&mut self, side: Side, hold: SlicerHold, cx: &mut Context<Self>) {
+        if !self.performance.active || !self.performance.layout.enables(side) {
+            return;
+        }
+        let channel = &self.performance.channels[side as usize];
+        if channel.pad_mode != PadMode::Slicer
+            || channel.load.is_some()
+            || !self.performance.can_slice(side)
+        {
+            return;
+        }
+        let Some(loaded) = channel.loaded.as_ref() else {
+            return;
+        };
+        let Some(range) = slicer_ranges(loaded, channel.transport.slicer_frame())
+            .get(hold.slot())
+            .copied()
+            .flatten()
+        else {
+            return;
+        };
+        self.performance.handoff_automix();
+        self.performance.select_deck(side);
+        let channel = &mut self.performance.channels[side as usize];
+        if channel.transport.start_slice(range) {
+            channel.slice_hold = Some(hold);
+            cx.notify();
+        }
+    }
+
     pub(in crate::desktop) fn trigger_performance_pad(
         &mut self,
         side: Side,
@@ -172,6 +272,25 @@ impl PreviewDeck {
         }
     }
 
+    pub(super) fn set_performance_pad_mode(
+        &mut self,
+        side: Side,
+        mode: PadMode,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.performance.active || !self.performance.layout.enables(side) {
+            return;
+        }
+        self.performance.select_deck(side);
+        let channel = &mut self.performance.channels[side as usize];
+        if channel.pad_mode != mode {
+            channel.release_slice();
+            channel.pad_mode = mode;
+        }
+        self.performance.pad_edit = None;
+        cx.notify();
+    }
+
     pub(super) fn render_pad_modes(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.performance.channels[side as usize].pad_mode;
         let edit = self.performance.pad_edit.filter(|(deck, _)| *deck == side);
@@ -183,12 +302,14 @@ impl PreviewDeck {
         div()
             .flex()
             .items_center()
+            .flex_wrap()
             .gap_1()
             .children(
                 [
                     ("pad-mode-hot-cues", "Hot cues", PadMode::HotCues),
                     ("pad-mode-beat-jump", "Beat jump", PadMode::BeatJump),
                     ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
+                    ("pad-mode-slicer", "Slicer", PadMode::Slicer),
                 ]
                 .map(|(id, label, choice)| {
                     header_button(id, label)
@@ -197,11 +318,8 @@ impl PreviewDeck {
                         .text_xs()
                         .when(mode == choice, |button| button.bg(rgb(SELECTED)))
                         .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.performance.select_deck(side);
-                            deck.performance.channels[side as usize].pad_mode = choice;
-                            deck.performance.pad_edit = None;
                             deck.table_focus.focus(window);
-                            cx.notify();
+                            deck.set_performance_pad_mode(side, choice, cx);
                         }))
                 }),
             )
@@ -226,6 +344,70 @@ impl PreviewDeck {
                         })),
                 )
             })
+    }
+
+    pub(super) fn render_slicer_pads(
+        &self,
+        side: Side,
+        loaded: &LoadedTrack,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let channel = &self.performance.channels[side as usize];
+        let transport = &channel.transport;
+        let position = transport.slicer_frame();
+        let can_slice = self.performance.can_slice(side);
+        let ranges = slicer_ranges(loaded, position);
+        let track = loaded.track.id;
+        let playing_slice = transport
+            .is_slicing()
+            .then_some(channel.slice_hold)
+            .flatten();
+        div()
+            .flex()
+            .gap_1()
+            .children(ranges.into_iter().enumerate().map(|(slot, range)| {
+                let enabled = channel.load.is_none() && can_slice && range.is_some();
+                let current =
+                    range.is_some_and(|range| (range.start..range.end).contains(&position));
+                let hint = if grid(loaded).is_empty() {
+                    "Add a beat grid to use Slicer"
+                } else if !can_slice {
+                    "Slicer needs forward playback without a loop or beat sync"
+                } else if range.is_none() {
+                    "This slice is outside the track"
+                } else {
+                    "Hold to repeat this beat. Release to resume playback."
+                };
+                header_button(("slicer-pad", slot), (slot + 1).to_string())
+                    .flex_1()
+                    .min_w_0()
+                    .max_w(px(40.0))
+                    .h_7()
+                    .px_0()
+                    .text_xs()
+                    .when(current, |pad| pad.text_color(rgb(ACCENT)))
+                    .when(
+                        playing_slice.is_some_and(|held| held.slot() == slot),
+                        |pad| pad.bg(rgb(SELECTED)),
+                    )
+                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .when(!enabled, |pad| pad.opacity(0.45).cursor_default())
+                    .when(enabled, |pad| {
+                        pad.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |deck, _, window, cx| {
+                                if deck.performance.channels[side as usize]
+                                    .loaded
+                                    .as_ref()
+                                    .is_some_and(|loaded| loaded.track.id == track)
+                                {
+                                    deck.table_focus.focus(window);
+                                    deck.start_slicer(side, SlicerHold::Pointer(slot), cx);
+                                }
+                            }),
+                        )
+                    })
+            }))
     }
 
     pub(super) fn render_beat_pads(

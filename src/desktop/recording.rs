@@ -1,3 +1,5 @@
+mod browser;
+
 use std::{
     fs::File,
     io::{BufReader, BufWriter, Write},
@@ -173,12 +175,16 @@ fn catalog_location(path: &Path) -> Result<PathBuf> {
 }
 
 fn open_setlist(path: &Path, catalog: &Path) -> Result<SavedSet> {
+    read_setlist(path, &catalog_location(catalog)?)
+}
+
+fn read_setlist(path: &Path, catalog: &Path) -> Result<SavedSet> {
     let file = File::open(path)?;
     if file.metadata()?.len() > 8 * 1024 * 1024 {
         return Err("The Wavebox setlist exceeds 8 MiB".into());
     }
     let setlist: Setlist = serde_json::from_reader(BufReader::new(file))?;
-    if setlist.version != 1 || setlist.catalog != catalog_location(catalog)? {
+    if setlist.version != 1 || setlist.catalog != catalog {
         return Err("Open this setlist with the Wavebox catalog used to record it".into());
     }
     let folder = path
@@ -196,6 +202,7 @@ fn open_setlist(path: &Path, catalog: &Path) -> Result<SavedSet> {
 
 #[derive(Default)]
 pub(super) struct Recording {
+    browser: browser::RecordingBrowser,
     active: Option<Session>,
     saved: Option<SavedSet>,
     pending: bool,
@@ -204,6 +211,10 @@ pub(super) struct Recording {
 }
 
 impl Recording {
+    pub fn in_use(&self) -> bool {
+        self.pending || self.active.is_some()
+    }
+
     pub fn track_loaded(&mut self, deck: usize) {
         if let Some(active) = &mut self.active {
             active.seen[deck] = None;
@@ -322,6 +333,9 @@ impl PreviewDeck {
                     };
                     let can_close = saved.setlist_error.is_none();
                     self.recording.message = Some(message);
+                    if let Some(parent) = saved.folder.parent() {
+                        self.remember_recording_folder(parent, cx);
+                    }
                     self.recording.saved = Some(saved);
                     if close && can_close {
                         cx.quit();
@@ -380,10 +394,7 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.recording.pending = false;
                 match result {
-                    Ok(Some(saved)) => {
-                        deck.recording.saved = Some(saved);
-                        deck.recording.message = Some("Setlist opened".into());
-                    }
+                    Ok(Some(saved)) => deck.show_saved_recording(saved),
                     Ok(None) => {}
                     Err(error) => {
                         deck.recording.message = Some(format!("Could not open setlist: {error}"))
@@ -460,7 +471,18 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(super) fn recording_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn recording_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(self.recording_bar(cx))
+            .when(self.recording.browser.open, |panel| {
+                panel.child(self.render_recording_browser(cx))
+            })
+    }
+
+    fn recording_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let mut row = div()
             .flex_none()
             .flex()
@@ -470,7 +492,8 @@ impl PreviewDeck {
             .px_3()
             .border_t_1()
             .border_color(rgb(LINE))
-            .text_sm();
+            .text_sm()
+            .child(self.recording_browser_toggle(cx));
         if let Some(active) = &self.recording.active {
             if active.finish.is_some() {
                 row = row.child(header_button("record-stop", "Stop Recording").on_click(

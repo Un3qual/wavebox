@@ -1,5 +1,6 @@
 mod artwork;
 mod audio;
+mod audio_settings;
 mod beatgrid;
 mod browser;
 mod cue_banks;
@@ -22,9 +23,9 @@ use std::{cell::Cell, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc, time:
 
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    MouseButton, Pixels, ScrollStrategy, Task, TitlebarOptions, UniformListScrollHandle, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, fill, point,
-    prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    KeyUpEvent, MouseButton, Pixels, ScrollStrategy, Task, TitlebarOptions,
+    UniformListScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
+    actions, canvas, div, fill, point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 
 use crate::{
@@ -74,14 +75,20 @@ enum PerformanceMarkKey {
     Loop,
 }
 
+fn performance_pad_slot(key: &str) -> Option<usize> {
+    match key.as_bytes() {
+        [key @ b'1'..=b'8'] => Some(usize::from(*key - b'1')),
+        _ => None,
+    }
+}
+
 fn performance_mark_key(event: &KeyDownEvent) -> Option<PerformanceMarkKey> {
     if event.is_held || event.keystroke.modifiers.modified() {
         return None;
     }
-    match event.keystroke.key.as_bytes() {
-        [key @ b'1'..=b'8'] => Some(PerformanceMarkKey::Pad(usize::from(*key - b'1'))),
-        b"l" => Some(PerformanceMarkKey::Loop),
-        _ => None,
+    match event.keystroke.key.as_str() {
+        "l" => Some(PerformanceMarkKey::Loop),
+        key => performance_pad_slot(key).map(PerformanceMarkKey::Pad),
     }
 }
 
@@ -163,6 +170,12 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         }
                     })
                     .detach();
+                    cx.on_blur(&deck.table_focus, window, |deck, _, cx| {
+                        if deck.performance.release_all_slices() {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     deck
                 });
                 window.focus(&deck.read(cx).table_focus);
@@ -216,7 +229,7 @@ struct TrackRow {
     media: Media,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TrackId {
     Fixture(i64),
     Catalog(i64),
@@ -506,6 +519,7 @@ struct PreviewDeck {
     wave_pointer: Option<WavePointer>,
     preview_wave: WaveRange,
     output: AudioOutput,
+    audio_settings: audio_settings::AudioSettings,
     performance: Performance,
     #[cfg(target_os = "macos")]
     midi: midi::Midi,
@@ -537,6 +551,7 @@ impl PreviewDeck {
 
         let mut browser = Browser::default();
         browser.replace(FIXTURE_TRACKS.map(TrackRow::fixture).into());
+        let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
         let mut deck = Self {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
@@ -552,7 +567,8 @@ impl PreviewDeck {
             transport: Transport::default(),
             wave_pointer: None,
             preview_wave: WaveRange::default(),
-            output: AudioOutput::default(),
+            output,
+            audio_settings,
             performance: Performance::default(),
             recording: recording::Recording::default(),
             table_focus: cx.focus_handle(),
@@ -662,8 +678,12 @@ impl PreviewDeck {
         self.playlist = playlist;
         self.filters.editor = None;
         if let Some(related) = self.library.related_tracks() {
-            self.browser
-                .replace_related(tracks, related.reference_id(), related.rules());
+            self.browser.replace_related(
+                tracks,
+                related.reference_id(),
+                related.rules(),
+                related.saved_filter(),
+            );
         } else if let Some(rules) = self
             .library
             .active_playlist()
@@ -1724,10 +1744,20 @@ impl Render for PreviewDeck {
             .text_color(rgb(FOREGROUND))
             .key_context("PreviewDeck")
             .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left && deck.performance.release_bend() {
+                if event.button == MouseButton::Left
+                    && (deck.performance.release_bend() | deck.performance.release_pointer_slices())
+                {
                     cx.notify();
                 }
             }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|deck, _, _, cx| {
+                    if deck.performance.release_pointer_slices() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck.search.read(cx).focus.is_focused(window)
                     || deck.filters.focused(window, cx)
@@ -1797,19 +1827,27 @@ impl Render for PreviewDeck {
                 }
                 match performance_mark_key(event) {
                     Some(PerformanceMarkKey::Pad(slot)) => {
-                        deck.trigger_performance_pad(deck.performance.target, slot, cx);
+                        deck.trigger_keyboard_pad(slot, window, cx);
                     }
                     Some(PerformanceMarkKey::Loop) => deck.toggle_performance_loop(cx),
                     None => return,
                 }
                 cx.stop_propagation();
             }))
+            .on_key_up(cx.listener(|deck, event: &KeyUpEvent, _, cx| {
+                if let Some(slot) = performance_pad_slot(&event.keystroke.key)
+                    && deck.performance.release_key_slice(slot)
+                {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .child(self.render_mode_bar(cx))
             .when(self.performance.active, |view| {
                 view.child(self.render_performance(waveform_height, cx))
             })
             .when(self.recording_visible(), |view| {
-                view.child(self.recording_bar(cx))
+                view.child(self.recording_panel(cx))
             })
             .when(!self.performance.active, |view| {
                 view.child(

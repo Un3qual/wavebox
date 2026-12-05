@@ -1,10 +1,8 @@
 use gpui::{Context, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{
-    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL,
-    audio::{EffectKind, EqBand},
-    header_button, icon_button,
-    style::ControlHint,
+    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL, audio::EqBand,
+    header_button, icon_button, style::ControlHint,
 };
 
 use super::{Fader, Side};
@@ -92,11 +90,6 @@ impl PreviewDeck {
         let kind = settings.effect_kind();
         let division = settings.echo_division();
         let mix = settings.effect_mix();
-        let (label, next_kind) = match kind {
-            EffectKind::Echo => ("Echo", EffectKind::Reverb),
-            EffectKind::Reverb => ("Reverb", EffectKind::PingPong),
-            EffectKind::PingPong => ("Ping-Pong", EffectKind::Echo),
-        };
         div()
             .flex()
             .items_center()
@@ -107,19 +100,19 @@ impl PreviewDeck {
             .text_size(px(11.0))
             .text_color(rgb(MUTED))
             .child(
-                header_button("effect-kind", label)
+                header_button("effect-kind", kind.label())
                     .h_5()
                     .w(px(58.0))
                     .px_0()
                     .text_size(px(11.0))
                     .bg(rgb(WELL))
                     .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Switch between Echo, Reverb, and Ping-Pong"))
+                        cx.new(|_| ControlHint("Cycle Echo, Reverb, Ping-Pong, Trans, and Flanger"))
                             .into()
                     })
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         for channel in &deck.performance.channels {
-                            channel.transport.set_effect_kind(next_kind);
+                            channel.transport.set_effect_kind(kind.next());
                         }
                         cx.notify();
                     })),
@@ -170,7 +163,7 @@ impl PreviewDeck {
                         .text_size(px(11.0))
                         .bg(rgb(WELL))
                         .tooltip(|_, cx| {
-                            cx.new(|_| ControlHint("Click to cycle the delay length in beats"))
+                            cx.new(|_| ControlHint("Click to cycle the effect length in beats"))
                                 .into()
                         })
                         .on_click(cx.listener(move |deck, _, _, cx| {

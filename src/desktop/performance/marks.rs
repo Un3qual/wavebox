@@ -63,8 +63,9 @@ fn hot_pad(loaded: &LoadedTrack, slot: usize) -> HotPad {
         .map_or(HotPad::Unavailable, HotPad::Assigned)
 }
 
-#[derive(Clone, Copy)]
-enum MemoryStep {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::desktop) enum MemoryStep {
     Previous,
     Next,
 }
@@ -130,14 +131,29 @@ impl Performance {
                         matches!(hot_pad(loaded, usize::from(slot)), HotPad::Assigned(_))
                     })
             }
+            Action::Sync(side) => self.layout.enables(side) && self.following(side),
+            Action::Master(side) => self.layout.enables(side) && self.sync_master == Some(side),
+            Action::SetPadMode(side, mode) => {
+                self.layout.enables(side) && self.channels[side as usize].pad_mode == mode
+            }
             _ => false,
         }
     }
 }
 
 impl PreviewDeck {
-    fn recall_memory_cue(&mut self, side: Side, step: MemoryStep, cx: &mut Context<Self>) {
-        if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
+    pub(super) fn recall_memory_cue(
+        &mut self,
+        side: Side,
+        step: MemoryStep,
+        cx: &mut Context<Self>,
+    ) {
+        let channel = &self.performance.channels[side as usize];
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || channel.load.is_some()
+            || channel.memory_cue_target(step).is_none()
+        {
             return;
         }
         self.performance.handoff_automix();
@@ -413,9 +429,13 @@ impl PreviewDeck {
                     }),
                 ))
             })
-            .when(!hot_cues, |panel| {
-                panel.child(self.render_beat_pads(side, loaded, cx))
+            .when(channel.pad_mode == PadMode::Slicer, |panel| {
+                panel.child(self.render_slicer_pads(side, loaded, cx))
             })
+            .when(
+                matches!(channel.pad_mode, PadMode::BeatJump | PadMode::BeatLoop),
+                |panel| panel.child(self.render_beat_pads(side, loaded, cx)),
+            )
             .child(
                 div()
                     .flex()

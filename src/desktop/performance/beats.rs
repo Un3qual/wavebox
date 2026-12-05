@@ -43,6 +43,18 @@ fn grid_time_at(audio: &PreviewAudio, grid: &BeatGrid<'_>, frame: usize) -> f64 
         .unwrap_or(time)
 }
 
+pub(super) fn slicer_ranges(loaded: &LoadedTrack, frame: usize) -> [Option<LoopFrames>; 8] {
+    let audio = &loaded.audio;
+    let grid = BeatGrid(grid(loaded));
+    let mut next = grid.phrase_start(grid_time_at(audio, &grid, frame), 8);
+    std::array::from_fn(|_| {
+        let start = next?;
+        let end = grid.next(start)?;
+        next = Some(end);
+        LoopFrames::new(frame_at(audio, start)?, frame_at(audio, end)?, audio.frames)
+    })
+}
+
 fn beat_loop(channel: &Channel, loaded: &LoadedTrack, count: i32) -> Option<LoopFrames> {
     let audio = &loaded.audio;
     let grid = BeatGrid(grid(loaded));
@@ -104,11 +116,23 @@ pub(super) enum BeatAction {
     Jump(i32),
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum ManualLoopAction {
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::desktop) enum ManualLoopAction {
     In,
     Out,
     Reloop,
+}
+
+impl ManualLoopAction {
+    fn enabled(self, channel: &Channel) -> bool {
+        channel.load.is_none()
+            && match self {
+                Self::In => true,
+                Self::Out => channel.manual_loop_in.is_some(),
+                Self::Reloop => channel.transport.can_reloop(),
+            }
+    }
 }
 
 impl Channel {
@@ -176,7 +200,12 @@ impl PreviewDeck {
         action: ManualLoopAction,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
+        let channel = &self.performance.channels[side as usize];
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || channel.loaded.is_none()
+            || !action.enabled(channel)
+        {
             return;
         }
         self.performance.handoff_automix();
@@ -216,6 +245,15 @@ impl PreviewDeck {
     }
 
     pub(super) fn exit_performance_loop(&mut self, side: Side, cx: &mut Context<Self>) {
+        if !self.performance.active
+            || !self.performance.layout.enables(side)
+            || self.performance.channels[side as usize]
+                .transport
+                .loop_frames()
+                .is_none()
+        {
+            return;
+        }
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
@@ -336,21 +374,21 @@ impl PreviewDeck {
                 "In",
                 "Set Loop In at the playhead",
                 ManualLoopAction::In,
-                channel.load.is_none(),
+                ManualLoopAction::In.enabled(channel),
             ),
             (
                 "perf-loop-out",
                 "Out",
                 "Set Loop Out and engage the manual loop",
                 ManualLoopAction::Out,
-                channel.load.is_none() && channel.manual_loop_in.is_some(),
+                ManualLoopAction::Out.enabled(channel),
             ),
             (
                 "perf-reloop",
                 "Reloop",
                 "Return to the last loop",
                 ManualLoopAction::Reloop,
-                channel.load.is_none() && channel.transport.can_reloop(),
+                ManualLoopAction::Reloop.enabled(channel),
             ),
         ];
         let commands = commands
@@ -543,6 +581,44 @@ mod tests {
         assert_eq!(samples.by_ref().take(44_101).count(), 44_101);
         assert_eq!(channel.transport.frame(), target + 1);
         assert_eq!(channel.beat_count, 4);
+    }
+
+    #[test]
+    fn slicer_pads_cover_eight_consecutive_beats_through_a_tempo_change() {
+        let loaded = LoadedTrack {
+            track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+            audio: PreviewAudio::fixture(110),
+            preparation: Some(Arc::new(TrackPreparation {
+                grid: vec![
+                    GridAnchor {
+                        start_us: 0,
+                        bpm: 120.0,
+                        meter: "4/4".into(),
+                        beat: 1,
+                    },
+                    GridAnchor {
+                        start_us: 2_050_000,
+                        bpm: 150.0,
+                        meter: "4/4".into(),
+                        beat: 2,
+                    },
+                ],
+                ..TrackPreparation::default()
+            })),
+        };
+        let bounds = [
+            0, 22_050, 44_100, 66_150, 88_200, 90_405, 108_045, 125_685, 143_325,
+        ];
+        let ranges = slicer_ranges(&loaded, 136_710);
+        for (actual, pair) in ranges.into_iter().zip(bounds.windows(2)) {
+            assert_eq!(
+                actual,
+                Some(LoopFrames {
+                    start: pair[0],
+                    end: pair[1]
+                })
+            );
+        }
     }
 
     #[test]

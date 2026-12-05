@@ -250,3 +250,174 @@ fn feedback_is_deduplicated_tracks_changes_and_releases_removed_addresses() {
             .is_empty()
     );
 }
+
+#[test]
+fn portable_profile_remaps_sources_and_keeps_unrelated_catalog_mappings() {
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = folder.path().join("catalog.sqlite");
+    let file = folder.path().join("profile.json");
+    let mut source = Bindings::default();
+    source.bind(Binding {
+        control: message(CC_HIGH).control,
+        action: Action::Jog(Side::A, RelativeCc::BinaryOffset),
+    });
+    Profile::new(&source, |id| {
+        (id == SOURCE).then(|| "Deck controller".into())
+    })
+    .export(&file, &catalog)
+    .unwrap();
+
+    let profile = Profile::load(&file).unwrap();
+    assert_eq!(profile.sources.get(&SOURCE).unwrap(), "Deck controller");
+
+    let mut existing = Bindings::default();
+    existing.bind(Binding {
+        control: message(NOTE_ON).control,
+        action: Action::Play(Side::B),
+    });
+    let merged = profile
+        .merge(&existing, &BTreeMap::from([(SOURCE, 71)]))
+        .unwrap();
+    merged.save(&catalog).unwrap();
+
+    let mut mapper = Mapper {
+        bindings: Bindings::load(&catalog).unwrap(),
+        ..Mapper::default()
+    };
+    assert_eq!(mapper.receive(message(CC_HIGH)), None);
+    assert_eq!(
+        mapper.receive(decode_packet(71, &[CC_HIGH]).next().unwrap()),
+        Some(InputEvent::Run(
+            Action::Jog(Side::A, RelativeCc::BinaryOffset),
+            63.0,
+        )),
+    );
+    assert_eq!(
+        mapper.receive(message(NOTE_ON)),
+        Some(InputEvent::Run(Action::Play(Side::B), 1.0)),
+    );
+}
+
+#[test]
+fn portable_profile_requires_every_source_and_rejects_colliding_remaps() {
+    let mut bindings = Bindings::default();
+    let control = message(NOTE_ON).control;
+    bindings.bind(Binding {
+        control,
+        action: Action::Play(Side::A),
+    });
+    bindings.bind(Binding {
+        control: Control {
+            source: 53,
+            ..control
+        },
+        action: Action::Play(Side::B),
+    });
+    let profile = Profile::new(&bindings, |_| None);
+    let existing = Bindings::default();
+    assert_eq!(profile.sources.len(), 2);
+    assert!(
+        profile
+            .merge(&existing, &BTreeMap::from([(SOURCE, 71)]))
+            .is_err()
+    );
+    assert!(
+        profile
+            .merge(&existing, &BTreeMap::from([(SOURCE, 71), (53, 71)]))
+            .is_err()
+    );
+}
+
+#[test]
+fn portable_profile_rejects_unsupported_or_invalid_files() {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("profile.json");
+    for (version, note_number, valid) in [(1, 60, true), (2, 60, false), (1, 128, false)] {
+        fs::write(
+            &file,
+            format!(
+                r#"{{"profile_version":{version},"sources":{{"-17":"Deck"}},"bindings":[{{"control":{{"source":-17,"group":3,"channel":2,"kind":"note","number":{note_number}}},"action":{{"play":"A"}}}}]}}"#
+            ),
+        )
+        .unwrap();
+        assert_eq!(Profile::load(&file).is_ok(), valid);
+    }
+}
+
+#[test]
+fn portable_profile_cannot_overwrite_active_catalog_or_mapping_sidecar() {
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = folder.path().join("catalog.sqlite");
+    let sidecar = catalog.with_added_extension("midi.json");
+    let mut bindings = Bindings::default();
+    bindings.bind(Binding {
+        control: message(NOTE_ON).control,
+        action: Action::Play(Side::B),
+    });
+    bindings.save(&catalog).unwrap();
+    fs::write(&catalog, b"active catalog").unwrap();
+
+    let profile = Profile::new(&bindings, |_| None);
+    for path in [&catalog, &sidecar] {
+        assert!(profile.export(path, &catalog).is_err());
+    }
+    assert_eq!(fs::read(&catalog).unwrap(), b"active catalog");
+    assert_eq!(Bindings::load(&catalog).unwrap(), bindings);
+}
+
+#[test]
+fn midi_learn_keeps_distinct_deck_controls_across_catalog_reload() {
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = folder.path().join("catalog.sqlite");
+    let actions = [
+        Action::MemoryCue(Side::A, MemoryStep::Previous),
+        Action::ManualLoop(Side::A, ManualLoopAction::In),
+        Action::ExitLoop(Side::A),
+        Action::Sync(Side::D),
+        Action::Master(Side::D),
+        Action::SetPadMode(Side::A, PadMode::BeatJump),
+        Action::SetPadMode(Side::A, PadMode::BeatLoop),
+        Action::SetPadMode(Side::A, PadMode::Slicer),
+        Action::ActivePad(Side::A, 0),
+        Action::HotCue(Side::A, 0),
+    ];
+    let note = |index: usize, value: u32| message(0x23920000 | ((60 + index as u32) << 8) | value);
+    let mut mapper = Mapper::default();
+    for (index, action) in actions.into_iter().enumerate() {
+        mapper.learning = Some(action);
+        let Some(InputEvent::Learn(binding)) = mapper.receive(note(index, 127)) else {
+            panic!("could not learn {action:?}");
+        };
+        mapper.bindings.bind(binding);
+    }
+    mapper.bindings.save(&catalog).unwrap();
+
+    let mut mapper = Mapper {
+        bindings: Bindings::load(&catalog).unwrap(),
+        ..Mapper::default()
+    };
+    for (index, action) in actions.into_iter().enumerate() {
+        assert_eq!(
+            mapper.receive(note(index, 127)),
+            Some(InputEvent::Run(action, 1.0))
+        );
+        assert_eq!(mapper.receive(note(index, 127)), None);
+        assert_eq!(mapper.receive(note(index, 0)), None);
+        assert_eq!(
+            mapper.receive(note(index, 127)),
+            Some(InputEvent::Run(action, 1.0))
+        );
+    }
+}
+
+#[test]
+fn midi_rejects_a_saved_active_pad_outside_the_pad_bank() {
+    let folder = tempfile::tempdir().unwrap();
+    let catalog = folder.path().join("catalog.sqlite");
+    fs::write(
+        catalog.with_added_extension("midi.json"),
+        r#"{"version":1,"bindings":[{"control":{"source":-17,"group":3,"channel":2,"kind":"note","number":60},"action":{"active_pad":["A",8]}}]}"#,
+    )
+    .unwrap();
+    assert!(Bindings::load(&catalog).is_err());
+}

@@ -2,14 +2,19 @@
 #[path = "tests.rs"]
 mod tests;
 
-use std::{collections::HashSet, fs, io, path::Path};
-
-#[cfg(target_os = "macos")]
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    io::{self, Read},
+    path::Path,
+};
 
 use serde::{Deserialize, Serialize};
 
-use crate::desktop::performance::Side;
+use crate::desktop::{
+    performance::{ManualLoopAction, MemoryStep, PadMode, Side},
+    preparation::HOT_SLOTS,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -20,9 +25,35 @@ pub(in crate::desktop) enum Action {
     Tempo(Side),
     Crossfader,
     Jog(Side, RelativeCc),
+    MemoryCue(Side, MemoryStep),
+    ManualLoop(Side, ManualLoopAction),
+    ExitLoop(Side),
+    Sync(Side),
+    Master(Side),
+    SetPadMode(Side, PadMode),
+    ActivePad(Side, u8),
 }
 
 impl Action {
+    #[cfg(target_os = "macos")]
+    pub(in crate::desktop) fn side(self) -> Option<Side> {
+        match self {
+            Self::Play(side)
+            | Self::HotCue(side, _)
+            | Self::Gain(side)
+            | Self::Tempo(side)
+            | Self::Jog(side, _)
+            | Self::MemoryCue(side, _)
+            | Self::ManualLoop(side, _)
+            | Self::ExitLoop(side)
+            | Self::Sync(side)
+            | Self::Master(side)
+            | Self::SetPadMode(side, _)
+            | Self::ActivePad(side, _) => Some(side),
+            Self::Crossfader => None,
+        }
+    }
+
     fn continuous(self) -> bool {
         matches!(
             self,
@@ -163,36 +194,18 @@ impl Bindings {
 
         let mut bindings = Self::default();
         for binding in saved.bindings {
-            let control = binding.control;
-            let valid_number = match control.kind {
-                Kind::Cc => control.number < 120,
-                Kind::Note => control.number < 128,
-            };
-            if !valid_number
-                || control.group > 15
-                || control.channel > 15
-                || (binding.action.continuous() && control.kind != Kind::Cc)
-                || matches!(binding.action, Action::HotCue(_, slot) if slot >= 8)
-            {
-                return Err(io::Error::other("Invalid MIDI binding"));
-            }
+            binding.validate()?;
             bindings.bind(binding);
         }
         Ok(bindings)
     }
 
     pub(super) fn save(&self, catalog: &Path) -> io::Result<()> {
-        let path = catalog.with_added_extension("midi.json");
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(file.as_file_mut(), self).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        write_json(&catalog.with_added_extension("midi.json"), self)
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
     }
 
     pub(super) fn contains(&self, action: Action) -> bool {
@@ -216,6 +229,133 @@ impl Bindings {
         self.bindings
             .retain(|binding| !binding.action.same_target(action));
     }
+}
+
+impl Binding {
+    fn validate(self) -> io::Result<()> {
+        let control = self.control;
+        let valid_number = match control.kind {
+            Kind::Cc => control.number < 120,
+            Kind::Note => control.number < 128,
+        };
+        if !valid_number
+            || control.group > 15
+            || control.channel > 15
+            || (self.action.continuous() && control.kind != Kind::Cc)
+            || matches!(self.action, Action::HotCue(_, slot) | Action::ActivePad(_, slot) if usize::from(slot) >= HOT_SLOTS.len())
+        {
+            return Err(io::Error::other("Invalid MIDI binding"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Profile {
+    profile_version: u8,
+    pub(super) sources: BTreeMap<i32, String>,
+    bindings: Vec<Binding>,
+}
+
+impl Profile {
+    pub(super) fn new(bindings: &Bindings, name: impl Fn(i32) -> Option<String>) -> Self {
+        let mut sources = BTreeMap::new();
+        for binding in &bindings.bindings {
+            let source = binding.control.source;
+            sources
+                .entry(source)
+                .or_insert_with(|| name(source).unwrap_or_else(|| format!("MIDI input {source}")));
+        }
+        Self {
+            profile_version: 1,
+            sources,
+            bindings: bindings.bindings.clone(),
+        }
+    }
+
+    pub(super) fn load(path: &Path) -> io::Result<Self> {
+        const MAX_BYTES: usize = 256 * 1024;
+        let mut data = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut data)?;
+        if data.len() > MAX_BYTES {
+            return Err(io::Error::other("MIDI profile is too large"));
+        }
+        let profile: Self = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        if profile.profile_version != 1 {
+            return Err(io::Error::other("Unknown MIDI profile version"));
+        }
+        if profile.bindings.is_empty() {
+            return Err(io::Error::other("MIDI profile has no mappings"));
+        }
+
+        let mut controls = HashSet::new();
+        let mut sources = HashSet::new();
+        let mut validated = Bindings::default();
+        for &binding in &profile.bindings {
+            binding.validate()?;
+            if !controls.insert(binding.control) || validated.contains(binding.action) {
+                return Err(io::Error::other("MIDI profile has duplicate mappings"));
+            }
+            sources.insert(binding.control.source);
+            validated.bind(binding);
+        }
+        if profile.sources.len() != sources.len()
+            || !profile.sources.keys().all(|id| sources.contains(id))
+        {
+            return Err(io::Error::other(
+                "MIDI profile sources do not match its mappings",
+            ));
+        }
+        Ok(profile)
+    }
+
+    pub(super) fn export(&self, path: &Path, catalog: &Path) -> io::Result<()> {
+        for protected in [catalog, &catalog.with_added_extension("midi.json")] {
+            if path == protected || same_file::is_same_file(path, protected).unwrap_or(false) {
+                return Err(io::Error::other(
+                    "Choose a separate file for the MIDI profile",
+                ));
+            }
+        }
+        write_json(path, self)
+    }
+
+    pub(super) fn merge(
+        &self,
+        existing: &Bindings,
+        sources: &BTreeMap<i32, i32>,
+    ) -> io::Result<Bindings> {
+        let mut controls = HashSet::new();
+        let mut merged = existing.clone();
+        for mut binding in self.bindings.iter().copied() {
+            binding.control.source = *sources
+                .get(&binding.control.source)
+                .ok_or_else(|| io::Error::other("Choose a MIDI input for every profile source"))?;
+            if !controls.insert(binding.control) {
+                return Err(io::Error::other(
+                    "Two profile mappings use the same MIDI control",
+                ));
+            }
+            merged.bind(binding);
+        }
+        Ok(merged)
+    }
+}
+
+fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(file.as_file_mut(), value).map_err(io::Error::other)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq)]
@@ -320,7 +460,14 @@ impl Feedback {
     ) -> Vec<u32> {
         let mut candidates = BTreeMap::new();
         for binding in &bindings.bindings {
-            if !matches!(binding.action, Action::Play(_) | Action::HotCue(_, _)) {
+            if !matches!(
+                binding.action,
+                Action::Play(_)
+                    | Action::HotCue(_, _)
+                    | Action::Sync(_)
+                    | Action::Master(_)
+                    | Action::SetPadMode(_, _)
+            ) {
                 continue;
             }
             let control = binding.control;

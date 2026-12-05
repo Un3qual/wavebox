@@ -164,6 +164,12 @@ pub(super) struct Automix {
     message: Option<String>,
 }
 
+impl Automix {
+    pub(super) fn active(&self) -> bool {
+        self.run.is_some()
+    }
+}
+
 #[derive(PartialEq)]
 enum Step {
     Waiting,

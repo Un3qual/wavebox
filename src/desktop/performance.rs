@@ -11,6 +11,9 @@ mod rehearsal;
 mod sampler;
 mod sync;
 
+#[cfg(any(target_os = "macos", test))]
+pub(super) use {beats::ManualLoopAction, marks::MemoryStep, pads::PadMode};
+
 use std::{sync::Arc, time::Instant};
 
 use gpui::{
@@ -124,6 +127,7 @@ struct Channel {
     wave_scale: f64,
     selected_loop: usize,
     pad_mode: pads::PadMode,
+    slice_hold: Option<pads::SlicerHold>,
     manual_loop_in: Option<usize>,
     recalled_memory_cue: Option<usize>,
     beat_count: i32,
@@ -153,6 +157,7 @@ impl Default for Channel {
             wave_scale: 1.0,
             selected_loop: 0,
             pad_mode: pads::PadMode::default(),
+            slice_hold: None,
             manual_loop_in: None,
             recalled_memory_cue: None,
             beat_count: 4,
@@ -294,7 +299,10 @@ impl Performance {
 
     pub fn cancel_interaction(&mut self) -> bool {
         self.filter_click = None;
-        self.drag.take().is_some() | self.release_bend()
+        self.drag.take().is_some()
+            | self.release_bend()
+            | self.sampler.release_gates()
+            | self.release_all_slices()
     }
 
     fn update_volumes(&mut self) {
@@ -324,6 +332,19 @@ impl Performance {
             channel.transport.reset_peak();
             channel.level = Level::default();
         }
+    }
+
+    pub(super) fn audio_in_use(&self) -> bool {
+        self.channels
+            .iter()
+            .any(|channel| channel.transport.is_playing())
+            || self.automix.active()
+            || self.rehearsal.active()
+            || self.sampler.uses_output()
+    }
+
+    pub(super) fn clear_output_error(&mut self) {
+        self.output_error = None;
     }
 
     pub fn output_failed(&mut self, error: &str) {
@@ -379,6 +400,7 @@ impl Performance {
         }
         let channel = &mut self.channels[side as usize];
         channel.transport.reset();
+        channel.slice_hold = None;
         channel.level = Level::default();
         channel.selected_loop = 0;
         channel.manual_loop_in = None;
@@ -858,13 +880,36 @@ impl PreviewDeck {
     ) {
         use super::midi::Action;
 
-        if !self.performance.active {
+        if !self.performance.active
+            || action
+                .side()
+                .is_some_and(|side| !self.performance.layout.enables(side))
+        {
             return;
         }
         let fader = match action {
             Action::Play(side) => return self.toggle_performance(side, cx),
             Action::HotCue(side, slot) => {
                 return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
+            }
+            Action::MemoryCue(side, step) => return self.recall_memory_cue(side, step, cx),
+            Action::ManualLoop(side, kind) => return self.apply_manual_loop(side, kind, cx),
+            Action::ExitLoop(side) => return self.exit_performance_loop(side, cx),
+            Action::Sync(side) => {
+                self.performance.toggle_sync(side);
+                cx.notify();
+                return;
+            }
+            Action::Master(side) => {
+                self.performance.select_master(side);
+                cx.notify();
+                return;
+            }
+            Action::SetPadMode(side, mode) => {
+                return self.set_performance_pad_mode(side, mode, cx);
+            }
+            Action::ActivePad(side, slot) => {
+                return self.trigger_performance_pad(side, usize::from(slot), cx);
             }
             Action::Jog(side, _) => {
                 if self.performance.channels[side as usize].load.is_none()
@@ -883,9 +928,8 @@ impl PreviewDeck {
                 }
                 return;
             }
-            Action::Gain(side) if self.performance.layout.enables(side) => Fader::Gain(side),
-            Action::Tempo(side) if self.performance.layout.enables(side) => Fader::Tempo(side),
-            Action::Gain(_) | Action::Tempo(_) => return,
+            Action::Gain(side) => Fader::Gain(side),
+            Action::Tempo(side) => Fader::Tempo(side),
             Action::Crossfader => Fader::Crossfader,
         };
         self.performance.set_fader(fader, value);
@@ -1036,6 +1080,9 @@ impl PreviewDeck {
             .child(self.render_rehearsal(cx))
             .when(self.performance.sampler.open, |panel| {
                 panel.child(self.render_sampler(cx))
+            })
+            .when(self.audio_settings.open, |panel| {
+                panel.child(self.render_audio_settings(cx))
             });
         #[cfg(target_os = "macos")]
         let panel = panel.child(self.render_midi(cx));
@@ -1632,6 +1679,22 @@ mod tests {
     use super::*;
 
     #[cfg(target_os = "macos")]
+    #[test]
+    fn playback_locks_audio_settings_until_the_deck_is_parked() {
+        let mut performance = Performance::default();
+        let (mut output, _master) =
+            super::super::audio::AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
+        let audio = PreviewAudio::fixture(220);
+        assert!(!performance.audio_in_use());
+        performance.channels[0]
+            .transport
+            .toggle(&audio, &mut output)
+            .unwrap();
+        assert!(performance.audio_in_use());
+        performance.channels[0].transport.park();
+        assert!(!performance.audio_in_use());
+    }
+
     #[test]
     fn midi_jog_seeks_five_ms_per_step_and_keeps_playing_inside_the_track() {
         assert_eq!(midi_jog_frame(480, 10_000, 48_000, 2, true), 960);

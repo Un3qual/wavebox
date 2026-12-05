@@ -1,5 +1,7 @@
 mod auto_gain;
+mod beat_effects;
 mod beat_sync;
+mod device;
 mod echo;
 mod eq;
 mod filter;
@@ -39,6 +41,7 @@ use super::waveform::Waveform;
 
 use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
+pub(super) use device::{OutputBuffer, OutputDevices, OutputPreferences, buffer_label};
 pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
@@ -140,6 +143,7 @@ impl PreviewAudio {
             end,
             repeat: looping.map(|range| range.start),
             applied_loop: INITIAL_LOOP,
+            applied_slice: 0,
             step: 0.0,
             gain: if control.command.load(Ordering::Relaxed) == 0 {
                 1.0
@@ -186,6 +190,13 @@ impl LoopFrames {
     }
 }
 
+fn packed_loop(range: Option<LoopFrames>) -> Option<u64> {
+    let Some(range) = range else { return Some(0) };
+    let start = u32::try_from(range.start).ok()?;
+    let end = u32::try_from(range.end).ok()?;
+    Some((u64::from(start) << 32) | u64::from(end))
+}
+
 // Pack the motion and its target into one atomic so the audio thread sees a
 // coherent command even when the pointer updates again before the next buffer.
 const COMMAND_MASK: usize = 7;
@@ -218,6 +229,7 @@ struct PlaybackControl {
     sync_inbox: SyncInbox,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
+    slice_bounds: AtomicU64,
     loop_revision: AtomicUsize,
     loop_exit: AtomicUsize,
     echo_out: AtomicBool,
@@ -237,6 +249,7 @@ impl PlaybackControl {
             sync_inbox: SyncInbox::default(),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
+            slice_bounds: AtomicU64::new(0),
             loop_revision: AtomicUsize::new(0),
             loop_exit: AtomicUsize::new(NO_LOOP_EXIT),
             echo_out: AtomicBool::new(false),
@@ -290,14 +303,8 @@ impl PlaybackControl {
     fn set_loop(&self, range: Option<LoopFrames>) -> bool {
         // Read both endpoints together. Wider ranges can use the source's initial
         // usize bounds, which also support long decoded files on 64-bit platforms.
-        let bounds = if let Some(range) = range {
-            let (Ok(start), Ok(end)) = (u32::try_from(range.start), u32::try_from(range.end))
-            else {
-                return false;
-            };
-            (u64::from(start) << 32) | u64::from(end)
-        } else {
-            0
+        let Some(bounds) = packed_loop(range) else {
+            return false;
         };
         self.loop_bounds.store(bounds, Ordering::Release);
         if range.is_some() {
@@ -306,6 +313,18 @@ impl PlaybackControl {
             self.cancel_loop_exit();
         }
         true
+    }
+
+    fn set_slice(&self, range: Option<LoopFrames>) -> bool {
+        let Some(bounds) = packed_loop(range) else {
+            return false;
+        };
+        if range.is_some() {
+            // Slicer requires no active ordinary loop. Clear the initial marker
+            // or any completed quantized-loop bounds before installing the slice.
+            self.loop_bounds.store(0, Ordering::Release);
+        }
+        self.slice_bounds.swap(bounds, Ordering::AcqRel) != bounds
     }
 
     fn move_loop(&self, range: Option<LoopFrames>, frame: usize, command: usize) -> bool {
@@ -378,6 +397,7 @@ struct PlaybackSource {
     end: usize,
     repeat: Option<usize>,
     applied_loop: u64,
+    applied_slice: u64,
     step: f64,
     gain: f32,
     fade: Option<Fade>,
@@ -578,10 +598,16 @@ impl PlaybackSource {
         }
         true
     }
-    fn apply_controls(&mut self, command: usize, bounds: u64, exit: usize) -> bool {
+    fn apply_controls(&mut self, command: usize, bounds: u64, exit: usize, slice: u64) -> bool {
         let was_slipping = self.slip_phase.is_some();
+        let slicing = slice != 0;
+        let (bounds, exit) = if slicing {
+            (slice, NO_LOOP_EXIT)
+        } else {
+            (bounds, exit)
+        };
         let modes = self.control.motion_modes.load(Ordering::Acquire);
-        let slip = modes & SLIP_MODE != 0;
+        let slip = slicing || modes & SLIP_MODE != 0;
         let reverse = modes & REVERSE_MODE != 0;
         if self.reverse != reverse {
             if self.key_read.is_some() && self.fade.is_none() {
@@ -599,6 +625,14 @@ impl PlaybackSource {
             } else {
                 bounds != 0
             };
+        if self.applied_slice != 0
+            && !slicing
+            && !loop_armed
+            && command_type != SEEK
+            && let Some(position) = self.slip_phase.take()
+        {
+            self.jump(position);
+        }
         if !slip {
             self.slip_phase = None;
         } else if command_type == SEEK {
@@ -614,6 +648,15 @@ impl PlaybackSource {
         if !self.begin_frame(command, resume_slip) {
             return false;
         }
+        if slicing && slice != self.applied_slice {
+            let start = (slice >> 32) as f64;
+            if self.fade.is_some() {
+                self.relocate(start);
+            } else if self.phase != start {
+                self.jump(start);
+            }
+        }
+        self.applied_slice = slice;
         self.apply_loop_change(bounds);
         if self.linear && !reverse {
             self.advance_beat_follower(exit, matches!(command_type, RESUME | SEEK));
@@ -686,9 +729,10 @@ impl Iterator for PlaybackSource {
             // A replacement publishes its range before resetting the exit.
             let exit = self.control.loop_exit.load(Ordering::Acquire);
             let bounds = self.control.loop_bounds.load(Ordering::Acquire);
+            let slice = self.control.slice_bounds.load(Ordering::Acquire);
             if revision.is_multiple_of(2)
                 && revision == self.control.loop_revision.load(Ordering::Acquire)
-                && !self.apply_controls(command, bounds, exit)
+                && !self.apply_controls(command, bounds, exit, slice)
             {
                 return None;
             }
@@ -813,11 +857,24 @@ pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
     (fraction.clamp(0.0, 1.0) * frames as f32).round() as usize
 }
 
+pub(super) struct ActiveOutput {
+    pub name: String,
+    pub buffer: BufferSize,
+    pub using_default_fallback: bool,
+}
+
+struct OutputStream {
+    sink: MixerDeviceSink,
+    mixer: Mixer,
+    description: ActiveOutput,
+}
+
 #[derive(Default)]
 pub(super) struct AudioOutput {
     #[cfg(test)]
     test_mixer: Option<Mixer>,
-    sink: Option<(MixerDeviceSink, Mixer)>,
+    stream: Option<OutputStream>,
+    preferences: OutputPreferences,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
     record_port: Option<mpsc::SyncSender<recording::Capture>>,
@@ -848,38 +905,76 @@ impl AudioOutput {
 
     fn mixer(&mut self) -> AudioResult<&Mixer> {
         #[cfg(test)]
-        if let Some(mixer) = &self.test_mixer {
-            return Ok(mixer);
+        if self.test_mixer.is_some() {
+            return self
+                .test_mixer
+                .as_ref()
+                .ok_or_else(|| "Test audio output unavailable".into());
         }
-        if self.sink.is_none() {
-            let (sender, errors) = mpsc::sync_channel(1);
-            let builder = || {
-                let sender = sender.clone();
-                DeviceSinkBuilder::from_default_device().map(|builder| {
-                    builder.with_error_callback(move |error| {
-                        let _ = sender.try_send(error.to_string());
-                    })
-                })
-            };
-            let sink = builder()?
-                .with_buffer_size(BufferSize::Fixed(256))
-                .open_stream()
-                .or_else(|_| builder()?.open_sink_or_fallback())?;
-            let config = sink.config();
-            let (mixer, mut measured) = metered_mixer(
-                config.channel_count(),
-                config.sample_rate(),
-                self.peak.clone(),
-            );
-            self.record_port = Some(measured.recording_port());
-            sink.mixer().add(measured);
-            self.sink = Some((sink, mixer));
-            self.errors = Some(errors);
+        if self.stream.is_none() {
+            self.open_stream()?;
         }
-        self.sink
+        self.stream
             .as_ref()
-            .map(|(_, mixer)| mixer)
+            .map(|stream| &stream.mixer)
             .ok_or_else(|| "Audio output unavailable".into())
+    }
+
+    pub fn with_preferences(preferences: OutputPreferences) -> Self {
+        Self {
+            preferences,
+            ..Self::default()
+        }
+    }
+
+    pub fn prepare(preferences: OutputPreferences) -> AudioResult<Self> {
+        let mut output = Self::with_preferences(preferences);
+        output.open_stream()?;
+        Ok(output)
+    }
+
+    pub fn preferences(&self) -> &OutputPreferences {
+        &self.preferences
+    }
+
+    pub fn active_output(&self) -> Option<&ActiveOutput> {
+        self.stream.as_ref().map(|stream| &stream.description)
+    }
+
+    fn open_stream(&mut self) -> AudioResult<()> {
+        let (device, using_default_fallback) = self
+            .preferences
+            .resolve_device()
+            .ok_or("No system audio output available")?;
+        let name = device::device_name(&device);
+        let (sender, errors) = mpsc::sync_channel(1);
+        let builder = DeviceSinkBuilder::from_device(device)?.with_error_callback(move |error| {
+            let _ = sender.try_send(error.to_string());
+        });
+        let mut sink = builder
+            .with_buffer_size(self.preferences.buffer.setting())
+            .open_sink_or_fallback()?;
+        sink.log_on_drop(false);
+        let config = sink.config();
+        let description = ActiveOutput {
+            name,
+            buffer: *config.buffer_size(),
+            using_default_fallback,
+        };
+        let (mixer, mut measured) = metered_mixer(
+            config.channel_count(),
+            config.sample_rate(),
+            self.peak.clone(),
+        );
+        self.record_port = Some(measured.recording_port());
+        sink.mixer().add(measured);
+        self.stream = Some(OutputStream {
+            sink,
+            mixer,
+            description,
+        });
+        self.errors = Some(errors);
+        Ok(())
     }
 
     pub fn take_master_peak(&self) -> f32 {
@@ -888,9 +983,9 @@ impl AudioOutput {
 
     pub fn recording_rate(&mut self) -> AudioResult<u32> {
         self.mixer()?;
-        self.sink
+        self.stream
             .as_ref()
-            .map(|(sink, _)| sink.config().sample_rate().get())
+            .map(|stream| stream.sink.config().sample_rate().get())
             .ok_or_else(|| "Audio output unavailable".into())
     }
 
@@ -906,7 +1001,7 @@ impl AudioOutput {
         let error = self.errors.as_ref()?.try_recv().ok()?;
         self.errors = None;
         self.record_port = None;
-        self.sink = None;
+        self.stream = None;
         self.peak = Arc::default();
         Some(error)
     }
@@ -1109,6 +1204,41 @@ impl Transport {
             .map_or(self.anchor, |(_, control)| control.frame())
     }
 
+    pub fn can_slice(&self) -> bool {
+        self.is_playing()
+            && !self.reverse
+            && !self.is_synced()
+            && self.wave.is_none()
+            && self.loop_frames().is_none()
+    }
+
+    pub fn start_slice(&mut self, range: LoopFrames) -> bool {
+        self.can_slice()
+            && self
+                .playback
+                .as_ref()
+                .is_some_and(|(_, control)| control.set_slice(Some(range)))
+    }
+
+    pub fn stop_slice(&mut self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|(_, control)| control.set_slice(None))
+    }
+
+    pub fn is_slicing(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(|(_, control)| control.slice_bounds.load(Ordering::Acquire) != 0)
+    }
+
+    pub fn slicer_frame(&self) -> usize {
+        self.playback
+            .as_ref()
+            .and_then(|(_, control)| control.slip_position())
+            .map_or_else(|| self.frame(), |position| position as usize)
+    }
+
     pub fn begin_wave(
         &mut self,
         audio: &PreviewAudio,
@@ -1132,6 +1262,7 @@ impl Transport {
         frame: usize,
         paused_mixer: Option<&Mixer>,
     ) {
+        self.stop_slice();
         self.cancel_loop_exit();
         self.loop_frames = self.loop_frames();
         if let Some(mixer) = paused_mixer {
@@ -1206,6 +1337,7 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
+        self.stop_slice();
         let frame = frame.min(audio.frames);
         let range = self.loop_frames().filter(|range| range.contains(frame));
         if self.is_playing() && frame < audio.frames {
@@ -1347,6 +1479,7 @@ impl Transport {
         audio: &PreviewAudio,
         output: &mut AudioOutput,
     ) -> AudioResult<()> {
+        self.stop_slice();
         if self.is_playing()
             && let Some((_, control)) = &self.playback
             && match frame {
@@ -1441,7 +1574,7 @@ impl Transport {
         follower_grid: Arc<TrackPreparation>,
     ) -> Option<BeatLink> {
         let (_, control) = self.playback.as_ref()?;
-        (self.is_playing() && !self.reverse).then(|| {
+        (self.is_playing() && !self.reverse && !self.is_slicing()).then(|| {
             BeatLink::new(
                 control,
                 master_grid,
@@ -1453,6 +1586,9 @@ impl Transport {
     }
 
     pub fn set_beat_sync(&mut self, link: Option<BeatLink>, speed: f32) {
+        if link.is_some() {
+            self.stop_slice();
+        }
         self.set_speed(speed);
         if let Some((_, control)) = &self.playback {
             control.sync_inbox.send(link.clone());
@@ -1526,6 +1662,7 @@ impl Transport {
     pub fn set_reverse(&mut self, enabled: bool) {
         self.reverse = enabled;
         if enabled {
+            self.stop_slice();
             self.set_key_lock(false);
             self.cancel_loop_exit();
         }
@@ -2200,6 +2337,87 @@ mod tests {
     }
 
     #[test]
+    fn slicer_returns_to_the_uninterrupted_playhead_without_enabling_slip() {
+        let audio = PreviewAudio::new(
+            (0..256).map(|frame| frame as f32).collect(),
+            nz!(1),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(20, 1.0));
+        let mut source = audio.source(20, None, control.clone());
+        assert!(control.set_slice(LoopFrames::new(100, 105, audio.frames)));
+        assert_eq!(source.by_ref().take(8).count(), 8);
+        control.set_speed(1.5);
+        assert_eq!(source.by_ref().take(8).count(), 8);
+        assert_eq!(control.slip_position(), Some(40.0));
+        assert!((100..105).contains(&control.frame()));
+        assert!(control.set_slice(None));
+        assert_eq!(source.by_ref().nth(4), Some(46.0));
+        assert_eq!(control.slip_position(), None);
+        assert_eq!(control.motion_modes.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn slicer_does_not_restore_a_completed_quantized_loop() {
+        let audio = PreviewAudio::new(
+            (0..256).map(|frame| frame as f32).collect(),
+            nz!(1),
+            nz!(1_000),
+        );
+        let old = LoopFrames::new(10, 30, audio.frames);
+        let control = Arc::new(PlaybackControl::new(20, 1.0));
+        assert!(control.set_loop(old));
+        let mut source = audio.source(20, old, control.clone());
+        source.by_ref().take(2).for_each(drop);
+        control.loop_exit.store(LOOP_EXITED, Ordering::Release);
+        source.by_ref().take(12).for_each(drop);
+        assert_eq!(control.frame(), 34);
+
+        assert!(control.set_slice(LoopFrames::new(100, 105, audio.frames)));
+        source.by_ref().take(8).for_each(drop);
+        assert_eq!(control.slip_position(), Some(42.0));
+        assert!(control.set_slice(None));
+        assert_eq!(source.by_ref().nth(4), Some(46.0));
+        assert_eq!(control.slip_position(), None);
+    }
+
+    #[test]
+    fn slicer_release_before_the_next_audio_frame_keeps_the_current_playhead() {
+        let audio = PreviewAudio::new(
+            (0..256).map(|frame| frame as f32).collect(),
+            nz!(1),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(20, 1.0));
+        let mut source = audio.source(20, None, control.clone());
+        assert!(control.set_slice(LoopFrames::new(100, 105, audio.frames)));
+        assert!(control.set_slice(None));
+        assert_eq!(source.next(), Some(20.0));
+        assert_eq!(control.slip_position(), None);
+    }
+
+    #[test]
+    fn slicer_does_not_replace_the_previous_reloop_or_change_play_state() {
+        let audio = PreviewAudio::new(vec![0.25; 256], nz!(1), nz!(1_000));
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), nz!(1_000));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut deck = Transport::default();
+        let previous = LoopFrames::new(10, 30, audio.frames).unwrap();
+        deck.engage_loop_from_start(previous, &audio, &mut output)
+            .unwrap();
+        deck.exit_loop();
+        assert!(!deck.start_slice(LoopFrames::new(70, 90, audio.frames).unwrap()));
+        deck.toggle(&audio, &mut output).unwrap();
+        assert!(deck.start_slice(LoopFrames::new(70, 90, audio.frames).unwrap()));
+        mix.by_ref().take(24).for_each(drop);
+        assert!(deck.stop_slice());
+        assert!(deck.is_playing());
+        assert_eq!(deck.loop_frames(), None);
+        assert!(deck.can_reloop());
+        assert_eq!(deck.last_loop, Some(previous));
+    }
+
+    #[test]
     fn slip_uses_the_current_tempo_under_a_loop_and_rejoins_on_exit() {
         let audio = PreviewAudio::new(
             (0..256).map(|frame| frame as f32).collect(),
@@ -2689,6 +2907,75 @@ mod tests {
     }
 
     #[test]
+    fn trans_follows_the_grid_at_playback_speed_and_ramps_back_to_bypass() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let audio = PreviewAudio::new([0.8, -0.4].repeat(8_000), nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        let anchor = crate::GridAnchor {
+            start_us: 125_000,
+            bpm: 120.0,
+            meter: "4/4".into(),
+            beat: 1,
+        };
+        deck.set_echo_preparation(
+            Some(Arc::new(TrackPreparation {
+                grid: vec![anchor],
+                ..TrackPreparation::default()
+            })),
+            Some(124.0),
+        );
+        deck.set_echo_division(EchoDivision::One);
+        deck.set_effect_kind(EffectKind::Trans);
+        deck.set_effect_mix(1.0);
+        deck.set_effect_enabled(true);
+        deck.set_speed(1.25);
+        deck.start_player(&mixer, &audio);
+
+        let output: Vec<_> = mix.by_ref().take(5_400).collect();
+        let stereo = |frame: usize| &output[frame * 2..frame * 2 + 2];
+        assert_eq!(stereo(0), [0.0, 0.0]);
+        assert_eq!(stereo(900), [0.8, -0.4]);
+        assert_eq!(stereo(2_350), [0.8, -0.4]);
+        assert_eq!(stereo(2_500), [0.0, 0.0]);
+        assert!((stereo(2_400)[0] - stereo(2_401)[0]).abs() <= 0.021);
+        deck.set_effect_enabled(false);
+        assert!(mix.by_ref().skip(240).take(40).eq([0.8, -0.4].repeat(20)));
+    }
+
+    #[test]
+    fn flanger_interpolates_a_short_delay_without_crossing_channels_and_bypasses() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let mut input = vec![0.0; 16_000];
+        input[0] = 0.8;
+        input[1_600] = 0.6;
+        let audio = PreviewAudio::new(input, nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_echo_preparation(None, Some(120.0));
+        deck.set_effect_kind(EffectKind::Flanger);
+        deck.set_effect_mix(1.0);
+        deck.set_effect_enabled(true);
+        deck.start_player(&mixer, &audio);
+
+        let output: Vec<_> = mix.by_ref().take(1_000).collect();
+        assert_eq!(output[0], 0.4);
+        assert!(output[2..32].iter().step_by(2).any(|sample| *sample > 0.25));
+        assert!(
+            output
+                .iter()
+                .skip(1)
+                .step_by(2)
+                .all(|sample| *sample == 0.0)
+        );
+        assert!(output[99..].iter().all(|sample| *sample == 0.0));
+        deck.set_effect_enabled(false);
+        let bypass: Vec<_> = mix.by_ref().take(640).collect();
+        assert_eq!(bypass[600], 0.6);
+        assert!(bypass[601..].iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
     fn crush_holds_stereo_frames_reduces_resolution_and_bypasses_at_center() {
         let rate = nz!(8_000);
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
@@ -3168,12 +3455,15 @@ mod tests {
     }
 
     #[test]
-    fn output_failure_clears_the_stream_and_the_transport_keeps_its_position() {
+    fn output_failure_retains_preferences_and_the_transport_position() {
         let (sender, receiver) = mpsc::channel();
+        let preferences = OutputPreferences {
+            buffer: OutputBuffer::Frames512,
+            ..OutputPreferences::default()
+        };
         let mut output = AudioOutput {
-            sink: None,
             errors: Some(receiver),
-            ..AudioOutput::default()
+            ..AudioOutput::with_preferences(preferences.clone())
         };
         let mut transport = Transport {
             anchor: 441,
@@ -3181,6 +3471,8 @@ mod tests {
         };
         sender.send("device disconnected".to_owned()).unwrap();
         assert_eq!(output.take_error().as_deref(), Some("device disconnected"));
+        assert_eq!(output.preferences(), &preferences);
+        assert!(output.active_output().is_none());
         transport.park();
         assert_eq!(transport.frame(), 441);
         assert!(!transport.is_playing());

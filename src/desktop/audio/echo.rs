@@ -29,23 +29,40 @@ impl EchoDivision {
         }
     }
 
-    fn beats(self) -> f64 {
+    pub(super) fn beats(self) -> f64 {
         [0.25, 0.5, 1.0, 2.0][self as usize]
     }
 }
 
 #[derive(Clone, Default)]
-struct EchoTempo {
+pub(super) struct EffectTempo {
     preparation: Option<Arc<TrackPreparation>>,
     fallback_bpm: Option<f64>,
 }
 
-impl EchoTempo {
+impl EffectTempo {
     fn bpm_at(&self, time_us: i64) -> Option<f64> {
         self.preparation
             .as_ref()
             .and_then(|preparation| bpm_at(&preparation.grid, time_us))
             .or(self.fallback_bpm)
+    }
+
+    pub(super) fn beat_position(&self, time_us: f64) -> Option<f64> {
+        let anchor = self.preparation.as_ref().and_then(|preparation| {
+            let grid = &preparation.grid;
+            let segment = grid
+                .partition_point(|anchor| (anchor.start_us as f64) <= time_us)
+                .saturating_sub(1);
+            grid.get(segment)
+        });
+        let (origin, offset, bpm) = if let Some(anchor) = anchor {
+            (anchor.start_us as f64, anchor.beat as f64 - 1.0, anchor.bpm)
+        } else {
+            (0.0, 0.0, self.fallback_bpm?)
+        };
+        (time_us.is_finite() && bpm.is_finite() && bpm > 0.0)
+            .then(|| (time_us - origin) * bpm / 60_000_000.0 + offset)
     }
 }
 
@@ -55,9 +72,33 @@ pub(in crate::desktop) enum EffectKind {
     Echo,
     Reverb,
     PingPong,
+    Trans,
+    Flanger,
 }
 
 impl EffectKind {
+    const ALL: [Self; 5] = [
+        Self::Echo,
+        Self::Reverb,
+        Self::PingPong,
+        Self::Trans,
+        Self::Flanger,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Echo => "Echo",
+            Self::Reverb => "Reverb",
+            Self::PingPong => "Ping-Pong",
+            Self::Trans => "Trans",
+            Self::Flanger => "Flanger",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+    }
+
     pub fn needs_tempo(self) -> bool {
         self != Self::Reverb
     }
@@ -68,7 +109,7 @@ pub(super) struct EffectControl {
     enabled: AtomicBool,
     division: AtomicU8,
     mix: AtomicU32,
-    tempo: Mutex<EchoTempo>,
+    tempo: Mutex<EffectTempo>,
     tempo_revision: AtomicUsize,
 }
 
@@ -87,11 +128,7 @@ impl Default for EffectControl {
 
 impl EffectControl {
     pub fn kind(&self) -> EffectKind {
-        match self.kind.load(Ordering::Relaxed) {
-            kind if kind == EffectKind::Reverb as u8 => EffectKind::Reverb,
-            kind if kind == EffectKind::PingPong as u8 => EffectKind::PingPong,
-            _ => EffectKind::Echo,
-        }
+        EffectKind::ALL[usize::from(self.kind.load(Ordering::Relaxed))]
     }
 
     pub fn set_kind(&self, kind: EffectKind) {
@@ -127,11 +164,21 @@ impl EffectControl {
 
     pub fn set_preparation(&self, preparation: Option<Arc<TrackPreparation>>, bpm: Option<f64>) {
         let mut tempo = self.tempo.lock().unwrap_or_else(|error| error.into_inner());
-        *tempo = EchoTempo {
+        *tempo = EffectTempo {
             preparation,
             fallback_bpm: bpm,
         };
         self.tempo_revision.fetch_add(1, Ordering::Release);
+    }
+
+    pub(super) fn refresh_tempo(&self, seen: &mut usize, cached: &mut EffectTempo) {
+        let revision = self.tempo_revision.load(Ordering::Acquire);
+        if revision != *seen
+            && let Ok(tempo) = self.tempo.try_lock()
+        {
+            *cached = tempo.clone();
+            *seen = revision;
+        }
     }
 }
 
@@ -160,7 +207,7 @@ pub(super) struct Echo {
     write: usize,
     valid: usize,
     until_update: u8,
-    tempo: EchoTempo,
+    tempo: EffectTempo,
     tempo_revision: usize,
     mix: f32,
     target_mix: f32,
@@ -188,7 +235,7 @@ impl Echo {
             write: 0,
             valid: 0,
             until_update: 0,
-            tempo: EchoTempo::default(),
+            tempo: EffectTempo::default(),
             tempo_revision: 0,
             mix: 0.0,
             target_mix: 0.0,
@@ -217,7 +264,11 @@ impl Echo {
         } else {
             0.0
         };
-        if !echo_out && (!control.enabled() || !kind.needs_tempo() || mix == 0.0) {
+        if !echo_out
+            && (!control.enabled()
+                || !matches!(kind, EffectKind::Echo | EffectKind::PingPong)
+                || mix == 0.0)
+        {
             self.target_mix = 0.0;
             return;
         }
@@ -226,13 +277,7 @@ impl Echo {
             return;
         }
 
-        let revision = control.tempo_revision.load(Ordering::Acquire);
-        if revision != self.tempo_revision
-            && let Ok(tempo) = control.tempo.try_lock()
-        {
-            self.tempo = tempo.clone();
-            self.tempo_revision = revision;
-        }
+        control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
         let rate = f64::from(self.rate);
         let time_us = (phase * 1_000_000.0 / rate).round() as i64;
         let bpm = self.tempo.bpm_at(time_us);

@@ -94,6 +94,34 @@ impl BeatGrid<'_> {
             .then(|| origin + round((time - origin) / period) * period)
     }
 
+    pub fn phrase_start(&self, time: f64, width: i32) -> Option<f64> {
+        if width <= 0 {
+            return None;
+        }
+        let segment = self.segment(time);
+        let mut ordinal = self.0.first()?.beat - 1;
+        for pair in self.0[..=segment].windows(2) {
+            let [anchor, next] = pair else { continue };
+            let period = beat_period(anchor);
+            if !period.is_finite() || period <= 0.0 {
+                return None;
+            }
+            // A new anchor can interrupt the preceding beat. That partial beat
+            // still counts, just as it does when walking with next/previous.
+            let beats = (next.start_us as f64 - anchor.start_us as f64) / period;
+            ordinal = ordinal.checked_add((beats - BEAT_EPSILON).ceil() as i64)?;
+        }
+        let anchor = &self.0[segment];
+        let period = beat_period(anchor);
+        if !period.is_finite() || period <= 0.0 {
+            return None;
+        }
+        let elapsed = ((time - anchor.start_us as f64) / period + BEAT_EPSILON).floor();
+        ordinal = ordinal.checked_add(elapsed as i64)?;
+        let position = ordinal.rem_euclid(i64::from(width)) as i32;
+        self.offset(time, -position, true)
+    }
+
     pub fn offset(&self, time: f64, count: i32, snap: bool) -> Option<f64> {
         let beat = self.at_or_before(time)?;
         let mut destination = beat;
@@ -258,6 +286,28 @@ mod tests {
         );
         assert_eq!(bpm_at(&grid, 999_999), Some(120.0));
         assert_eq!(bpm_at(&grid, 1_000_000), Some(150.0));
+    }
+
+    #[test]
+    fn eight_beat_phrases_keep_their_position_across_a_tempo_anchor() {
+        let anchors = [
+            GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            },
+            GridAnchor {
+                start_us: 2_050_000,
+                bpm: 150.0,
+                meter: "4/4".into(),
+                beat: 2,
+            },
+        ];
+        let grid = BeatGrid(&anchors);
+        assert_eq!(grid.phrase_start(3_100_000.0, 8), Some(0.0));
+        assert_eq!(grid.phrase_start(3_250_000.0, 8), Some(3_250_000.0));
+        assert_eq!(grid.phrase_start(3_400_000.0, 8), Some(3_250_000.0));
     }
 
     #[test]

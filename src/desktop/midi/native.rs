@@ -94,6 +94,12 @@ struct Source {
     id: i32,
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) struct SourceInfo {
+    pub(super) id: i32,
+    pub(super) name: String,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct DestinationId {
     endpoint: MidiObject,
@@ -219,23 +225,13 @@ impl Input {
                 .filter_map(|index| {
                     let endpoint = MIDIGetDestination(index);
                     let unique_id = online_id(endpoint)?;
-                    let mut name = ptr::null_mut();
-                    let name = if MIDIObjectGetStringProperty(
-                        endpoint,
-                        kMIDIPropertyDisplayName,
-                        &mut name,
-                    ) == 0
-                    {
-                        ptr::NonNull::new(name).map(|name| CFRetained::from_raw(name).to_string())
-                    } else {
-                        None
-                    };
                     Some(Destination {
                         id: DestinationId {
                             endpoint,
                             unique_id,
                         },
-                        name: name.unwrap_or_else(|| format!("MIDI output {unique_id}")),
+                        name: display_name(endpoint)
+                            .unwrap_or_else(|| format!("MIDI output {unique_id}")),
                     })
                 })
                 .collect()
@@ -282,8 +278,15 @@ impl Input {
         }
     }
 
-    pub(super) fn source_count(&self) -> usize {
-        self.sources.len()
+    pub(super) fn sources(&self) -> Vec<SourceInfo> {
+        self.sources
+            .iter()
+            .map(|source| SourceInfo {
+                id: source.id,
+                name: display_name(source.endpoint)
+                    .unwrap_or_else(|| format!("MIDI input {}", source.id)),
+            })
+            .collect()
     }
 
     pub(super) fn has_source(&self, id: i32) -> bool {
@@ -316,6 +319,18 @@ impl Drop for Input {
                 MIDIPortDispose(self.output);
             }
             MIDIClientDispose(self.client);
+        }
+    }
+}
+
+fn display_name(endpoint: MidiObject) -> Option<String> {
+    let mut name = ptr::null_mut();
+    // SAFETY: CoreMIDI validates the endpoint and returns an owned CFString on success.
+    unsafe {
+        if MIDIObjectGetStringProperty(endpoint, kMIDIPropertyDisplayName, &mut name) == 0 {
+            ptr::NonNull::new(name).map(|name| CFRetained::from_raw(name).to_string())
+        } else {
+            None
         }
     }
 }

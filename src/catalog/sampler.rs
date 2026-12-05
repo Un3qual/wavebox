@@ -6,7 +6,7 @@ use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Binary},
+    sql_types::{BigInt, Binary, Nullable},
 };
 
 use super::{
@@ -18,15 +18,52 @@ use super::{
 pub(crate) const PAD_COUNT: usize = 4;
 pub(crate) const BANK_COUNT: usize = 4;
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i64)]
+pub(crate) enum PlaybackMode {
+    OneShot = 0,
+    Gate = 1,
+    Loop = 2,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct SampleRegion {
+    pub start_us: i64,
+    pub end_us: i64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PadAssignment {
+    pub track_id: i64,
+    pub mode: PlaybackMode,
+    pub region: Option<SampleRegion>,
+}
+
+impl PadAssignment {
+    pub(crate) fn one_shot(track_id: i64) -> Self {
+        Self {
+            track_id,
+            mode: PlaybackMode::OneShot,
+            region: None,
+        }
+    }
+}
+
 #[derive(QueryableByName)]
-struct Assignment {
+struct AssignmentRow {
     #[diesel(sql_type = BigInt)]
     pad: i64,
     #[diesel(sql_type = BigInt)]
     track_id: i64,
+    #[diesel(sql_type = BigInt)]
+    playback_mode: i64,
+    #[diesel(sql_type = BigInt)]
+    start_us: i64,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    end_us: Option<i64>,
 }
 
-pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<i64>; PAD_COUNT]> {
+pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<PadAssignment>; PAD_COUNT]> {
     let bank = bank_index(bank)?;
     let mut pads = [None; PAD_COUNT];
     if !path.try_exists()? {
@@ -34,11 +71,15 @@ pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<i64>; PAD_COUNT]>
     }
     open_read_only(path)?.transaction(|connection| {
         let assignments = if table_exists(connection, "sampler_bank_pads")? {
-            sql_query("SELECT pad, track_id FROM sampler_bank_pads WHERE bank = ?")
-                .bind::<BigInt, _>(bank)
-                .load::<Assignment>(connection)?
+            let query = if has_playback_columns(connection)? {
+                "SELECT pad, track_id, playback_mode, start_us, end_us FROM sampler_bank_pads WHERE bank = ?"
+            } else {
+                "SELECT pad, track_id, 0 AS playback_mode, 0 AS start_us, NULL AS end_us FROM sampler_bank_pads WHERE bank = ?"
+            };
+            sql_query(query).bind::<BigInt, _>(bank).load::<AssignmentRow>(connection)?
         } else if bank == 0 && table_exists(connection, "sampler_pads")? {
-            sql_query("SELECT pad, track_id FROM sampler_pads").load::<Assignment>(connection)?
+            sql_query("SELECT pad, track_id, 0 AS playback_mode, 0 AS start_us, NULL AS end_us FROM sampler_pads")
+                .load::<AssignmentRow>(connection)?
         } else {
             return Ok(pads);
         };
@@ -46,29 +87,50 @@ pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<i64>; PAD_COUNT]>
             let slot = pads
                 .get_mut(usize::try_from(assignment.pad)?)
                 .ok_or_else(|| invalid("Invalid sampler pad in catalog"))?;
-            *slot = Some(assignment.track_id);
+            let mode = match assignment.playback_mode {
+                0 => PlaybackMode::OneShot,
+                1 => PlaybackMode::Gate,
+                2 => PlaybackMode::Loop,
+                _ => return Err(invalid("Invalid sampler playback mode in catalog").into()),
+            };
+            *slot = Some(PadAssignment {
+                track_id: assignment.track_id,
+                mode,
+                region: assignment.end_us.map(|end_us| SampleRegion {
+                    start_us: assignment.start_us,
+                    end_us,
+                }),
+            });
         }
         Ok(pads)
     })
 }
 
-pub(crate) fn assign(path: &Path, bank: usize, pad: usize, track_id: Option<i64>) -> Result<()> {
+pub(crate) fn assign(
+    path: &Path,
+    bank: usize,
+    pad: usize,
+    assignment: Option<PadAssignment>,
+) -> Result<()> {
     let bank = bank_index(bank)?;
-    if pad >= PAD_COUNT {
-        return Err(invalid("Invalid sampler pad").into());
-    }
-    let pad = i64::try_from(pad)?;
+    let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
         ensure_bank_table(connection)?;
-        if let Some(track_id) = track_id {
-            let track_id = super::duplicates::resolve_duplicate_id(connection, track_id)?;
+        if let Some(assignment) = assignment {
+            let track_id =
+                super::duplicates::resolve_duplicate_id(connection, assignment.track_id)?;
             let changed = sql_query(
-                "INSERT INTO sampler_bank_pads (bank, pad, track_id)
-                 SELECT ?, ?, id FROM tracks WHERE id = ? AND local_path IS NOT NULL
-                 ON CONFLICT (bank, pad) DO UPDATE SET track_id = excluded.track_id",
+                "INSERT INTO sampler_bank_pads (bank, pad, track_id, playback_mode, start_us, end_us)
+                 SELECT ?, ?, id, ?, ?, ? FROM tracks WHERE id = ? AND local_path IS NOT NULL
+                 ON CONFLICT (bank, pad) DO UPDATE SET track_id = excluded.track_id,
+                     playback_mode = excluded.playback_mode, start_us = excluded.start_us,
+                     end_us = excluded.end_us",
             )
             .bind::<BigInt, _>(bank)
             .bind::<BigInt, _>(pad)
+            .bind::<BigInt, _>(assignment.mode as i64)
+            .bind::<BigInt, _>(assignment.region.map_or(0, |region| region.start_us))
+            .bind::<Nullable<BigInt>, _>(assignment.region.map(|region| region.end_us))
             .bind::<BigInt, _>(track_id)
             .execute(connection)?;
             if changed == 0 {
@@ -84,6 +146,25 @@ pub(crate) fn assign(path: &Path, bank: usize, pad: usize, track_id: Option<i64>
     })
 }
 
+#[cfg(any(test, feature = "desktop"))]
+pub(crate) fn set_mode(path: &Path, bank: usize, pad: usize, mode: PlaybackMode) -> Result<()> {
+    let bank = bank_index(bank)?;
+    let pad = pad_index(pad)?;
+    update_catalog(path, |connection| {
+        ensure_bank_table(connection)?;
+        let changed =
+            sql_query("UPDATE sampler_bank_pads SET playback_mode = ? WHERE bank = ? AND pad = ?")
+                .bind::<BigInt, _>(mode as i64)
+                .bind::<BigInt, _>(bank)
+                .bind::<BigInt, _>(pad)
+                .execute(connection)?;
+        if changed == 0 {
+            return Err(invalid("Assign a track before changing the sampler mode").into());
+        }
+        Ok(())
+    })
+}
+
 fn bank_index(bank: usize) -> Result<i64> {
     if bank >= BANK_COUNT {
         return Err(invalid("Invalid sampler bank").into());
@@ -91,21 +172,45 @@ fn bank_index(bank: usize) -> Result<i64> {
     Ok(i64::try_from(bank)?)
 }
 
-fn ensure_bank_table(connection: &mut SqliteConnection) -> Result<()> {
-    if table_exists(connection, "sampler_bank_pads")? {
-        return Ok(());
+fn pad_index(pad: usize) -> Result<i64> {
+    if pad >= PAD_COUNT {
+        return Err(invalid("Invalid sampler pad").into());
     }
-    connection.batch_execute(
-        "CREATE TABLE sampler_bank_pads (
-            bank INTEGER NOT NULL CHECK (bank BETWEEN 0 AND 3),
-            pad INTEGER NOT NULL CHECK (pad BETWEEN 0 AND 3),
-            track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
-            PRIMARY KEY (bank, pad)
-        )",
-    )?;
-    if table_exists(connection, "sampler_pads")? {
-        sql_query("INSERT INTO sampler_bank_pads (bank, pad, track_id) SELECT 0, pad, track_id FROM sampler_pads")
-            .execute(connection)?;
+    Ok(i64::try_from(pad)?)
+}
+
+fn has_playback_columns(connection: &mut SqliteConnection) -> Result<bool> {
+    Ok(sql_query(
+        "SELECT 1 AS id FROM pragma_table_info('sampler_bank_pads') WHERE name = 'playback_mode'",
+    )
+    .get_result::<Id>(connection)
+    .optional()?
+    .is_some())
+}
+
+fn ensure_bank_table(connection: &mut SqliteConnection) -> Result<()> {
+    if !table_exists(connection, "sampler_bank_pads")? {
+        connection.batch_execute(
+            "CREATE TABLE sampler_bank_pads (
+                bank INTEGER NOT NULL CHECK (bank BETWEEN 0 AND 3),
+                pad INTEGER NOT NULL CHECK (pad BETWEEN 0 AND 3),
+                track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                PRIMARY KEY (bank, pad)
+            )",
+        )?;
+        if table_exists(connection, "sampler_pads")? {
+            sql_query("INSERT INTO sampler_bank_pads (bank, pad, track_id) SELECT 0, pad, track_id FROM sampler_pads")
+                .execute(connection)?;
+        }
+    }
+    if !has_playback_columns(connection)? {
+        connection.batch_execute(
+            "ALTER TABLE sampler_bank_pads ADD COLUMN playback_mode INTEGER NOT NULL DEFAULT 0
+                CHECK (playback_mode BETWEEN 0 AND 2);
+             ALTER TABLE sampler_bank_pads ADD COLUMN start_us INTEGER NOT NULL DEFAULT 0
+                CHECK (start_us >= 0);
+             ALTER TABLE sampler_bank_pads ADD COLUMN end_us INTEGER CHECK (end_us > start_us);",
+        )?;
     }
     Ok(())
 }
@@ -256,6 +361,52 @@ mod tests {
     }
 
     #[test]
+    fn existing_bank_pads_default_to_one_shot_and_modes_and_regions_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        crate::create_native_playlist(&path, "Samples").unwrap();
+        update_catalog(&path, |connection| {
+            connection.batch_execute(
+                "INSERT INTO tracks (id, source_id, external_key, location, local_path)
+                 SELECT 11, id, 'sample', 'file:///shot.wav', '/shot.wav' FROM sources;
+                 CREATE TABLE sampler_bank_pads (
+                     bank INTEGER NOT NULL,
+                     pad INTEGER NOT NULL,
+                     track_id INTEGER NOT NULL REFERENCES tracks(id) ON DELETE CASCADE,
+                     PRIMARY KEY (bank, pad)
+                 );
+                 INSERT INTO sampler_bank_pads VALUES (0, 0, 11), (1, 0, 11);",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let shot = PadAssignment::one_shot(11);
+        assert_eq!(read(&path, 0).unwrap()[0], Some(shot));
+        set_mode(&path, 0, 0, PlaybackMode::Gate).unwrap();
+        assert_eq!(read(&path, 0).unwrap()[0].unwrap().mode, PlaybackMode::Gate);
+        assert_eq!(read(&path, 1).unwrap()[0], Some(shot));
+        assert!(set_mode(&path, 1, 3, PlaybackMode::Loop).is_err());
+
+        let captured = PadAssignment {
+            track_id: 11,
+            mode: PlaybackMode::Loop,
+            region: Some(SampleRegion {
+                start_us: 500_000,
+                end_us: 750_000,
+            }),
+        };
+        assign(&path, 3, 2, Some(captured)).unwrap();
+        assert_eq!(read(&path, 3).unwrap()[2], Some(captured));
+        set_mode(&path, 3, 2, PlaybackMode::Gate).unwrap();
+        assert_eq!(read(&path, 3).unwrap()[2].unwrap().region, captured.region);
+        assign(&path, 3, 2, Some(shot)).unwrap();
+        assert_eq!(read(&path, 3).unwrap()[2], Some(shot));
+        assign(&path, 3, 2, None).unwrap();
+        assert_eq!(read(&path, 3).unwrap()[2], None);
+    }
+
+    #[test]
     fn pad_assignments_reopen_and_clear_independently() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("catalog.sqlite");
@@ -279,18 +430,19 @@ mod tests {
             Ok(())
         }).unwrap();
 
-        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, Some(11)]);
+        let shot = Some(PadAssignment::one_shot(11));
+        assert_eq!(read(&path, 0).unwrap(), [shot, None, None, shot]);
         assert_eq!(read(&path, 1).unwrap(), [None; 4]);
-        assert!(assign(&path, 1, 0, Some(99)).is_err());
-        assign(&path, 1, 0, Some(11)).unwrap();
-        assign(&path, 3, 3, Some(11)).unwrap();
-        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, Some(11)]);
-        assert_eq!(read(&path, 1).unwrap(), [Some(11), None, None, None]);
+        assert!(assign(&path, 1, 0, Some(PadAssignment::one_shot(99))).is_err());
+        assign(&path, 1, 0, shot).unwrap();
+        assign(&path, 3, 3, shot).unwrap();
+        assert_eq!(read(&path, 0).unwrap(), [shot, None, None, shot]);
+        assert_eq!(read(&path, 1).unwrap(), [shot, None, None, None]);
         assert_eq!(read(&path, 2).unwrap(), [None; 4]);
-        assert_eq!(read(&path, 3).unwrap(), [None, None, None, Some(11)]);
+        assert_eq!(read(&path, 3).unwrap(), [None, None, None, shot]);
         assign(&path, 0, 3, None).unwrap();
-        assert_eq!(read(&path, 0).unwrap(), [Some(11), None, None, None]);
-        assert_eq!(read(&path, 3).unwrap(), [None, None, None, Some(11)]);
+        assert_eq!(read(&path, 0).unwrap(), [shot, None, None, None]);
+        assert_eq!(read(&path, 3).unwrap(), [None, None, None, shot]);
         assert!(read(&path, 4).is_err());
         assert!(assign(&path, 4, 0, None).is_err());
     }

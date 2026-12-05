@@ -7,6 +7,7 @@ use std::{
 };
 
 use super::{
+    beat_effects::BeatEffects,
     echo::{Echo, EffectControl, EffectKind},
     filter::{ColorKind, Crush, DeckFilter},
     meter::{Peak, PeakCapture},
@@ -176,6 +177,7 @@ pub(super) struct DeckProcessor {
     filter: DeckFilter,
     crush: Crush,
     echo: Echo,
+    beat_effects: BeatEffects,
     reverb: Reverb,
 }
 
@@ -187,6 +189,7 @@ impl DeckProcessor {
         let [filter, crush] = control.color_positions();
         Self {
             echo: Echo::new(rate, channels),
+            beat_effects: BeatEffects::new(rate, channels),
             reverb: Reverb::new(rate, channels),
             filter: DeckFilter::new(rate, channels, filter),
             crush: Crush::new(rate, channels, crush),
@@ -265,6 +268,7 @@ impl DeckProcessor {
             0.0
         };
         self.reverb.begin_frame(reverb_mix);
+        self.beat_effects.begin_frame(control, phase, echo_out);
         self.echo.begin_frame(control, phase, speed, echo_out);
     }
 
@@ -286,6 +290,7 @@ impl DeckProcessor {
         let sample = self.filter.sample(channel, sample);
         let sample = self.crush.sample(channel, sample) as f32;
         let sample = self.reverb.sample(channel, sample);
+        let sample = self.beat_effects.sample(channel, sample);
         let sample = self.echo.sample(channel, sample);
         self.capture.push(sample);
         sample
