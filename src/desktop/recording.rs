@@ -224,7 +224,10 @@ impl Recording {
 
 impl PreviewDeck {
     fn choose_recording_folder(&mut self, cx: &mut Context<Self>) {
-        if self.recording.active.is_some() || self.recording.pending {
+        if self.recording.active.is_some()
+            || self.recording.pending
+            || self.output.recording_unavailable_reason().is_some()
+        {
             return;
         }
         let chooser = cx.prompt_for_paths(PathPromptOptions {
@@ -512,16 +515,18 @@ impl PreviewDeck {
             }
         } else {
             if self.performance.active && !self.recording.pending {
-                row = row
-                    .child(
-                        header_button("record-start", "Record…").on_click(
+                row =
+                    if let Some(reason) = self.output.recording_unavailable_reason() {
+                        row.child(div().text_color(rgb(MUTED)).child(reason))
+                    } else {
+                        row.child(header_button("record-start", "Record…").on_click(
                             cx.listener(|deck, _, _, cx| deck.choose_recording_folder(cx)),
-                        ),
-                    )
-                    .child(
-                        header_button("setlist-open", "Open Setlist…")
-                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_setlist(cx))),
-                    );
+                        ))
+                    };
+                row = row.child(
+                    header_button("setlist-open", "Open Setlist…")
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_setlist(cx))),
+                );
             }
             if let Some(saved) = &self.recording.saved {
                 let path = saved.folder.clone();

@@ -144,12 +144,19 @@ struct PendingLoad {
     key: Option<MusicalKey>,
 }
 
+#[cfg(test)]
 impl Default for Channel {
     fn default() -> Self {
+        Self::new(Side::A)
+    }
+}
+
+impl Channel {
+    fn new(side: Side) -> Self {
         Self {
             loaded: None,
             load: None,
-            transport: Transport::for_performance(),
+            transport: Transport::for_performance(side),
             level: Level::default(),
             recorded_peak: 0.0,
             gain: 1.0,
@@ -167,9 +174,7 @@ impl Default for Channel {
             error: None,
         }
     }
-}
 
-impl Channel {
     fn apply_auto_gain(&self, enabled: bool) {
         let gain = self
             .loaded
@@ -219,7 +224,7 @@ impl Default for Performance {
         let mut performance = Self {
             active: false,
             target: Side::A,
-            channels: std::array::from_fn(|_| Channel::default()),
+            channels: Side::ALL.map(Channel::new),
             layout: DeckLayout::default(),
             crossfader: 0.5,
             crossfader_preferences: CrossfaderPreferences::default(),
@@ -986,8 +991,12 @@ impl PreviewDeck {
             Action::Tempo(side) => Fader::Tempo(side),
             Action::Crossfader => Fader::Crossfader,
         };
-        self.performance.set_fader(fader, value);
-        cx.notify();
+        if !self.output.route().is_external()
+            || !matches!(fader, Fader::Gain(_) | Fader::Crossfader)
+        {
+            self.performance.set_fader(fader, value);
+            cx.notify();
+        }
     }
 
     fn seek_performance(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
@@ -1078,7 +1087,9 @@ impl PreviewDeck {
             )
             .child(self.cue_bank_toggle(cx))
             .when(self.performance.active, |bar| {
-                let bar = bar.child(self.render_automix_button(cx));
+                let bar = bar.when(!self.output.route().is_external(), |bar| {
+                    bar.child(self.render_automix_button(cx))
+                });
                 #[cfg(target_os = "macos")]
                 let bar = bar.child(self.render_ableton_link(cx));
                 bar
@@ -1133,7 +1144,9 @@ impl PreviewDeck {
                     .child(self.render_mixer([left, right], cx))
                     .child(self.render_channel(right, compact, cx)),
             )
-            .child(self.render_automix_status())
+            .when(!self.output.route().is_external(), |panel| {
+                panel.child(self.render_automix_status())
+            })
             .child(self.render_rehearsal(cx))
             .when(self.performance.sampler.open, |panel| {
                 panel.child(self.render_sampler(cx))

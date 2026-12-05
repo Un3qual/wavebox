@@ -224,7 +224,7 @@ mod tests {
             }],
             ..TrackPreparation::default()
         };
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(crate::desktop::performance::Side::A);
         deck.set_beat_sync(Some(BeatLink::output_link(prepared.into())), 1.0);
         deck.launch(0, &audio, &mut output)?;
         let mut offsets = Vec::new();
@@ -262,7 +262,7 @@ mod tests {
             grid: vec![grid],
             ..TrackPreparation::default()
         };
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(crate::desktop::performance::Side::A);
         deck.set_beat_sync(Some(BeatLink::output_link(preparation.into())), 1.1);
         deck.start_player(&mixer, &audio);
         let beats_per_frame = 132.0 / 60.0 / f64::from(output_rate.get());

@@ -52,7 +52,7 @@ uses the system default and the settings panel shows the fallback.
 A native macOS smoke test opened a BlackHole 16ch stream with the device
 default buffer and played two decks through it.
 
-Enable **Headphones on 3/4** for a device with at least four output
+Select **Master + headphones** for a device with at least four output
 channels. Use each deck’s **Cue** switch and the mixer’s **Cue–Master**
 blend and **Phones** level. Master stays on 1/2 and is the only signal
 captured by the stereo WAV recorder. If the selected device is missing,
@@ -62,6 +62,18 @@ A 44.1 kHz BlackHole loopback measured isolated master and cue signals
 on 1/2 and 3/4 respectively, including while the crossfader fully muted
 the cued deck in the master. Moving the blend to Master sent it to both
 pairs at the selected headphone level. Channels 5–16 stayed silent.
+
+Choose **External mixer · 2 decks** for A on 1/2 and B on 3/4.
+Choose **External mixer · 4 decks** to add C on 5/6 and D on 7/8.
+Select a compatible output device and apply the change while playback is
+paused. Reconnect that device or choose another compatible device if it
+disconnects. Library Preview plays on 1/2.
+
+Wavebox sends each deck before the channel fader and crossfader. The
+deck EQ, filters, and effects still process its signal. Use the hardware
+mixer for levels and headphone cueing. Automix, standalone sampler
+playback, and set recording require Wavebox’s internal mix. Sample Scratch
+plays through the selected deck’s stereo pair.
 
 ## Beat FX
 

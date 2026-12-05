@@ -4,7 +4,9 @@ use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL,
-    audio::{AudioOutput, OutputBuffer, OutputDevices, OutputPreferences, buffer_label},
+    audio::{
+        AudioOutput, OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, buffer_label,
+    },
     header_button,
 };
 
@@ -59,6 +61,9 @@ impl PreviewDeck {
         });
         match result {
             Ok(output) => {
+                if output.route() == OutputRoute::ExternalTwo {
+                    self.performance.set_four_decks(false);
+                }
                 self.output = output;
                 self.audio_settings.message = None;
                 self.performance.clear_output_error();
@@ -103,12 +108,13 @@ impl PreviewDeck {
         let active = self.output.active_output().map_or_else(
             || "Idle".into(),
             |output| {
-                let pairs = if output.headphone_pair {
-                    " · master 1/2 · headphones 3/4"
+                let pairs = output.route.pairs();
+                let buffer = buffer_label(output.buffer);
+                if pairs.is_empty() {
+                    format!("{} · {buffer}", output.name)
                 } else {
-                    ""
-                };
-                format!("{} · {}{pairs}", output.name, buffer_label(output.buffer))
+                    format!("{} · {buffer} · {pairs}", output.name)
+                }
             },
         );
         let locked = self.audio_settings_lock();
@@ -260,10 +266,9 @@ impl PreviewDeck {
                 panel.child(div().text_xs().text_color(rgb(WARNING)).child(message))
             })
             .when_some(missing, |panel, device| {
-                let recovery = if settings.draft.headphone_pair {
-                    "Reconnect it or disable headphones to use the system default."
-                } else {
-                    "Wavebox can use the system default."
+                let recovery = match settings.draft.route {
+                    OutputRoute::Stereo => "Wavebox can use the system default.",
+                    _ => "Reconnect it or choose another compatible device.",
                 };
                 panel.child(
                     div()
@@ -275,35 +280,42 @@ impl PreviewDeck {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .gap_2()
-                    .child(
-                        header_button(
-                            "audio-headphone-pair",
-                            if settings.draft.headphone_pair {
-                                "Headphones on 3/4"
-                            } else {
-                                "Enable headphones on 3/4"
-                            },
-                        )
-                        .h_6()
-                        .px_2()
-                        .text_xs()
-                        .when(settings.draft.headphone_pair, |button| {
-                            button.bg(rgb(SELECTED))
-                        })
-                        .on_click(cx.listener(|deck, _, _, cx| {
-                            let enabled = &mut deck.audio_settings.draft.headphone_pair;
-                            *enabled = !*enabled;
-                            cx.notify();
-                        })),
-                    )
-                    .child(
+                    .gap_1()
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Routing"))
+                    .children(OutputRoute::OPTIONS.into_iter().enumerate().map(
+                        |(index, route)| {
+                            header_button(("audio-route", index), route.label())
+                                .h_6()
+                                .px_2()
+                                .text_xs()
+                                .when(settings.draft.route == route, |button| {
+                                    button.bg(rgb(SELECTED))
+                                })
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.audio_settings.draft.route = route;
+                                    cx.notify();
+                                }))
+                        },
+                    )),
+            )
+            .when_some(
+                settings.draft.route.minimum_channels(),
+                |panel, channels| {
+                    let route = settings.draft.route;
+                    let requirement = if route.is_external() {
+                        format!("Select an output device with at least {channels} channels")
+                    } else {
+                        format!("Requires at least {channels} output channels")
+                    };
+                    panel.child(
                         div()
                             .text_xs()
                             .text_color(rgb(MUTED))
-                            .child("Requires four output channels"),
-                    ),
+                            .child(format!("{} · {requirement}", route.pairs())),
+                    )
+                },
             )
             .child(buffers)
             .child(devices)

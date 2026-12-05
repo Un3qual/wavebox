@@ -143,7 +143,7 @@ pub(in crate::desktop) fn play_source(
     };
     voice.set_volume(level);
     voice.append(clip);
-    output.mixer()?.add(source);
+    output.sampler_mixer()?.add(source);
     Ok(voice)
 }
 

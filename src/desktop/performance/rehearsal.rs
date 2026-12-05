@@ -5,8 +5,11 @@ use gpui::{Context, IntoElement, SharedString, div, prelude::*, rgb};
 use crate::{
     catalog::rehearsal::{read_rehearsal, save_rehearsal},
     desktop::{
-        LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WELL, audio::AudioOutput, clock,
-        header_button, style::ControlHint, wave_pointer::WaveDeck,
+        LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WELL,
+        audio::{AudioOutput, OutputRoute},
+        clock, header_button,
+        style::ControlHint,
+        wave_pointer::WaveDeck,
     },
 };
 
@@ -374,7 +377,9 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
-            .child(self.render_deck_layout_controls(cx))
+            .when(self.output.route() != OutputRoute::ExternalTwo, |row| {
+                row.child(self.render_deck_layout_controls(cx))
+            })
             .child(self.render_sampler_toggle(cx))
             .child(self.render_audio_settings_toggle(cx))
             .child(

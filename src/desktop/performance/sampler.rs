@@ -493,6 +493,7 @@ impl PreviewDeck {
 
     pub(super) fn render_sampler(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sampler = &self.performance.sampler;
+        let has_master = !self.output.route().is_external();
         let has_selection = self.sampler_selection().is_some();
         let has_loop = self.sampler_loop_selection().is_some();
         let message = if sampler.restoring {
@@ -526,32 +527,42 @@ impl PreviewDeck {
             .items_center()
             .gap_2()
             .child(banks)
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Level"))
-            .child(
-                div()
-                    .w(px(76.0))
-                    .child(self.mixer_slider(Fader::Sampler, sampler.level, cx)),
-            )
-            .child(
-                div()
-                    .min_w(px(30.0))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(format!("{:.0}%", sampler.level * 100.0)),
-            )
-            .child(pad_button(
-                "sampler-stop-all",
-                "Stop all",
-                "Stop all sampler pads",
-                sampler.sequence.playing()
-                    || sampler.sequence.recording()
-                    || sampler.pads.iter().any(Pad::playing),
-                |deck, cx| {
-                    deck.performance.sampler.park();
-                    cx.notify();
-                },
-                cx,
-            ))
+            .when(has_master, |row| {
+                row.child(div().text_xs().text_color(rgb(MUTED)).child("Level"))
+                    .child(div().w(px(76.0)).child(self.mixer_slider(
+                        Fader::Sampler,
+                        sampler.level,
+                        cx,
+                    )))
+                    .child(
+                        div()
+                            .min_w(px(30.0))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(format!("{:.0}%", sampler.level * 100.0)),
+                    )
+                    .child(pad_button(
+                        "sampler-stop-all",
+                        "Stop all",
+                        "Stop all sampler pads",
+                        sampler.sequence.playing()
+                            || sampler.sequence.recording()
+                            || sampler.pads.iter().any(Pad::playing),
+                        |deck, cx| {
+                            deck.performance.sampler.park();
+                            cx.notify();
+                        },
+                        cx,
+                    ))
+            })
+            .when(!has_master, |row| {
+                row.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Load a sample onto a deck for external mixer playback"),
+                )
+            })
             .when_some(message, |row, message| {
                 row.child(
                     div()
@@ -574,7 +585,7 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .child(controls)
             .child(div().flex().gap_2().children(pads))
-            .child(self.render_sequence(cx))
+            .when(has_master, |panel| panel.child(self.render_sequence(cx)))
     }
 
     fn render_sampler_pad(
@@ -613,7 +624,11 @@ impl PreviewDeck {
                 "Click to start or stop repeating the sample.",
             ),
         };
-        let hint = if playable {
+        let has_master = !self.output.route().is_external();
+        let can_play = playable && ready && has_master;
+        let hint = if playable && !has_master {
+            "Load this sample onto a deck to play it through the external mixer"
+        } else if playable {
             play_hint
         } else if assigned {
             "Sample unavailable. Assign a local track to replace it."
@@ -632,8 +647,8 @@ impl PreviewDeck {
                 button.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
             })
             .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
-            .when(!playable || !ready, |button| button.opacity(0.45))
-            .when(playable && ready && mode == PlaybackMode::Gate, |button| {
+            .when(!can_play, |button| button.opacity(0.45))
+            .when(can_play && mode == PlaybackMode::Gate, |button| {
                 button.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |deck, _, _, cx| deck.play_sampler_pad(index, cx)),
@@ -654,7 +669,7 @@ impl PreviewDeck {
                         }),
                     )
             })
-            .when(playable && ready && mode != PlaybackMode::Gate, |button| {
+            .when(can_play && mode != PlaybackMode::Gate, |button| {
                 button.on_click(cx.listener(move |deck, _, _, cx| deck.play_sampler_pad(index, cx)))
             });
         div()
@@ -856,6 +871,22 @@ mod tests {
         assert!(motion[100] > motion[300] && motion[300] > 0.0);
         channel.transport.finish_wave();
         assert!(channel.transport.is_playing());
+
+        channel.transport.park();
+        let (mut output, routed) = AudioOutput::with_test_external(
+            crate::desktop::audio::OutputRoute::ExternalTwo,
+            rodio::nz!(6),
+            rodio::nz!(8_000),
+        )
+        .unwrap();
+        channel
+            .transport
+            .launch(0, &loaded.audio, &mut output)
+            .unwrap();
+        assert_eq!(
+            routed.take(6).collect::<Vec<_>>(),
+            [0.0, 0.0, 0.25, -0.25, 0.0, 0.0]
+        );
     }
 
     #[test]

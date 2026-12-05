@@ -1,9 +1,14 @@
 use std::{fs, io, path::Path};
 
+#[cfg(not(target_os = "macos"))]
+use std::sync::mpsc::SyncSender;
+
 use rodio::cpal::{
     self, BufferSize, Device,
     traits::{DeviceTrait, HostTrait},
 };
+#[cfg(not(target_os = "macos"))]
+use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink, supported_output_configs};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -53,12 +58,92 @@ pub(in crate::desktop) fn buffer_label(setting: BufferSize) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::desktop) enum OutputRoute {
+    #[default]
+    Stereo,
+    Headphones,
+    ExternalTwo,
+    ExternalFour,
+}
+
+impl OutputRoute {
+    pub const OPTIONS: [Self; 4] = [
+        Self::Stereo,
+        Self::Headphones,
+        Self::ExternalTwo,
+        Self::ExternalFour,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stereo => "Stereo",
+            Self::Headphones => "Master + headphones",
+            Self::ExternalTwo => "External mixer · 2 decks",
+            Self::ExternalFour => "External mixer · 4 decks",
+        }
+    }
+
+    pub fn pairs(self) -> &'static str {
+        match self {
+            Self::Stereo => "",
+            Self::Headphones => "Master 1/2 · Headphones 3/4",
+            Self::ExternalTwo => "Deck A 1/2 · Deck B 3/4",
+            Self::ExternalFour => "Deck A 1/2 · Deck B 3/4 · Deck C 5/6 · Deck D 7/8",
+        }
+    }
+
+    pub fn external_decks(self) -> Option<usize> {
+        match self {
+            Self::ExternalTwo => Some(2),
+            Self::ExternalFour => Some(4),
+            Self::Stereo | Self::Headphones => None,
+        }
+    }
+
+    pub fn is_external(self) -> bool {
+        self.external_decks().is_some()
+    }
+
+    pub fn minimum_channels(self) -> Option<u16> {
+        match self {
+            Self::Stereo => None,
+            Self::Headphones | Self::ExternalTwo => Some(4),
+            Self::ExternalFour => Some(8),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(default)]
+#[serde(from = "SavedOutputPreferences")]
 pub(in crate::desktop) struct OutputPreferences {
     pub device: Option<OutputDevice>,
     pub buffer: OutputBuffer,
-    pub headphone_pair: bool,
+    pub route: OutputRoute,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SavedOutputPreferences {
+    device: Option<OutputDevice>,
+    buffer: OutputBuffer,
+    route: Option<OutputRoute>,
+    headphone_pair: bool,
+}
+
+impl From<SavedOutputPreferences> for OutputPreferences {
+    fn from(saved: SavedOutputPreferences) -> Self {
+        let legacy = if saved.headphone_pair {
+            OutputRoute::Headphones
+        } else {
+            OutputRoute::Stereo
+        };
+        Self {
+            device: saved.device,
+            buffer: saved.buffer,
+            route: saved.route.unwrap_or(legacy),
+        }
+    }
 }
 
 impl OutputPreferences {
@@ -93,9 +178,17 @@ impl OutputPreferences {
             if let Some(device) = find(&saved.id) {
                 return Some((device, false));
             }
-            return default().map(|device| (device, true));
+            return if self.route.is_external() {
+                None
+            } else {
+                default().map(|device| (device, true))
+            };
         }
-        default().map(|device| (device, false))
+        if self.route.is_external() {
+            None
+        } else {
+            default().map(|device| (device, false))
+        }
     }
 
     pub(super) fn resolve_device(&self) -> Option<(Device, bool)> {
@@ -108,6 +201,47 @@ impl OutputPreferences {
             || host.default_output_device(),
         )
     }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn open_multichannel_stream(
+    device: Device,
+    requested_buffer: BufferSize,
+    errors: SyncSender<String>,
+    channels: u16,
+) -> super::AudioResult<MixerDeviceSink> {
+    let preferred = device.default_output_config().ok();
+    let alternatives = supported_output_configs(&device).ok().into_iter().flatten();
+    for config in preferred
+        .into_iter()
+        .chain(alternatives)
+        .filter(|config| config.channels() >= channels)
+    {
+        for buffer in [
+            Some(requested_buffer),
+            (requested_buffer != BufferSize::Default).then_some(BufferSize::Default),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let errors = errors.clone();
+            let result = DeviceSinkBuilder::default()
+                .with_device(device.clone())
+                .with_supported_config(&config)
+                .with_buffer_size(buffer)
+                .with_error_callback(move |error| {
+                    let _ = errors.try_send(error.to_string());
+                })
+                .open_stream();
+            if let Ok(stream) = result {
+                return Ok(stream);
+            }
+        }
+    }
+    Err(
+        format!("This device has no usable output configuration with at least {channels} channels")
+            .into(),
+    )
 }
 
 pub(super) fn device_name(device: &Device) -> String {
@@ -154,7 +288,7 @@ mod tests {
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
-            headphone_pair: true,
+            route: OutputRoute::Headphones,
         };
         let choose = |explicit| requested.resolve(|_| explicit, || Some("internal"));
         assert_eq!(choose(None), Some(("internal", true)));
@@ -164,6 +298,52 @@ mod tests {
             OutputPreferences::default().resolve::<()>(|_| None, || None),
             None
         );
+    }
+
+    #[test]
+    fn external_routing_never_uses_an_unselected_or_fallback_device() {
+        let mut requested = OutputPreferences {
+            route: OutputRoute::ExternalTwo,
+            ..OutputPreferences::default()
+        };
+        let default = || panic!("external routes cannot use the default output");
+        assert_eq!(requested.resolve::<&str>(|_| None, default), None);
+        requested.device = Some(OutputDevice {
+            id: "coreaudio:external-uid".into(),
+            name: "USB audio".into(),
+        });
+        assert_eq!(requested.resolve::<&str>(|_| None, default), None);
+        assert_eq!(
+            requested.resolve(|_| Some("external"), default),
+            Some(("external", false))
+        );
+    }
+
+    #[test]
+    fn legacy_headphone_selection_still_loads() {
+        for (value, route) in [
+            (true, OutputRoute::Headphones),
+            (false, OutputRoute::Stereo),
+        ] {
+            let old = format!(r#"{{"headphone_pair":{value},"buffer":"Frames512"}}"#);
+            let loaded: OutputPreferences = serde_json::from_str(&old).unwrap();
+            assert_eq!(loaded.route, route);
+            assert_eq!(loaded.buffer, OutputBuffer::Frames512);
+        }
+    }
+
+    #[test]
+    fn external_routing_survives_preferences_roundtrip() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.sqlite");
+        let preferences_path = path.with_added_extension("audio.json");
+        fs::write(&preferences_path, r#"{"route":"ExternalFour"}"#).unwrap();
+        let preferences = OutputPreferences::load(&path).unwrap();
+
+        preferences.save(&path).unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(preferences_path).unwrap()).unwrap();
+        assert_eq!(written["route"], "ExternalFour");
     }
 
     #[test]
@@ -180,14 +360,14 @@ mod tests {
                 name: "USB audio".into(),
             }),
             buffer: OutputBuffer::Frames512,
-            headphone_pair: true,
+            route: OutputRoute::Headphones,
         };
         requested.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), requested);
         let restored = OutputPreferences {
             device: None,
             buffer: OutputBuffer::Auto,
-            headphone_pair: false,
+            route: OutputRoute::Stereo,
         };
         restored.save(&path).unwrap();
         assert_eq!(OutputPreferences::load(&path).unwrap(), restored);

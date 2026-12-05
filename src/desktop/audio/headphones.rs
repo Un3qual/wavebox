@@ -14,12 +14,6 @@ use rodio::{
     nz,
 };
 
-#[cfg(not(target_os = "macos"))]
-use rodio::{
-    cpal::{BufferSize, Device, traits::DeviceTrait},
-    stream::{DeviceSinkBuilder, MixerDeviceSink, supported_output_configs},
-};
-
 use super::{
     AudioResult,
     meter::{Peak, PeakCapture},
@@ -30,43 +24,6 @@ const STEREO: ChannelCount = nz!(2);
 const FOUR_CHANNELS: ChannelCount = nz!(4);
 const NO_HEADPHONE_FORMAT: &str =
     "This device has no usable output configuration with four or more channels";
-
-#[cfg(not(target_os = "macos"))]
-pub(super) fn open_stream(
-    device: Device,
-    requested_buffer: BufferSize,
-    errors: SyncSender<String>,
-) -> AudioResult<MixerDeviceSink> {
-    let preferred = device.default_output_config().ok();
-    let alternatives = supported_output_configs(&device).ok().into_iter().flatten();
-    for config in preferred
-        .into_iter()
-        .chain(alternatives)
-        .filter(|config| config.channels() >= FOUR_CHANNELS.get())
-    {
-        for buffer in [
-            Some(requested_buffer),
-            (requested_buffer != BufferSize::Default).then_some(BufferSize::Default),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            let errors = errors.clone();
-            let result = DeviceSinkBuilder::default()
-                .with_device(device.clone())
-                .with_supported_config(&config)
-                .with_buffer_size(buffer)
-                .with_error_callback(move |error| {
-                    let _ = errors.try_send(error.to_string());
-                })
-                .open_stream();
-            if let Ok(stream) = result {
-                return Ok(stream);
-            }
-        }
-    }
-    Err(NO_HEADPHONE_FORMAT.into())
-}
 
 pub(in crate::desktop) struct HeadphoneMix {
     blend: AtomicU32,

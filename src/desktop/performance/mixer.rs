@@ -36,6 +36,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let master = &self.performance.master;
+        let external = self.output.route().is_external();
         div()
             .w(relative(0.26))
             .min_w(px(224.0))
@@ -56,29 +57,31 @@ impl PreviewDeck {
                     .flex()
                     .gap_1()
                     .child(self.render_mixer_channel(left, cx))
-                    .child(
-                        div()
-                            .w(px(42.0))
-                            .flex_none()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap_1()
-                            .bg(rgb(WELL))
-                            .rounded_md()
-                            .pt_2()
-                            .child(div().text_xs().text_color(rgb(MUTED)).child("Master"))
-                            .child(div().h(px(116.0)).child(master.vertical()))
-                            .child(
-                                div()
-                                    .font_family("Menlo")
-                                    .text_size(px(10.0))
-                                    .whitespace_nowrap()
-                                    .text_color(rgb(MUTED))
-                                    .child(master.reading()),
-                            )
-                            .child(master.clip_indicator()),
-                    )
+                    .when(!external, |mixer| {
+                        mixer.child(
+                            div()
+                                .w(px(42.0))
+                                .flex_none()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_1()
+                                .bg(rgb(WELL))
+                                .rounded_md()
+                                .pt_2()
+                                .child(div().text_xs().text_color(rgb(MUTED)).child("Master"))
+                                .child(div().h(px(116.0)).child(master.vertical()))
+                                .child(
+                                    div()
+                                        .font_family("Menlo")
+                                        .text_size(px(10.0))
+                                        .whitespace_nowrap()
+                                        .text_color(rgb(MUTED))
+                                        .child(master.reading()),
+                                )
+                                .child(master.clip_indicator()),
+                        )
+                    })
                     .child(self.render_mixer_channel(right, cx)),
             )
             .child(self.render_effects([left, right], cx))
@@ -86,26 +89,37 @@ impl PreviewDeck {
             .when(self.output.headphone_controls_visible(), |mixer| {
                 mixer.child(self.render_headphone_controls(cx))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("A")
-                    .child(div().flex_1().min_w_0().child(self.mixer_slider(
-                        Fader::Crossfader,
-                        self.performance.crossfader,
-                        cx,
-                    )))
-                    .child("B"),
-            )
-            .child(self.render_crossfader_settings([left, right], cx))
-            .when_some(self.performance.crossfader_error.clone(), |panel, error| {
-                panel.child(div().text_xs().text_color(rgb(WARNING)).child(error))
+            .when(external, |mixer| {
+                mixer.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Mix on the external mixer"),
+                )
+            })
+            .when(!external, |mixer| {
+                mixer
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child("A")
+                            .child(div().flex_1().min_w_0().child(self.mixer_slider(
+                                Fader::Crossfader,
+                                self.performance.crossfader,
+                                cx,
+                            )))
+                            .child("B"),
+                    )
+                    .child(self.render_crossfader_settings([left, right], cx))
+                    .when_some(self.performance.crossfader_error.clone(), |panel, error| {
+                        panel.child(div().text_xs().text_color(rgb(WARNING)).child(error))
+                    })
             })
     }
 
@@ -481,19 +495,21 @@ impl PreviewDeck {
                     .gap_1()
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .w(px(29.0))
-                            .child(div().h(px(46.0)).child(self.mixer_slider(
-                                Fader::Gain(side),
-                                channel.gain,
-                                cx,
-                            )))
-                            .child("Gain"),
-                    )
+                    .when(!self.output.route().is_external(), |row| {
+                        row.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .w(px(29.0))
+                                .child(div().h(px(46.0)).child(self.mixer_slider(
+                                    Fader::Gain(side),
+                                    channel.gain,
+                                    cx,
+                                )))
+                                .child("Gain"),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

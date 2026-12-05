@@ -499,6 +499,9 @@ impl PreviewDeck {
     }
 
     fn toggle_automix(&mut self, cx: &mut Context<Self>) {
+        if self.output.route().is_external() {
+            return;
+        }
         if self.performance.automix.run.is_some() {
             self.performance.stop_automix();
         } else if let Err(message) = self.performance.start_automix(self.automix_queue()) {

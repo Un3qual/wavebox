@@ -71,7 +71,7 @@ impl Performance {
         }
     }
 
-    fn set_four_decks(&mut self, enabled: bool) {
+    pub(in crate::desktop) fn set_four_decks(&mut self, enabled: bool) {
         if enabled == self.layout.four() {
             return;
         }
@@ -177,11 +177,71 @@ mod tests {
     use crate::{
         desktop::{
             TrackRow,
-            audio::{AudioOutput, PreviewAudio, recording},
+            audio::{AudioOutput, OutputRoute, PreviewAudio, recording},
             performance::{CrossfaderAssignment, CrossfaderCurve, Fader},
         },
         fixture::FIXTURE_TRACKS,
     };
+
+    fn stereo_track(directory: &std::path::Path, side: Side, frame: [f32; 2]) -> PreviewAudio {
+        let path = directory.join(format!("{}.wav", side.label()));
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for _ in 0..8_000 {
+            for sample in frame {
+                writer.write_sample(sample).unwrap();
+            }
+        }
+        writer.finalize().unwrap();
+        PreviewAudio::from_file(&path).unwrap()
+    }
+
+    #[test]
+    fn external_mixer_keeps_four_playing_decks_on_their_own_pairs_at_unity() {
+        let rate = nz!(8_000);
+        let (mut output, routed) =
+            AudioOutput::with_test_external(OutputRoute::ExternalFour, nz!(10), rate).unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let mut performance = Performance::default();
+        performance.set_four_decks(true);
+        performance.set_fader(Fader::Crossfader, 0.0);
+        performance.set_fader(Fader::Gain(Side::A), 0.0);
+
+        for (side, pair) in Side::ALL.into_iter().zip([
+            [0.125, -0.0625],
+            [-0.25, 0.125],
+            [0.375, -0.25],
+            [-0.5, 0.25],
+        ]) {
+            let audio = stereo_track(directory.path(), side, pair);
+            let channel = &mut performance.channels[side as usize];
+            channel.transport.launch(0, &audio, &mut output).unwrap();
+        }
+
+        let expected = [
+            0.125, -0.0625, -0.25, 0.125, 0.375, -0.25, -0.5, 0.25, 0.0, 0.0,
+        ];
+        let mut routed = routed;
+        let mut next_frame = || std::array::from_fn::<_, 10, _>(|_| routed.next().unwrap());
+        assert_eq!(next_frame(), expected);
+
+        performance.set_fader(Fader::Crossfader, 1.0);
+        performance.set_fader(Fader::Gain(Side::C), 0.0);
+        performance.channels[Side::B as usize]
+            .transport
+            .toggle_cue();
+        for _ in 0..128 {
+            assert_eq!(next_frame(), expected);
+        }
+    }
 
     #[test]
     fn four_decks_share_the_crossfader_master_and_recorded_signal() {
@@ -196,23 +256,7 @@ mod tests {
         let (capture, progress, blocks) = recording::capture();
         output.start_recording(capture).unwrap();
         for (side, sample) in Side::ALL.into_iter().zip([0.0625, 0.125, 0.25, 0.5]) {
-            let path = dir.path().join(format!("{}.wav", side.label()));
-            let mut writer = hound::WavWriter::create(
-                &path,
-                hound::WavSpec {
-                    channels: 2,
-                    sample_rate: 8_000,
-                    bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
-                },
-            )
-            .unwrap();
-            for _ in 0..8_000 {
-                writer.write_sample(sample).unwrap();
-                writer.write_sample(-sample).unwrap();
-            }
-            writer.finalize().unwrap();
-            let audio = PreviewAudio::from_file(&path).unwrap();
+            let audio = stereo_track(dir.path(), side, [sample, -sample]);
             assert!(performance.replace_track(side, track.clone(), audio, None));
             let channel = &mut performance.channels[side as usize];
             channel

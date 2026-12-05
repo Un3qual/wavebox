@@ -5,6 +5,7 @@ mod censor;
 mod device;
 mod echo;
 mod eq;
+mod external;
 mod filter;
 mod headphones;
 mod key_lock;
@@ -40,12 +41,14 @@ use crate::{
     fixture::{SAMPLE_RATE, fixture_samples},
 };
 
-use super::waveform::Waveform;
+use super::{performance::Side, waveform::Waveform};
 
 use beat_sync::{BeatFollower, SyncInbox};
 pub(super) use beat_sync::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 use censor::{CensorFrames, CensorInbox};
-pub(super) use device::{OutputBuffer, OutputDevices, OutputPreferences, buffer_label};
+pub(super) use device::{
+    OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, buffer_label,
+};
 pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
@@ -903,7 +906,7 @@ pub(super) struct ActiveOutput {
     pub name: String,
     pub buffer: BufferSize,
     pub using_default_fallback: bool,
-    pub headphone_pair: bool,
+    pub route: OutputRoute,
 }
 
 struct OutputStream {
@@ -912,15 +915,20 @@ struct OutputStream {
     #[cfg(not(target_os = "macos"))]
     _sink: MixerDeviceSink,
     rate: NonZeroU32,
-    mixer: Mixer,
-    decks: Option<DeckOutput>,
+    mix: MixOutput,
     description: ActiveOutput,
+}
+
+enum MixOutput {
+    Stereo(Mixer),
+    Headphones { master: Mixer, decks: DeckOutput },
+    External(Vec<Mixer>),
 }
 
 #[derive(Default)]
 pub(super) struct AudioOutput {
     #[cfg(test)]
-    test_mixer: Option<Mixer>,
+    test_mix: Option<MixOutput>,
     stream: Option<OutputStream>,
     preferences: OutputPreferences,
     headphones: Arc<HeadphoneMix>,
@@ -935,7 +943,7 @@ impl AudioOutput {
     #[cfg(test)]
     pub(super) fn with_test_mixer(mixer: Mixer) -> Self {
         Self {
-            test_mixer: Some(mixer),
+            test_mix: Some(MixOutput::Stereo(mixer)),
             ..Self::default()
         }
     }
@@ -947,18 +955,42 @@ impl AudioOutput {
     ) -> (Self, impl Iterator<Item = f32>) {
         let (mixer, mut measured) = metered_mixer(channels, rate, Arc::default());
         let output = Self {
-            test_mixer: Some(mixer),
+            test_mix: Some(MixOutput::Stereo(mixer)),
             record_port: Some(measured.recording_port()),
             ..Self::default()
         };
         (output, measured)
     }
 
-    fn mixer(&mut self) -> AudioResult<&Mixer> {
+    #[cfg(test)]
+    pub(super) fn with_test_external(
+        route: OutputRoute,
+        channels: rodio::ChannelCount,
+        rate: rodio::SampleRate,
+    ) -> AudioResult<(Self, impl Iterator<Item = f32>)> {
+        let (mixers, source) = external::mix(
+            route
+                .external_decks()
+                .ok_or("Expected external mixer routing")?,
+            channels,
+            rate,
+        )?;
+        let output = Self {
+            test_mix: Some(MixOutput::External(mixers)),
+            preferences: OutputPreferences {
+                route,
+                ..OutputPreferences::default()
+            },
+            ..Self::default()
+        };
+        Ok((output, source))
+    }
+
+    fn mix_output(&mut self) -> AudioResult<&MixOutput> {
         #[cfg(test)]
-        if self.test_mixer.is_some() {
+        if self.test_mix.is_some() {
             return self
-                .test_mixer
+                .test_mix
                 .as_ref()
                 .ok_or_else(|| "Test audio output unavailable".into());
         }
@@ -967,21 +999,39 @@ impl AudioOutput {
         }
         self.stream
             .as_ref()
-            .map(|stream| &stream.mixer)
+            .map(|stream| &stream.mix)
             .ok_or_else(|| "Audio output unavailable".into())
     }
 
-    fn transport_output(&mut self, cue: Option<&Arc<DeckCue>>) -> AudioResult<TransportOutput<'_>> {
-        self.mixer()?;
-        #[cfg(test)]
-        if let Some(mixer) = &self.test_mixer {
-            return Ok(TransportOutput::Master(mixer));
+    fn sampler_mixer(&mut self) -> AudioResult<&Mixer> {
+        const NO_MASTER: &str = "The sampler requires a Wavebox master output";
+        if self.route().is_external() {
+            return Err(NO_MASTER.into());
         }
-        let stream = self.stream.as_ref().ok_or("Audio output unavailable")?;
-        Ok(match (&stream.decks, cue) {
-            (Some(output), Some(cue)) => TransportOutput::Headphones(output, cue.clone()),
-            _ => TransportOutput::Master(&stream.mixer),
-        })
+        match self.mix_output()? {
+            MixOutput::Stereo(master) | MixOutput::Headphones { master, .. } => Ok(master),
+            MixOutput::External(_) => Err(NO_MASTER.into()),
+        }
+    }
+
+    fn transport_output(
+        &mut self,
+        side: Side,
+        cue: Option<&Arc<DeckCue>>,
+    ) -> AudioResult<TransportOutput<'_>> {
+        match self.mix_output()? {
+            MixOutput::Stereo(master) => Ok(TransportOutput::Master(master)),
+            MixOutput::Headphones { master, decks } => Ok(match cue {
+                Some(cue) => TransportOutput::Headphones(decks, cue.clone()),
+                None => TransportOutput::Master(master),
+            }),
+            MixOutput::External(mixers) => {
+                let mixer = mixers
+                    .get(side as usize)
+                    .ok_or("Select four-deck external mixer routing to use decks C and D")?;
+                Ok(TransportOutput::External(mixer))
+            }
+        }
     }
 
     pub fn with_preferences(preferences: OutputPreferences) -> Self {
@@ -1015,11 +1065,18 @@ impl AudioOutput {
         self.stream.as_ref().map(|stream| &stream.description)
     }
 
+    pub fn route(&self) -> OutputRoute {
+        self.preferences.route
+    }
+
     pub fn headphone_controls_visible(&self) -> bool {
-        self.active_output()
-            .map_or(self.preferences.headphone_pair, |output| {
-                output.headphone_pair
-            })
+        self.route() == OutputRoute::Headphones
+    }
+
+    pub fn recording_unavailable_reason(&self) -> Option<&'static str> {
+        self.route()
+            .is_external()
+            .then_some("Set recording needs audio from the external mixer’s return.")
     }
 
     #[cfg(target_os = "macos")]
@@ -1031,7 +1088,7 @@ impl AudioOutput {
     pub fn enable_link(&mut self, enabled: bool) -> AudioResult<()> {
         if enabled {
             // A running callback is required before a deck can follow Link.
-            self.mixer()?;
+            self.mix_output()?;
         }
         self.link_clock.enable(enabled);
         Ok(())
@@ -1043,12 +1100,16 @@ impl AudioOutput {
     }
 
     fn open_stream(&mut self) -> AudioResult<()> {
-        let (device, using_default_fallback) = self
-            .preferences
-            .resolve_device()
-            .ok_or("No system audio output available")?;
-        let headphone_pair = self.preferences.headphone_pair;
-        if headphone_pair && using_default_fallback {
+        let route = self.preferences.route;
+        let (device, using_default_fallback) =
+            self.preferences
+                .resolve_device()
+                .ok_or(if route.is_external() {
+                    "Select or reconnect the external mixer output device in Audio Settings"
+                } else {
+                    "No system audio output available"
+                })?;
+        if route == OutputRoute::Headphones && using_default_fallback {
             return Err(
                 "Reconnect the selected headphone device or disable headphones in Audio Settings"
                     .into(),
@@ -1060,14 +1121,14 @@ impl AudioOutput {
         #[cfg(target_os = "macos")]
         let sink = timed_output::OutputSink::open(
             &device,
-            if headphone_pair { 4 } else { 1 },
+            route.minimum_channels().unwrap_or(1),
             buffer,
             &self.link_clock,
             &sender,
         )?;
         #[cfg(not(target_os = "macos"))]
-        let mut sink = if headphone_pair {
-            headphones::open_stream(device, buffer, sender)?
+        let mut sink = if let Some(channels) = route.minimum_channels() {
+            device::open_multichannel_stream(device, buffer, sender, channels)?
         } else {
             DeviceSinkBuilder::from_device(device)?
                 .with_error_callback(move |error| {
@@ -1091,25 +1152,34 @@ impl AudioOutput {
             name,
             buffer,
             using_default_fallback,
-            headphone_pair,
+            route,
         };
-        let (mixer, decks, recording) = if headphone_pair {
+        let (mix, recording) = if let Some(deck_count) = route.external_decks() {
+            let (mixers, source) = external::mix(deck_count, channels, rate)?;
+            output.add(source);
+            (MixOutput::External(mixers), None)
+        } else if route == OutputRoute::Headphones {
             let (mixer, decks, source, recording) =
                 headphones::mix(channels, rate, self.peak.clone(), self.headphones.clone())?;
             output.add(source);
-            (mixer, Some(decks), recording)
+            (
+                MixOutput::Headphones {
+                    master: mixer,
+                    decks,
+                },
+                Some(recording),
+            )
         } else {
             let (mixer, mut measured) = metered_mixer(channels, rate, self.peak.clone());
             let recording = measured.recording_port();
             output.add(measured);
-            (mixer, None, recording)
+            (MixOutput::Stereo(mixer), Some(recording))
         };
-        self.record_port = Some(recording);
+        self.record_port = recording;
         self.stream = Some(OutputStream {
             _sink: sink,
             rate,
-            mixer,
-            decks,
+            mix,
             description,
         });
         self.errors = Some(errors);
@@ -1121,7 +1191,10 @@ impl AudioOutput {
     }
 
     pub fn recording_rate(&mut self) -> AudioResult<u32> {
-        self.mixer()?;
+        if let Some(reason) = self.recording_unavailable_reason() {
+            return Err(reason.into());
+        }
+        self.mix_output()?;
         self.stream
             .as_ref()
             .map(|stream| stream.rate.get())
@@ -1129,6 +1202,9 @@ impl AudioOutput {
     }
 
     pub fn start_recording(&self, capture: recording::Capture) -> AudioResult<()> {
+        if let Some(reason) = self.recording_unavailable_reason() {
+            return Err(reason.into());
+        }
         self.record_port
             .as_ref()
             .ok_or("Audio output unavailable")?
@@ -1151,6 +1227,7 @@ impl AudioOutput {
 enum TransportOutput<'a> {
     Master(&'a Mixer),
     Headphones(&'a DeckOutput, Arc<DeckCue>),
+    External(&'a Mixer),
 }
 
 impl<'a> From<&'a Mixer> for TransportOutput<'a> {
@@ -1181,7 +1258,8 @@ pub(super) struct Transport {
     wave: Option<WaveDrag>,
     tone: Option<Arc<DeckTone>>,
     cue: Option<Arc<DeckCue>>,
-    cue_voice: bool,
+    player_uses_fader: bool,
+    side: Side,
     censor_regions: Arc<[CensorFrames]>,
     peak: Arc<Peak>,
 }
@@ -1204,7 +1282,8 @@ impl Default for Transport {
             wave: None,
             tone: None,
             cue: None,
-            cue_voice: false,
+            player_uses_fader: true,
+            side: Side::A,
             censor_regions: Arc::default(),
             peak: Arc::default(),
         }
@@ -1212,8 +1291,9 @@ impl Default for Transport {
 }
 
 impl Transport {
-    pub fn for_performance() -> Self {
+    pub fn for_performance(side: Side) -> Self {
         Self {
+            side,
             tone: Some(Arc::new(DeckTone::default())),
             cue: Some(Arc::default()),
             ..Self::default()
@@ -1425,7 +1505,7 @@ impl Transport {
         let mixer = if self.is_playing() {
             None
         } else {
-            Some(output.transport_output(self.cue.as_ref())?)
+            Some(output.transport_output(self.side, self.cue.as_ref())?)
         };
         self.begin_wave_on(audio, motion, frame, mixer);
         Ok(())
@@ -1668,7 +1748,7 @@ impl Transport {
             self.remember_loop(range);
             return Ok(());
         }
-        let destination = output.transport_output(self.cue.as_ref())?;
+        let destination = output.transport_output(self.side, self.cue.as_ref())?;
         self.stop_at(frame.unwrap_or_else(|| self.frame()));
         self.remember_loop(range);
         self.start_player(destination, audio);
@@ -1743,7 +1823,7 @@ impl Transport {
         if let Some(cue) = &self.cue {
             cue.set_gain(self.volume);
         }
-        if !self.cue_voice
+        if self.player_uses_fader
             && let Some((player, _)) = &self.playback
         {
             player.set_volume(self.volume);
@@ -1876,7 +1956,7 @@ impl Transport {
     }
 
     fn play(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
-        let destination = output.transport_output(self.cue.as_ref())?;
+        let destination = output.transport_output(self.side, self.cue.as_ref())?;
         self.start_player(destination, audio);
         Ok(())
     }
@@ -1912,7 +1992,7 @@ impl Transport {
                 usize::from(audio.channels.get()),
             )
         });
-        self.cue_voice = matches!(&output, TransportOutput::Headphones(..));
+        self.player_uses_fader = matches!(&output, TransportOutput::Master(_));
         match output {
             TransportOutput::Master(mixer) => {
                 player.set_volume(self.volume);
@@ -1923,6 +2003,10 @@ impl Transport {
                 cue.set_gain(self.volume);
                 player.append(DeckSource::new(playback, output.rate, cue));
                 output.mixer.add(source);
+            }
+            TransportOutput::External(mixer) => {
+                player.append(playback);
+                mixer.add(source);
             }
         }
         self.playback = Some((player, control));
@@ -1994,7 +2078,7 @@ mod tests {
         let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
         let (capture, progress, blocks) = recording::capture();
         assert!(mix.recording_port().try_send(capture).is_ok());
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         let audio = PreviewAudio::new([0.25, -0.5].repeat(16), nz!(2), rate);
         deck.start_player(&mixer, &audio);
         let mut heard = mix.by_ref().take(4).collect::<Vec<_>>();
@@ -3042,8 +3126,8 @@ mod tests {
         );
         let peak = Arc::new(meter::Peak::default());
         let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
-        let mut a_deck = Transport::for_performance();
-        let mut b_deck = Transport::for_performance();
+        let mut a_deck = Transport::for_performance(Side::A);
+        let mut b_deck = Transport::for_performance(Side::B);
         a_deck.set_eq(EqBand::Low, -6.0);
         a_deck.start_player(&mixer, &a);
         b_deck.start_player(&mixer, &b);
@@ -3096,7 +3180,7 @@ mod tests {
         samples[1] = -0.4;
         let audio = PreviewAudio::new(samples, nz!(2), rate);
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_echo_preparation(None, Some(120.0));
         deck.set_echo_division(EchoDivision::Half);
         deck.set_effect_mix(0.25);
@@ -3126,7 +3210,7 @@ mod tests {
         let mut input = vec![0.0; 12_000];
         input[..2].fill(0.8);
         let audio = PreviewAudio::new(input, nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_echo_preparation(None, Some(120.0));
         deck.set_echo_division(EchoDivision::Half);
         deck.set_effect_kind(EffectKind::PingPong);
@@ -3154,7 +3238,7 @@ mod tests {
         let mut input = vec![0.0; 6_000];
         input[0] = 0.8;
         let audio = PreviewAudio::new(input, nz!(1), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_echo_preparation(None, Some(120.0));
         deck.set_echo_division(EchoDivision::Half);
         deck.set_effect_kind(EffectKind::PingPong);
@@ -3173,7 +3257,7 @@ mod tests {
         let rate = nz!(8_000);
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
         let audio = PreviewAudio::new([0.8, -0.4].repeat(8_000), nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         let anchor = crate::GridAnchor {
             start_us: 125_000,
             bpm: 120.0,
@@ -3213,7 +3297,7 @@ mod tests {
         input[0] = 0.8;
         input[1_600] = 0.6;
         let audio = PreviewAudio::new(input, nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_echo_preparation(None, Some(120.0));
         deck.set_effect_kind(EffectKind::Flanger);
         deck.set_effect_mix(1.0);
@@ -3252,7 +3336,7 @@ mod tests {
             })
             .collect();
         let audio = PreviewAudio::new(input, nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_color_kind(ColorKind::Crush);
         deck.set_filter(-1.0);
         deck.start_player(&mixer, &audio);
@@ -3291,7 +3375,7 @@ mod tests {
             })
             .collect();
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_echo_preparation(
             Some(Arc::new(TrackPreparation {
                 grid,
@@ -3320,11 +3404,11 @@ mod tests {
         let rate = nz!(8_000);
         let (mixer, mix) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.8; 4_000], nz!(1), rate);
-        let mut known_tempo = Transport::for_performance();
+        let mut known_tempo = Transport::for_performance(Side::A);
         known_tempo.set_echo_preparation(None, Some(120.0));
         known_tempo.set_effect_mix(1.0);
         known_tempo.start_player(&mixer, &audio);
-        let mut unknown_tempo = Transport::for_performance();
+        let mut unknown_tempo = Transport::for_performance(Side::A);
         unknown_tempo.set_effect_enabled(true);
         unknown_tempo.set_effect_mix(1.0);
         unknown_tempo.start_player(&mixer, &audio);
@@ -3340,7 +3424,7 @@ mod tests {
         input[1] = -0.4;
         input[16_000] = 0.8;
         let audio = PreviewAudio::new(input, nz!(2), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_effect_kind(EffectKind::Reverb);
         deck.set_effect_enabled(true);
         deck.set_effect_mix(1.0);
@@ -3369,7 +3453,7 @@ mod tests {
         let rate = nz!(8_000);
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.4; 8_000], nz!(1), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         let range = LoopFrames { start: 0, end: 720 };
         deck.loop_frames = Some(range);
         deck.set_echo_preparation(None, Some(120.0));
@@ -3402,7 +3486,7 @@ mod tests {
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
         let mut output = AudioOutput::with_test_mixer(mixer.clone());
         let audio = PreviewAudio::new(vec![0.4; 8_000], nz!(1), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.start_player(&mixer, &audio);
         deck.toggle_echo_out();
         assert!(mix.by_ref().nth(2_200).unwrap() < 0.3);
@@ -3420,7 +3504,7 @@ mod tests {
         let rate = nz!(8_000);
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.4; 1_200], nz!(1), rate);
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.start_player(&mixer, &audio);
         mix.by_ref().take(200).for_each(drop);
         deck.toggle_echo_out();
@@ -3456,8 +3540,8 @@ mod tests {
         let b = tone(100.0);
         let peak = Arc::new(meter::Peak::default());
         let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
-        let mut a_deck = Transport::for_performance();
-        let mut b_deck = Transport::for_performance();
+        let mut a_deck = Transport::for_performance(Side::A);
+        let mut b_deck = Transport::for_performance(Side::B);
         b_deck.set_volume(0.0);
         a_deck.start_player(&mixer, &a);
         b_deck.start_player(&mixer, &b);
@@ -3503,7 +3587,7 @@ mod tests {
 
     #[test]
     fn resetting_a_deck_retires_peaks_from_the_old_playback_source() {
-        let mut deck = Transport::for_performance();
+        let mut deck = Transport::for_performance(Side::A);
         deck.set_eq(EqBand::Low, -8.0);
         deck.set_filter(0.3);
         let mut retired = meter::PeakCapture::new(deck.peak.clone(), 48_000, 2);
@@ -3576,8 +3660,8 @@ mod tests {
             nz!(2),
             rate,
         );
-        let mut a = Transport::for_performance();
-        let mut b = Transport::for_performance();
+        let mut a = Transport::for_performance(Side::A);
+        let mut b = Transport::for_performance(Side::B);
         a.start_player(&mixer, &audio);
         b.start_player(&mixer, &audio);
 
@@ -3724,7 +3808,7 @@ mod tests {
         let (_, decks, mut routed, _) =
             headphones::mix(nz!(4), rate, Arc::default(), controls).unwrap();
         let audio = PreviewAudio::new([0.5, -0.25].repeat(256), nz!(2), rate);
-        let mut transport = Transport::for_performance();
+        let mut transport = Transport::for_performance(Side::A);
         transport.set_volume(0.5);
         transport.toggle_cue();
         let cue = transport.cue.clone().unwrap();
@@ -3740,10 +3824,52 @@ mod tests {
     }
 
     #[test]
+    fn two_deck_external_route_rejects_extra_decks_and_unassigned_master_sources() {
+        let rate = nz!(11_025);
+        let (mut output, mut routed) =
+            AudioOutput::with_test_external(OutputRoute::ExternalTwo, nz!(8), rate).unwrap();
+        let audio = PreviewAudio::new(vec![0.25; 256], nz!(1), nz!(8_000));
+
+        let mut deck_c = Transport::for_performance(Side::C);
+        let mut deck_d = Transport::for_performance(Side::D);
+        for extra in [&mut deck_c, &mut deck_d] {
+            assert!(extra.launch(30, &audio, &mut output).is_err());
+            assert_eq!(extra.frame(), 0);
+            assert!(!extra.is_playing());
+        }
+        assert!(output.sampler_mixer().is_err());
+        assert!(output.recording_rate().is_err());
+        let (capture, _, _) = recording::capture();
+        assert!(output.start_recording(capture).is_err());
+
+        let mut preview = Transport::default();
+        let mut deck_b = Transport::for_performance(Side::B);
+        let b_audio = PreviewAudio::new([-0.125, 0.375].repeat(256), nz!(2), rate);
+        preview.toggle(&audio, &mut output).unwrap();
+        let mut next_frame = || std::array::from_fn::<_, 8, _>(|_| routed.next().unwrap());
+        assert_eq!(next_frame(), [0.25, 0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        deck_b.toggle(&b_audio, &mut output).unwrap();
+        for _ in 0..128 {
+            assert_eq!(
+                next_frame(),
+                [0.25, 0.25, -0.125, 0.375, 0.0, 0.0, 0.0, 0.0]
+            );
+        }
+    }
+
+    #[test]
+    fn external_routes_require_enough_output_channels() {
+        let rate = nz!(8_000);
+        assert!(AudioOutput::with_test_external(OutputRoute::ExternalTwo, nz!(3), rate).is_err());
+        assert!(AudioOutput::with_test_external(OutputRoute::ExternalFour, nz!(7), rate).is_err());
+    }
+
+    #[test]
     fn output_failure_retains_preferences_and_the_transport_position() {
         let (sender, receiver) = mpsc::channel();
         let preferences = OutputPreferences {
             buffer: OutputBuffer::Frames512,
+            route: OutputRoute::ExternalFour,
             ..OutputPreferences::default()
         };
         let mut output = AudioOutput {
