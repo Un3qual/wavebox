@@ -578,3 +578,49 @@ fn interrupted_resync_recovers_the_exact_reviewed_player_generation() -> Result<
     assert!(!root.join(STATE).join(CLEANUP).exists());
     Ok(())
 }
+
+#[test]
+fn recovery_restores_or_commits_the_settings_with_their_library() -> Result<(), Box<dyn Error>> {
+    let player = "MYSETTING.DAT";
+    let optional = baken_export::settings::OPTIONAL;
+    for (stop, expected) in [(Stop::Installed, "original"), (Stop::Committed, "edited")] {
+        let volume = tempfile::tempdir()?;
+        let root = volume.path();
+        publish_managed_export(root, "PIONEER", |stage| {
+            build(stage, "PIONEER", "original")?;
+            fs::write(stage.join("PIONEER").join(player), "original")?;
+            fs::write(stage.join("PIONEER").join(optional), "keep")?;
+            Ok(())
+        })?;
+        let target = super::SyncTarget::inspect(root, false)?;
+        let audio = target.previous_audio().cloned().ok_or("missing audio")?;
+        let error = target
+            .publish_with_checkpoint(
+                audio,
+                |stage| {
+                    fs::create_dir(stage.join("Contents"))?;
+                    fs::create_dir(stage.join("PIONEER"))?;
+                    fs::write(stage.join("PIONEER/legacy"), "edited")?;
+                    fs::write(stage.join("PIONEER/modern"), "edited")?;
+                    fs::write(stage.join("PIONEER").join(player), "edited")?;
+                    Ok(())
+                },
+                |boundary| {
+                    if boundary == stop {
+                        Err(io::Error::other("interrupted"))
+                    } else {
+                        Ok(())
+                    }
+                },
+            )
+            .unwrap_err();
+        assert_eq!(error.to_string(), "interrupted");
+        recover_managed_export(root)?;
+        recover_managed_export(root)?;
+        let library = root.join("PIONEER");
+        assert_eq!(fs::read_to_string(library.join("legacy"))?, expected);
+        assert_eq!(fs::read_to_string(library.join(player))?, expected);
+        assert_eq!(fs::read_to_string(library.join(optional))?, "keep");
+    }
+    Ok(())
+}

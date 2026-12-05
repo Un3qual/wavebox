@@ -414,8 +414,23 @@ fn publish(
                 &previous.library,
             )?;
         }
+        let retained_settings = if let Some(previous) = &previous {
+            player::preserve_settings(
+                &destination.root.join(library_dir),
+                &stage_library,
+                &previous.library,
+            )?
+        } else {
+            Tree::new()
+        };
         let library = read_tree(&stage_library, true)?
             .ok_or_else(|| conflict(&candidate, "missing staged library"))?;
+        if retained_settings
+            .iter()
+            .any(|(path, digest)| library.get(path) != Some(digest))
+        {
+            return Err(conflict(&stage_library, "My Settings changed during staging").into());
+        }
         if audio_ignores_sidecars
             && !adoption
             && let Some(previous) = &previous

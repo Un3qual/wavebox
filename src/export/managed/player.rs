@@ -5,6 +5,7 @@ use std::{
     path::Path,
 };
 
+use baken_export::settings::{OPTIONAL, REQUIRED, validate};
 use rbox::{
     DeviceLibrary, OneLibrary, Track,
     anlz::{Anlz, CueType},
@@ -54,6 +55,13 @@ fn sidecar(path: &Path, digest: &Option<[u8; 32]>) -> bool {
             })
 }
 
+fn settings_path(path: &Path) -> bool {
+    REQUIRED
+        .into_iter()
+        .chain([OPTIONAL])
+        .any(|name| path == Path::new(name))
+}
+
 /// Validate changes before a catalog sync can accept a new exact live snapshot.
 pub(super) fn changed(
     root: &Path,
@@ -63,7 +71,7 @@ pub(super) fn changed(
 ) -> io::Result<Changes> {
     let mut changes = Changes::default();
     for (path, old) in expected {
-        if live.contains_key(path) || sidecar(path, old) {
+        if live.contains_key(path) || sidecar(path, old) || (old.is_some() && settings_path(path)) {
             continue;
         }
         return Err(conflict(root.join(path), "managed library path is missing"));
@@ -74,6 +82,11 @@ pub(super) fn changed(
             continue;
         }
         if sidecar(path, found) && old.is_none_or(|old| old.is_some() == found.is_some()) {
+            continue;
+        }
+        if settings_path(path) && found.is_some() && old.is_none_or(Option::is_some) {
+            let file = root.join(path);
+            validate(&file).map_err(|error| conflict(file, error))?;
             continue;
         }
         if let (Some(Some(digest)), Some(live_digest)) = (old, found) {
@@ -206,6 +219,32 @@ pub(super) fn preserve(source: &Path, destination: &Path, tree: &Tree) -> io::Re
         }
     }
     Ok(())
+}
+
+pub(super) fn preserve_settings(source: &Path, stage: &Path, previous: &Tree) -> io::Result<Tree> {
+    let mut retained = Tree::new();
+    for (path, digest) in previous
+        .iter()
+        .filter(|(path, digest)| digest.is_some() && settings_path(path))
+    {
+        let to = stage.join(path);
+        if let Some(kind) = file_type(&to)? {
+            if !kind.is_file() {
+                return Err(conflict(to, "expected a settings file"));
+            }
+            // A selected profile already put its approved version here.
+            continue;
+        }
+        let from = source.join(path);
+        if !file_type(&from)?.is_some_and(|kind| kind.is_file()) {
+            return Err(conflict(from, "settings file changed since preview"));
+        }
+        let mut input = File::open(&from)?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(to)?;
+        io::copy(&mut input, &mut output)?;
+        retained.insert(path.clone(), *digest);
+    }
+    Ok(retained)
 }
 
 pub(super) fn verify_sidecars(previous: &Tree, next: &Tree) -> bool {

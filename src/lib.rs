@@ -64,7 +64,10 @@ pub use catalog::{
     preview_usb_reconciliation,
 };
 
-pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
+pub use export::{
+    CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync,
+    preview_catalog_tree_sync_with_settings,
+};
 pub use export::{
     UsbMySettingsProfile, UsbPlayerSetting, UsbTempoRange, export_catalog_tree_with_settings,
 };

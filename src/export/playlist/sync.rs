@@ -11,8 +11,8 @@ use super::super::managed::{
     adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
 };
 use super::{
-    CatalogExportSelection, ExportTree, Result, SourceTrack, copy_media, invalid, read_media,
-    transfer_path,
+    CatalogExportSelection, ExportTree, Result, SourceTrack, UsbMySettingsProfile, copy_media,
+    invalid, read_media, transfer_path,
 };
 
 /// Audio changes for a managed sync. Both libraries are rebuilt from the selected playlist.
@@ -36,6 +36,7 @@ pub struct CatalogSyncPlan {
     inventory: Tree,
     changes: CatalogSyncChanges,
     free_bytes: Option<u64>,
+    settings: Option<UsbMySettingsProfile>,
 }
 
 /// The exact USB and selected playlists reviewed for adoption.
@@ -161,6 +162,13 @@ impl CatalogSyncPlan {
         self.free_bytes
     }
 
+    /// Number of files the selected My Settings profile will install.
+    pub fn settings_file_count(&self) -> usize {
+        self.settings
+            .as_ref()
+            .map_or(0, UsbMySettingsProfile::file_count)
+    }
+
     /// Playlists whose tracks and preparation will be published to both formats.
     pub fn playlists(&self) -> Vec<UsbPlaylistInventory> {
         self.tree
@@ -219,6 +227,20 @@ pub fn preview_catalog_tree_sync(
         SyncTarget::inspect(destination, hfs_plus)?,
         true,
     )
+}
+
+/// Preview a managed sync with a captured My Settings profile. Settings files
+/// outside the selected profile are kept from the destination.
+pub fn preview_catalog_tree_sync_with_settings(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    destination: &Path,
+    hfs_plus: bool,
+    settings: &UsbMySettingsProfile,
+) -> Result<CatalogSyncPlan> {
+    let mut plan = preview_catalog_tree_sync(catalog, selection, destination, hfs_plus)?;
+    plan.settings = Some(settings.clone());
+    Ok(plan)
 }
 
 fn preview(
@@ -285,6 +307,7 @@ fn preview(
         inventory,
         changes,
         free_bytes,
+        settings: None,
     })
 }
 
@@ -304,6 +327,7 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
         audio,
         inventory,
         changes,
+        settings,
         ..
     } = plan;
     verify_transfer_space(target.path(), changes.bytes_to_copy)?;
@@ -341,7 +365,11 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
                 }
             };
             Ok((path, file))
-        })
+        })?;
+        if let Some(settings) = settings {
+            settings.stage(&stage.join(library_dir))?;
+        }
+        Ok(())
     };
     match backup {
         Some(backup) => backup.publish(inventory, build),

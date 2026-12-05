@@ -37,7 +37,7 @@ mod sync;
 pub use sync::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use sync::{
     CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, preview_catalog_tree_sync,
-    sync_catalog_playlist,
+    preview_catalog_tree_sync_with_settings, sync_catalog_playlist,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

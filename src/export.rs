@@ -23,7 +23,7 @@ pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption
 pub use playlist::{
     CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,
     export_catalog_tree, export_catalog_tree_with_settings, preview_catalog_sync,
-    preview_catalog_tree_sync, sync_catalog_playlist,
+    preview_catalog_tree_sync, preview_catalog_tree_sync_with_settings, sync_catalog_playlist,
 };
 
 /// One catalog playlist or all playlists below a source-specific folder.

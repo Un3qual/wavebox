@@ -215,3 +215,68 @@ fn edited_player_settings_round_trip_without_changing_other_bytes_or_source_file
     );
     Ok(())
 }
+
+#[test]
+fn managed_sync_installs_captured_profile_and_keeps_settings_on_resync() -> Result<()> {
+    use wavebox::{
+        UsbPlayerSetting, preview_catalog_tree_sync, preview_catalog_tree_sync_with_settings,
+        sync_catalog_playlist,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source");
+    profile_files(&source)?;
+    fs::write(source.join(OPTIONAL), settings_file(OPTIONAL))?;
+    let original = UsbMySettingsProfile::load(&source)?;
+    fs::remove_file(source.join(OPTIONAL))?;
+    let mut replacement = UsbMySettingsProfile::load(&source)?;
+    replacement.set_player_setting(UsbPlayerSetting::AutoCue(true));
+    let catalog = dir.path().join("catalog.sqlite");
+    let track = dir.path().join("Track.wav");
+    audio(&track)?;
+    let id = create_native_playlist(&catalog, "Settings demo")?;
+    add_local_audio(&catalog, id, &[track])?;
+    let selection = [CatalogExportSelection::Playlist(id)];
+
+    for (hfs, name) in [(false, "visible"), (true, "hidden")] {
+        let destination = dir.path().join(name);
+        fs::create_dir(&destination)?;
+        let plan = preview_catalog_tree_sync_with_settings(
+            &catalog,
+            &selection,
+            &destination,
+            hfs,
+            &original,
+        )?;
+        assert_eq!(plan.settings_file_count(), 4);
+        assert_eq!(fs::read_dir(&destination)?.count(), 0);
+        sync_catalog_playlist(plan)?;
+
+        let library = destination.join(if hfs { ".PIONEER" } else { "PIONEER" });
+        let stale_plan = preview_catalog_tree_sync(&catalog, &selection, &destination, hfs)?;
+        let mut device_settings = settings_file(OPTIONAL);
+        device_settings[20] = 0xa7; // Change an opaque header byte outside the checksum.
+        fs::write(library.join(OPTIONAL), &device_settings)?;
+        assert!(sync_catalog_playlist(stale_plan).is_err());
+
+        let plan = preview_catalog_tree_sync_with_settings(
+            &catalog,
+            &selection,
+            &destination,
+            hfs,
+            &replacement,
+        )?;
+        assert_eq!(plan.settings_file_count(), 3);
+        sync_catalog_playlist(plan)?;
+        let plan = preview_catalog_tree_sync(&catalog, &selection, &destination, hfs)?;
+        assert_eq!(plan.settings_file_count(), 0);
+        sync_catalog_playlist(plan)?;
+
+        let installed = UsbMySettingsProfile::load(&library)?;
+        assert!(installed.player_setting_is(UsbPlayerSetting::AutoCue(true)));
+        assert_eq!(fs::read(library.join(OPTIONAL))?, device_settings);
+        assert!(library.join("rekordbox/export.pdb").is_file());
+        assert!(library.join("rekordbox/exportLibrary.db").is_file());
+    }
+    Ok(())
+}

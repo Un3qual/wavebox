@@ -94,7 +94,7 @@ impl UsbMySettingsProfile {
             .any(|(name, bytes)| *name == PLAYER_FILE && bytes[offset] == value)
     }
 
-    /// Edit one player setting in the captured profile used for fresh packages.
+    /// Edit one player setting in the captured profile used for exports.
     pub fn set_player_setting(&mut self, setting: UsbPlayerSetting) {
         let Some((_, bytes)) = self.files.iter_mut().find(|(name, _)| *name == PLAYER_FILE) else {
             return;
