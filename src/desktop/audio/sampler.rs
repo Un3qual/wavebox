@@ -9,7 +9,7 @@ use rodio::{
 
 use crate::catalog::sampler::{PlaybackMode, SampleRegion};
 
-use super::{AudioOutput, AudioResult};
+use super::{AudioOutput, AudioResult, PreviewAudio};
 
 const MAX_SECONDS: u32 = 10;
 const MAX_SAMPLES: usize = 1_000_000;
@@ -67,6 +67,12 @@ pub(in crate::desktop) fn decode(
         return Err("No audio frames in sample".into());
     }
     Ok(SamplesBuffer::new(channels, rate, samples))
+}
+
+pub(in crate::desktop) fn scratch_audio(clip: SamplesBuffer) -> PreviewAudio {
+    let channels = clip.channels();
+    let rate = clip.sample_rate();
+    PreviewAudio::new(clip.collect(), channels, rate)
 }
 
 pub(in crate::desktop) fn play(

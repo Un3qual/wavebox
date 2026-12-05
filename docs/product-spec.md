@@ -142,6 +142,7 @@ The priority is local library management, set preparation, USB and SD export, an
 
 - The sampler records one bar of pad taps, quantizes the sequence to 16 steps, and loops through the master mixer and recording path. Four catalog slots keep patterns. [Sampler sequencer](superpowers/plans/2026-12-04-wavebox-sampler-sequences-and-device-controls.md#performance)
 - Sampler banks support One-shot, Gate, and Loop playback. An active loop on the selected deck can be captured to a bank. [Sampler playback](superpowers/plans/2026-12-04-wavebox-native-parity-workflows.md#sampler)
+- Sample Scratch loads an assigned pad or captured clip into the selected idle deck, with its waveform and Vinyl controls.
 - The mixer offers beat-synced Trans and Flanger. Both follow the deck’s beatgrid or its track BPM when the grid is empty. [Additional Beat FX](superpowers/plans/2026-12-04-wavebox-native-parity-workflows.md#beat-fx)
 - The mixer adds beat-synced stereo Ping-Pong and a selectable per-deck Crush control. [Mixer effects](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#mixer-effects)
 - Rehearsal and live linked starts support selectable deck pairs. A live link arms the incoming deck while the outgoing deck continues to play. [Live transitions](superpowers/plans/2026-12-04-wavebox-native-parity-workflows.md#linked-deck-starts)

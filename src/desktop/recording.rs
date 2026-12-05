@@ -85,7 +85,7 @@ impl Session {
                 deck: char::from(b'A' + index as u8),
                 track_id: match track.id {
                     TrackId::Catalog(id) => Some(id),
-                    TrackId::Fixture(_) => None,
+                    TrackId::Fixture(_) | TrackId::Sample(_) => None,
                 },
                 title: track.title.clone(),
                 artist: track.artist.clone(),

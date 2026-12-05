@@ -606,7 +606,7 @@ impl PreviewDeck {
             .selected_positions()
             .filter_map(|position| match self.browser.tracks[position].id {
                 TrackId::Catalog(track_id) => Some(PlaylistEntrySelection { position, track_id }),
-                TrackId::Fixture(_) => None,
+                TrackId::Fixture(_) | TrackId::Sample(_) => None,
             })
             .collect()
     }

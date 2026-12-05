@@ -241,12 +241,14 @@ struct TrackRow {
 enum TrackId {
     Fixture(i64),
     Catalog(i64),
+    Sample(u64),
 }
 
 #[derive(Clone)]
 enum Media {
     Fixture(u16),
     Local(PathBuf),
+    Sample,
     Unavailable {
         reason: &'static str,
         location: String,
@@ -783,6 +785,7 @@ impl PreviewDeck {
                 let audio = PreviewAudio::fixture(*tone);
                 self.accept_loaded(track, audio, None, None, cx);
             }
+            Media::Sample => self.error = Some("Load samples from the sampler".into()),
             Media::Unavailable { reason, location } => {
                 self.error = Some(if location.is_empty() {
                     (*reason).to_owned()
@@ -803,7 +806,7 @@ impl PreviewDeck {
                                 TrackId::Catalog(id) => {
                                     catalog_track_preparation(&catalog, id).map(Some)
                                 }
-                                TrackId::Fixture(_) => Ok(None),
+                                TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
                             };
                             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, preparation))
                         })

@@ -17,11 +17,12 @@ use super::{
         ACCENT, LINE, MUTED, Media, SELECTED, WARNING, WELL,
         audio::{
             AudioOutput,
-            sampler::{decode, play},
+            sampler::{decode, play, scratch_audio},
         },
         style::ControlHint,
+        wave_pointer::WaveDeck,
     },
-    Fader, PreviewDeck, TrackId, TrackRow, header_button,
+    Fader, PendingLoad, Performance, PreviewDeck, Side, TrackId, TrackRow, header_button,
 };
 
 struct Assignment {
@@ -116,6 +117,7 @@ pub(super) struct Sampler {
     bank: usize,
     bank_generation: usize,
     bank_task: Option<Task<()>>,
+    next_sample_id: u64,
     sequence: sequence::Sequencer,
     level: f32,
     pub(super) open: bool,
@@ -131,6 +133,7 @@ impl Default for Sampler {
             bank: 0,
             bank_generation: 0,
             bank_task: None,
+            next_sample_id: 0,
             sequence: sequence::Sequencer::default(),
             level: 0.5,
             open: false,
@@ -228,7 +231,88 @@ impl Sampler {
     }
 }
 
+impl TrackRow {
+    fn sample(id: u64, title: &str) -> Self {
+        Self {
+            id: TrackId::Sample(id),
+            title: format!("{title} · Sample"),
+            artist: None,
+            album: None,
+            genre: None,
+            comment: None,
+            rating: None,
+            color: None,
+            my_tags: Vec::new(),
+            artwork: None,
+            bpm: None,
+            source_bpm: None,
+            key: None,
+            date_added: None,
+            media: Media::Sample,
+        }
+    }
+}
+
+impl Performance {
+    fn scratch_clip(&self, side: Side, index: usize) -> Option<(&str, &SamplesBuffer)> {
+        let channel = &self.channels[side as usize];
+        if !self.active
+            || !self.layout.enables(side)
+            || channel.load.is_some()
+            || channel.transport.is_playing()
+        {
+            return None;
+        }
+        let pad = self.sampler.pads.get(index)?;
+        if !self.sampler.restored || pad.busy {
+            return None;
+        }
+        let assignment = pad.assignment.as_ref()?;
+        Some((&assignment.title, assignment.clip.as_ref().ok()?))
+    }
+}
+
 impl PreviewDeck {
+    fn load_sample_scratch(&mut self, side: Side, index: usize, cx: &mut Context<Self>) {
+        let Some((title, clip)) = self.performance.scratch_clip(side, index) else {
+            return;
+        };
+        let track = TrackRow::sample(self.performance.sampler.next_sample_id, title);
+        let clip = clip.clone();
+        let next_id = &mut self.performance.sampler.next_sample_id;
+        *next_id = next_id.wrapping_add(1);
+
+        self.performance.handoff_automix();
+        self.finish_wave_for(WaveDeck::Performance(side));
+        let id = track.id;
+        let task = cx.spawn(async move |view, cx| {
+            let audio = cx
+                .background_executor()
+                .spawn(async move { scratch_audio(clip) })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                let channel = &mut deck.performance.channels[side as usize];
+                if channel.load.as_ref().is_none_or(|load| load.id != id) {
+                    return;
+                }
+                channel.load = None;
+                if deck.performance.active && deck.performance.layout.enables(side) {
+                    deck.accept_performance(side, track, audio, None, cx);
+                }
+                cx.notify();
+            });
+        });
+        let channel = &mut self.performance.channels[side as usize];
+        channel.error = None;
+        channel.load = Some(PendingLoad {
+            _task: task,
+            id,
+            preparation: None,
+            key: None,
+        });
+        cx.notify();
+    }
+
     fn toggle_sampler(&mut self, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
         sampler.open = !sampler.open;
@@ -508,6 +592,8 @@ impl PreviewDeck {
             .assignment
             .as_ref()
             .is_some_and(|assignment| assignment.clip.is_ok());
+        let target = self.performance.target;
+        let scratch_ready = self.performance.scratch_clip(target, index).is_some();
         let name = match &pad.assignment {
             _ if pad.busy => "Loading…",
             Some(assignment) => assignment.title.as_str(),
@@ -638,6 +724,14 @@ impl PreviewDeck {
                         cx,
                     )),
             )
+            .child(div().flex().child(pad_button(
+                ("sample-scratch", index),
+                format!("Scratch → {}", target.label()),
+                "Load this sample into the selected idle deck and enable Vinyl mode",
+                scratch_ready,
+                move |deck, cx| deck.load_sample_scratch(target, index, cx),
+                cx,
+            )))
     }
 }
 
@@ -657,7 +751,7 @@ const CLEAR_IDS: [&str; PAD_COUNT] = [
 
 fn pad_button(
     id: impl Into<gpui::ElementId>,
-    label: &'static str,
+    label: impl Into<gpui::SharedString>,
     hint: &'static str,
     enabled: bool,
     on_click: impl Fn(&mut PreviewDeck, &mut Context<PreviewDeck>) + 'static,
@@ -678,6 +772,141 @@ fn pad_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::audio::WaveMotion;
+
+    #[test]
+    fn scratch_load_uses_the_captured_region_with_independent_deck_transport() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("source.wav");
+        let mut writer = hound::WavWriter::create(
+            &path,
+            hound::WavSpec {
+                channels: 2,
+                sample_rate: 8_000,
+                bits_per_sample: 32,
+                sample_format: hound::SampleFormat::Float,
+            },
+        )
+        .unwrap();
+        for frame in 0..8_000 {
+            let sample = if (1_000..5_000).contains(&frame) {
+                (frame - 1_000) as f32 / 8_000.0 + 0.25
+            } else {
+                0.875
+            };
+            writer.write_sample(sample).unwrap();
+            writer.write_sample(-sample).unwrap();
+        }
+        writer.finalize().unwrap();
+
+        let mut performance = Performance {
+            active: true,
+            target: Side::B,
+            ..Performance::default()
+        };
+        let side = performance.target;
+        performance.sampler.restored = true;
+        performance.sampler.pads[0].assignment = Some(Assignment {
+            title: "Source".into(),
+            mode: PlaybackMode::Loop,
+            clip: decode(
+                &path,
+                Some(SampleRegion {
+                    start_us: 125_000,
+                    end_us: 625_000,
+                }),
+            ),
+        });
+        let (title, clip) = performance.scratch_clip(side, 0).unwrap();
+        let track = TrackRow::sample(1, title);
+        let audio = scratch_audio(clip.clone());
+        assert!(performance.replace_track(side, track, audio, None));
+
+        assert!(performance.sampler.begin_bank_load(1).is_some());
+        assert!(performance.channels[0].loaded.is_none());
+        let channel = &mut performance.channels[side as usize];
+        let loaded = channel.loaded.as_ref().unwrap();
+        assert_eq!(loaded.audio.frames, 4_000);
+        assert_eq!(
+            loaded.audio.duration_at(loaded.audio.frames).as_millis(),
+            500
+        );
+        assert!(matches!(loaded.track.id, TrackId::Sample(1)));
+        assert!(loaded.preparation.is_none());
+        assert!(channel.vinyl);
+        assert_eq!(channel.transport.frame(), 0);
+        assert!(!channel.transport.is_playing());
+
+        let (mut output, mut master) =
+            AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
+        channel
+            .transport
+            .toggle(&loaded.audio, &mut output)
+            .unwrap();
+        assert_eq!(master.next(), Some(0.125));
+        assert_eq!(master.next(), Some(-0.125));
+
+        master.by_ref().take(3_998).for_each(drop);
+        channel
+            .transport
+            .begin_wave(&loaded.audio, &mut output, WaveMotion::Scratch, 2_000)
+            .unwrap();
+        channel.transport.move_wave(WaveMotion::Scratch, 800);
+        let motion: Vec<_> = master.by_ref().take(420).collect();
+        assert!(motion[100] > motion[300] && motion[300] > 0.0);
+        channel.transport.finish_wave();
+        assert!(channel.transport.is_playing());
+    }
+
+    #[test]
+    fn scratch_clip_rejects_unavailable_busy_and_playing_targets() {
+        let mut performance = Performance {
+            active: true,
+            ..Performance::default()
+        };
+        performance.sampler.restored = true;
+        assert!(performance.scratch_clip(Side::A, 0).is_none());
+        performance.sampler.pads[0].assignment = Some(Assignment {
+            title: "Unavailable".into(),
+            mode: PlaybackMode::OneShot,
+            clip: Err("Missing file".into()),
+        });
+        assert!(performance.scratch_clip(Side::A, 0).is_none());
+        let clip = SamplesBuffer::new(rodio::nz!(2), rodio::nz!(8_000), [0.25; 240]);
+        performance.sampler.pads[0]
+            .assignment
+            .as_mut()
+            .unwrap()
+            .clip = Ok(clip.clone());
+        assert!(performance.scratch_clip(Side::C, 0).is_none());
+        performance.sampler.pads[0].busy = true;
+        assert!(performance.scratch_clip(Side::A, 0).is_none());
+        performance.sampler.pads[0].busy = false;
+        assert!(performance.scratch_clip(Side::A, 0).is_some());
+        performance.channels[0].load = Some(PendingLoad {
+            _task: Task::ready(()),
+            id: TrackId::Fixture(7),
+            preparation: None,
+            key: None,
+        });
+        assert!(performance.scratch_clip(Side::A, 0).is_none());
+        performance.channels[0].load = None;
+
+        let track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
+        let id = track.id;
+        assert!(performance.replace_track(Side::A, track, scratch_audio(clip), None));
+        let (mut output, _master) =
+            AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
+        let channel = &mut performance.channels[0];
+        channel
+            .transport
+            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .unwrap();
+        assert!(performance.scratch_clip(Side::A, 0).is_none());
+        let channel = &performance.channels[0];
+        assert!(channel.transport.is_playing());
+        assert!(channel.loaded.as_ref().unwrap().track.id == id);
+    }
 
     #[test]
     fn releasing_gates_preserves_looping_pads_and_switching_banks_stops_them() {

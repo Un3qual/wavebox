@@ -408,6 +408,7 @@ impl Performance {
         }
         let channel = &mut self.channels[side as usize];
         channel.transport.reset();
+        channel.vinyl |= matches!(track.id, TrackId::Sample(_));
         channel.slice_hold = None;
         channel.level = Level::default();
         channel.selected_loop = 0;
@@ -724,6 +725,7 @@ impl PreviewDeck {
                 let audio = PreviewAudio::fixture(*tone);
                 self.accept_performance(side, track, audio, None, cx);
             }
+            Media::Sample => channel.error = Some("Load samples from the sampler".into()),
             Media::Unavailable { reason, location } => {
                 channel.error = Some(format!("{reason} · {location}"));
             }
@@ -741,7 +743,7 @@ impl PreviewDeck {
                                 TrackId::Catalog(id) => {
                                     catalog_track_preparation(&catalog, id).map(Some)
                                 }
-                                TrackId::Fixture(_) => Ok(None),
+                                TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
                             };
                             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((audio, prep))
                         })
