@@ -10,9 +10,13 @@ use std::{
 use rodio::{
     ChannelCount, SampleRate, Source,
     conversions::{ChannelCountConverter, SampleRateConverter},
-    cpal::{BufferSize, Device, traits::DeviceTrait},
     mixer::{Mixer, MixerSource, mixer},
     nz,
+};
+
+#[cfg(not(target_os = "macos"))]
+use rodio::{
+    cpal::{BufferSize, Device, traits::DeviceTrait},
     stream::{DeviceSinkBuilder, MixerDeviceSink, supported_output_configs},
 };
 
@@ -27,6 +31,7 @@ const FOUR_CHANNELS: ChannelCount = nz!(4);
 const NO_HEADPHONE_FORMAT: &str =
     "This device has no usable output configuration with four or more channels";
 
+#[cfg(not(target_os = "macos"))]
 pub(super) fn open_stream(
     device: Device,
     requested_buffer: BufferSize,

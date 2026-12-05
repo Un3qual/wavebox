@@ -8,10 +8,14 @@ mod eq;
 mod filter;
 mod headphones;
 mod key_lock;
+#[cfg(target_os = "macos")]
+mod link_clock;
 mod meter;
 pub(super) mod recording;
 mod reverb;
 pub(super) mod sampler;
+#[cfg(target_os = "macos")]
+mod timed_output;
 
 use std::{
     error::Error,
@@ -26,13 +30,10 @@ use std::{
     time::Duration,
 };
 
-use rodio::{
-    Decoder, Player, Source,
-    cpal::BufferSize,
-    mixer::Mixer,
-    nz,
-    stream::{DeviceSinkBuilder, MixerDeviceSink},
-};
+use rodio::{Decoder, Player, Source, cpal::BufferSize, mixer::Mixer, nz};
+
+#[cfg(not(target_os = "macos"))]
+use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 
 use crate::{
     CensorEffect, CensorRegion, TrackPreparation,
@@ -41,8 +42,8 @@ use crate::{
 
 use super::waveform::Waveform;
 
-use beat_sync::{BeatFollower, BeatLink, SyncInbox};
-pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
+use beat_sync::{BeatFollower, SyncInbox};
+pub(super) use beat_sync::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 use censor::{CensorFrames, CensorInbox};
 pub(super) use device::{OutputBuffer, OutputDevices, OutputPreferences, buffer_label};
 pub(super) use echo::{EchoDivision, EffectKind};
@@ -52,6 +53,8 @@ pub(super) use filter::ColorKind;
 pub(super) use headphones::HeadphoneMix;
 use headphones::{DeckCue, DeckOutput, DeckSource};
 use key_lock::{KeyLock, StretchInput, StretchRead};
+#[cfg(target_os = "macos")]
+pub(super) use link_clock::LinkStatus;
 use meter::{Peak, metered_mixer};
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -904,7 +907,11 @@ pub(super) struct ActiveOutput {
 }
 
 struct OutputStream {
-    sink: MixerDeviceSink,
+    #[cfg(target_os = "macos")]
+    _sink: timed_output::OutputSink,
+    #[cfg(not(target_os = "macos"))]
+    _sink: MixerDeviceSink,
+    rate: NonZeroU32,
     mixer: Mixer,
     decks: Option<DeckOutput>,
     description: ActiveOutput,
@@ -917,6 +924,8 @@ pub(super) struct AudioOutput {
     stream: Option<OutputStream>,
     preferences: OutputPreferences,
     headphones: Arc<HeadphoneMix>,
+    #[cfg(target_os = "macos")]
+    link_clock: Arc<link_clock::LinkClock>,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
     record_port: Option<mpsc::SyncSender<recording::Capture>>,
@@ -990,6 +999,10 @@ impl AudioOutput {
     pub fn prepare(&self, preferences: OutputPreferences) -> AudioResult<Self> {
         let mut output =
             Self::with_preferences(preferences).with_headphone_controls(self.headphones.clone());
+        #[cfg(target_os = "macos")]
+        {
+            output.link_clock = self.link_clock.clone();
+        }
         output.open_stream()?;
         Ok(output)
     }
@@ -1009,6 +1022,26 @@ impl AudioOutput {
             })
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn link_status(&self) -> Option<LinkStatus> {
+        self.link_clock.status()
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn enable_link(&mut self, enabled: bool) -> AudioResult<()> {
+        if enabled {
+            // A running callback is required before a deck can follow Link.
+            self.mixer()?;
+        }
+        self.link_clock.enable(enabled);
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn publish_link_tempo(&self, bpm: f64) {
+        self.link_clock.set_tempo(bpm);
+    }
+
     fn open_stream(&mut self) -> AudioResult<()> {
         let (device, using_default_fallback) = self
             .preferences
@@ -1024,6 +1057,15 @@ impl AudioOutput {
         let name = device::device_name(&device);
         let (sender, errors) = mpsc::sync_channel(1);
         let buffer = self.preferences.buffer.setting();
+        #[cfg(target_os = "macos")]
+        let sink = timed_output::OutputSink::open(
+            &device,
+            if headphone_pair { 4 } else { 1 },
+            buffer,
+            &self.link_clock,
+            &sender,
+        )?;
+        #[cfg(not(target_os = "macos"))]
         let mut sink = if headphone_pair {
             headphones::open_stream(device, buffer, sender)?
         } else {
@@ -1034,36 +1076,38 @@ impl AudioOutput {
                 .with_buffer_size(buffer)
                 .open_sink_or_fallback()?
         };
+        #[cfg(not(target_os = "macos"))]
         sink.log_on_drop(false);
-        let config = sink.config();
+        #[cfg(target_os = "macos")]
+        let (channels, rate, buffer, output) = (sink.channels, sink.rate, sink.buffer, &sink.mixer);
+        #[cfg(not(target_os = "macos"))]
+        let (channels, rate, buffer, output) = (
+            sink.config().channel_count(),
+            sink.config().sample_rate(),
+            *sink.config().buffer_size(),
+            sink.mixer(),
+        );
         let description = ActiveOutput {
             name,
-            buffer: *config.buffer_size(),
+            buffer,
             using_default_fallback,
             headphone_pair,
         };
         let (mixer, decks, recording) = if headphone_pair {
-            let (mixer, decks, source, recording) = headphones::mix(
-                config.channel_count(),
-                config.sample_rate(),
-                self.peak.clone(),
-                self.headphones.clone(),
-            )?;
-            sink.mixer().add(source);
+            let (mixer, decks, source, recording) =
+                headphones::mix(channels, rate, self.peak.clone(), self.headphones.clone())?;
+            output.add(source);
             (mixer, Some(decks), recording)
         } else {
-            let (mixer, mut measured) = metered_mixer(
-                config.channel_count(),
-                config.sample_rate(),
-                self.peak.clone(),
-            );
+            let (mixer, mut measured) = metered_mixer(channels, rate, self.peak.clone());
             let recording = measured.recording_port();
-            sink.mixer().add(measured);
+            output.add(measured);
             (mixer, None, recording)
         };
         self.record_port = Some(recording);
         self.stream = Some(OutputStream {
-            sink,
+            _sink: sink,
+            rate,
             mixer,
             decks,
             description,
@@ -1080,7 +1124,7 @@ impl AudioOutput {
         self.mixer()?;
         self.stream
             .as_ref()
-            .map(|stream| stream.sink.config().sample_rate().get())
+            .map(|stream| stream.rate.get())
             .ok_or_else(|| "Audio output unavailable".into())
     }
 
@@ -1097,6 +1141,8 @@ impl AudioOutput {
         self.errors = None;
         self.record_port = None;
         self.stream = None;
+        #[cfg(target_os = "macos")]
+        self.link_clock.enable(false);
         self.peak = Arc::default();
         Some(error)
     }

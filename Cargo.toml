@@ -10,7 +10,7 @@ default-run = "wavebox-export-fixture"
 members = ["crates/beat-grid"]
 
 [features]
-desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-foundation", "dep:rand", "rodio/playback", "beat-grid/neural"]
+desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-foundation", "dep:rand", "dep:rusty_link", "rodio/playback", "beat-grid/neural"]
 
 [[bin]]
 name = "wavebox"
@@ -46,6 +46,7 @@ zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6.2", optional = true }
 objc2-core-foundation = { version = "0.3.2", default-features = false, features = ["std", "CFString"], optional = true }
+rusty_link = { version = "=0.4.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }

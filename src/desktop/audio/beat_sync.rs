@@ -42,11 +42,63 @@ impl SyncInbox {
 
 #[derive(Clone)]
 pub(in crate::desktop) struct BeatLink {
-    master: Weak<PlaybackControl>,
-    master_grid: Arc<TrackPreparation>,
+    leader: Leader,
     follower_grid: Arc<TrackPreparation>,
-    master_frame_us: f64,
-    master_frames: usize,
+}
+
+#[derive(Clone)]
+enum Leader {
+    Deck {
+        control: Weak<PlaybackControl>,
+        grid: Arc<TrackPreparation>,
+        frame_us: f64,
+        frames: usize,
+    },
+    #[cfg(target_os = "macos")]
+    OutputLink,
+}
+
+struct ReferenceBeat {
+    progress: f64,
+    span_us: f64,
+    speed: f64,
+    epoch: usize,
+}
+
+impl Leader {
+    fn beat(&self) -> Option<ReferenceBeat> {
+        match self {
+            Self::Deck {
+                control,
+                grid,
+                frame_us,
+                frames,
+            } => {
+                let control = control.upgrade()?;
+                let phase = control.phase();
+                if control.command.load(Ordering::Acquire) != 0 || phase >= *frames as f64 {
+                    return None;
+                }
+                let beat = BeatPosition::at(&BeatGrid(&grid.grid), phase * frame_us)?;
+                Some(ReferenceBeat {
+                    progress: beat.progress,
+                    span_us: beat.span,
+                    speed: control.speed(),
+                    epoch: control.seek_epoch.load(Ordering::Relaxed),
+                })
+            }
+            #[cfg(target_os = "macos")]
+            Self::OutputLink => {
+                let frame = super::link_clock::link_frame()?;
+                Some(ReferenceBeat {
+                    progress: frame.beat.rem_euclid(1.0),
+                    span_us: frame.span_us,
+                    speed: 1.0,
+                    epoch: 0,
+                })
+            }
+        }
+    }
 }
 
 impl BeatLink {
@@ -58,16 +110,27 @@ impl BeatLink {
         master_frames: usize,
     ) -> Self {
         Self {
-            master: Arc::downgrade(master),
-            master_grid,
+            leader: Leader::Deck {
+                control: Arc::downgrade(master),
+                grid: master_grid,
+                frame_us: 1_000_000.0 / f64::from(master_rate),
+                frames: master_frames,
+            },
             follower_grid,
-            master_frame_us: 1_000_000.0 / f64::from(master_rate),
-            master_frames,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn output_link(follower_grid: Arc<TrackPreparation>) -> Self {
+        Self {
+            leader: Leader::OutputLink,
+            follower_grid,
         }
     }
 
     pub(super) fn points_to(&self, master: &Arc<PlaybackControl>) -> bool {
-        std::ptr::eq(self.master.as_ptr(), Arc::as_ptr(master))
+        matches!(&self.leader, Leader::Deck { control, .. }
+            if std::ptr::eq(control.as_ptr(), Arc::as_ptr(master)))
     }
 }
 
@@ -104,24 +167,16 @@ impl Follower {
         end: usize,
         looping: Option<LoopFrames>,
     ) -> Option<(f64, Option<f64>)> {
-        let master = self.link.master.upgrade()?;
-        let master_phase = master.phase();
-        if master.command.load(Ordering::Acquire) != 0
-            || master_phase >= self.link.master_frames as f64
-        {
+        let Some(lead) = self.link.leader.beat() else {
             self.realign = true;
             return None;
-        }
+        };
+        self.realign |= self.master_epoch != lead.epoch;
+        self.master_epoch = lead.epoch;
 
-        let epoch = master.seek_epoch.load(Ordering::Relaxed);
-        self.realign |= self.master_epoch != epoch;
-        self.master_epoch = epoch;
-
-        let master_grid = BeatGrid(&self.link.master_grid.grid);
         let follower_grid = BeatGrid(&self.link.follower_grid.grid);
-        let lead = BeatPosition::at(&master_grid, master_phase * self.link.master_frame_us)?;
         let follow = BeatPosition::at(&follower_grid, phase * frame_us)?;
-        let speed = master.speed() * (follow.span / lead.span);
+        let speed = lead.speed * (follow.span / lead.span_us);
         let nominal = speed.clamp(f64::from(MIN_SYNC_SPEED), f64::from(MAX_SYNC_SPEED));
         let valid = nominal == speed;
         self.realign |= !valid;
@@ -238,6 +293,35 @@ mod tests {
     use crate::GridAnchor;
 
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn link_follower_aligns_a_deck_to_the_output_frames_session_phase() {
+        use crate::desktop::audio::link_clock::{LinkFrame, with_link_frame};
+
+        let grid = Arc::new(TrackPreparation {
+            grid: vec![GridAnchor {
+                start_us: 0,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            }],
+            ..TrackPreparation::default()
+        });
+        let control = PlaybackControl::new(0, 1.0);
+        control.sync_inbox.send(Some(BeatLink::output_link(grid)));
+        let mut follower = BeatFollower::default();
+        let position = with_link_frame(
+            LinkFrame {
+                beat: 198.25,
+                span_us: 60_000_000.0 / 132.0,
+            },
+            || follower.advance(&control, 0.0, 8_000, 48_000, None, false),
+        );
+        assert_eq!(position, Some(1_000.0));
+        assert!((follower.speed().unwrap() - 1.1).abs() < 1e-8);
+        assert!(crate::desktop::audio::link_clock::link_frame().is_none());
+    }
 
     #[test]
     fn realigning_across_loop_out_uses_the_destination_beats_span() {

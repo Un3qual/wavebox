@@ -2,14 +2,14 @@ use gpui::{Context, div, prelude::*, rgb};
 
 use crate::desktop::{
     PreviewDeck, SELECTED, WARNING,
-    audio::{MAX_SYNC_SPEED, MIN_SYNC_SPEED},
+    audio::{BeatLink, MAX_SYNC_SPEED, MIN_SYNC_SPEED},
     beatgrid::bpm_at,
     header_button,
 };
 
 use super::{Channel, Performance, Side, TEMPO_RANGE};
 
-fn grid_bpm(channel: &Channel) -> Option<f64> {
+pub(super) fn grid_bpm(channel: &Channel) -> Option<f64> {
     let loaded = channel.loaded.as_ref()?;
     let grid = &loaded.preparation.as_ref()?.grid;
     let time = loaded.audio.duration_at(channel.transport.frame());
@@ -18,9 +18,13 @@ fn grid_bpm(channel: &Channel) -> Option<f64> {
 
 impl Performance {
     fn sync_ratio(&self, side: Side) -> Option<f32> {
+        let follow = grid_bpm(&self.channels[side as usize])?;
+        #[cfg(target_os = "macos")]
+        if let Some(link) = self.link {
+            return Some((link.bpm / follow) as f32);
+        }
         let master = self.sync_master.filter(|&master| master == side.other())?;
         let lead = grid_bpm(&self.channels[master as usize])?;
-        let follow = grid_bpm(&self.channels[side as usize])?;
         Some((lead / follow) as f32 * self.manual_speed(master))
     }
 
@@ -80,19 +84,39 @@ impl Performance {
         }
     }
 
-    fn can_follow(&self, side: Side) -> bool {
+    fn sync_link(&self, side: Side) -> Option<BeatLink> {
         let channel = &self.channels[side as usize];
+        if channel.load.is_some() || channel.transport.reversing() {
+            return None;
+        }
+        let follower_grid = channel.loaded.as_ref()?.preparation.clone()?;
+        #[cfg(target_os = "macos")]
+        if self.link.is_some() {
+            return Some(BeatLink::output_link(follower_grid));
+        }
         let leader = &self.channels[side.other() as usize];
-        self.sync_ratio(side).is_some()
-            && channel.load.is_none()
-            && !channel.transport.reversing()
-            && !leader.transport.reversing()
-            && leader.transport.is_playing()
+        let master = leader.loaded.as_ref()?;
+        let master_grid = master.preparation.clone()?;
+        leader
+            .transport
+            .beat_link(&master.audio, master_grid, follower_grid)
+    }
+
+    fn can_follow(&self, side: Side) -> bool {
+        self.sync_ratio(side).is_some() && self.sync_link(side).is_some()
+    }
+
+    fn can_lead(&self, side: Side) -> bool {
+        #[cfg(target_os = "macos")]
+        if self.link.is_some() {
+            return false;
+        }
+        let channel = &self.channels[side as usize];
+        !channel.transport.reversing() && grid_bpm(channel).is_some()
     }
 
     pub(super) fn select_master(&mut self, side: Side) {
-        let channel = &self.channels[side as usize];
-        if channel.transport.reversing() || grid_bpm(channel).is_none() {
+        if !self.can_lead(side) {
             return;
         }
         self.release_all_sync();
@@ -101,38 +125,23 @@ impl Performance {
     }
 
     pub(super) fn toggle_sync(&mut self, side: Side) {
-        if !self.following(side) && !self.can_follow(side) {
-            return;
-        }
-        self.target = side;
         if self.release_sync(side) {
+            self.target = side;
             return;
         }
-
-        let leader = &self.channels[side.other() as usize];
-        let follower = &self.channels[side as usize];
-        if let Some(loaded) = &leader.loaded
-            && let Some(master_grid) = loaded.preparation.clone()
-            && let Some(follower_grid) = follower
-                .loaded
-                .as_ref()
-                .and_then(|track| track.preparation.clone())
-            && let Some(link) =
-                leader
-                    .transport
-                    .beat_link(&loaded.audio, master_grid, follower_grid)
-            && let Some(speed) = self.sync_ratio(side)
-        {
-            if self.bending.is_some_and(|(deck, _)| deck == side) {
-                self.release_bend();
-            }
-            if self.drag == Some(super::MixerDrag::Slider(super::Fader::Tempo(side))) {
-                self.drag = None;
-            }
-            self.channels[side as usize]
-                .transport
-                .set_beat_sync(Some(link), speed.clamp(MIN_SYNC_SPEED, MAX_SYNC_SPEED));
+        let Some((link, speed)) = self.sync_link(side).zip(self.sync_ratio(side)) else {
+            return;
+        };
+        self.target = side;
+        if self.bending.is_some_and(|(deck, _)| deck == side) {
+            self.release_bend();
         }
+        if self.drag == Some(super::MixerDrag::Slider(super::Fader::Tempo(side))) {
+            self.drag = None;
+        }
+        self.channels[side as usize]
+            .transport
+            .set_beat_sync(Some(link), speed.clamp(MIN_SYNC_SPEED, MAX_SYNC_SPEED));
     }
 
     pub(super) fn reset_tempo(&mut self, side: Side) {
@@ -150,8 +159,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let master = self.performance.sync_master == Some(side);
-        let channel = &self.performance.channels[side as usize];
-        let can_lead = !channel.transport.reversing() && grid_bpm(channel).is_some();
+        let can_lead = self.performance.can_lead(side);
         let following = self.performance.following(side);
         let can_follow = following || self.performance.can_follow(side);
         let limited = following

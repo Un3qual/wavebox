@@ -281,7 +281,11 @@ impl Performance {
 
 impl PreviewDeck {
     pub(in crate::desktop) fn tick_performance(&mut self, master_peak: f32) -> bool {
-        self.performance.advance_rehearsal(&mut self.output) | self.performance.tick(master_peak)
+        let changed = self.performance.advance_rehearsal(&mut self.output)
+            | self.performance.tick(master_peak);
+        #[cfg(target_os = "macos")]
+        let changed = self.update_ableton_link() | changed;
+        changed
     }
 
     fn save_or_recall_rehearsal(&mut self, save: bool, cx: &mut Context<Self>) {

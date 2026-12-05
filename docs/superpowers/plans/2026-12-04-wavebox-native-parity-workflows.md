@@ -96,8 +96,17 @@ needs UDP port 111. The standard bind failed on the test Mac because port
 publication still needs a compatible device and an available discovery
 port.
 
-Two Ableton Link instances on a private loopback group agreed on tempo
-and phase. A separate CoreAudio probe exposed predicted presentation
-timestamps and their relationship to the Link clock. Wavebox’s Rodio
-output sink discards those timestamps. Playback phase following still
-needs output-clock integration and feedback from a recorded signal.
+## Ableton Link
+
+In macOS Performance, turn on **Ableton Link**, then select **Sync** on
+each deck you want to follow the session. Load tracks with beatgrids.
+The link control displays the session tempo and peer count. Select a deck
+with Sync off and use **Use Deck A tempo** (or the matching deck letter)
+to set the session tempo from that deck. Track starts and stops stay
+under local control.
+
+The macOS build uses CMake and the Xcode toolchain to build the Link
+library. Phase following uses CoreAudio’s predicted output timestamps. A BlackHole
+16ch solo-session capture measured a steady 23 ms offset over six beats.
+That measurement includes the virtual capture path.
+[Link developer guide](https://ableton.github.io/link/)

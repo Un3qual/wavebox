@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod ableton;
 mod automix;
 mod beats;
 mod decks;
@@ -199,6 +201,8 @@ pub(super) struct Performance {
     master: Level,
     headphones: Arc<HeadphoneMix>,
     sync_master: Option<Side>,
+    #[cfg(target_os = "macos")]
+    link: Option<super::audio::LinkStatus>,
     drag: Option<MixerDrag>,
     filter_click: Option<Side>,
     bending: Option<(Side, Bend)>,
@@ -222,6 +226,8 @@ impl Default for Performance {
             master: Level::default(),
             headphones: Arc::default(),
             sync_master: None,
+            #[cfg(target_os = "macos")]
+            link: None,
             drag: None,
             filter_click: None,
             bending: None,
@@ -1054,7 +1060,10 @@ impl PreviewDeck {
             )
             .child(self.cue_bank_toggle(cx))
             .when(self.performance.active, |bar| {
-                bar.child(self.render_automix_button(cx))
+                let bar = bar.child(self.render_automix_button(cx));
+                #[cfg(target_os = "macos")]
+                let bar = bar.child(self.render_ableton_link(cx));
+                bar
             })
             .child(drag_region(
                 div()
