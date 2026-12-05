@@ -363,58 +363,72 @@ fn mark_label(mark: &PositionMark) -> String {
 
 impl PreviewDeck {
     pub(super) fn choose_inspect_device(&mut self, cx: &mut Context<Self>) {
-        self.choose_usb_review(false, cx);
+        self.choose_usb_review(false, None, cx);
     }
 
     pub(super) fn choose_import_usb_playlist(&mut self, cx: &mut Context<Self>) {
-        self.choose_usb_review(true, cx);
+        self.choose_usb_review(true, None, cx);
     }
 
-    fn choose_usb_review(&mut self, browse_playlists: bool, cx: &mut Context<Self>) {
+    pub(super) fn review_usb_from_workspace(&mut self, browse: bool, cx: &mut Context<Self>) {
+        self.choose_usb_review(browse, self.library.devices.selected.clone(), cx);
+    }
+
+    fn choose_usb_review(
+        &mut self,
+        browse_playlists: bool,
+        selected: Option<super::volumes::DriveId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.library.busy {
             return;
         }
         self.library.busy = true;
+        self.library.sync_plan = None;
         let catalog = self.library.path.clone();
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose the USB root to inspect".into()),
+        let chooser = selected.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Choose the USB root to inspect".into()),
+            })
         });
         cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(path) => {
-                        let _ = view.update(cx, |deck, cx| {
-                            deck.library.message = Some(
-                                if browse_playlists {
-                                    "Reading USB playlists…"
-                                } else {
-                                    "Reading USB history and cues…"
-                                }
-                                .into(),
-                            );
-                            cx.notify();
-                        });
-                        cx.background_executor()
-                            .spawn(async move {
-                                if browse_playlists {
-                                    browse_usb_playlists(&path)
-                                        .map(|browse| Some(DeviceView::browse(Arc::new(browse))))
-                                } else {
-                                    inspect_usb_device(&path, &catalog)
-                                        .map(|review| Some(DeviceView::new(review)))
-                                }
-                            })
-                            .await
-                    }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
+            let result = async {
+                let Some(path) = super::usb::resolve_drive(selected.as_ref(), chooser).await?
+                else {
+                    return Ok(None);
+                };
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.message = Some(
+                        if browse_playlists {
+                            "Reading USB playlists…"
+                        } else {
+                            "Reading USB history and cues…"
+                        }
+                        .into(),
+                    );
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(selected) = selected {
+                            selected
+                                .check_mounted()
+                                .map_err(|error| error.to_string())?;
+                        }
+                        let review = if browse_playlists {
+                            browse_usb_playlists(&path)
+                                .map(|browse| DeviceView::browse(Arc::new(browse)))
+                        } else {
+                            inspect_usb_device(&path, &catalog).map(DeviceView::new)
+                        };
+                        review.map(Some).map_err(|error| error.to_string())
+                    })
+                    .await
+            }
+            .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
@@ -424,7 +438,7 @@ impl PreviewDeck {
                         deck.library.device_review = Some(review);
                     }
                     Ok(None) => {}
-                    Err(error) => deck.library.message = Some(format!("USB read failed: {error}")),
+                    Err(error) => deck.library.message = Some(format!("USB read failed. {error}")),
                 }
                 cx.notify();
             });

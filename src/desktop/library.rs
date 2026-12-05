@@ -13,6 +13,7 @@ mod split;
 mod strips;
 mod track_actions;
 mod usb;
+mod volumes;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -61,6 +62,7 @@ pub(super) struct Library {
     usb_settings: Option<crate::UsbMySettingsProfile>,
     usb_edit_settings: bool,
     usb_selected: HashSet<i64>,
+    devices: volumes::DeviceWorkspace,
     pub sync_plan: Option<crate::CatalogSyncPlan>,
     pub(super) usb_check_issues: Vec<String>,
     pub(super) usb_adoption: Option<usb::AdoptionReview>,
@@ -108,6 +110,7 @@ impl Library {
             usb_settings: None,
             usb_edit_settings: false,
             usb_selected: HashSet::new(),
+            devices: volumes::DeviceWorkspace::default(),
             sync_plan: None,
             usb_check_issues: Vec::new(),
             usb_adoption: None,
@@ -709,66 +712,35 @@ impl PreviewDeck {
                 !self.performance.active && self.library.import.is_none(),
                 |sidebar| sidebar.child(self.duplicate_review_button(cx)),
             )
-            .when(self.library.usb_options, |sidebar| {
-                sidebar
-                    .child(self.usb_options(cx))
-                    .child(self.link_discovery_panel(cx))
-            })
             .when(
                 !self.performance.active && self.library.import.is_none(),
                 |sidebar| {
                     sidebar
                         .child(
                             div().px_2().child(
-                                super::icon_label("inspect-usb", super::Icon::Disc, "Inspect USB…")
+                                super::icon_label("devices", super::Icon::Disc, "Devices")
                                     .w_full()
                                     .px_1()
                                     .h_7()
                                     .text_xs()
-                                    .on_click(
-                                        cx.listener(|deck, _, _, cx| {
-                                            deck.choose_inspect_device(cx)
-                                        }),
-                                    ),
+                                    .when(self.library.usb_options, |button| {
+                                        button.bg(rgb(super::SELECTED))
+                                    })
+                                    .on_click(cx.listener(|deck, _, _, cx| {
+                                        if !deck.library.busy {
+                                            if !deck.library.usb_options {
+                                                deck.library.usb_sync_mode = true;
+                                            }
+                                            deck.toggle_usb_options(cx);
+                                        }
+                                    })),
                             ),
                         )
-                        .child(
-                            div().px_2().child(
-                                super::icon_label(
-                                    "import-usb-playlist",
-                                    super::Icon::Disc,
-                                    "Import USB playlist…",
-                                )
-                                .w_full()
-                                .px_1()
-                                .h_7()
-                                .text_xs()
-                                .on_click(
-                                    cx.listener(|deck, _, _, cx| {
-                                        deck.choose_import_usb_playlist(cx)
-                                    }),
-                                ),
-                            ),
-                        )
-                },
-            )
-            .when(
-                !self.performance.active && self.library.import.is_none(),
-                |sidebar| {
-                    sidebar.child(
-                        div().px_2().child(
-                            super::icon_label(
-                                "restore-usb-backup",
-                                super::Icon::Disc,
-                                "Restore USB backup…",
-                            )
-                            .w_full()
-                            .px_1()
-                            .h_7()
-                            .text_xs()
-                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_restore_usb(cx))),
-                        ),
-                    )
+                        .when(self.library.usb_options, |sidebar| {
+                            sidebar
+                                .child(self.usb_options(cx))
+                                .child(self.link_discovery_panel(cx))
+                        })
                 },
             )
             .when(show_search && !self.performance.active, |sidebar| {

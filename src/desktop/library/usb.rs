@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
@@ -12,12 +12,31 @@ use crate::{
     recover_managed_export, sync_catalog_playlist,
 };
 
-use super::PreviewDeck;
+use super::{PreviewDeck, volumes::DriveId};
 use crate::desktop::{LINE, MUTED, SELECTED, header_button};
 
 pub(in crate::desktop) enum AdoptionReview {
     Inspected(UsbAdoptionPreview),
     BackedUp(BackedUpUsbAdoption),
+}
+
+pub(super) async fn resolve_drive<E: std::fmt::Display>(
+    selected: Option<&DriveId>,
+    chooser: Option<
+        impl Future<Output = std::result::Result<gpui::Result<Option<Vec<PathBuf>>>, E>>,
+    >,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(selected) = selected {
+        return Ok(Some(selected.root.clone()));
+    }
+    let Some(chooser) = chooser else {
+        return Ok(None);
+    };
+    Ok(chooser
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())?
+        .and_then(|paths| paths.into_iter().next()))
 }
 
 enum UsbCheck {
@@ -99,22 +118,19 @@ impl PreviewDeck {
         self.library.usb_check_issues.clear();
         self.library.usb_options = !self.library.usb_options;
         if self.library.usb_options {
-            self.library.usb_selected = self
-                .library
-                .playlist_id()
-                .into_iter()
-                .filter(|id| {
-                    self.library
-                        .playlists
-                        .iter()
-                        .any(|playlist| playlist.id == *id && !playlist.is_collection())
-                })
-                .collect();
+            if self.library.devices.selected.is_none() {
+                self.library.usb_selected = self.default_usb_selection();
+            }
+            self.refresh_devices(cx);
         }
         cx.notify();
     }
 
     fn toggle_usb_selection(&mut self, ids: &[i64], cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.sync_plan = None;
         if ids.iter().all(|id| self.library.usb_selected.contains(id)) {
             self.library.usb_selected.retain(|id| !ids.contains(id));
         } else {
@@ -217,6 +233,9 @@ impl PreviewDeck {
 
     pub(super) fn usb_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
+            .id("usb-devices-workspace")
+            .max_h(px(360.0))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
@@ -224,6 +243,7 @@ impl PreviewDeck {
             .py_1()
             .border_t_1()
             .border_color(rgb(LINE))
+            .child(self.mounted_devices(cx))
             .child(
                 div()
                     .flex()
@@ -236,8 +256,11 @@ impl PreviewDeck {
                                 button.bg(rgb(SELECTED))
                             })
                             .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.library.usb_sync_mode = false;
-                                cx.notify();
+                                if !deck.library.busy {
+                                    deck.library.usb_sync_mode = false;
+                                    deck.library.sync_plan = None;
+                                    cx.notify();
+                                }
                             })),
                     )
                     .child(
@@ -248,12 +271,14 @@ impl PreviewDeck {
                                 button.bg(rgb(SELECTED))
                             })
                             .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.library.usb_sync_mode = true;
-                                cx.notify();
+                                if !deck.library.busy {
+                                    deck.library.usb_sync_mode = true;
+                                    cx.notify();
+                                }
                             })),
                     ),
             );
-        if self.library.usb_edit_settings && !self.library.usb_sync_mode {
+        if self.library.usb_edit_settings {
             return panel.child(self.usb_settings_controls(cx));
         }
         panel
@@ -265,33 +290,63 @@ impl PreviewDeck {
                     .child(format!("{} selected", self.library.usb_selected.len())),
             )
             .child(self.usb_choices(cx))
-            .when(!self.library.usb_sync_mode, |panel| {
-                panel.child(self.usb_settings_controls(cx))
-            })
-            .child(
-                div()
-                    .px_1()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("USB filesystem"),
+            .child(self.usb_settings_controls(cx))
+            .when_some(
+                self.library
+                    .devices
+                    .drive()
+                    .filter(|_| self.library.usb_sync_mode),
+                |panel, drive| {
+                    if let Some(layout) = drive.sync_layout() {
+                        let id = drive.id.clone();
+                        panel.child(
+                            header_button("preview-mounted-usb-sync", "Preview sync")
+                                .h_7()
+                                .px_1()
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.choose_sync_drive(Some(layout), Some(id.clone()), cx)
+                                })),
+                        )
+                    } else {
+                        panel.child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("Sync requires writable FAT, exFAT or HFS+."),
+                        )
+                    }
+                },
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        header_button("usb-fat", "FAT / exFAT")
-                            .h_7()
-                            .px_1()
-                            .on_click(
-                                cx.listener(|deck, _, _, cx| {
-                                    deck.select_usb_destination(false, cx)
-                                }),
-                            ),
-                    )
-                    .child(header_button("usb-hfs", "HFS+").h_7().px_1().on_click(
-                        cx.listener(|deck, _, _, cx| deck.select_usb_destination(true, cx)),
-                    )),
+            .when(
+                !self.library.usb_sync_mode || self.library.devices.drive().is_none(),
+                |panel| {
+                    panel
+                        .child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child("USB filesystem"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(
+                                    header_button("usb-fat", "FAT / exFAT")
+                                        .h_7()
+                                        .px_1()
+                                        .on_click(cx.listener(|deck, _, _, cx| {
+                                            deck.select_usb_destination(false, cx)
+                                        })),
+                                )
+                                .child(header_button("usb-hfs", "HFS+").h_7().px_1().on_click(
+                                    cx.listener(|deck, _, _, cx| {
+                                        deck.select_usb_destination(true, cx)
+                                    }),
+                                )),
+                        )
+                },
             )
             .child(
                 header_button("adopt-rekordbox-usb", "Adopt Rekordbox USB…")
@@ -299,14 +354,27 @@ impl PreviewDeck {
                     .px_1()
                     .on_click(cx.listener(|deck, _, _, cx| deck.choose_adoption_usb(cx))),
             )
-            .when(self.library.usb_sync_mode, |panel| {
-                panel.child(
-                    header_button("recover-usb", "Recover USB…")
-                        .h_7()
-                        .px_1()
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_sync_drive(None, cx))),
-                )
-            })
+            .child(
+                header_button("restore-usb-backup", "Restore USB backup…")
+                    .h_7()
+                    .px_1()
+                    .on_click(cx.listener(|deck, _, _, cx| deck.choose_restore_usb(cx))),
+            )
+            .when(
+                self.library.usb_sync_mode && self.library.devices.drive().is_none(),
+                |panel| {
+                    panel.child(
+                        header_button("recover-usb", "Recover USB…")
+                            .h_7()
+                            .px_1()
+                            .on_click(
+                                cx.listener(|deck, _, _, cx| {
+                                    deck.choose_sync_drive(None, None, cx)
+                                }),
+                            ),
+                    )
+                },
+            )
     }
 
     fn usb_settings_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -361,6 +429,7 @@ impl PreviewDeck {
                                     if !deck.library.busy {
                                         deck.library.usb_settings = None;
                                         deck.library.usb_edit_settings = false;
+                                        deck.library.sync_plan = None;
                                         deck.library.message = None;
                                         cx.notify();
                                     }
@@ -452,6 +521,7 @@ impl PreviewDeck {
                                                     &mut deck.library.usb_settings
                                             {
                                                 profile.set_player_setting(setting);
+                                                deck.library.sync_plan = None;
                                                 cx.notify();
                                             }
                                         }))
@@ -463,7 +533,7 @@ impl PreviewDeck {
 
     fn select_usb_destination(&mut self, hfs_plus: bool, cx: &mut Context<Self>) {
         if self.library.usb_sync_mode {
-            self.choose_sync_drive(Some(hfs_plus), cx);
+            self.choose_sync_drive(Some(hfs_plus), None, cx);
         } else {
             self.choose_usb_folder(hfs_plus, cx);
         }
@@ -501,8 +571,9 @@ impl PreviewDeck {
                     Ok(Some(profile)) => {
                         deck.library.usb_settings = Some(profile);
                         deck.library.usb_edit_settings = false;
+                        deck.library.sync_plan = None;
                         deck.library.message =
-                            Some("My Settings will be included in USB packages".into());
+                            Some("My Settings will be included in the next package or sync".into());
                     }
                     Ok(None) => {}
                     Err(error) => {
@@ -550,6 +621,12 @@ impl PreviewDeck {
                         changes.added, changes.changed, changes.removed, changes.unchanged,
                         changes.bytes_to_copy as f64 / 1_048_576.0
                     )))
+                    .when(plan.settings_file_count() > 0, |summary| {
+                        summary.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                            "Install {} selected My Settings files",
+                            plan.settings_file_count()
+                        )))
+                    })
                     .when_some(plan.free_bytes(), |summary, free| {
                         summary.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
                             "{:.1} MiB available before staging library and analysis files",
@@ -631,7 +708,12 @@ impl PreviewDeck {
             )
     }
 
-    fn choose_sync_drive(&mut self, hfs_plus: Option<bool>, cx: &mut Context<Self>) {
+    pub(super) fn choose_sync_drive(
+        &mut self,
+        hfs_plus: Option<bool>,
+        selected: Option<DriveId>,
+        cx: &mut Context<Self>,
+    ) {
         if self.library.busy {
             return;
         }
@@ -642,71 +724,78 @@ impl PreviewDeck {
             return;
         }
         let catalog = self.library.path.clone();
+        let settings = self.library.usb_settings.clone();
         self.library.busy = true;
-        self.library.usb_options = false;
         self.library.sync_plan = None;
         self.library.usb_check_issues.clear();
         self.library.usb_adoption = None;
         self.library.exported = None;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                if hfs_plus.is_some() {
-                    "Choose the USB root to preview sync"
-                } else {
-                    "Choose the Wavebox-managed USB root to recover"
-                }
-                .into(),
-            ),
+        let chooser = selected.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some(
+                    if hfs_plus.is_some() {
+                        "Choose the USB root to preview sync"
+                    } else {
+                        "Choose the Wavebox-managed USB root to recover"
+                    }
+                    .into(),
+                ),
+            })
         });
         cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(root) => {
-                        let _ = view.update(cx, |deck, cx| {
-                            deck.library.message = Some(
-                                if hfs_plus.is_some() {
-                                    "Comparing selected playlists and USB…"
-                                } else {
-                                    "Checking the recovery journal…"
+            let result = async {
+                let Some(root) = resolve_drive(selected.as_ref(), chooser).await? else {
+                    return Ok(UsbCheck::Cancelled);
+                };
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.message = Some(
+                        if hfs_plus.is_some() {
+                            "Comparing selected playlists and USB…"
+                        } else {
+                            "Checking the recovery journal…"
+                        }
+                        .into(),
+                    );
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(selected) = selected {
+                            selected
+                                .check_mounted()
+                                .map_err(|error| error.to_string())?;
+                        }
+                        if let Some(hfs_plus) = hfs_plus {
+                            let result = match settings.as_ref() {
+                                Some(profile) => crate::preview_catalog_tree_sync_with_settings(
+                                    &catalog, &selection, &root, hfs_plus, profile,
+                                ),
+                                None => {
+                                    preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus)
                                 }
-                                .into(),
-                            );
-                            cx.notify();
-                        });
-                        cx.background_executor()
-                            .spawn(async move {
-                                if let Some(hfs_plus) = hfs_plus {
-                                    match preview_catalog_tree_sync(
-                                        &catalog, &selection, &root, hfs_plus,
-                                    ) {
-                                        Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
-                                        Err(error) => {
-                                            match error.downcast_ref::<crate::UsbMediaIssues>() {
-                                                Some(issues) => Ok(UsbCheck::Blocked(
-                                                    issues.messages().to_vec(),
-                                                )),
-                                                None => Err(error.to_string()),
-                                            }
-                                        }
+                            };
+                            match result {
+                                Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
+                                Err(error) => match error.downcast_ref::<crate::UsbMediaIssues>() {
+                                    Some(issues) => {
+                                        Ok(UsbCheck::Blocked(issues.messages().to_vec()))
                                     }
-                                } else {
-                                    recover_managed_export(&root)
-                                        .map(|()| UsbCheck::Recovered)
-                                        .map_err(|error| error.to_string())
-                                }
-                            })
-                            .await
-                    }
-                    None => Ok(UsbCheck::Cancelled),
-                },
-                Ok(Ok(None)) => Ok(UsbCheck::Cancelled),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
+                                    None => Err(error.to_string()),
+                                },
+                            }
+                        } else {
+                            recover_managed_export(&root)
+                                .map(|()| UsbCheck::Recovered)
+                                .map_err(|error| error.to_string())
+                        }
+                    })
+                    .await
+            }
+            .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 deck.library.message = None;
@@ -715,9 +804,10 @@ impl PreviewDeck {
                     Ok(UsbCheck::Blocked(issues)) => deck.library.usb_check_issues = issues,
                     Ok(UsbCheck::Recovered) => {
                         deck.library.message = Some("USB recovery check finished".into());
+                        deck.refresh_devices(cx);
                     }
                     Ok(UsbCheck::Cancelled) => {}
-                    Err(error) => deck.library.message = Some(format!("USB check failed: {error}")),
+                    Err(error) => deck.library.message = Some(format!("USB check failed. {error}")),
                 }
                 cx.notify();
             });
@@ -748,8 +838,9 @@ impl PreviewDeck {
                         "Both USB libraries synced and verified at {}",
                         target.display()
                     ),
-                    Err(error) => format!("USB sync failed: {error}"),
+                    Err(error) => format!("USB sync failed. {error}"),
                 });
+                deck.refresh_devices(cx);
                 cx.notify();
             });
         })
