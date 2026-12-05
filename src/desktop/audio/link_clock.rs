@@ -149,9 +149,19 @@ mod tests {
     #[test]
     #[ignore = "opens the BlackHole 16ch virtual device and an Ableton Link session"]
     fn link_output_remains_locked_on_blackhole() -> super::super::AudioResult<()> {
+        use crate::desktop::audio::OutputBuffer;
+        for buffer in [OutputBuffer::Frames128, OutputBuffer::Frames1024] {
+            check_blackhole_phase(buffer)?;
+        }
+        Ok(())
+    }
+
+    fn check_blackhole_phase(
+        buffer: crate::desktop::audio::OutputBuffer,
+    ) -> super::super::AudioResult<()> {
         use std::{sync::mpsc, time::Duration};
 
-        use super::super::{AudioOutput, OutputBuffer, OutputPreferences, device::AudioDevice};
+        use super::super::{AudioOutput, OutputPreferences, device::AudioDevice};
         use rodio::cpal::{
             DeviceId, SampleFormat,
             traits::{DeviceTrait, HostTrait, StreamTrait},
@@ -161,6 +171,19 @@ mod tests {
         let device = rodio::cpal::default_host()
             .device_by_id(&id)
             .ok_or("BlackHole 16ch is required")?;
+        let mut output = AudioOutput::with_preferences(OutputPreferences {
+            device: Some(AudioDevice {
+                id: id.to_string(),
+                name: "BlackHole 16ch".into(),
+            }),
+            buffer,
+            ..OutputPreferences::default()
+        });
+        output.enable_link(true)?;
+        assert_eq!(
+            output.active_output().ok_or("No output stream")?.buffer,
+            buffer.setting(),
+        );
         let input = device.default_input_config()?;
         assert_eq!(input.sample_format(), SampleFormat::F32);
         let channels = usize::from(input.channels());
@@ -172,7 +195,7 @@ mod tests {
             move |data, info| {
                 let Some(time) = info
                     .timestamp()
-                    .capture
+                    .callback
                     .duration_since(&StreamInstant::new(0, 0))
                 else {
                     return;
@@ -191,15 +214,6 @@ mod tests {
             None,
         )?;
         capture.play()?;
-        let mut output = AudioOutput::with_preferences(OutputPreferences {
-            device: Some(AudioDevice {
-                id: id.to_string(),
-                name: "BlackHole 16ch".into(),
-            }),
-            buffer: OutputBuffer::Auto,
-            ..OutputPreferences::default()
-        });
-        output.enable_link(true)?;
         let clock = output.link_clock.clone();
         let connection = clock.connection.get().ok_or("Link was not enabled")?;
         let mut state = SessionState::new();
@@ -233,11 +247,11 @@ mod tests {
             let beat = state.beat_at_time(time, QUANTUM);
             offsets.push((beat - beat.round()) * 500.0);
         }
+        deck.park();
+        drop(capture);
         output.enable_link(false)?;
-        let mut steady = offsets[2..].to_vec();
-        steady.sort_by(f64::total_cmp);
-        println!("BlackHole phase offsets in ms: {offsets:?}");
-        assert!(steady[steady.len() - 1] - steady[0] < 3.0);
+        println!("BlackHole phase offsets in ms at {buffer:?}: {offsets:?}");
+        assert!(offsets[2..].iter().all(|offset| offset.abs() < 2.0));
         Ok(())
     }
 

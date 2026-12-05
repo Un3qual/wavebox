@@ -131,7 +131,8 @@ to set the session tempo from that deck. Track starts and stops stay
 under local control.
 
 The macOS build uses CMake and the Xcode toolchain to build the Link
-library. Phase following uses CoreAudio’s predicted output timestamps. A BlackHole
-16ch solo-session capture measured a steady 23 ms offset over six beats.
-That measurement includes the virtual capture path.
+library. Phase following uses CoreAudio’s host timestamp and the selected
+device’s reported output latency. In a solo Link session, BlackHole 16ch
+measured the settled beat within 0.6 ms at both 128 and 1,024 frames.
+Physical output and cross-device phase still need testing.
 [Link developer guide](https://ableton.github.io/link/)

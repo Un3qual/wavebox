@@ -1205,7 +1205,11 @@ impl AudioOutput {
                 .recording_input
                 .as_ref()
                 .ok_or("Choose a mixer return input")?;
-            return Ok(RecordingSource::External(input::prepare(input)?));
+            let input = input::prepare(input)?;
+            // Start output before capture. Some CoreAudio devices can hang if
+            // the app creates a new output unit while its input is rendering.
+            self.mix_output()?;
+            return Ok(RecordingSource::External(input));
         }
         self.mix_output()?;
         let (rate, port) = self

@@ -1,8 +1,17 @@
 use std::{
     num::{NonZeroU16, NonZeroU32},
+    ptr::{self, NonNull},
     sync::{Arc, mpsc::SyncSender},
+    time::Duration,
 };
 
+use objc2_core_audio::{
+    AudioObjectGetPropertyData, AudioObjectID, AudioObjectPropertyAddress,
+    kAudioDevicePropertyLatency, kAudioHardwarePropertyTranslateUIDToDevice,
+    kAudioObjectPropertyElementMain, kAudioObjectPropertyScopeGlobal,
+    kAudioObjectPropertyScopeOutput, kAudioObjectSystemObject, kAudioObjectUnknown,
+};
+use objc2_core_foundation::CFString;
 use rodio::{
     cpal::{
         self, BufferSize, Device, FromSample, SampleFormat, SizedSample, Stream,
@@ -98,6 +107,59 @@ impl OutputSink {
     }
 }
 
+fn output_latency(device: &Device, rate: u32) -> Option<Duration> {
+    let identifier = CFString::from_str(&device.id().ok()?.1);
+    let uid: *const CFString = &*identifier;
+    let id = audio_property(
+        kAudioObjectSystemObject as AudioObjectID,
+        kAudioHardwarePropertyTranslateUIDToDevice,
+        kAudioObjectPropertyScopeGlobal,
+        Some(&uid),
+    )
+    .filter(|id| *id != kAudioObjectUnknown)?;
+    let frames = audio_property(
+        id,
+        kAudioDevicePropertyLatency,
+        kAudioObjectPropertyScopeOutput,
+        None,
+    )?;
+    Some(Duration::from_secs_f64(f64::from(frames) / f64::from(rate)))
+}
+
+fn audio_property(
+    object: AudioObjectID,
+    selector: u32,
+    scope: u32,
+    uid: Option<&*const CFString>,
+) -> Option<u32> {
+    let address = AudioObjectPropertyAddress {
+        mSelector: selector,
+        mScope: scope,
+        mElement: kAudioObjectPropertyElementMain,
+    };
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let (qualifier_size, qualifier) = uid.map_or((0, ptr::null()), |uid| {
+        (
+            size_of::<*const CFString>() as u32,
+            ptr::from_ref(uid).cast(),
+        )
+    });
+    // SAFETY: These two properties return a UInt32. The optional UID
+    // qualifier is a pointer to a retained CFString reference.
+    let status = unsafe {
+        AudioObjectGetPropertyData(
+            object,
+            NonNull::from(&address),
+            qualifier_size,
+            qualifier,
+            NonNull::from(&mut size),
+            NonNull::from(&mut value).cast(),
+        )
+    };
+    (status == 0 && size as usize == size_of::<u32>()).then_some(value)
+}
+
 fn build_stream<S: SizedSample + FromSample<f32>>(
     device: &Device,
     config: &cpal::StreamConfig,
@@ -107,11 +169,15 @@ fn build_stream<S: SizedSample + FromSample<f32>>(
 ) -> AudioResult<Stream> {
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
+    let device_delay = output_latency(device, rate).unwrap_or_default();
     Ok(device.build_output_stream::<S, _, _>(
         config,
         move |output, info| {
             let mut sample = || samples.next().map_or(S::EQUILIBRIUM, S::from_sample);
-            if let Some(block) = clock.block(info.timestamp().playback, rate) {
+            // CoreAudio's host timestamp already accounts for the device
+            // buffer. CPAL's playback estimate adds that buffer a second time.
+            let presentation = info.timestamp().callback.add(device_delay);
+            if let Some(block) = presentation.and_then(|time| clock.block(time, rate)) {
                 block.render(output.chunks_mut(channels), |frame| {
                     for value in frame {
                         *value = sample();
