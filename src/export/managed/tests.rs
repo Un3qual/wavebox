@@ -478,7 +478,7 @@ fn incremental_audio_recovers_at_each_move_boundary() -> Result<(), Box<dyn Erro
         let mut checkpoints = 0;
         let error = target
             .publish_with_checkpoint(
-                next,
+                super::Publication::CatalogSync(next),
                 |candidate| {
                     fs::create_dir_all(candidate.join("Contents/album"))?;
                     fs::write(candidate.join("Contents/album/new.wav"), "new audio")?;
@@ -554,7 +554,7 @@ fn interrupted_resync_recovers_the_exact_reviewed_player_generation() -> Result<
     let target = super::SyncTarget::inspect(root, false)?;
     let planned_audio = target.previous_audio().cloned().ok_or("missing audio")?;
     let result = target.publish_with_checkpoint(
-        planned_audio,
+        super::Publication::CatalogSync(planned_audio),
         |stage| {
             fs::create_dir(stage.join("Contents"))?;
             fs::create_dir(stage.join("PIONEER"))?;
@@ -596,7 +596,7 @@ fn recovery_restores_or_commits_the_settings_with_their_library() -> Result<(), 
         let audio = target.previous_audio().cloned().ok_or("missing audio")?;
         let error = target
             .publish_with_checkpoint(
-                audio,
+                super::Publication::CatalogSync(audio),
                 |stage| {
                     fs::create_dir(stage.join("Contents"))?;
                     fs::create_dir(stage.join("PIONEER"))?;

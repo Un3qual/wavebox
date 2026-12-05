@@ -68,6 +68,7 @@ pub(super) fn changed(
     expected: &Tree,
     live: &Tree,
     modern_baseline: Option<&onelibrary::Baseline>,
+    remove_modern: &[i64],
 ) -> io::Result<Changes> {
     let mut changes = Changes::default();
     for (path, old) in expected {
@@ -106,7 +107,7 @@ pub(super) fn changed(
                     )
                 })?;
                 changes.one_library = baseline
-                    .check(root, live_digest)
+                    .check(root, live_digest, remove_modern)
                     .map_err(|error| conflict(file, error))?;
                 continue;
             }

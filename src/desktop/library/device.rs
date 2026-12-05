@@ -3,11 +3,12 @@ use std::{collections::HashSet, sync::Arc};
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbLibraryFormat, UsbPlaylistComparison,
-    UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists, browse_usb_playlists, catalog_playlists,
-    import_usb_device, import_usb_playlist, import_usb_playlist_with_audio, inspect_usb_device,
-    inspect_usb_device_format, preview_reconciled_usb_adoption, preview_usb_folder,
-    preview_usb_playlist, preview_usb_reconciliation,
+    DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbDuplicateCleanup, UsbLibraryFormat,
+    UsbPlaylistComparison, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists, browse_usb_playlists,
+    catalog_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
+    inspect_usb_device, inspect_usb_device_format, preview_reconciled_usb_adoption,
+    preview_usb_duplicate_cleanup, preview_usb_folder, preview_usb_playlist,
+    preview_usb_reconciliation,
 };
 
 use super::{PreviewDeck, analysis::AnalysisScope, usb::AdoptionReview};
@@ -18,6 +19,7 @@ enum UsbSelection {
     Playlist(usize),
     Folder(UsbLibraryFormat, Vec<String>),
     Reconcile(UsbLibraryFormat),
+    Cleanup,
 }
 
 struct Line {
@@ -55,6 +57,7 @@ enum DeviceMode {
     History(Arc<DeviceReview>),
     Browse(Arc<UsbPlaylists>),
     Playlist(Arc<UsbPlaylists>, Arc<UsbPlaylistReview>),
+    Cleanup(Arc<UsbPlaylists>, Box<UsbDuplicateCleanup>),
 }
 
 impl DeviceMode {
@@ -67,6 +70,10 @@ impl DeviceMode {
             ),
             Self::Browse(browse) => format!("Import USB playlists · {}", device_name(&browse.root)),
             Self::Playlist(_, review) => review.path.join(" / "),
+            Self::Cleanup(_, review) => format!(
+                "Review duplicate playlists · {}",
+                device_name(review.root())
+            ),
         }
     }
 
@@ -77,6 +84,10 @@ impl DeviceMode {
                 review.unmatched_tracks, review.missing_analysis
             ),
             Self::Browse(_) => "Choose a playlist or folder to review".into(),
+            Self::Cleanup(_, review) => format!(
+                "{} paths with equivalent copies · Audio, history and preparation retained",
+                review.groups().len()
+            ),
             Self::Playlist(_, review) => {
                 let (copies, bytes) = review.audio_to_copy();
                 let transfer = if copies == 0 {
@@ -171,6 +182,15 @@ impl DeviceView {
             ] {
                 let mut line = Line::text(format!("Reconcile · prefer {}", format.label()));
                 line.choice = Some(UsbSelection::Reconcile(format));
+                lines.push(line);
+            }
+            if browse
+                .playlists()
+                .iter()
+                .any(|item| item.comparison == UsbPlaylistComparison::DuplicatePath)
+            {
+                let mut line = Line::text("Review duplicate cleanup…".into());
+                line.choice = Some(UsbSelection::Cleanup);
                 lines.push(line);
             }
         }
@@ -306,6 +326,47 @@ impl DeviceView {
             replacements: false,
             can_import,
             conflicts,
+        }
+    }
+
+    fn cleanup(browse: Arc<UsbPlaylists>, review: UsbDuplicateCleanup) -> Self {
+        let mut lines = Vec::new();
+        for group in review.groups() {
+            lines.push(Line::section(group.path.join(" / ")));
+            for copy in &group.formats {
+                lines.push(Line::text(format!(
+                    "{} · Keep #{} · {} entries",
+                    copy.format.label(),
+                    copy.keep,
+                    copy.entries
+                )));
+                lines.extend(copy.remove.iter().map(|id| {
+                    Line::text(format!(
+                        "{} · Remove duplicate #{}",
+                        copy.format.label(),
+                        id
+                    ))
+                }));
+            }
+        }
+        if !review.unresolved().is_empty() {
+            lines.push(Line::section("Other duplicate paths to reconcile".into()));
+            lines.extend(
+                review
+                    .unresolved()
+                    .iter()
+                    .map(|path| Line::text(path.join(" / "))),
+            );
+        }
+        if lines.is_empty() {
+            lines.push(Line::text("No duplicate copies found".into()));
+        }
+        Self {
+            review: DeviceMode::Cleanup(browse, Box::new(review)),
+            lines,
+            replacements: false,
+            can_import: false,
+            conflicts: 0,
         }
     }
 }
@@ -499,7 +560,14 @@ impl PreviewDeck {
         let browse = browse.clone();
         let catalog = self.library.path.clone();
         self.library.busy = true;
-        self.library.message = Some("Matching playlist audio and reviewing cues…".into());
+        self.library.message = Some(
+            if matches!(selection, UsbSelection::Cleanup) {
+                "Checking managed playlist copies…"
+            } else {
+                "Matching playlist audio and reviewing cues…"
+            }
+            .into(),
+        );
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
@@ -513,6 +581,10 @@ impl PreviewDeck {
                         }
                         UsbSelection::Reconcile(format) => {
                             preview_usb_reconciliation(&browse, format, &catalog)
+                        }
+                        UsbSelection::Cleanup => {
+                            let review = preview_usb_duplicate_cleanup(&browse.root)?;
+                            return Ok(DeviceView::cleanup(browse, review));
                         }
                     }?;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeviceView::playlist(
@@ -538,6 +610,51 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    fn apply_usb_duplicate_cleanup(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy
+            || !matches!(&self.library.device_review, Some(DeviceView {
+            review: DeviceMode::Cleanup(_, review), ..
+        }) if !review.groups().is_empty())
+        {
+            return;
+        }
+        let Some(DeviceView {
+            review: DeviceMode::Cleanup(browse, review),
+            ..
+        }) = self.library.device_review.take()
+        else {
+            return;
+        };
+        self.library.busy = true;
+        self.library.message = Some("Publishing duplicate playlist cleanup…".into());
+        cx.spawn(async move |view, cx| {
+            let root = browse.root.clone();
+            let (result, refreshed) = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = review.apply();
+                    let refreshed = browse_usb_playlists(&root)
+                        .ok()
+                        .map(|browse| DeviceView::browse(Arc::new(browse)));
+                    (result, refreshed)
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.device_review = refreshed;
+                deck.library.message = Some(match result {
+                    Ok(removed) => format!("Removed {removed} duplicate USB playlist copies"),
+                    Err(error) => {
+                        format!("USB duplicate cleanup failed. Review the USB again. {error}")
+                    }
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn import_reviewed_device(&mut self, cx: &mut Context<Self>) {
         let Some(device) = self
             .library
@@ -552,7 +669,7 @@ impl PreviewDeck {
             DeviceMode::Playlist(browse, review) => {
                 DeviceMode::Playlist(browse.clone(), review.clone())
             }
-            DeviceMode::Browse(_) => return,
+            DeviceMode::Browse(_) | DeviceMode::Cleanup(..) => return,
         };
         let playlist = matches!(review, DeviceMode::Playlist(..));
         let chooser = match &review {
@@ -602,7 +719,9 @@ impl PreviewDeck {
                                 }
                                 None => import_usb_playlist(review, replacements),
                             },
-                            DeviceMode::Browse(_) => return Err("Choose a USB playlist".into()),
+                            DeviceMode::Browse(_) | DeviceMode::Cleanup(..) => {
+                                return Err("Choose a USB playlist".into());
+                            }
                         }?;
                         let adoption = match &review {
                             DeviceMode::Playlist(_, review) if review.is_reconciliation() => {
@@ -685,6 +804,9 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let playlist = matches!(device.review, DeviceMode::Playlist(..));
+        let cleanup = matches!(device.review, DeviceMode::Cleanup(..));
+        let can_clean =
+            matches!(&device.review, DeviceMode::Cleanup(_, review) if !review.groups().is_empty());
         let folder = matches!(&device.review, DeviceMode::Playlist(_, review) if review.is_folder);
         let reconcile =
             matches!(&device.review, DeviceMode::Playlist(_, review) if review.is_reconciliation());
@@ -773,7 +895,17 @@ impl PreviewDeck {
                             ),
                         )
                     })
-                    .when(playlist, |row| {
+                    .when(can_clean, |row| {
+                        row.child(
+                            header_button("apply-usb-duplicate-cleanup", "Remove reviewed copies")
+                                .text_xs()
+                                .px_2()
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    deck.apply_usb_duplicate_cleanup(cx)
+                                })),
+                        )
+                    })
+                    .when(playlist || cleanup, |row| {
                         row.child(
                             header_button("back-to-usb-playlists", "Back")
                                 .text_xs()
@@ -781,7 +913,9 @@ impl PreviewDeck {
                                 .on_click(cx.listener(|deck, _, _, cx| {
                                     if !deck.library.busy
                                         && let Some(DeviceView {
-                                            review: DeviceMode::Playlist(browse, _),
+                                            review:
+                                                DeviceMode::Playlist(browse, _)
+                                                | DeviceMode::Cleanup(browse, _),
                                             ..
                                         }) = &deck.library.device_review
                                     {

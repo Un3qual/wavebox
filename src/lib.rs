@@ -85,3 +85,6 @@ pub use export::{
 };
 
 pub use export::managed::adoption::restore_usb_backup;
+pub use export::managed::cleanup::{
+    UsbDuplicateCleanup, UsbDuplicateFormat, UsbDuplicatePlaylist, preview_usb_duplicate_cleanup,
+};

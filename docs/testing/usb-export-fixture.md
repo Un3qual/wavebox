@@ -70,6 +70,16 @@ playlists whose membership or order will change. Applying rebuilds both
 libraries with the selected tracks and their preparation. On macOS, Wavebox
 remembers playlist choices for a volume with a unique filesystem UUID.
 
+### Review duplicate playlists
+
+Open **Playlists** from **Devices** and select **Review duplicate
+cleanup…** when duplicate paths appear. The review shows the playlist path,
+the surviving ID in each format, ordered entry counts, and the IDs to remove.
+Choose **Remove reviewed copies** to publish the approved changes together.
+The cleanup requires a Wavebox-managed dual-format library. Both formats
+must agree on the retained order. Use the USB reconciliation review for
+different versions. Cleanup retains audio, preparation, and player history.
+
 Disposable FAT32 and journaled HFS+ disk images passed the managed catalog
 checks. The FAT32 check reordered a playlist while keeping its audio unchanged.
 The HFS+ check added, updated, and removed audio and read both rewritten

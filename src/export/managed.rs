@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 
 pub(crate) mod adoption;
+pub(crate) mod cleanup;
 mod delta;
 mod player;
 pub(super) use delta::add_file;
@@ -155,7 +156,7 @@ fn publish_with_checkpoint(
         destination,
         previous,
         layout,
-        None,
+        Publication::Fixture,
         build,
         checkpoint,
         || Ok(()),
@@ -175,6 +176,14 @@ pub(super) struct SyncTarget {
 
 impl SyncTarget {
     pub(super) fn inspect(path: &Path, hfs_plus: bool) -> io::Result<Self> {
+        Self::inspect_with_cleanup(path, hfs_plus, &[])
+    }
+
+    fn inspect_with_cleanup(
+        path: &Path,
+        hfs_plus: bool,
+        remove_modern: &[i64],
+    ) -> io::Result<Self> {
         let root = path.canonicalize()?;
         let handle = same_file::Handle::from_path(&root)?;
         let layout = if hfs_plus {
@@ -219,6 +228,7 @@ impl SyncTarget {
                     &previous.library,
                     &live,
                     previous.one_library_v1.as_ref(),
+                    remove_modern,
                 )?;
                 player_edits |= changes.legacy;
                 one_library_player_edits |= changes.one_library;
@@ -298,12 +308,12 @@ impl SyncTarget {
         next_audio: Tree,
         build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
-        self.publish_with_checkpoint(next_audio, build, |_| Ok(()))
+        self.publish_with_checkpoint(Publication::CatalogSync(next_audio), build, |_| Ok(()))
     }
 
     fn publish_with_checkpoint(
         mut self,
-        next_audio: Tree,
+        publication: Publication,
         build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
         checkpoint: impl FnMut(Boundary) -> io::Result<()>,
     ) -> Result<(), Box<dyn Error>> {
@@ -333,12 +343,18 @@ impl SyncTarget {
             destination,
             self.previous,
             self.layout,
-            Some(next_audio),
+            publication,
             build,
             checkpoint,
             || Ok(()),
         )
     }
+}
+
+enum Publication {
+    Fixture,
+    CatalogSync(Tree),
+    PlaylistCleanup(Tree),
 }
 
 impl Inventory {
@@ -358,12 +374,17 @@ fn publish(
     destination: Destination,
     previous: Option<Inventory>,
     layout: Layout,
-    next_audio: Option<Tree>,
+    publication: Publication,
     build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
     mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
     verify_approval: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let library_dir = layout.name();
+    let playlist_cleanup = matches!(&publication, Publication::PlaylistCleanup(_));
+    let next_audio = match publication {
+        Publication::Fixture => None,
+        Publication::CatalogSync(audio) | Publication::PlaylistCleanup(audio) => Some(audio),
+    };
     if next_audio.is_none()
         && previous
             .as_ref()
@@ -412,7 +433,8 @@ fn publish(
             staged_audio
         };
         let stage_library = candidate.join(library_dir);
-        if audio_ignores_sidecars
+        if !playlist_cleanup
+            && audio_ignores_sidecars
             && !adoption
             && let Some(previous) = &previous
         {
@@ -450,7 +472,9 @@ fn publish(
             library
                 .get(Path::new(player::onelibrary::DATABASE))
                 .and_then(Option::as_ref)
-                .map(|digest| player::onelibrary::Baseline::record(&stage_library, digest))
+                .map(|digest| {
+                    player::onelibrary::Baseline::record(&stage_library, digest, playlist_cleanup)
+                })
                 .transpose()?
         } else {
             None
@@ -472,8 +496,12 @@ fn publish(
                 audio,
                 library,
                 audio_ignores_sidecars,
-                player_edits: false,
-                one_library_player_edits: false,
+                player_edits: playlist_cleanup
+                    && previous.as_ref().is_some_and(|old| old.player_edits),
+                one_library_player_edits: playlist_cleanup
+                    && previous
+                        .as_ref()
+                        .is_some_and(|old| old.one_library_player_edits),
                 one_library_v1,
                 generation: Some(generation_id),
                 scoped_audio,

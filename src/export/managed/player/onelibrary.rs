@@ -6,7 +6,7 @@ use std::{
 };
 
 use diesel::{
-    QueryableByName, RunQueryDsl, SqliteConnection,
+    Connection, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::DefaultLoadingMode,
     sql_query,
     sql_types::{BigInt, Text},
@@ -20,7 +20,7 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 pub(in crate::export::managed) const DATABASE: &str = "rekordbox/exportLibrary.db";
 const PLAYER_TABLES: [&str; 3] = ["cue", "history", "history_content"];
 
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::export::managed) struct Baseline {
     schema: [u8; 32],
@@ -28,28 +28,39 @@ pub(in crate::export::managed) struct Baseline {
 }
 
 impl Baseline {
-    pub(in crate::export::managed) fn record(root: &Path, expected: &[u8; 32]) -> Result<Self> {
+    pub(in crate::export::managed) fn record(
+        root: &Path,
+        expected: &[u8; 32],
+        keep_player_edits: bool,
+    ) -> Result<Self> {
         with_verified_copy(root, expected, |copy| {
             let mut connection = open(copy)?;
-            if has_player_rows(&mut connection)? {
+            if keep_player_edits {
+                validate_player_rows(&mut connection)?;
+            } else if has_player_rows(&mut connection)? {
                 return Err(
                     "Generated OneLibrary unexpectedly contains database cues or histories".into(),
                 );
             }
             Ok(Self {
                 schema: schema_digest(&mut connection)?,
-                protected: protected_digest(&mut connection)?,
+                protected: protected_digest(&mut connection, &[])?,
             })
         })
     }
 
-    pub(super) fn check(&self, root: &Path, expected: &[u8; 32]) -> Result<bool> {
+    pub(in crate::export::managed) fn check(
+        &self,
+        root: &Path,
+        expected: &[u8; 32],
+        removed: &[i64],
+    ) -> Result<bool> {
         with_verified_copy(root, expected, |copy| {
             let mut connection = open(copy)?;
             if schema_digest(&mut connection)? != self.schema {
                 return Err("OneLibrary schema changed".into());
             }
-            if protected_digest(&mut connection)? != self.protected {
+            if protected_digest(&mut connection, removed)? != self.protected {
                 return Err("OneLibrary tracks, playlists, or other protected data changed".into());
             }
             validate_player_rows(&mut connection)?;
@@ -58,8 +69,27 @@ impl Baseline {
     }
 }
 
+pub(in crate::export::managed) fn remove_playlists(path: &Path, removed: &[i64]) -> Result<()> {
+    let options = ConnectionOptions {
+        open_mode: OpenMode::ReadWrite,
+        ..ConnectionOptions::default()
+    };
+    let mut connection = rbox::onelib::establish_connection(path, &options)?;
+    let ids = serde_json::to_string(removed)?;
+    connection.transaction(|connection| {
+        sql_query("DELETE FROM playlist_content WHERE playlist_id IN (SELECT value FROM json_each(?))")
+            .bind::<Text, _>(&ids).execute(connection)?;
+        let deleted = sql_query("DELETE FROM playlist WHERE playlist_id IN (SELECT value FROM json_each(?)) AND attribute = 0")
+            .bind::<Text, _>(&ids).execute(connection)?;
+        if deleted != removed.len() {
+            return Err("OneLibrary playlists changed after the review".into());
+        }
+        Ok(())
+    })
+}
+
 // SQLCipher only opens a private copy tied to the exact bytes in the managed inventory.
-pub(super) fn with_verified_copy<T>(
+pub(in crate::export::managed) fn with_verified_copy<T>(
     root: &Path,
     expected: &[u8; 32],
     operation: impl FnOnce(&Path) -> Result<T>,
@@ -135,12 +165,17 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn protected_digest(connection: &mut SqliteConnection) -> Result<[u8; 32]> {
+fn protected_digest(connection: &mut SqliteConnection, removed: &[i64]) -> Result<[u8; 32]> {
     let tables = sql_query(
         "SELECT name AS value FROM sqlite_schema WHERE type = 'table' ORDER BY name COLLATE BINARY",
     )
     .load::<Row>(connection)?;
     let mut hash = Sha256::new();
+    let ids = removed
+        .iter()
+        .map(i64::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
     for table in tables.into_iter().map(|row| row.value) {
         if PLAYER_TABLES.contains(&table.as_str()) {
             continue;
@@ -153,12 +188,18 @@ fn protected_digest(connection: &mut SqliteConnection) -> Result<[u8; 32]> {
             let column = identifier(&name);
             format!("typeof({column}) || ':' || CASE typeof({column}) WHEN 'real' THEN printf('%!.26g', {column}) ELSE hex(CAST({column} AS BLOB)) END")
         }).collect::<Vec<_>>().join(", ");
+        let selection =
+            if !removed.is_empty() && matches!(table.as_str(), "playlist" | "playlist_content") {
+                format!(" WHERE playlist_id NOT IN ({ids})")
+            } else {
+                String::new()
+            };
         let table = identifier(&table);
         hash_rows(
             connection,
             &mut hash,
             &format!(
-                "SELECT json_array(rowid, {encoded}) AS value FROM {table} ORDER BY value COLLATE BINARY"
+                "SELECT json_array(rowid, {encoded}) AS value FROM {table}{selection} ORDER BY value COLLATE BINARY"
             ),
         )?;
     }

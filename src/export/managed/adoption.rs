@@ -273,7 +273,7 @@ impl VerifiedBackup {
             destination,
             Some(previous),
             self.original.layout,
-            Some(next_audio),
+            super::Publication::CatalogSync(next_audio),
             build,
             checkpoint,
             || self.verify(),
@@ -325,7 +325,7 @@ fn on_usb_volume(root: &Path, destination: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
+pub(super) fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
     fs::create_dir(to)?;
     for (path, digest) in tree {
         if digest.is_some() {
