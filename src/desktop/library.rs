@@ -57,6 +57,8 @@ pub(super) struct Library {
     queue: queue::SetQueue,
     queue_focus: FocusHandle,
     link: link::LinkDiscovery,
+    #[cfg(target_os = "macos")]
+    rx3_usb: link::Rx3Usb,
     usb_options: bool,
     usb_sync_mode: bool,
     usb_settings: Option<crate::UsbMySettingsProfile>,
@@ -105,6 +107,8 @@ impl Library {
             queue: queue::SetQueue::default(),
             queue_focus: cx.focus_handle(),
             link: link::LinkDiscovery::default(),
+            #[cfg(target_os = "macos")]
+            rx3_usb: link::Rx3Usb::default(),
             usb_options: false,
             usb_sync_mode: false,
             usb_settings: None,

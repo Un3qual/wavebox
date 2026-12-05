@@ -23,6 +23,42 @@ pub(crate) fn discover() -> io::Result<Vec<LinkDevice>> {
     listen(&socket, Duration::from_secs(4))
 }
 
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub(crate) fn rx3_usb_connected() -> io::Result<bool> {
+    let result = std::process::Command::new("/usr/sbin/ioreg")
+        .args(["-c", "IOUSBHostDevice", "-r", "-d", "1", "-l", "-w", "0"])
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(format!(
+            "macOS USB check failed ({})",
+            result.status
+        )));
+    }
+    Ok(has_rx3_usb_product(&String::from_utf8_lossy(
+        &result.stdout,
+    )))
+}
+
+#[cfg(any(all(feature = "desktop", target_os = "macos"), test))]
+fn has_rx3_usb_product(registry: &str) -> bool {
+    const PRODUCT_NAMES: [&str; 4] = [
+        "XDJ-RX3",
+        "Pioneer DJ XDJ-RX3",
+        "Pioneer XDJ-RX3",
+        "AlphaTheta XDJ-RX3",
+    ];
+    registry.lines().any(|line| {
+        line.trim()
+            .strip_prefix("\"USB Product Name\" = \"")
+            .and_then(|value| value.strip_suffix('"'))
+            .is_some_and(|value| {
+                PRODUCT_NAMES
+                    .iter()
+                    .any(|name| value.eq_ignore_ascii_case(name))
+            })
+    })
+}
+
 fn listen(socket: &UdpSocket, duration: Duration) -> io::Result<Vec<LinkDevice>> {
     let deadline = Instant::now() + duration;
     let mut found = BTreeMap::new();
@@ -135,5 +171,25 @@ mod tests {
         assert_eq!(found[0].name, "CDJ-3000");
         assert_eq!(found[0].address, Ipv4Addr::LOCALHOST);
         Ok(())
+    }
+
+    #[test]
+    fn usb_probe_checks_usb_product_names_for_the_rx3() {
+        assert!(has_rx3_usb_product(
+            "    \"USB Product Name\" = \"XDJ-RX3\"\n"
+        ));
+        assert!(has_rx3_usb_product(
+            "    \"USB Product Name\" = \"Pioneer DJ XDJ-RX3\"\n"
+        ));
+        assert!(!has_rx3_usb_product(
+            "    \"IORegistryEntryName\" = \"XDJ-RX3\"\n"
+        ));
+        assert!(!has_rx3_usb_product(
+            "    \"USB Product Name\" = \"XDJ-RX3 Hub\"\n"
+        ));
+        assert!(!has_rx3_usb_product(
+            "    \"USB Product Name\" = \"XDJ-RX2\"\n"
+        ));
+        assert!(!has_rx3_usb_product(""));
     }
 }
