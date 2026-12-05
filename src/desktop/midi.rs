@@ -592,6 +592,7 @@ mod app {
                     "Key Shift mode",
                     Action::SetPadMode(side, PadMode::KeyShift),
                 ),
+                ("Pad FX mode", Action::SetPadMode(side, PadMode::PadFx)),
             ];
             div()
                 .flex()

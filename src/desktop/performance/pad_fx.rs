@@ -1,6 +1,6 @@
 use std::{fs, io, path::Path};
 
-use gpui::{Context, Div, MouseButton, div, prelude::*, px, rgb};
+use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
