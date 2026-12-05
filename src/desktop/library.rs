@@ -9,6 +9,7 @@ mod migration;
 mod palette;
 mod queue;
 mod related;
+mod track_actions;
 mod usb;
 
 use std::{
@@ -65,6 +66,7 @@ pub(super) struct Library {
     pub device_review: Option<device::DeviceView>,
     pub(in crate::desktop) duplicates: Option<duplicates::DuplicateReview>,
     pub analysis: analysis::BatchAnalysis,
+    pub(super) track_menu: Option<track_actions::TrackMenu>,
     collapsed_folders: HashSet<(String, Vec<String>)>,
 }
 
@@ -109,6 +111,7 @@ impl Library {
             device_review: None,
             duplicates: None,
             analysis: analysis::BatchAnalysis::default(),
+            track_menu: None,
             collapsed_folders: HashSet::new(),
         }
     }
@@ -128,6 +131,7 @@ impl Library {
 
     fn open(&mut self, source: TrackSource) {
         self.source = source;
+        self.track_menu = None;
         if source != TrackSource::Related {
             self.related = None;
         }

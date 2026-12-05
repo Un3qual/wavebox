@@ -1477,7 +1477,8 @@ impl PreviewDeck {
                                     .flex_none()
                             }),
                     )
-                    .child(div().w(px(78.0)).child("Status")),
+                    .child(div().w(px(78.0)).child("Status"))
+                    .child(div().w_6().flex_none()),
             );
         let mut rows = div()
             .flex_1()
@@ -1541,21 +1542,25 @@ impl PreviewDeck {
         table = table.child(rows);
         table
             .child(
-                div()
-                    .flex_none()
-                    .h_6()
-                    .px_3()
-                    .flex()
-                    .items_center()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(if tracks == matches {
-                        format!("{tracks} tracks")
-                    } else {
-                        format!("{matches} of {tracks} tracks")
-                    }),
+                self.track_list_footer(
+                    div()
+                        .id("track-list-footer")
+                        .flex_none()
+                        .h_6()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(rgb(LINE))
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child(if tracks == matches {
+                            format!("{tracks} tracks")
+                        } else {
+                            format!("{matches} of {tracks} tracks")
+                        }),
+                    cx,
+                ),
             )
             .when(self.queue_is_open(), |table| {
                 table.child(self.queue_panel(cx))
@@ -1590,7 +1595,7 @@ impl PreviewDeck {
             (Media::Unavailable { .. }, _) => "Unavailable".into(),
             _ => String::new(),
         };
-        div()
+        let row = div()
             .id(gpui::SharedString::from(format!(
                 "track-{generation}-{index}"
             )))
@@ -1660,7 +1665,8 @@ impl PreviewDeck {
                         cx.notify();
                     }
                 }),
-            )
+            );
+        self.render_track_actions(row, index, cx)
     }
 }
 
@@ -1816,6 +1822,11 @@ impl Render for PreviewDeck {
                 deck.adjust_performance_tempo(0.0001, cx)
             }))
             .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && deck.library.track_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if !deck.performance.active
                     || deck.search.read(cx).focus.is_focused(window)
                     || deck.filters.focused(window, cx)
@@ -1843,6 +1854,7 @@ impl Render for PreviewDeck {
                     cx.stop_propagation();
                 }
             }))
+            .children(self.render_track_menu(cx))
             .child(self.render_mode_bar(cx))
             .when(self.performance.active, |view| {
                 view.child(self.render_performance(waveform_height, cx))

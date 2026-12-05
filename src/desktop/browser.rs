@@ -401,6 +401,19 @@ impl Browser {
         Some(visible)
     }
 
+    pub fn select_for_command(&mut self, index: usize, generation: u64) -> bool {
+        if self.generation != generation || self.visible_position(index).is_none() {
+            return false;
+        }
+        if self.is_selected(index) {
+            self.selected = Some(index);
+            self.last_click = None;
+        } else {
+            self.select_positions(&[index]);
+        }
+        true
+    }
+
     pub fn click(
         &mut self,
         index: usize,

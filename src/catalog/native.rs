@@ -674,6 +674,52 @@ pub fn move_playlist_entries(
     })
 }
 
+/// Move selected occurrences as a block before a verified entry, or to the end.
+#[cfg(any(feature = "desktop", test))]
+pub(crate) fn reorder_playlist_entries(
+    path: &Path,
+    playlist: i64,
+    selections: &[PlaylistEntrySelection],
+    before: Option<PlaylistEntrySelection>,
+) -> Result<Vec<usize>> {
+    update_catalog(path, |connection| {
+        let tracks = selected_playlist_entries(connection, playlist, selections)?;
+        let destination = if let Some(before) = before {
+            match tracks.get(before.position) {
+                Some((id, false)) if *id == before.track_id => before.position,
+                Some((id, true)) if *id == before.track_id => {
+                    return Ok(tracks
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(position, (_, selected))| selected.then_some(position))
+                        .collect());
+                }
+                _ => {
+                    return Err(
+                        invalid("The playlist has changed. Select the entries again").into(),
+                    );
+                }
+            }
+        } else {
+            tracks.len()
+        };
+        let insert_at = tracks[..destination]
+            .iter()
+            .filter(|(_, selected)| !selected)
+            .count();
+        let (selected, mut remaining): (Vec<_>, Vec<_>) =
+            tracks.into_iter().partition(|(_, selected)| *selected);
+        let selected_range = insert_at..insert_at + selected.len();
+        remaining.splice(insert_at..insert_at, selected);
+        replace_playlist_entries(
+            connection,
+            playlist,
+            remaining.into_iter().map(|(track_id, _)| track_id),
+        )?;
+        Ok(selected_range.collect())
+    })
+}
+
 /// Move the zero-based entry within the full playlist order and return its new position.
 pub fn move_playlist_entry(
     path: &Path,
@@ -925,6 +971,67 @@ mod tests {
                 .collect::<Vec<_>>(),
             [track, track]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dropping_playlist_entries_preserves_occurrences_and_rejects_a_stale_target() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let files = ["a.wav", "b.wav", "c.wav", "d.wav"].map(|name| directory.path().join(name));
+        for path in &files {
+            write_wav(path)?;
+        }
+        let source = create_native_playlist(&catalog, "Source")?;
+        add_local_audio(&catalog, source, &files)?;
+        let tracks = catalog_playlist_tracks(&catalog, source)?;
+        let (a, b, c, d) = (tracks[0].id, tracks[1].id, tracks[2].id, tracks[3].id);
+        let set = create_native_playlist(&catalog, "Set")?;
+        append_catalog_tracks(&catalog, set, &[a, b, a, c, d])?;
+        let selection = [
+            PlaylistEntrySelection {
+                position: 2,
+                track_id: a,
+            },
+            PlaylistEntrySelection {
+                position: 0,
+                track_id: a,
+            },
+            PlaylistEntrySelection {
+                position: 3,
+                track_id: c,
+            },
+        ];
+        let drop_before = PlaylistEntrySelection {
+            position: 4,
+            track_id: d,
+        };
+        assert_eq!(
+            reorder_playlist_entries(&catalog, set, &selection, Some(drop_before))?,
+            [1, 2, 3]
+        );
+        assert!(reorder_playlist_entries(&catalog, set, &selection, Some(drop_before)).is_err());
+        let d = PlaylistEntrySelection {
+            position: 4,
+            track_id: d,
+        };
+        assert!(
+            reorder_playlist_entries(
+                &catalog,
+                set,
+                &[d],
+                Some(PlaylistEntrySelection {
+                    position: 0,
+                    track_id: a
+                })
+            )
+            .is_err()
+        );
+        let ids = catalog_playlist_tracks(&catalog, set)?
+            .into_iter()
+            .map(|track| track.id)
+            .collect::<Vec<_>>();
+        assert_eq!(ids, [b, a, a, c, d.track_id]);
         Ok(())
     }
 

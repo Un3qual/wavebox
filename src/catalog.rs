@@ -218,7 +218,7 @@ pub use sqlite::{
 
 pub(crate) use export_snapshot::export_snapshot;
 #[cfg(feature = "desktop")]
-pub(crate) use native::save_setlist_playlist;
+pub(crate) use native::{reorder_playlist_entries, save_setlist_playlist};
 
 pub use harmonic::save_detected_key;
 pub use m3u::{

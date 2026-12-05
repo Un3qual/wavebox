@@ -57,8 +57,14 @@ enum NameEdit {
 
 #[derive(Clone)]
 pub(super) enum Destination {
-    Copy { source: i64, tracks: Vec<i64> },
-    Move { playlist: i64, name: String },
+    Copy {
+        source: Option<i64>,
+        tracks: Vec<i64>,
+    },
+    Move {
+        playlist: i64,
+        name: String,
+    },
 }
 
 pub(super) struct Change {
@@ -69,6 +75,15 @@ pub(super) struct Change {
 }
 
 impl Change {
+    pub(super) fn message(message: String) -> Self {
+        Self {
+            active: None,
+            message: Some(message),
+            select: Vec::new(),
+            folder: None,
+        }
+    }
+
     pub(super) fn open(id: i64) -> Self {
         Self {
             active: Some(id),
@@ -86,7 +101,7 @@ impl PreviewDeck {
             .filter(|playlist| playlist.is_native())
     }
 
-    fn manual_playlist(&self) -> Option<i64> {
+    pub(super) fn manual_playlist(&self) -> Option<i64> {
         self.active_native_playlist()
             .filter(|playlist| playlist.smart_rules.is_none())
             .map(|playlist| playlist.id)
@@ -408,13 +423,22 @@ impl PreviewDeck {
         }
     }
 
-    fn choose_track_copy(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn can_copy_tracks(&self) -> bool {
+        self.browser
+            .selected_positions()
+            .any(|index| matches!(self.browser.tracks[index].id, TrackId::Catalog(_)))
+            && self.library.playlists.iter().any(|playlist| {
+                playlist.is_native()
+                    && playlist.smart_rules.is_none()
+                    && Some(playlist.id) != self.library.playlist_id()
+            })
+    }
+
+    pub(super) fn choose_track_copy(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        let Some(source) = self.library.playlist_id() else {
-            return;
-        };
+        let source = self.library.playlist_id();
         let tracks: Vec<_> = self
             .selected_entries()
             .into_iter()
@@ -464,28 +488,24 @@ impl PreviewDeck {
                 .playlists
                 .iter()
                 .filter(|playlist| {
-                    playlist.is_native() && playlist.smart_rules.is_none() && playlist.id != *source
+                    playlist.is_native()
+                        && playlist.smart_rules.is_none()
+                        && Some(playlist.id) != *source
                 })
                 .map(|playlist| {
                     let target = playlist.id;
-                    let source = *source;
                     let tracks = tracks.clone();
                     let title = playlist_label(&playlist.path);
                     library_row(("copy-to-playlist", target as usize), title.clone().into())
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             let tracks = tracks.clone();
                             let title = title.clone();
-                            let select = deck.browser.selected_positions().collect();
                             deck.change_playlist(cx, move |catalog| {
                                 append_catalog_tracks(&catalog, target, &tracks)?;
-                                Ok(Change {
-                                    message: Some(format!(
-                                        "Copied {} tracks to {title}",
-                                        tracks.len()
-                                    )),
-                                    select,
-                                    ..Change::open(source)
-                                })
+                                Ok(Change::message(format!(
+                                    "Copied {} tracks to {title}",
+                                    tracks.len()
+                                )))
                             });
                         }))
                 })
@@ -582,7 +602,7 @@ impl PreviewDeck {
                 }
                 Item::Playlist(playlist) => {
                     let id = playlist.id;
-                    library_row(("native-playlist", id as usize), name.clone().into())
+                    let row = library_row(("native-playlist", id as usize), name.clone().into())
                         .pl(indent)
                         .when(playlist.smart_rules.is_some(), |row| {
                             row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart"))
@@ -593,7 +613,12 @@ impl PreviewDeck {
                         .on_click(cx.listener(move |deck, _, window, cx| {
                             deck.open_playlist(id, cx);
                             deck.table_focus.focus(window);
-                        }))
+                        }));
+                    if playlist.smart_rules.is_none() {
+                        self.playlist_track_drop_target(row, id, cx)
+                    } else {
+                        row
+                    }
                 }
             };
             rows.push(row.into_any_element());
@@ -611,7 +636,7 @@ impl PreviewDeck {
             .collect()
     }
 
-    fn remove_tracks(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn remove_tracks(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.manual_playlist() else {
             return;
         };
@@ -628,7 +653,7 @@ impl PreviewDeck {
         });
     }
 
-    fn move_tracks(&mut self, direction: PlaylistMove, cx: &mut Context<Self>) {
+    pub(super) fn move_tracks(&mut self, direction: PlaylistMove, cx: &mut Context<Self>) {
         let Some(id) = self.manual_playlist() else {
             return;
         };
@@ -638,6 +663,22 @@ impl PreviewDeck {
         }
         self.change_playlist(cx, move |catalog| {
             let select = move_playlist_entries(&catalog, id, &selections, direction)?;
+            Ok(Change {
+                select,
+                ..Change::open(id)
+            })
+        });
+    }
+
+    pub(super) fn reorder_tracks(
+        &mut self,
+        id: i64,
+        entries: Vec<PlaylistEntrySelection>,
+        before: Option<PlaylistEntrySelection>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_playlist(cx, move |catalog| {
+            let select = crate::catalog::reorder_playlist_entries(&catalog, id, &entries, before)?;
             Ok(Change {
                 select,
                 ..Change::open(id)
