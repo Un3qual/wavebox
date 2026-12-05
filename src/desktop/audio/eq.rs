@@ -276,7 +276,7 @@ impl DeckProcessor {
         self.echo.echo_out_finished()
     }
 
-    pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
+    pub fn sample(&mut self, channel: usize, sample: f32, mute: bool) -> f32 {
         let mut sample = f64::from(sample) * f64::from(self.auto_gain);
         if self.active {
             for (coefficients, state) in self.current.iter().zip(&mut self.states[channel]) {
@@ -292,6 +292,7 @@ impl DeckProcessor {
         let sample = self.reverb.sample(channel, sample);
         let sample = self.beat_effects.sample(channel, sample);
         let sample = self.echo.sample(channel, sample);
+        let sample = if mute { 0.0 } else { sample };
         self.capture.push(sample);
         sample
     }
@@ -314,8 +315,8 @@ mod tests {
                 let tone =
                     |hz: f64| 0.35 * (TAU * f64::from(frame) * hz / f64::from(rate)).sin() as f32;
                 let values = [
-                    processor.sample(0, tone(passed)),
-                    processor.sample(1, tone(rejected)),
+                    processor.sample(0, tone(passed), false),
+                    processor.sample(1, tone(rejected), false),
                 ];
                 if frame >= 4_800 {
                     for (energy, sample) in energies.iter_mut().zip(values) {
@@ -337,11 +338,11 @@ mod tests {
             control.set_filter(0.0);
             for _ in 0..1_200 {
                 processor.begin_frame();
-                processor.sample(0, 0.3);
-                assert!(processor.sample(1, 0.0).is_finite());
+                processor.sample(0, 0.3, false);
+                assert!(processor.sample(1, 0.0, false).is_finite());
             }
-            assert_eq!(processor.sample(0, -0.35), -0.35);
-            assert_eq!(processor.sample(1, 0.45), 0.45);
+            assert_eq!(processor.sample(0, -0.35, false), -0.35);
+            assert_eq!(processor.sample(1, 0.45, false), 0.45);
         }
     }
 
@@ -361,7 +362,7 @@ mod tests {
                 eq.begin_frame();
                 let signal =
                     (TAU * f64::from(frame) * frequency / f64::from(rate)).sin() as f32 * 0.5;
-                peak = peak.max(eq.sample(0, signal).abs());
+                peak = peak.max(eq.sample(0, signal, false).abs());
             }
             assert!(peak <= 0.52, "{rate} Hz transition peaked at {peak}");
         }
@@ -384,8 +385,8 @@ mod tests {
                 eq.begin_frame();
                 let signal =
                     (TAU * f64::from(frame) * frequency / f64::from(rate)).sin() as f32 * 0.5;
-                let processed = eq.sample(0, signal);
-                assert_eq!(eq.sample(1, 0.0), 0.0);
+                let processed = eq.sample(0, signal, false);
+                assert_eq!(eq.sample(1, 0.0, false), 0.0);
                 if frame >= 4_800 {
                     input_energy += signal * signal;
                     output_energy += processed * processed;
@@ -396,12 +397,12 @@ mod tests {
             control.set(band, 0.0);
             for _ in 0..1_000 {
                 eq.begin_frame();
-                eq.sample(0, 0.0);
-                eq.sample(1, 0.0);
+                eq.sample(0, 0.0, false);
+                eq.sample(1, 0.0, false);
             }
             eq.begin_frame();
-            assert_eq!(eq.sample(0, -0.35), -0.35);
-            assert_eq!(eq.sample(1, 0.45), 0.45);
+            assert_eq!(eq.sample(0, -0.35, false), -0.35);
+            assert_eq!(eq.sample(1, 0.45, false), 0.45);
         }
     }
 }

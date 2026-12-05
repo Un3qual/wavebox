@@ -62,6 +62,13 @@ pub(crate) fn export_snapshot(
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let prep = read_preparation(connection, track.id, version)?;
+                        if !prep.censor_regions.is_empty() {
+                            let name = track.title.as_deref().unwrap_or(&track.location);
+                            return Err(invalid(format!(
+                                "USB libraries cannot carry Active Censor regions for {name}. Use an audio file with the effects already applied."
+                            ))
+                            .into());
+                        }
                         let index = tracks.len();
                         tracks.push((track, prep));
                         *entry.insert(index)

@@ -8,13 +8,14 @@ use diesel::{
 };
 
 use super::{
-    GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
+    CensorRegion, GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
     duplicates::ensure_active_track,
     invalid,
     sqlite::{Id, PREPARATION_VERSION, check_catalog, open_for_write, open_read_only},
 };
 
 mod analysis_lock;
+pub(super) mod censor;
 #[cfg(feature = "desktop")]
 pub(crate) use analysis_lock::AnalysisLocked;
 pub(crate) use analysis_lock::ensure_analysis_unlocked;
@@ -89,13 +90,17 @@ pub enum PreparationEdit<'a> {
         media: &'a Path,
         anchor: &'a GridAnchor,
     },
+    Censor {
+        before: &'a [CensorRegion],
+        after: &'a [CensorRegion],
+    },
     AnalysisLock {
         before: bool,
         after: bool,
     },
 }
 
-/// Read the effective cues, saved loops, and beatgrid for a Wavebox track.
+/// Read the effective cues, saved loops, beatgrid, and censor regions for a Wavebox track.
 pub fn catalog_track_preparation(path: &Path, id: i64) -> Result<TrackPreparation> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
@@ -215,11 +220,13 @@ pub(super) fn read_preparation_with_overrides(
             }).collect()
     };
     let analysis_locked = track_analysis_locked(connection, id)?;
+    let censor_regions = censor::read(connection, id)?;
     Ok((
         TrackPreparation {
             marks,
             grid,
             analysis_locked,
+            censor_regions,
         },
         flags,
     ))
@@ -372,6 +379,17 @@ pub(super) fn save_preparation_in_with_override(
             }
             current.grid = after.to_vec();
             (None, Some(serde_json::to_string(after)?))
+        }
+        PreparationEdit::Censor { before, after } => {
+            if current.censor_regions != before {
+                return Err(stale().into());
+            }
+            let after = censor::ordered_regions(after.to_vec())?;
+            if after != current.censor_regions {
+                censor::write(connection, id, &after)?;
+                current.censor_regions = after;
+            }
+            return Ok(current);
         }
         PreparationEdit::AnalysisLock { before, after } => {
             if current.analysis_locked != before {

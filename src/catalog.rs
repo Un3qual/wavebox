@@ -128,11 +128,27 @@ pub struct GridAnchor {
     pub beat: i64,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CensorEffect {
+    Mute,
+    SlipReverse,
+}
+
+/// An effect applied over a half-open interval of track time.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct CensorRegion {
+    pub start_us: i64,
+    pub end_us: i64,
+    pub effect: CensorEffect,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackPreparation {
     pub marks: Vec<PositionMark>,
     pub grid: Vec<GridAnchor>,
     pub analysis_locked: bool,
+    pub censor_regions: Vec<CensorRegion>,
 }
 
 #[derive(Debug, Serialize)]

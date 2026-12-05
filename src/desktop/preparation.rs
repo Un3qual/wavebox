@@ -1,3 +1,8 @@
+mod censor;
+
+use censor::CensorEditor;
+pub(super) use censor::paint_censor_regions;
+
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::Duration,
@@ -9,7 +14,7 @@ use gpui::{
 };
 
 use crate::{
-    CueColor, GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackPreparation,
+    CensorRegion, CueColor, GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackPreparation,
     catalog_track_preparation, save_track_preparation,
 };
 
@@ -26,6 +31,7 @@ enum Tab {
     Cues,
     Loops,
     Beatgrid,
+    Censor,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -41,6 +47,7 @@ pub(super) enum SelectAfterSave {
     Details,
     Grid(usize),
     AnalysisLock,
+    Censor(Option<CensorRegion>),
 }
 
 pub(super) struct Editor {
@@ -53,6 +60,7 @@ pub(super) struct Editor {
     anchor: usize,
     pub(super) saving: bool,
     analyzing: bool,
+    censor: CensorEditor,
     generation: u64,
     pub(super) loops: LoopEditor,
     notice: Option<String>,
@@ -70,6 +78,7 @@ impl Editor {
             anchor: 0,
             saving: false,
             analyzing: false,
+            censor: CensorEditor::default(),
             generation: 0,
             loops: LoopEditor::default(),
             notice: None,
@@ -193,6 +202,13 @@ pub(super) fn paint_preparation(
             rgba(0xededf16e),
         ));
     }
+    paint_censor_regions(
+        bounds,
+        &preparation.censor_regions,
+        duration_us,
+        range,
+        window,
+    );
     paint_marks(bounds, &preparation.marks, duration_us, range, None, window);
 }
 
@@ -281,6 +297,7 @@ impl PreviewDeck {
         self.editor.generation = self.editor.generation.wrapping_add(1);
         self.editor.cue = CueTarget::Hot(0);
         self.editor.notice = notice;
+        self.select_censor(Some(0));
         self.reset_loops();
         self.sync_mark_details(cx);
         self.reset_anchor(cx);
@@ -351,7 +368,7 @@ impl PreviewDeck {
                     .get(index)
                     .is_some_and(|mark| mark.kind == MarkKind::Loop)
             }),
-            Tab::Beatgrid => None,
+            Tab::Beatgrid | Tab::Censor => None,
         }
     }
 
@@ -669,6 +686,10 @@ impl PreviewDeck {
                             before: &before.grid,
                             after: &edited.grid,
                         },
+                        SelectAfterSave::Censor(_) => PreparationEdit::Censor {
+                            before: &before.censor_regions,
+                            after: &edited.censor_regions,
+                        },
                         SelectAfterSave::AnalysisLock => PreparationEdit::AnalysisLock {
                             before: before.analysis_locked,
                             after: edited.analysis_locked,
@@ -736,6 +757,21 @@ impl PreviewDeck {
                                     deck.editor.anchor = index;
                                     deck.sync_tempo(cx);
                                 }
+                                SelectAfterSave::Censor(region) => {
+                                    let index = region.and_then(|region| {
+                                        deck.preparation()?
+                                            .censor_regions
+                                            .iter()
+                                            .position(|saved| *saved == region)
+                                    });
+                                    deck.select_censor(index);
+                                    if marks_changed {
+                                        deck.reset_loops();
+                                    }
+                                    if grid_changed {
+                                        deck.reset_anchor(cx);
+                                    }
+                                }
                                 SelectAfterSave::AnalysisLock => {
                                     if marks_changed || grid_changed {
                                         deck.reset_editor(None, cx);
@@ -770,6 +806,7 @@ impl PreviewDeck {
             // Analysis only edits the grid. A more recent preparation action can already be visible.
             result.analysis_locked = current.analysis_locked;
             result.marks.clone_from(&current.marks);
+            result.censor_regions.clone_from(&current.censor_regions);
         }
         self.show_saved_preparation(id, result);
     }
@@ -783,6 +820,14 @@ impl PreviewDeck {
             .as_mut()
             .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
         {
+            if loaded
+                .preparation
+                .as_ref()
+                .is_none_or(|old| old.censor_regions != saved.censor_regions)
+            {
+                self.transport
+                    .set_censor_regions(&loaded.audio, &saved.censor_regions);
+            }
             loaded.track.bpm = bpm.or(loaded.track.source_bpm);
             loaded.preparation = Some(Arc::new(saved));
         }
@@ -881,6 +926,18 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
+            .child(
+                header_button("prepare-censor", "Active Censor")
+                    .h_7()
+                    .when(self.editor.tab == Tab::Censor, |tab| {
+                        tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                    })
+                    .on_click(cx.listener(|deck, _, window, cx| {
+                        deck.editor.tab = Tab::Censor;
+                        deck.table_focus.focus(window);
+                        cx.notify();
+                    })),
+            )
             .when(self.editor.saving, |row| {
                 row.child(
                     div()
@@ -907,6 +964,7 @@ impl PreviewDeck {
             Tab::Cues => panel.child(self.render_cues(prep, cx)),
             Tab::Loops => panel.child(self.render_loops(prep, cx)),
             Tab::Beatgrid => panel.child(self.render_grid(prep, cx)),
+            Tab::Censor => panel.child(self.render_censor(prep, cx)),
         }
     }
 

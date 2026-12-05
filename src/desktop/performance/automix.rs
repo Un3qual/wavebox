@@ -421,8 +421,8 @@ fn read_track(catalog: &Path, id: i64) -> Result<ReadyTrack, String> {
         .map_err(|error| error.to_string())?
         .ok_or("Track is no longer in the catalog")?;
     let preparation = catalog_track_preparation(catalog, track.id)
-        .ok()
-        .map(sorted_preparation);
+        .map(sorted_preparation)
+        .map_err(|error| format!("Could not read preparation: {error}"))?;
     let track = TrackRow::from(track);
     let Media::Local(path) = &track.media else {
         return Err(format!("{} has no available local audio", track.title));
@@ -432,7 +432,7 @@ fn read_track(catalog: &Path, id: i64) -> Result<ReadyTrack, String> {
     Ok(ReadyTrack {
         track,
         audio,
-        preparation,
+        preparation: Some(preparation),
     })
 }
 

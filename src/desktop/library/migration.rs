@@ -129,6 +129,10 @@ impl PreviewDeck {
                             (report.omitted_marks, "marks omitted"),
                             (report.omitted_grid_anchors, "grid anchors omitted"),
                             (report.omitted_cue_colors, "cue colors omitted"),
+                            (
+                                report.omitted_censor_regions,
+                                "Active Censor regions omitted",
+                            ),
                             (report.replaced_text_fields, "text values normalized"),
                         ] {
                             if count > 0 {

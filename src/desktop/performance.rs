@@ -33,7 +33,7 @@ use super::{
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
     glass, header_button, icon, icon_button, icon_label, play_button,
-    preparation::paint_marks,
+    preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
 };
@@ -414,6 +414,9 @@ impl Performance {
         channel.manual_loop_in = None;
         channel.recalled_memory_cue = None;
         if let Some(prep) = &preparation {
+            channel
+                .transport
+                .set_censor_regions(&audio, &prep.censor_regions);
             track.bpm = prep
                 .grid
                 .first()
@@ -565,6 +568,15 @@ impl Performance {
                     channel
                         .transport
                         .set_echo_preparation(Some(current.clone()), track.track.bpm);
+                }
+                if track
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|old| old.censor_regions != current.censor_regions)
+                {
+                    channel
+                        .transport
+                        .set_censor_regions(&track.audio, &current.censor_regions);
                 }
                 track.preparation = Some(current.clone());
             }
@@ -767,10 +779,8 @@ impl PreviewDeck {
                                     }
                                 }
                                 Err(error) => {
-                                    if deck.accept_performance(side, track, audio, None, cx) {
-                                        deck.performance.channels[side as usize].error =
-                                            Some(format!("Could not read beatgrid: {error}"));
-                                    }
+                                    deck.performance.channels[side as usize].error =
+                                        Some(format!("Could not read preparation: {error}"));
                                 }
                             },
                             Err(error) => {
@@ -1190,6 +1200,15 @@ impl PreviewDeck {
                                         (prep.grid.as_slice(), prep.marks.as_slice())
                                     });
                                 paint_timeline(window, bounds, timeline, &peaks, grid, color);
+                                if let Some(preparation) = &preparation {
+                                    paint_censor_regions(
+                                        bounds,
+                                        &preparation.censor_regions,
+                                        duration.as_micros(),
+                                        timeline.track_range(),
+                                        window,
+                                    );
+                                }
                                 paint_marks(
                                     bounds,
                                     marks,

@@ -40,6 +40,8 @@ pub struct RekordboxExportReport {
     pub omitted_grid_anchors: usize,
     /// Cue colors have no field in the published XML format.
     pub omitted_cue_colors: usize,
+    /// Active Censor regions are outside the published XML format.
+    pub omitted_censor_regions: usize,
     /// Attribute values containing characters prohibited by XML 1.0.
     pub replaced_text_fields: usize,
 }
@@ -105,6 +107,7 @@ fn write_snapshot(
         let id = i32::try_from(index + 1)?;
         track_ids.insert(track.id, id);
         let preparation = read_preparation(connection, track.id, version)?;
+        report.omitted_censor_regions += preparation.censor_regions.len();
         write_track(xml, track, id, &preparation, &mut report)?;
     }
     xml.write_event(Event::End(BytesEnd::new("COLLECTION")))?;

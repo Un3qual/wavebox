@@ -1,6 +1,7 @@
 mod auto_gain;
 mod beat_effects;
 mod beat_sync;
+mod censor;
 mod device;
 mod echo;
 mod eq;
@@ -34,7 +35,7 @@ use rodio::{
 };
 
 use crate::{
-    TrackPreparation,
+    CensorEffect, CensorRegion, TrackPreparation,
     fixture::{SAMPLE_RATE, fixture_samples},
 };
 
@@ -42,6 +43,7 @@ use super::waveform::Waveform;
 
 use beat_sync::{BeatFollower, BeatLink, SyncInbox};
 pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
+use censor::{CensorFrames, CensorInbox};
 pub(super) use device::{OutputBuffer, OutputDevices, OutputPreferences, buffer_label};
 pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
@@ -124,6 +126,13 @@ impl PreviewAudio {
             .min(self.frames)
     }
 
+    fn censor_frames(&self, regions: &[CensorRegion]) -> Arc<[CensorFrames]> {
+        regions
+            .iter()
+            .filter_map(|&region| CensorFrames::from_region(self, region))
+            .collect()
+    }
+
     fn source(
         &self,
         start: usize,
@@ -155,6 +164,8 @@ impl PreviewAudio {
             },
             fade: None,
             processor: None,
+            censor_regions: Arc::default(),
+            censor_muted: false,
             fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
             chase_frames: (f64::from(self.sample_rate.get()) * 0.006).max(1.0),
             control,
@@ -230,6 +241,7 @@ struct PlaybackControl {
     key_lock: AtomicBool,
     pitch_ratio: AtomicU32,
     sync_inbox: SyncInbox,
+    censor_inbox: CensorInbox,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
     slice_bounds: AtomicU64,
@@ -250,6 +262,7 @@ impl PlaybackControl {
             key_lock: AtomicBool::new(false),
             pitch_ratio: AtomicU32::new(0),
             sync_inbox: SyncInbox::default(),
+            censor_inbox: CensorInbox::default(),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
             slice_bounds: AtomicU64::new(0),
@@ -405,6 +418,8 @@ struct PlaybackSource {
     gain: f32,
     fade: Option<Fade>,
     processor: Option<DeckProcessor>,
+    censor_regions: Arc<[CensorFrames]>,
+    censor_muted: bool,
     fade_step: f32,
     chase_frames: f64,
     control: Arc<PlaybackControl>,
@@ -427,8 +442,7 @@ impl PlaybackSource {
         if phase < 0.0 || frame >= end {
             return 0.0;
         }
-        let channels = usize::from(self.channels.get());
-        let first = self.samples[frame * channels + self.channel];
+        let first = self.source_sample_at(frame);
         let fraction = phase.fract() as f32;
         if fraction == 0.0 {
             return first;
@@ -438,8 +452,19 @@ impl PlaybackSource {
         } else {
             repeat.unwrap_or(frame)
         };
-        let second = self.samples[next * channels + self.channel];
+        let second = self.source_sample_at(next);
         first + (second - first) * fraction
+    }
+
+    fn source_sample_at(&self, frame: usize) -> f32 {
+        let frame = match CensorFrames::at(&self.censor_regions, frame) {
+            Some(region) if region.effect == CensorEffect::Mute => return 0.0,
+            // Reading backwards already reverses the source. Reflecting it again would restore the original words.
+            Some(region) if self.step >= 0.0 => region.reversed_frame(frame),
+            _ => frame,
+        };
+        let channels = usize::from(self.channels.get());
+        self.samples[frame * channels + self.channel]
     }
 
     fn stretched_sample(
@@ -768,6 +793,11 @@ impl Iterator for PlaybackSource {
             (self.frames, None)
         };
         if self.channel == 0 {
+            self.control.censor_inbox.receive(&mut self.censor_regions);
+            let effect = CensorFrames::at(&self.censor_regions, self.phase as usize)
+                .filter(|_| self.phase >= 0.0)
+                .map(|region| region.effect);
+            self.censor_muted = effect == Some(CensorEffect::Mute);
             let shift = f64::from(f32::from_bits(
                 self.control.pitch_ratio.load(Ordering::Relaxed),
             ));
@@ -787,16 +817,22 @@ impl Iterator for PlaybackSource {
                     bounds: repeat.unwrap_or(0)..end,
                 },
             );
+            if effect == Some(CensorEffect::SlipReverse) {
+                self.key_read = None;
+            }
         }
-        let mut sample = self.stretched_sample(self.phase, end, repeat, self.key_read) * self.gain;
-        if let Some(fade) = &self.fade {
-            let from =
-                self.stretched_sample(fade.phase, fade.bounds.0, fade.bounds.1, fade.key_read)
-                    * fade.gain;
-            sample += (from - sample) * fade.remaining;
+        let mut sample = 0.0;
+        if !self.censor_muted {
+            sample = self.stretched_sample(self.phase, end, repeat, self.key_read) * self.gain;
+            if let Some(fade) = &self.fade {
+                let from =
+                    self.stretched_sample(fade.phase, fade.bounds.0, fade.bounds.1, fade.key_read)
+                        * fade.gain;
+                sample += (from - sample) * fade.remaining;
+            }
         }
         if let Some(processor) = &mut self.processor {
-            sample = processor.sample(self.channel, sample);
+            sample = processor.sample(self.channel, sample, self.censor_muted);
         }
         self.channel += 1;
         if self.channel == usize::from(self.channels.get()) {
@@ -1100,6 +1136,7 @@ pub(super) struct Transport {
     tone: Option<Arc<DeckTone>>,
     cue: Option<Arc<DeckCue>>,
     cue_voice: bool,
+    censor_regions: Arc<[CensorFrames]>,
     peak: Arc<Peak>,
 }
 
@@ -1122,6 +1159,7 @@ impl Default for Transport {
             tone: None,
             cue: None,
             cue_voice: false,
+            censor_regions: Arc::default(),
             peak: Arc::default(),
         }
     }
@@ -1215,6 +1253,13 @@ impl Transport {
         self.playback
             .as_ref()
             .is_some_and(|(_, control)| control.echo_out.load(Ordering::Relaxed))
+    }
+
+    pub fn set_censor_regions(&mut self, audio: &PreviewAudio, regions: &[CensorRegion]) {
+        self.censor_regions = audio.censor_frames(regions);
+        if let Some((_, control)) = &self.playback {
+            control.censor_inbox.send(self.censor_regions.clone());
+        }
     }
 
     pub fn set_echo_preparation(
@@ -1605,6 +1650,7 @@ impl Transport {
 
     pub fn reset(&mut self) {
         self.stop_at(0);
+        self.censor_regions = Arc::default();
         self.loop_frames = None;
         self.last_loop = None;
         self.slip = false;
@@ -1811,6 +1857,7 @@ impl Transport {
             control.sync_inbox.send(Some(link.clone()));
         }
         let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
+        playback.censor_regions = self.censor_regions.clone();
         playback.processor = self.tone.as_ref().map(|tone| {
             DeckProcessor::new(
                 tone.clone(),
@@ -1854,6 +1901,74 @@ mod tests {
                     )
                 });
         2.0 * cos.hypot(sin) / f64::from(count)
+    }
+
+    #[test]
+    fn active_censor_follows_the_audible_playhead_through_loop_reverse_and_seek() {
+        use crate::{CensorEffect, CensorRegion};
+
+        let audio = PreviewAudio::new(
+            (1..=8)
+                .flat_map(|sample| [sample as f32, -(sample as f32)])
+                .collect(),
+            nz!(2),
+            nz!(1_000),
+        );
+        let control = Arc::new(PlaybackControl::new(1, 1.0));
+        let mut source = audio.source(1, LoopFrames::new(1, 7, audio.frames), control.clone());
+        control.censor_inbox.send(audio.censor_frames(&[
+            CensorRegion {
+                start_us: 2_000,
+                end_us: 4_000,
+                effect: CensorEffect::Mute,
+            },
+            CensorRegion {
+                start_us: 4_000,
+                end_us: 7_000,
+                effect: CensorEffect::SlipReverse,
+            },
+        ]));
+        let read = |source: &mut PlaybackSource, expected: &[f32]| {
+            for &value in expected {
+                assert_eq!([source.next(), source.next()], [Some(value), Some(-value)]);
+            }
+        };
+        read(&mut source, &[2.0, 0.0, 0.0, 7.0, 6.0, 5.0, 2.0]);
+        assert_eq!(control.frame(), 2);
+        control.set_motion_modes(false, true);
+        read(&mut source, &[0.0, 2.0, 7.0, 6.0, 5.0, 0.0, 0.0]);
+        assert!(control.move_loop(None, 3, SEEK));
+        read(&mut source, &[0.0, 0.0]);
+        assert_eq!(control.frame(), 1);
+    }
+
+    #[test]
+    fn active_censor_mutes_both_channels_in_the_master_recording_after_a_live_edit() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
+        let (capture, progress, blocks) = recording::capture();
+        assert!(mix.recording_port().try_send(capture).is_ok());
+        let mut deck = Transport::for_performance();
+        let audio = PreviewAudio::new([0.25, -0.5].repeat(16), nz!(2), rate);
+        deck.start_player(&mixer, &audio);
+        let mut heard = mix.by_ref().take(4).collect::<Vec<_>>();
+        deck.set_censor_regions(
+            &audio,
+            &[CensorRegion {
+                start_us: 250,
+                end_us: 750,
+                effect: CensorEffect::Mute,
+            }],
+        );
+        heard.extend(mix.by_ref().take(10));
+        assert_eq!(
+            heard,
+            [[0.25, -0.5].repeat(2), vec![0.0; 8], vec![0.25, -0.5]].concat()
+        );
+        progress.stop();
+        assert_eq!(mix.next(), Some(0.25));
+        assert_eq!(blocks.try_recv().unwrap().samples(), heard);
+        assert_eq!(progress.frames(), 7);
     }
 
     #[test]

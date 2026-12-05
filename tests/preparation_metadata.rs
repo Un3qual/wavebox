@@ -5,9 +5,10 @@ use rbox::{
     anlz::{Anlz, ColorIndex},
 };
 use wavebox::{
-    CueColor, GridAnchor, MarkKind, MusicalKey, PositionMark, PreparationEdit, UsbLibraryFormat,
-    add_local_audio, browse_usb_playlists, catalog_playlist_tracks, catalog_track_preparation,
-    create_native_playlist, export_catalog_playlist, import_usb_playlist_with_audio,
+    CensorEffect, CensorRegion, CueColor, GridAnchor, MarkKind, MusicalKey, PositionMark,
+    PreparationEdit, UsbLibraryFormat, add_local_audio, browse_usb_playlists,
+    catalog_playlist_tracks, catalog_track_preparation, create_native_playlist,
+    export_catalog_playlist, export_rekordbox_collection, import_usb_playlist_with_audio,
     preview_usb_playlist, save_detected_key, save_track_preparation,
 };
 
@@ -27,6 +28,87 @@ fn audio_fixture(audio: &Path) -> Result {
         writer.write_sample(if sample % 80 < 40 { 1_000_i16 } else { -1_000 })?;
     }
     writer.finalize()?;
+    Ok(())
+}
+
+#[test]
+fn active_censor_persists_and_guards_exports() -> Result {
+    let dir = tempfile::tempdir()?;
+    let audio = dir.path().join("Pulse.wav");
+    audio_fixture(&audio)?;
+    let catalog = dir.path().join("library.sqlite");
+    let playlist = create_native_playlist(&catalog, "Practice")?;
+    add_local_audio(&catalog, playlist, &[audio])?;
+    let id = catalog_playlist_tracks(&catalog, playlist)?[0].id;
+    let save = |before: &[CensorRegion], after: &[CensorRegion]| {
+        save_track_preparation(&catalog, id, PreparationEdit::Censor { before, after })
+    };
+    let mute = CensorRegion {
+        start_us: 100_000,
+        end_us: 200_000,
+        effect: CensorEffect::Mute,
+    };
+    let reverse = CensorRegion {
+        start_us: 200_000,
+        end_us: 400_000,
+        effect: CensorEffect::SlipReverse,
+    };
+    assert!(
+        catalog_track_preparation(&catalog, id)?
+            .censor_regions
+            .is_empty()
+    );
+    let saved = [mute, reverse];
+    save(&[], &[reverse, mute])?;
+    assert_eq!(
+        catalog_track_preparation(&catalog, id)?.censor_regions,
+        saved
+    );
+    assert!(save(&[], &[]).is_err());
+    assert!(
+        save(
+            &saved,
+            &[
+                mute,
+                CensorRegion {
+                    start_us: 199_999,
+                    ..reverse
+                }
+            ]
+        )
+        .is_err()
+    );
+    assert!(
+        save(
+            &saved,
+            &[CensorRegion {
+                start_us: -1,
+                ..mute
+            }]
+        )
+        .is_err()
+    );
+    assert_eq!(
+        catalog_track_preparation(&catalog, id)?.censor_regions,
+        saved
+    );
+
+    let usb_root = dir.path().join("USB");
+    let xml = dir.path().join("collection.xml");
+    let error = export_catalog_playlist(&catalog, playlist, &usb_root, false).unwrap_err();
+    assert!(error.to_string().contains("Active Censor"), "{error}");
+    assert!(!usb_root.exists());
+    assert_eq!(
+        export_rekordbox_collection(&catalog, &xml)?.omitted_censor_regions,
+        2
+    );
+
+    save(&saved, &[])?;
+    assert!(
+        catalog_track_preparation(&catalog, id)?
+            .censor_regions
+            .is_empty()
+    );
     Ok(())
 }
 

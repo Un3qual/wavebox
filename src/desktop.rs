@@ -826,21 +826,14 @@ impl PreviewDeck {
                             }
                         }
                         match result {
-                            Ok((audio, preparation)) => {
-                                let notice = preparation
-                                    .as_ref()
-                                    .err()
-                                    .map(|error| format!("Could not read preparation: {error}"));
-                                deck.accept_loaded(
-                                    track,
-                                    audio,
-                                    preparation.ok().flatten(),
-                                    notice,
-                                    cx,
-                                );
+                            Ok((audio, Ok(preparation))) => {
+                                deck.accept_loaded(track, audio, preparation, None, cx);
                                 if let Some((point, _)) = recall {
                                     deck.launch_preview_bank_point(point);
                                 }
+                            }
+                            Ok((_, Err(error))) => {
+                                deck.error = Some(format!("Could not read preparation: {error}"));
                             }
                             Err(error) => {
                                 deck.error =
@@ -868,6 +861,10 @@ impl PreviewDeck {
         self.clear_wave(WaveDeck::Preview);
         self.preview_wave = WaveRange::default();
         self.transport.reset();
+        if let Some(preparation) = &preparation {
+            self.transport
+                .set_censor_regions(&audio, &preparation.censor_regions);
+        }
         if let Some(updated) = self.browser.tracks.iter().find(|row| row.id == track.id) {
             track.key = updated.key;
             track.update_metadata_from(updated);

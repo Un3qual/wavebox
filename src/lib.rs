@@ -15,11 +15,11 @@ pub use catalog::{
     catalog_duplicate_tracks, merge_catalog_duplicates,
 };
 pub use catalog::{
-    CatalogPlaylist, CatalogTrack, CueColor, GridAnchor, ImportReport, ImportWarning,
-    LocalImportReport, MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackPreparation,
-    add_local_audio, catalog_playlist_tracks, catalog_playlists, catalog_track_preparation,
-    catalog_tracks, create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
-    rekordbox_playlist_paths, save_track_preparation,
+    CatalogPlaylist, CatalogTrack, CensorEffect, CensorRegion, CueColor, GridAnchor, ImportReport,
+    ImportWarning, LocalImportReport, MarkKind, PlaylistMove, PositionMark, PreparationEdit,
+    TrackPreparation, add_local_audio, catalog_playlist_tracks, catalog_playlists,
+    catalog_track_preparation, catalog_tracks, create_native_playlist, import_rekordbox_playlist,
+    move_playlist_entry, rekordbox_playlist_paths, save_track_preparation,
 };
 pub use catalog::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,

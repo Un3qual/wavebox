@@ -20,8 +20,8 @@ use super::{
     metadata::{load_metadata_edit, save_metadata_edit_in},
     my_tags::carry_my_tags,
     preparation::{
-        PreparationOverrideFlags, read_preparation_with_overrides,
-        save_preparation_in_with_override,
+        PreparationOverrideFlags, censor::ordered_regions, read_preparation_with_overrides,
+        save_preparation_in, save_preparation_in_with_override,
     },
     sqlite::{Id, catalog_rows_in, check_catalog, open_read_only, update_catalog},
 };
@@ -236,6 +236,14 @@ pub fn merge_catalog_duplicates(
             },
             !canonical.overrides.grid && tracks.iter().any(|track| track.overrides.grid),
         )?;
+        save_preparation_in(
+            connection,
+            canonical_id,
+            PreparationEdit::Censor {
+                before: &canonical.preparation.censor_regions,
+                after: &preparation.censor_regions,
+            },
+        )?;
         if edits != canonical.edits {
             save_metadata_edit_in(connection, canonical_id, &edits)?;
         }
@@ -373,6 +381,11 @@ fn merge_preparation(
                 return Err(invalid("Tracks have different beatgrids").into());
             }
         }
+        for region in &track.preparation.censor_regions {
+            if !preparation.censor_regions.contains(region) {
+                preparation.censor_regions.push(*region);
+            }
+        }
         merge_value(&mut key, &track.key_code, "Detected key")?;
         merge_value(&mut metadata.rating, &track.edits.rating, "Rating")?;
         merge_value(&mut metadata.color, &track.edits.color, "Track color")?;
@@ -386,6 +399,7 @@ fn merge_preparation(
             merge_value(current, other, field)?;
         }
     }
+    preparation.censor_regions = ordered_regions(preparation.censor_regions)?;
     Ok((preparation, metadata, key))
 }
 
