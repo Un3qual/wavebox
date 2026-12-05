@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -41,6 +43,10 @@ impl WaveArea {
             WaveAxis::Horizontal => self.bounds.size.width,
             WaveAxis::Vertical => self.bounds.size.height,
         }
+    }
+
+    pub fn axis(self) -> WaveAxis {
+        self.axis
     }
 
     pub fn cross_extent(self) -> Pixels {
@@ -129,6 +135,18 @@ pub(super) struct Waveform {
     frames_per_peak: usize,
 }
 
+pub(super) struct VisibleColumns {
+    pub level: usize,
+    pub bins: Range<usize>,
+    bins_per_track: f64,
+}
+
+impl VisibleColumns {
+    pub fn position(&self, bin: usize) -> f64 {
+        bin as f64 / self.bins_per_track
+    }
+}
+
 impl Waveform {
     pub fn new(samples: &[f32], channels: usize, rate: usize) -> Self {
         let frames = samples.len() / channels;
@@ -173,6 +191,32 @@ impl Waveform {
 
     pub(super) fn overview_columns(&self) -> usize {
         self.overview.len()
+    }
+
+    pub(super) fn level(&self, level: usize) -> &[f32] {
+        &self.levels[level]
+    }
+
+    pub(super) fn visible_columns(
+        &self,
+        range: WaveRange,
+        width: Pixels,
+    ) -> Option<VisibleColumns> {
+        if self.frames == 0 || width <= px(0.0) || range.span <= 0.0 {
+            return None;
+        }
+        let base_bins = self.frames as f64 / self.frames_per_peak as f64;
+        let bins_per_column = base_bins * range.span * 1.5 / f64::from(width);
+        let level = (bins_per_column.log2().ceil() as usize).min(self.levels.len() - 1);
+        let bins_per_track = base_bins / (1_usize << level) as f64;
+        let len = self.level(level).len();
+        let left = ((range.start * bins_per_track).floor() as usize).min(len);
+        let right = (((range.start + range.span) * bins_per_track).ceil() as usize).min(len);
+        (left < right).then_some(VisibleColumns {
+            level,
+            bins: left..right,
+            bins_per_track,
+        })
     }
 
     pub(super) fn overview_peak(&self, column: usize, columns: usize) -> f32 {
@@ -220,6 +264,34 @@ impl Waveform {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_reuses_bins_aligned_to_track_time() {
+        let wave = Waveform::new(&[0.2; 1_600], 1, 160);
+        let view = WaveRange {
+            start: 0.125,
+            span: 0.25,
+        };
+        let first = wave.visible_columns(view, px(48.0)).unwrap();
+        let shifted = wave
+            .visible_columns(
+                WaveRange {
+                    start: 0.126,
+                    ..view
+                },
+                px(48.0),
+            )
+            .unwrap();
+        assert_eq!(first.level, shifted.level);
+        assert_eq!(first.bins, shifted.bins);
+        assert_eq!(first.bins, 12..38);
+        assert!((first.position(12) - 0.12).abs() < 1e-9);
+        let outside = WaveRange {
+            start: -0.4,
+            span: 0.25,
+        };
+        assert!(wave.visible_columns(outside, px(48.0)).is_none());
+    }
 
     #[test]
     fn vertical_waveforms_use_y_for_time_and_x_for_amplitude() {

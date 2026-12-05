@@ -10,7 +10,7 @@ default-run = "wavebox-export-fixture"
 members = ["crates/beat-grid"]
 
 [features]
-desktop = ["dep:block2", "dep:gpui", "dep:objc2-core-audio", "dep:objc2-core-foundation", "dep:rand", "dep:rusty_link", "rodio/playback", "beat-grid/neural"]
+desktop = ["dep:block2", "dep:gpui", "dep:image", "dep:objc2-core-audio", "dep:objc2-core-foundation", "dep:rand", "dep:rusty_link", "rodio/playback", "beat-grid/neural"]
 
 [[bin]]
 name = "wavebox"
@@ -26,6 +26,7 @@ diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 encoding_rs = "0.8.44"
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 hound = "3.5"
+image = { version = "0.25", default-features = false, optional = true }
 quick-xml = "0.42"
 rbox = { version = "=0.3.2", default-features = false, features = ["device-library", "one-library", "master-db", "anlz", "bundled-vendored-openssl"] }
 rodio = { version = "=0.22.2", default-features = false, features = [
@@ -51,6 +52,13 @@ rusty_link = { version = "=0.4.9", optional = true }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+# The desktop preview uses the dev profile. Keep layout and painting responsive there.
+[profile.dev.package.gpui]
+opt-level = 3
+
+[profile.dev.package.taffy]
+opt-level = 3
 
 [profile.dev.package.rten]
 opt-level = 3

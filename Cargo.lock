@@ -6851,6 +6851,7 @@ dependencies = [
  "encoding_rs",
  "gpui",
  "hound",
+ "image",
  "objc2-core-audio",
  "objc2-core-foundation",
  "quick-xml",

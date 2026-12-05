@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::{
         Arc,
@@ -20,6 +20,8 @@ use super::{
 
 const BLUE: u32 = 0x579ff5;
 const THREE_BAND: [u32; 3] = [0x387ddd, 0xf0a951, 0xf5efe2];
+
+mod raster;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,10 +51,13 @@ impl Mode {
 pub(super) struct WaveColors {
     spectrum: Option<Arc<SpectralWave>>,
     pending: Option<Arc<AtomicBool>>,
+    generation: u64,
+    raster: Rc<RefCell<raster::RasterCache>>,
 }
 
 impl WaveColors {
     pub fn reset_track(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
         self.spectrum = None;
         if let Some(pending) = self.pending.take() {
             pending.store(true, Ordering::Relaxed);
@@ -63,6 +68,8 @@ impl WaveColors {
         Appearance {
             mode,
             spectrum: self.spectrum.clone(),
+            generation: self.generation,
+            raster: self.raster.clone(),
         }
     }
 }
@@ -76,6 +83,8 @@ impl Drop for WaveColors {
 pub(super) struct Appearance {
     mode: Mode,
     spectrum: Option<Arc<SpectralWave>>,
+    generation: u64,
+    raster: Rc<RefCell<raster::RasterCache>>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,12 +108,6 @@ impl Appearance {
             return;
         }
         let entire_track = matches!(view, WaveView::Overview { .. });
-        let columns = (f32::from(width) / 1.5).ceil() as usize;
-        let columns = if entire_track {
-            columns.min(waveform.overview_columns())
-        } else {
-            columns
-        };
         let baseline = if entire_track {
             depth - px(2.0)
         } else {
@@ -115,46 +118,11 @@ impl Appearance {
             rgb(LINE),
         ));
 
-        for column in 0..columns {
-            let fraction = column as f64 / columns as f64;
-            let end = (column + 1) as f64 / columns as f64;
-            let left = width * fraction as f32;
-            let column_width = width * end as f32 - left;
-            let sample = |wave: &Waveform| {
-                if entire_track {
-                    wave.overview_peak(column, columns)
-                } else {
-                    wave.peak(
-                        range.start + range.span * fraction,
-                        range.start + range.span * end,
-                    )
-                }
-            };
-            let ahead = matches!(view, WaveView::Overview { position } if fraction >= position);
-            let mut draw = |amplitude: f32, color: u32| {
-                let height = if entire_track {
-                    (depth - px(4.0)) * amplitude
-                } else {
-                    depth * (0.88 * amplitude)
-                };
-                if height >= px(0.65) {
-                    let top = baseline - if entire_track { height } else { height / 2.0 };
-                    window.paint_quad(fill(
-                        area.region(left, top, column_width, height),
-                        rgb(progress_color(color, ahead)),
-                    ));
-                }
-            };
-            match (self.mode, self.spectrum.as_deref()) {
-                (Mode::ThreeBand, Some(spectrum)) => {
-                    for (height, color) in band_layers(spectrum.0.each_ref().map(sample)) {
-                        draw(height, color);
-                    }
-                }
-                (Mode::Rgb, Some(spectrum)) => {
-                    draw(sample(waveform), mix_rgb(spectrum.0.each_ref().map(sample)))
-                }
-                _ => draw(sample(waveform), BLUE),
+        let mut raster = self.raster.borrow_mut();
+        match view {
+            WaveView::Detail => raster.paint_detail(self, window, area, waveform, range),
+            WaveView::Overview { position } => {
+                raster.paint_overview(self, window, area, waveform, position)
             }
         }
     }
