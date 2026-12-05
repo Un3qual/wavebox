@@ -1188,9 +1188,20 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(super) fn render_mode_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_mode_bar(
+        &self,
+        compact: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let drag_region = |region: gpui::Div| {
             region.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
+        };
+        let mode_button = |id, glyph, label| {
+            if compact {
+                icon_button(id, glyph, label)
+            } else {
+                icon_label(id, glyph, label)
+            }
         };
         div()
             .flex_none()
@@ -1231,7 +1242,7 @@ impl PreviewDeck {
                     .border_color(rgb(LINE))
                     .bg(rgb(WELL))
                     .child(
-                        icon_label("preparation-mode", Icon::Sliders, "Preparation")
+                        mode_button("preparation-mode", Icon::Sliders, "Preparation")
                             .h_7()
                             .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, window, cx| {
@@ -1239,7 +1250,7 @@ impl PreviewDeck {
                             })),
                     )
                     .child(
-                        icon_label("dual-player-mode", Icon::Wave, "Dual Player")
+                        mode_button("dual-player-mode", Icon::Wave, "Dual Player")
                             .h_7()
                             .when(self.performance.dual_player_active(), |button| {
                                 button.bg(rgb(SELECTED))
@@ -1249,7 +1260,7 @@ impl PreviewDeck {
                             })),
                     )
                     .child(
-                        icon_label("performance-mode", Icon::Mixer, "Performance")
+                        mode_button("performance-mode", Icon::Mixer, "Performance")
                             .h_7()
                             .when(
                                 self.performance.active && !self.performance.dual_player_active(),

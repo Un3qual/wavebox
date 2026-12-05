@@ -1877,7 +1877,7 @@ impl Render for PreviewDeck {
                 }
             }))
             .children(self.render_track_menu(cx))
-            .child(self.render_mode_bar(cx));
+            .child(self.render_mode_bar(window.viewport_size().width < px(960.0), cx));
         if self.preferences.open {
             return view.child(self.render_preferences(cx));
         }
