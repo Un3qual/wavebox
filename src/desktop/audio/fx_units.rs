@@ -246,6 +246,57 @@ impl<S: Source> Source for RackSource<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::desktop::audio::{AudioOutput, recording, sampler::play_source};
+    use rodio::{buffer::SamplesBuffer, nz};
+
+    #[test]
+    fn sampler_fx_only_changes_sampler_audio_and_master_fx_reaches_recordings() {
+        let rate = nz!(8_000);
+        let (mut output, mut master) = AudioOutput::with_test_recording(nz!(2), rate);
+        let (capture, progress, blocks) = recording::capture();
+        output.recording_source().unwrap().start(capture).unwrap();
+        let mut sample = [0.0; 2];
+        let voice = play_source(
+            SamplesBuffer::new(nz!(2), rate, vec![0.25; 8_000]),
+            &mut output,
+            1.0,
+        )
+        .unwrap();
+        let super::super::MixOutput::Stereo(mixer) = output.mix_output().unwrap() else {
+            panic!("Expected a stereo output")
+        };
+        mixer.add(SamplesBuffer::new(nz!(2), rate, vec![0.5; 8_000]));
+        for item in &mut sample {
+            *item = master.next().unwrap();
+        }
+        assert_eq!(sample, [0.75; 2]);
+        let fade = ReleaseFx {
+            kind: ReleaseKind::Fade,
+            beats: EchoDivision::Quarter,
+        };
+        output.sampler_fx().set_release(Some(fade));
+        master.by_ref().take(2_200).for_each(drop);
+        for item in &mut sample {
+            *item = master.next().unwrap();
+        }
+        assert_eq!(sample, [0.5; 2]);
+        output.master_fx().set_release(Some(fade));
+        master.by_ref().take(2_200).for_each(drop);
+        for item in &mut sample {
+            *item = master.next().unwrap();
+        }
+        assert_eq!(sample, [0.0; 2]);
+        progress.stop();
+        master.next();
+        drop(voice);
+        let recorded: Vec<_> = blocks
+            .iter()
+            .flat_map(|block| block.samples().to_vec())
+            .collect();
+        assert_eq!(&recorded[..2], &[0.75; 2]);
+        assert_eq!(&recorded[2_202..2_204], &[0.5; 2]);
+        assert_eq!(&recorded[4_404..4_406], &[0.0; 2]);
+    }
 
     #[test]
     fn routed_units_compose_and_a_new_routing_leaves_the_old_target_dry() {

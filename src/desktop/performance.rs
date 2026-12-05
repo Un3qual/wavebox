@@ -410,6 +410,7 @@ impl Performance {
     }
 
     pub fn park(&mut self) {
+        self.cancel_fx_transition(None);
         self.stop_automix();
         self.cancel_rehearsal();
         self.sampler.park();
@@ -482,6 +483,7 @@ impl Performance {
         if !self.channels[side as usize].allow_load() {
             return false;
         }
+        self.cancel_fx_transition(Some(side));
         self.cancel_rehearsal();
         self.update_sync_preparation(side);
         if self.bending.is_some_and(|(deck, _)| deck == side) {
