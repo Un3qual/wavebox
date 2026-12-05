@@ -32,7 +32,8 @@ use playlists::{DatabaseSnapshot, read_one_library_player_edits, track_marks};
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
     UsbPlaylists, browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
-    preview_usb_folder, preview_usb_playlist,
+    preview_reconciled_usb_adoption, preview_usb_folder, preview_usb_playlist,
+    preview_usb_reconciliation,
 };
 
 #[derive(Debug)]
@@ -982,6 +983,81 @@ mod tests {
         assert_eq!(
             crate::catalog_track_preparation(&catalog, local_tracks[0].id)?.marks[0].start_us,
             1_000_000
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reconciles_both_libraries_without_losing_distinct_orders() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let modern = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        let legacy = usb.join(".PIONEER/rekordbox/export.pdb");
+        let mut database =
+            rbox::onelib::establish_connection(&modern, &rbox::db::ConnectionOptions::default())?;
+        sql_query("UPDATE playlist_content SET sequenceNo = 100 - sequenceNo")
+            .execute(&mut database)?;
+        drop(database);
+        let mut database = DeviceLibrary::from_paths(&legacy, None)?;
+        database.create_playlist("Legacy only", None, None)?;
+        database.save()?;
+        drop(database);
+
+        let before = (fs::read(&legacy)?, fs::read(&modern)?);
+        let catalog = temporary.path().join("Reconciled.sqlite");
+        let audio = temporary.path().join("Audio");
+        fs::create_dir(&audio)?;
+        let browse = browse_usb_playlists(&usb)?;
+        let review = preview_usb_reconciliation(&browse, UsbLibraryFormat::OneLibrary, &catalog)?;
+        assert_eq!(review.playlist_count(), 3);
+        assert_eq!(review.audio_to_copy().0, 3);
+        let report = import_usb_playlist_with_audio(&review, false, &audio)?;
+        let playlists = catalog_playlists(&catalog)?;
+        assert_eq!(playlists.len(), 3);
+        assert!(playlists.iter().any(|row| row.path == ["Legacy only"]));
+        let preferred = playlists
+            .iter()
+            .find(|row| row.path == ["Wavebox USB Test"])
+            .unwrap();
+        let alternate = playlists
+            .iter()
+            .find(|row| row.path == ["Wavebox USB Test [Device Library]"])
+            .unwrap();
+        let contents = |id| -> Result<Vec<String>> {
+            Ok(catalog_playlist_tracks(&catalog, id)?
+                .into_iter()
+                .map(|track| track.display_title().to_owned())
+                .collect())
+        };
+        assert_eq!(contents(preferred.id)?, ["Élan", "Intro", "Finale"]);
+        assert_eq!(contents(alternate.id)?, ["Finale", "Intro", "Élan"]);
+        assert_eq!((fs::read(&legacy)?, fs::read(&modern)?), before);
+        assert_eq!(report.playlist_ids.len(), 3);
+
+        let mut database =
+            rbox::onelib::establish_connection(&modern, &rbox::db::ConnectionOptions::default())?;
+        sql_query("UPDATE playlist_content SET sequenceNo = 100 - sequenceNo")
+            .execute(&mut database)?;
+        drop(database);
+        assert!(preview_reconciled_usb_adoption(&review, &report).is_err());
+        fs::write(&modern, before.1)?;
+
+        let preview = preview_reconciled_usb_adoption(&review, &report)?;
+        assert_eq!(preview.replacement().len(), 3);
+        let backup = preview.back_up(temporary.path())?;
+        assert_eq!(
+            fs::read(backup.backup_path().join(".PIONEER/rekordbox/export.pdb"))?,
+            before.0
+        );
+        backup.apply()?;
+        let reconciled = browse_usb_playlists(&usb)?;
+        assert_eq!(reconciled.playlists().len(), 6);
+        assert!(
+            reconciled
+                .playlists()
+                .iter()
+                .all(|playlist| playlist.comparison == UsbPlaylistComparison::Same)
         );
         Ok(())
     }

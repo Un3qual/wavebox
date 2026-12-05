@@ -42,6 +42,9 @@ use super::{
     track_title,
 };
 
+mod reconciliation;
+pub use reconciliation::{preview_reconciled_usb_adoption, preview_usb_reconciliation};
+
 /// How an existing USB playlist compares with the other device library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbPlaylistComparison {
@@ -54,7 +57,7 @@ pub enum UsbPlaylistComparison {
 }
 
 /// A playlist in one of the databases on the selected USB.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct UsbPlaylistChoice {
     pub format: UsbLibraryFormat,
     pub path: Vec<String>,
@@ -63,7 +66,7 @@ pub struct UsbPlaylistChoice {
     source: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct DatabaseSnapshot {
     pub(super) layout: &'static str,
     pub(super) path: PathBuf,
@@ -77,11 +80,16 @@ pub struct UsbPlaylists {
     pub root: PathBuf,
     databases: Vec<DatabaseSnapshot>,
     choices: Vec<UsbPlaylistChoice>,
+    contents: Vec<PlaylistContents>,
 }
 
 impl UsbPlaylists {
     pub fn playlists(&self) -> &[UsbPlaylistChoice] {
         &self.choices
+    }
+
+    pub fn has_both_formats(&self) -> bool {
+        self.databases.len() == 2
     }
 }
 
@@ -136,6 +144,7 @@ pub struct UsbPlaylistReview {
     layout: &'static str,
     copies: BTreeMap<[u8; 32], UsbAudioCopy>,
     matched: HashMap<i64, (CatalogMedia, [u8; 32])>,
+    reconciliation_sources: Vec<DatabaseSnapshot>,
 }
 
 impl UsbPlaylistReview {
@@ -145,6 +154,20 @@ impl UsbPlaylistReview {
 
     pub fn playlist_count(&self) -> usize {
         self.playlists.len()
+    }
+
+    pub fn is_reconciliation(&self) -> bool {
+        !self.reconciliation_sources.is_empty()
+    }
+
+    fn verify_reconciliation_sources(&self) -> Result<()> {
+        for source in &self.reconciliation_sources {
+            if source.path.ends_with("exportLibrary.db") {
+                ModernDatabase::check_sidecars(&source.path)?;
+            }
+            source.verify(&self.root)?;
+        }
+        Ok(())
     }
 
     pub fn playlists(&self) -> impl Iterator<Item = (&[String], &[UsbPlaylistEntry])> {
@@ -371,6 +394,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
         root,
         databases,
         choices,
+        contents,
     })
 }
 
@@ -553,6 +577,7 @@ fn preview_usb_playlists(
         layout: snapshot.layout,
         copies: BTreeMap::new(),
         matched: HashMap::new(),
+        reconciliation_sources: Vec::new(),
     };
     let mut matcher = MediaMatcher::new(conn.as_mut())?;
     let mut track_entries = HashMap::new();
@@ -963,6 +988,7 @@ fn import_reviewed_playlist(
     replace_conflicting_hot_cues: bool,
     folder: Option<&Path>,
 ) -> Result<DeviceImportReport> {
+    review.verify_reconciliation_sources()?;
     if !review.can_import() && (folder.is_none() || !review.can_import_with_audio()) {
         return Err(invalid("Resolve every USB track before importing the playlist").into());
     }
@@ -990,6 +1016,7 @@ fn import_reviewed_playlist(
     }
 
     write_catalog(&review.catalog, |connection| {
+        review.verify_reconciliation_sources()?;
         for (media, digest) in review.matched.values() {
             let path = media
                 .local_path
@@ -1053,7 +1080,11 @@ fn import_reviewed_playlist(
             .ok_or("Missing reviewed audio")?;
         for reviewed in &review.playlists {
             let source = import_source(connection, &reviewed.source)?;
-            let mut path = vec!["USB Playlists".to_owned()];
+            let mut path = if review.is_reconciliation() {
+                Vec::new()
+            } else {
+                vec!["USB Playlists".to_owned()]
+            };
             path.extend(reviewed.path.iter().cloned());
             let id = import_playlist_id(connection, source, &path)?;
             replace_playlist_entries(

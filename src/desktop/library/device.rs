@@ -6,16 +6,18 @@ use crate::{
     DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbLibraryFormat, UsbPlaylistComparison,
     UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists, browse_usb_playlists, catalog_playlists,
     import_usb_device, import_usb_playlist, import_usb_playlist_with_audio, inspect_usb_device,
-    inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
+    inspect_usb_device_format, preview_reconciled_usb_adoption, preview_usb_folder,
+    preview_usb_playlist, preview_usb_reconciliation,
 };
 
-use super::PreviewDeck;
+use super::{PreviewDeck, usb::AdoptionReview};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
 enum UsbSelection {
     Playlist(usize),
     Folder(UsbLibraryFormat, Vec<String>),
+    Reconcile(UsbLibraryFormat),
 }
 
 struct Line {
@@ -95,9 +97,14 @@ impl DeviceMode {
                 } else {
                     String::new()
                 };
+                let source = if review.is_reconciliation() {
+                    format!("Both libraries · {} preferred", review.format.label())
+                } else {
+                    review.format.label().into()
+                };
                 format!(
                     "{}{folders}{duplicates} · {} entries{transfer} · {} analysis issues",
-                    review.format.label(),
+                    source,
                     review.entries().len(),
                     review.analysis_issues,
                 )
@@ -156,6 +163,17 @@ impl DeviceView {
     }
     fn browse(browse: Arc<UsbPlaylists>) -> Self {
         let mut lines = Vec::new();
+        if browse.has_both_formats() {
+            lines.push(Line::section("Reconcile both libraries".into()));
+            for format in [
+                UsbLibraryFormat::DeviceLibrary,
+                UsbLibraryFormat::OneLibrary,
+            ] {
+                let mut line = Line::text(format!("Reconcile · prefer {}", format.label()));
+                line.choice = Some(UsbSelection::Reconcile(format));
+                lines.push(line);
+            }
+        }
         let mut previous_format = None;
         let mut folders = HashSet::new();
         for (index, playlist) in browse.playlists().iter().enumerate() {
@@ -218,6 +236,15 @@ impl DeviceView {
     fn playlist(browse: Arc<UsbPlaylists>, review: UsbPlaylistReview) -> Self {
         let can_import = review.can_import_with_audio();
         let mut lines = Vec::new();
+        if review.is_reconciliation() {
+            lines.push(Line::text(
+                "Identical playlists are combined. Different versions keep both track orders under separate names.".into(),
+            ));
+            lines.push(Line::text(
+                "Import these playlists to open a separate USB backup and publication preview."
+                    .into(),
+            ));
+        }
         if !can_import {
             lines.push(Line::section("Link every entry before importing".into()));
             if review
@@ -470,6 +497,9 @@ impl PreviewDeck {
                         UsbSelection::Folder(format, path) => {
                             preview_usb_folder(&browse, format, &path, &catalog)
                         }
+                        UsbSelection::Reconcile(format) => {
+                            preview_usb_reconciliation(&browse, format, &catalog)
+                        }
                     }?;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeviceView::playlist(
                         browse, reviewed,
@@ -550,19 +580,26 @@ impl PreviewDeck {
                 };
                 cx.background_executor()
                     .spawn(async move {
-                        let report = match review {
-                            DeviceMode::History(review) => import_usb_device(&review, replacements),
+                        let report = match &review {
+                            DeviceMode::History(review) => import_usb_device(review, replacements),
                             DeviceMode::Playlist(_, review) => match folder.as_deref() {
                                 Some(folder) => {
-                                    import_usb_playlist_with_audio(&review, replacements, folder)
+                                    import_usb_playlist_with_audio(review, replacements, folder)
                                 }
-                                None => import_usb_playlist(&review, replacements),
+                                None => import_usb_playlist(review, replacements),
                             },
                             DeviceMode::Browse(_) => return Err("Choose a USB playlist".into()),
                         }?;
+                        let adoption = match &review {
+                            DeviceMode::Playlist(_, review) if review.is_reconciliation() => {
+                                Some(preview_reconciled_usb_adoption(review, &report))
+                            }
+                            _ => None,
+                        };
                         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
                             report,
                             catalog_playlists(&catalog)?,
+                            adoption,
                         )))
                     })
                     .await
@@ -571,7 +608,7 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok(Some((report, playlists))) => {
+                    Ok(Some((report, playlists, adoption))) => {
                         deck.library.playlists = playlists;
                         for (id, prep) in report.updated_tracks {
                             deck.show_saved_preparation(id, prep);
@@ -596,6 +633,19 @@ impl PreviewDeck {
                             "{entries} · {} marks added · {} replaced · {} skipped",
                             report.added_marks, report.replaced_marks, report.skipped_conflicts
                         ));
+                        match adoption {
+                            Some(Ok(preview)) => {
+                                deck.library.usb_adoption =
+                                    Some(AdoptionReview::Inspected(preview));
+                            }
+                            Some(Err(error)) => {
+                                deck.library.usb_adoption = None;
+                                deck.library.message = Some(format!(
+                                    "{entries} · USB publication preview failed: {error}"
+                                ));
+                            }
+                            None => {}
+                        }
                     }
                     Ok(None) => deck.library.message = None,
                     Err(error) => {
@@ -616,6 +666,8 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let playlist = matches!(device.review, DeviceMode::Playlist(..));
         let folder = matches!(&device.review, DeviceMode::Playlist(_, review) if review.is_folder);
+        let reconcile =
+            matches!(&device.review, DeviceMode::Playlist(_, review) if review.is_reconciliation());
         let alternate_format = match &device.review {
             DeviceMode::History(review) => review.alternate_format,
             _ => None,
@@ -684,6 +736,8 @@ impl PreviewDeck {
                                 "import-usb-matches",
                                 if needs_audio {
                                     "Copy audio and import…"
+                                } else if reconcile {
+                                    "Import and preview sync"
                                 } else if folder {
                                     "Import folder"
                                 } else if playlist {

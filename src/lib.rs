@@ -57,7 +57,8 @@ pub use catalog::{
     UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
     UsbPlaylists, browse_usb_playlists, import_usb_device, import_usb_playlist,
     import_usb_playlist_with_audio, inspect_usb_device, inspect_usb_device_format,
-    preview_usb_folder, preview_usb_playlist,
+    preview_reconciled_usb_adoption, preview_usb_folder, preview_usb_playlist,
+    preview_usb_reconciliation,
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};

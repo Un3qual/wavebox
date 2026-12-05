@@ -79,6 +79,7 @@ The priority is local library management, set preparation, USB and SD export, an
 
 - Dual-format USB review flags playlists with different audio paths or order, playlists present in one format, and duplicate playlist names at the same path. Import the version to keep, then use the verified adoption workflow to publish the chosen catalog playlists. [Reconciliation review](superpowers/plans/2026-12-04-wavebox-parity-local-workflows.md#usb-and-sd)
 - USB folder import skips same-path playlists with identical entries in the same order and asks the DJ to choose a version when the entries differ. [USB duplicate review](superpowers/plans/2026-12-04-wavebox-automix-pads-usb-review.md#usb-and-sd)
+- Reconcile both libraries in one review. Identical versions combine, distinct versions retain their orders under unique names, and Wavebox opens the verified USB adoption preview after importing the reconciled playlists. [Reconciliation workflow](superpowers/plans/2026-12-04-wavebox-usb-reconciliation.md)
 
 - Fresh transfer packages can include an explicitly selected and validated My Settings profile. The device applies the profile according to its model and firmware. [My Settings](superpowers/plans/2026-12-04-wavebox-parity-performance-and-portability.md#usb-and-sd)
 
