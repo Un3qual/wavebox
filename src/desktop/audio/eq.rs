@@ -7,11 +7,10 @@ use std::{
 };
 
 use super::{
-    beat_effects::BeatEffects,
-    echo::{Echo, EffectControl, EffectKind},
+    echo::EffectControl,
     filter::{ColorKind, Crush, DeckFilter, ExtraColor},
+    fx_units::FxChain,
     meter::{Peak, PeakCapture},
-    reverb::Reverb,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -171,9 +170,7 @@ pub(super) struct DeckProcessor {
     filter: DeckFilter,
     crush: Crush,
     extra_color: ExtraColor,
-    echo: Echo,
-    beat_effects: BeatEffects,
-    reverb: Reverb,
+    effects: FxChain,
 }
 
 impl DeckProcessor {
@@ -183,9 +180,7 @@ impl DeckProcessor {
         let auto_gain = control.auto_gain();
         let [filter, crush, noise, dub] = control.color_positions();
         Self {
-            echo: Echo::new(rate, channels),
-            beat_effects: BeatEffects::new(rate, channels),
-            reverb: Reverb::new(rate, channels),
+            effects: FxChain::new(rate, channels),
             filter: DeckFilter::new(rate, channels, filter),
             crush: Crush::new(rate, channels, crush),
             extra_color: ExtraColor::new(rate, channels, [noise, dub]),
@@ -259,21 +254,12 @@ impl DeckProcessor {
     }
 
     pub fn effects_frame(&mut self, phase: f64, speed: f64, echo_out: bool) {
-        let control = &self.control.effects;
-        let frame = control.frame();
-        let reverb = (!echo_out)
-            .then(|| frame.effect(EffectKind::Reverb))
-            .flatten();
-        self.reverb
-            .begin_frame(reverb.map_or(0.0, |effect| effect.mix()));
-        self.beat_effects
-            .begin_frame(control, frame, phase, echo_out);
-        self.echo
-            .begin_frame(control, frame.delay(), phase, speed, echo_out);
+        self.effects
+            .begin_frame(&self.control.effects, phase, speed, echo_out);
     }
 
     pub fn echo_out_finished(&self) -> bool {
-        self.echo.echo_out_finished()
+        self.effects.echo_out_finished()
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32, mute: bool) -> f32 {
@@ -290,9 +276,7 @@ impl DeckProcessor {
         let sample = self.filter.sample(channel, sample);
         let sample = self.crush.sample(channel, sample) as f32;
         let sample = self.extra_color.sample(channel, sample);
-        let sample = self.reverb.sample(channel, sample);
-        let sample = self.beat_effects.sample(channel, sample);
-        let sample = self.echo.sample(channel, sample);
+        let sample = self.effects.sample(channel, sample);
         let sample = if mute { 0.0 } else { sample };
         self.capture.push(sample);
         sample

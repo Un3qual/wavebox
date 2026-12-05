@@ -8,6 +8,7 @@ mod decks;
 mod doubles;
 mod dual_player;
 mod filter;
+mod fx_units;
 mod marks;
 mod meter;
 mod mixer;
@@ -228,6 +229,7 @@ pub(super) struct Performance {
     crossfader_error: Option<String>,
     fx_banks: pad_fx::FxBanks,
     fx_error: Option<String>,
+    fx_units: fx_units::Units,
     auto_gain: bool,
     master: Level,
     headphones: Arc<HeadphoneMix>,
@@ -263,6 +265,7 @@ impl Default for Performance {
             crossfader_error: None,
             fx_banks: pad_fx::FxBanks::default(),
             fx_error: None,
+            fx_units: fx_units::Units::default(),
             auto_gain: false,
             master: Level::default(),
             headphones: Arc::default(),
@@ -1521,6 +1524,7 @@ impl PreviewDeck {
                 panel.child(self.render_automix_status())
             })
             .child(self.render_rehearsal(cx))
+            .child(self.render_fx_units(cx))
             .when(self.performance.sampler.open, |panel| {
                 panel.child(self.render_sampler(cx))
             })

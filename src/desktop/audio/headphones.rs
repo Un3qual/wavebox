@@ -16,6 +16,8 @@ use rodio::{
 
 use super::{
     AudioResult,
+    echo::EffectControl,
+    fx_units::RackStream,
     meter::{Peak, PeakCapture},
     recording::{Capture, Recorder},
 };
@@ -160,6 +162,7 @@ pub(super) struct RoutedMix {
     controls: Arc<HeadphoneMix>,
     peak: PeakCapture,
     recording: Recorder,
+    effects: Option<RackStream>,
 }
 
 pub(super) fn mix(
@@ -184,6 +187,7 @@ pub(super) fn mix(
         controls,
         peak: PeakCapture::new(peak, rate.get(), usize::from(STEREO.get())),
         recording,
+        effects: None,
     };
     Ok((
         master,
@@ -196,6 +200,13 @@ pub(super) fn mix(
     ))
 }
 
+impl RoutedMix {
+    pub fn with_fx(mut self, effects: Arc<EffectControl>) -> Self {
+        self.effects = Some(RackStream::new(effects, self.rate.get(), 2));
+        self
+    }
+}
+
 impl Iterator for RoutedMix {
     type Item = f32;
 
@@ -203,8 +214,12 @@ impl Iterator for RoutedMix {
         if self.channel == 0 {
             let [deck_left, deck_right, cue_left, cue_right] =
                 std::array::from_fn(|_| self.decks.next().unwrap_or(0.0));
-            let left = deck_left + self.master_only.next().unwrap_or(0.0);
-            let right = deck_right + self.master_only.next().unwrap_or(0.0);
+            let mut left = deck_left + self.master_only.next().unwrap_or(0.0);
+            let mut right = deck_right + self.master_only.next().unwrap_or(0.0);
+            if let Some(effects) = &mut self.effects {
+                left = effects.sample(left);
+                right = effects.sample(right);
+            }
             let blend = self.controls.blend();
             let level = self.controls.level();
             self.frame = [

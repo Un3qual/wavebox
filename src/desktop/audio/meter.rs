@@ -7,7 +7,11 @@ use std::{
     time::Duration,
 };
 
-use super::recording::{Capture, Recorder};
+use super::{
+    echo::EffectControl,
+    fx_units::RackStream,
+    recording::{Capture, Recorder},
+};
 
 use rodio::{
     ChannelCount, SampleRate, Source,
@@ -74,9 +78,19 @@ pub(super) struct MeteredMix {
     source: MixerSource,
     capture: PeakCapture,
     recorder: Option<Recorder>,
+    effects: Option<RackStream>,
 }
 
 impl MeteredMix {
+    pub fn with_fx(mut self, effects: Arc<EffectControl>) -> Self {
+        self.effects = Some(RackStream::new(
+            effects,
+            self.sample_rate().get(),
+            usize::from(self.channels().get()),
+        ));
+        self
+    }
+
     pub fn recording_port(&mut self) -> SyncSender<Capture> {
         let (recorder, port) = Recorder::new(self.source.channels().get());
         self.recorder = Some(recorder);
@@ -97,6 +111,7 @@ pub(super) fn metered_mixer(
             source,
             capture,
             recorder: None,
+            effects: None,
         },
     )
 }
@@ -106,7 +121,10 @@ impl Iterator for MeteredMix {
 
     fn next(&mut self) -> Option<f32> {
         // Stay connected to the output even when there are no active decks.
-        let sample = self.source.next().unwrap_or(0.0);
+        let mut sample = self.source.next().unwrap_or(0.0);
+        if let Some(effects) = &mut self.effects {
+            sample = effects.sample(sample);
+        }
         self.capture.push(sample);
         if let Some(recorder) = &mut self.recorder {
             recorder.push(sample);

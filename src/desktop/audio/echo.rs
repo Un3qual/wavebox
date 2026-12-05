@@ -17,7 +17,7 @@ pub(in crate::desktop) enum EchoDivision {
 }
 
 impl EchoDivision {
-    const ALL: [Self; 4] = [Self::Quarter, Self::Half, Self::One, Self::Two];
+    pub(super) const ALL: [Self; 4] = [Self::Quarter, Self::Half, Self::One, Self::Two];
 
     pub fn next(self) -> Self {
         Self::ALL[(self as usize + 1) % Self::ALL.len()]
@@ -32,7 +32,7 @@ impl EchoDivision {
         }
     }
 
-    pub(super) fn beats(self) -> f64 {
+    pub(in crate::desktop) fn beats(self) -> f64 {
         [0.25, 0.5, 1.0, 2.0][self as usize]
     }
 }
@@ -44,7 +44,7 @@ pub(super) struct EffectTempo {
 }
 
 impl EffectTempo {
-    fn bpm_at(&self, time_us: i64) -> Option<f64> {
+    pub(super) fn bpm_at(&self, time_us: i64) -> Option<f64> {
         self.preparation
             .as_ref()
             .and_then(|preparation| bpm_at(&preparation.grid, time_us))
@@ -150,11 +150,12 @@ const _: () = assert!(EffectKind::ALL.len() * PAD_BITS <= 64);
 pub(super) struct FxFrame {
     manual: Option<ActiveFx>,
     pads: u64,
+    rack: u64,
 }
 
 impl FxFrame {
-    fn pad(self, kind: EffectKind) -> Option<ActiveFx> {
-        let value = (self.pads >> (kind as usize * PAD_BITS)) & PAD_MASK;
+    fn packed(presets: u64, kind: EffectKind) -> Option<ActiveFx> {
+        let value = (presets >> (kind as usize * PAD_BITS)) & PAD_MASK;
         let depth = (value & PAD_DEPTH_MASK) as u8;
         (depth > 0).then_some(ActiveFx {
             kind,
@@ -164,17 +165,38 @@ impl FxFrame {
     }
 
     pub fn effect(self, kind: EffectKind) -> Option<ActiveFx> {
-        self.pad(kind)
+        Self::packed(self.pads, kind)
+            .or_else(|| Self::packed(self.rack, kind))
             .or(self.manual.filter(|effect| effect.kind == kind))
     }
 
     pub fn delay(self) -> Option<ActiveFx> {
-        self.pad(EffectKind::Echo)
-            .or_else(|| self.pad(EffectKind::PingPong))
+        [self.pads, self.rack]
+            .into_iter()
+            .find_map(|presets| {
+                Self::packed(presets, EffectKind::Echo)
+                    .or_else(|| Self::packed(presets, EffectKind::PingPong))
+            })
             .or(self
                 .manual
                 .filter(|effect| matches!(effect.kind, EffectKind::Echo | EffectKind::PingPong)))
     }
+}
+
+pub(super) fn pack_presets(presets: impl IntoIterator<Item = FxPreset>) -> u64 {
+    let mut packed = 0;
+    for preset in presets {
+        let clear = match preset.kind {
+            EffectKind::Echo | EffectKind::PingPong => {
+                (PAD_MASK << (EffectKind::Echo as usize * PAD_BITS))
+                    | (PAD_MASK << (EffectKind::PingPong as usize * PAD_BITS))
+            }
+            kind => PAD_MASK << (kind as usize * PAD_BITS),
+        };
+        let value = (u64::from(preset.division as u8) << 7) | u64::from(preset.depth.min(100));
+        packed = (packed & !clear) | (value << (preset.kind as usize * PAD_BITS));
+    }
+    packed
 }
 
 pub(super) struct EffectControl {
@@ -185,6 +207,7 @@ pub(super) struct EffectControl {
     pads: AtomicU64,
     tempo: Mutex<EffectTempo>,
     tempo_revision: AtomicUsize,
+    pub rack: super::fx_units::RackControl,
 }
 
 impl Default for EffectControl {
@@ -197,6 +220,7 @@ impl Default for EffectControl {
             pads: AtomicU64::new(0),
             tempo: Mutex::default(),
             tempo_revision: AtomicUsize::new(0),
+            rack: Default::default(),
         }
     }
 }
@@ -246,23 +270,12 @@ impl EffectControl {
                 mix,
             }),
             pads: self.pads.load(Ordering::Relaxed),
+            rack: self.rack.presets(),
         }
     }
 
     pub fn set_pads(&self, presets: impl IntoIterator<Item = FxPreset>) {
-        let mut pads = 0u64;
-        for preset in presets {
-            let clear = match preset.kind {
-                EffectKind::Echo | EffectKind::PingPong => {
-                    (PAD_MASK << (EffectKind::Echo as usize * PAD_BITS))
-                        | (PAD_MASK << (EffectKind::PingPong as usize * PAD_BITS))
-                }
-                kind => PAD_MASK << (kind as usize * PAD_BITS),
-            };
-            let value = (u64::from(preset.division as u8) << 7) | u64::from(preset.depth.min(100));
-            pads = (pads & !clear) | (value << (preset.kind as usize * PAD_BITS));
-        }
-        self.pads.store(pads, Ordering::Relaxed);
+        self.pads.store(pack_presets(presets), Ordering::Relaxed);
     }
 
     pub fn set_preparation(&self, preparation: Option<Arc<TrackPreparation>>, bpm: Option<f64>) {
@@ -362,8 +375,9 @@ impl Echo {
         active: Option<ActiveFx>,
         phase: f64,
         speed: f64,
-        echo_out: bool,
+        release: Option<EchoDivision>,
     ) {
+        let echo_out = release.is_some();
         if !echo_out {
             self.out = None;
         }
@@ -388,7 +402,7 @@ impl Echo {
         let rate = f64::from(self.rate);
         let time_us = (phase * 1_000_000.0 / rate).round() as i64;
         let bpm = self.tempo.bpm_at(time_us);
-        if echo_out {
+        if let Some(division) = release {
             let bpm = bpm
                 .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
                 .unwrap_or(120.0);
@@ -397,7 +411,7 @@ impl Echo {
             } else {
                 1.0
             };
-            let tap = (30.0 * rate / (bpm * speed)).round() as usize;
+            let tap = (60.0 * division.beats() * rate / (bpm * speed)).round() as usize;
             let tap = tap.clamp(1, self.capacity - 1);
             self.out = Some(EchoOut { tap, elapsed: 0 });
             self.target_tap = tap;
@@ -429,10 +443,10 @@ impl Echo {
         active: Option<ActiveFx>,
         phase: f64,
         speed: f64,
-        echo_out: bool,
+        release: Option<EchoDivision>,
     ) {
-        if self.until_update == 0 || echo_out != self.out.is_some() {
-            self.update(control, active, phase, speed, echo_out);
+        if self.until_update == 0 || release.is_some() != self.out.is_some() {
+            self.update(control, active, phase, speed, release);
             self.until_update = 64;
         }
         self.until_update -= 1;

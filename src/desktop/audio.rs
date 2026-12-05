@@ -7,6 +7,7 @@ mod echo;
 mod eq;
 mod external;
 mod filter;
+mod fx_units;
 mod headphones;
 mod input;
 mod key_lock;
@@ -51,10 +52,13 @@ pub(super) use device::{
     OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,
     pair_label,
 };
+use echo::EffectControl;
 pub(super) use echo::{EchoDivision, EffectKind, FxPreset};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
+use fx_units::RackSource;
+pub(super) use fx_units::{RackControl, ReleaseFx, ReleaseKind};
 pub(super) use headphones::HeadphoneMix;
 use headphones::{DeckCue, DeckOutput, DeckSource};
 pub(super) use input::{InputDevice, RecordingStream, scan_inputs};
@@ -987,6 +991,9 @@ pub(super) struct AudioOutput {
     stream: Option<OutputStream>,
     preferences: OutputPreferences,
     headphones: Arc<HeadphoneMix>,
+    master_fx: Arc<EffectControl>,
+    sampler_fx: Arc<EffectControl>,
+    sampler_bus: Option<Mixer>,
     #[cfg(target_os = "macos")]
     link_clock: Arc<link_clock::LinkClock>,
     peak: Arc<Peak>,
@@ -1008,11 +1015,14 @@ impl AudioOutput {
         channels: rodio::ChannelCount,
         rate: rodio::SampleRate,
     ) -> (Self, impl Iterator<Item = f32>) {
-        let (mixer, mut measured) = metered_mixer(channels, rate, Arc::default());
+        let (mixer, measured) = metered_mixer(channels, rate, Arc::default());
+        let mut output = Self::default();
+        output.attach_sampler(&mixer, rate);
+        let mut measured = measured.with_fx(output.master_fx.clone());
         let output = Self {
             test_mix: Some(MixOutput::Stereo(mixer)),
             record_port: Some((rate.get(), measured.recording_port())),
-            ..Self::default()
+            ..output
         };
         (output, measured)
     }
@@ -1063,9 +1073,36 @@ impl AudioOutput {
         if self.route().is_external() {
             return Err(NO_MASTER.into());
         }
-        match self.mix_output()? {
-            MixOutput::Stereo(master) | MixOutput::Headphones { master, .. } => Ok(master),
-            MixOutput::External(_) => Err(NO_MASTER.into()),
+        self.mix_output()?;
+        if let Some(sampler) = &self.sampler_bus {
+            return Ok(sampler);
+        }
+        #[cfg(test)]
+        if let Some(MixOutput::Stereo(master) | MixOutput::Headphones { master, .. }) =
+            self.test_mix.as_ref()
+        {
+            return Ok(master);
+        }
+        Err(NO_MASTER.into())
+    }
+
+    fn attach_sampler(&mut self, master: &Mixer, rate: rodio::SampleRate) {
+        let (mixer, source) = rodio::mixer::mixer(nz!(2), rate);
+        master.add(RackSource::new(source, self.sampler_fx.clone()));
+        self.sampler_bus = Some(mixer);
+    }
+
+    pub fn master_fx(&self) -> &RackControl {
+        &self.master_fx.rack
+    }
+
+    pub fn sampler_fx(&self) -> &RackControl {
+        &self.sampler_fx.rack
+    }
+
+    pub fn set_bus_fx_tempo(&self, bpm: f64) {
+        for bus in [&self.master_fx, &self.sampler_fx] {
+            bus.set_preparation(None, Some(bpm));
         }
     }
 
@@ -1104,6 +1141,8 @@ impl AudioOutput {
     pub fn prepare(&self, preferences: OutputPreferences) -> AudioResult<Self> {
         let mut output =
             Self::with_preferences(preferences).with_headphone_controls(self.headphones.clone());
+        output.master_fx = self.master_fx.clone();
+        output.sampler_fx = self.sampler_fx.clone();
         #[cfg(target_os = "macos")]
         {
             output.link_clock = self.link_clock.clone();
@@ -1220,7 +1259,8 @@ impl AudioOutput {
         } else if route == OutputRoute::Headphones {
             let (mixer, decks, source, recording) =
                 headphones::mix(channels, rate, self.peak.clone(), self.headphones.clone())?;
-            output.add(source);
+            self.attach_sampler(&mixer, rate);
+            output.add(source.with_fx(self.master_fx.clone()));
             (
                 MixOutput::Headphones {
                     master: mixer,
@@ -1229,7 +1269,9 @@ impl AudioOutput {
                 Some(recording),
             )
         } else {
-            let (mixer, mut measured) = metered_mixer(channels, rate, self.peak.clone());
+            let (mixer, measured) = metered_mixer(channels, rate, self.peak.clone());
+            self.attach_sampler(&mixer, rate);
+            let mut measured = measured.with_fx(self.master_fx.clone());
             let recording = measured.recording_port();
             output.add(measured);
             (MixOutput::Stereo(mixer), Some(recording))
@@ -1279,6 +1321,7 @@ impl AudioOutput {
         let error = self.errors.as_ref()?.try_recv().ok()?;
         self.errors = None;
         self.record_port = None;
+        self.sampler_bus = None;
         self.stream = None;
         #[cfg(target_os = "macos")]
         self.link_clock.enable(false);
@@ -1392,6 +1435,10 @@ impl Default for Transport {
 }
 
 impl Transport {
+    pub fn rack_control(&self) -> Option<&RackControl> {
+        self.tone.as_ref().map(|tone| &tone.effects.rack)
+    }
+
     pub fn for_performance(side: Side) -> Self {
         Self {
             side,
