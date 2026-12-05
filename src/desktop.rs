@@ -153,7 +153,10 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                             deck.finish_performance_resize();
                             deck.release_preferences_keys(cx);
                             let waveform = deck.finish_wave();
-                            if deck.performance.cancel_interaction() || waveform {
+                            if deck.performance.cancel_interaction()
+                                | deck.release_held_fx()
+                                | waveform
+                            {
                                 cx.notify();
                             }
                         }
@@ -1887,7 +1890,8 @@ impl Render for PreviewDeck {
                 if event.button == MouseButton::Left
                     && (deck.performance.release_bend()
                         | deck.performance.release_pointer_slices()
-                        | deck.performance.release_pointer_cues())
+                        | deck.performance.release_pointer_cues()
+                        | deck.release_held_fx())
                 {
                     cx.notify();
                 }

@@ -1,6 +1,10 @@
-use std::{fs, io, path::Path, time::Duration};
+use std::{
+    fs, io,
+    path::Path,
+    time::{Duration, Instant},
+};
 
-use gpui::{Context, Div, div, prelude::*, rgb};
+use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
@@ -144,12 +148,35 @@ impl Settings {
 }
 
 #[derive(Default)]
+struct TapTempo {
+    last: Option<Instant>,
+    bpm: Option<f64>,
+}
+
+impl TapTempo {
+    fn tap(&mut self, now: Instant) {
+        if let Some(last) = self.last {
+            let bpm = 60.0 / now.duration_since(last).as_secs_f64();
+            if bpm > 400.0 {
+                return;
+            }
+            if bpm >= 20.0 {
+                self.bpm = Some(bpm);
+            }
+        }
+        self.last = Some(now);
+    }
+}
+
+#[derive(Default)]
 pub(super) struct Units {
     settings: Settings,
     pub(super) open: bool,
     enabled: [bool; 2],
     preset_slot: [usize; 2],
     release_id: [u64; 6],
+    holds_brake: Option<(Target, u64)>,
+    taps: [TapTempo; 6],
     status: Option<String>,
     transition: Transition,
 }
@@ -342,9 +369,11 @@ impl PreviewDeck {
     }
 
     fn update_fx_routing(&self) {
+        let units = &self.performance.fx_units;
         for target in Target::ALL {
             if let Some(rack) = self.fx_target(target) {
-                rack.set_presets(self.performance.fx_units.effects_for(target));
+                rack.set_presets(units.effects_for(target));
+                rack.set_tapped_bpm(units.taps[target as usize].bpm);
             }
         }
         self.output.set_bus_fx_tempo(self.fx_bpm(Target::Master));
@@ -364,10 +393,16 @@ impl PreviewDeck {
 
     fn fire_release_fx(&mut self, index: usize, cx: &mut Context<Self>) {
         let Unit { target, preset } = self.performance.fx_units.settings.units[index];
-        self.release_fx_on(target, preset.release, cx);
+        if preset.release.kind == ReleaseKind::VinylBrake {
+            let id = self.begin_release_fx(target, preset.release);
+            self.performance.fx_units.holds_brake = Some((target, id));
+            cx.notify();
+        } else {
+            self.release_fx_on(target, preset.release, cx);
+        }
     }
 
-    fn release_fx_on(&mut self, target: Target, release: ReleaseFx, cx: &mut Context<Self>) {
+    fn begin_release_fx(&mut self, target: Target, release: ReleaseFx) -> u64 {
         if let Some(side) = target.deck() {
             self.performance.cancel_fx_transition(Some(side));
             self.performance.channels[side as usize]
@@ -387,22 +422,41 @@ impl PreviewDeck {
         if let Some(rack) = self.fx_target(target) {
             rack.set_release(Some(release));
         }
+        id
+    }
+
+    fn end_release_fx(&self, target: Target, id: u64) {
+        if self.performance.fx_units.release_id[target as usize] == id
+            && let Some(rack) = self.fx_target(target)
+        {
+            rack.set_release(None);
+        }
+    }
+
+    pub(in crate::desktop) fn release_held_fx(&mut self) -> bool {
+        let Some((target, id)) = self.performance.fx_units.holds_brake.take() else {
+            return false;
+        };
+        self.end_release_fx(target, id);
+        true
+    }
+
+    fn release_fx_on(&mut self, target: Target, release: ReleaseFx, cx: &mut Context<Self>) {
+        let id = self.begin_release_fx(target, release);
         let repeats = if release.kind == ReleaseKind::Echo {
             4.0
         } else {
             1.5
         };
-        let duration =
-            Duration::from_secs_f64(60.0 * release.beats.beats() / self.fx_bpm(target) * repeats);
+        let bpm = self.performance.fx_units.taps[target as usize]
+            .bpm
+            .unwrap_or_else(|| self.fx_bpm(target));
+        let duration = Duration::from_secs_f64(release.duration_seconds(bpm) * repeats);
         cx.spawn(async move |view, cx| {
             cx.background_executor().timer(duration).await;
             let _ = view.update(cx, |deck, cx| {
-                if deck.performance.fx_units.release_id[target as usize] == id {
-                    if let Some(rack) = deck.fx_target(target) {
-                        rack.set_release(None);
-                    }
-                    cx.notify();
-                }
+                deck.end_release_fx(target, id);
+                cx.notify();
             });
         })
         .detach();
@@ -653,6 +707,9 @@ impl PreviewDeck {
         let Unit { target, preset } = units.settings.units[index];
         let slot = units.preset_slot[index];
         let enabled = units.enabled[index];
+        let held_release = preset.release.kind == ReleaseKind::VinylBrake;
+        let brake_active = units.holds_brake.is_some_and(|(held, _)| held == target);
+        let tapped_bpm = units.taps[target as usize].bpm;
         let available = target
             .deck()
             .map_or(!self.output.route().is_external(), |side| {
@@ -693,6 +750,37 @@ impl PreviewDeck {
                         }))
                     }),
             )
+            .child(
+                setting(
+                    "fx-unit-tap",
+                    tapped_bpm.map_or_else(|| "Tap".into(), |bpm| format!("Tap {bpm:.1} BPM")),
+                )
+                .tooltip(|_, cx| {
+                    cx.new(|_| {
+                        ControlHint("Tap twice or more to set the FX tempo for this destination")
+                    })
+                    .into()
+                })
+                .when(!available, |button| button.opacity(0.45))
+                .when(available, |button| {
+                    button.on_click(cx.listener(move |deck, _, _, cx| {
+                        deck.performance.fx_units.taps[target as usize].tap(Instant::now());
+                        deck.update_fx_routing();
+                        cx.notify();
+                    }))
+                }),
+            )
+            .when(tapped_bpm.is_some(), |row| {
+                row.child(
+                    setting("fx-unit-auto-tempo", "Auto BPM".into()).on_click(cx.listener(
+                        move |deck, _, _, cx| {
+                            deck.performance.fx_units.taps[target as usize] = TapTempo::default();
+                            deck.update_fx_routing();
+                            cx.notify();
+                        },
+                    )),
+                )
+            })
             .child(self.effect_editor(
                 "fx-first-editor",
                 preset.effect,
@@ -748,13 +836,32 @@ impl PreviewDeck {
                 cx,
             ))
             .child(
-                setting("fx-unit-release", "Release FX".into())
-                    .when(!available, |button| button.opacity(0.45))
-                    .when(available, |button| {
-                        button.on_click(
-                            cx.listener(move |deck, _, _, cx| deck.fire_release_fx(index, cx)),
-                        )
-                    }),
+                setting(
+                    "fx-unit-release",
+                    if held_release {
+                        "Hold brake"
+                    } else {
+                        "Release FX"
+                    }
+                    .into(),
+                )
+                .when(held_release && brake_active, |button| {
+                    button.bg(rgb(SELECTED))
+                })
+                .when(!available, |button| button.opacity(0.45))
+                .when(available && held_release, |button| {
+                    button.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |deck, _, _, cx| {
+                            deck.fire_release_fx(index, cx);
+                        }),
+                    )
+                })
+                .when(available && !held_release, |button| {
+                    button.on_click(
+                        cx.listener(move |deck, _, _, cx| deck.fire_release_fx(index, cx)),
+                    )
+                }),
             )
             .child(
                 setting("fx-unit-preset", format!("Preset {}", slot + 1)).on_click(cx.listener(
@@ -852,7 +959,11 @@ impl PreviewDeck {
             .child(
                 header_button(
                     "fx-unit-release-beats",
-                    format!("{} beat tail", release.beats.label()),
+                    if release.kind == ReleaseKind::VinylBrake {
+                        format!("{} beat stop", release.beats.label())
+                    } else {
+                        format!("{} beat tail", release.beats.label())
+                    },
                 )
                 .h_5()
                 .px_1()
@@ -872,6 +983,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fx_taps_latch_a_tempo_through_short_bounces_and_long_pauses() {
+        let start = Instant::now();
+        let mut tempo = TapTempo::default();
+        for milliseconds in [0, 500, 510, 4_000] {
+            tempo.tap(start + Duration::from_millis(milliseconds));
+        }
+        assert_eq!(tempo.bpm, Some(120.0));
+        tempo.tap(start + Duration::from_millis(4_750));
+        assert_eq!(tempo.bpm, Some(80.0));
+    }
+
+    #[test]
     fn rack_memory_reopens_assignments_and_effect_presets() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("library.sqlite");
@@ -880,8 +1003,8 @@ mod tests {
         settings.units[1].target = Target::Sampler;
         settings.presets[2].release.kind = ReleaseKind::Fade;
         settings.presets[2].second = Some(FxPreset::new(EffectKind::Phaser, EchoDivision::Two, 90));
-        settings.transition.build = FxPreset::new(EffectKind::Trans, EchoDivision::One, 65);
-        settings.transition.release.kind = ReleaseKind::Fade;
+        settings.transition.build = FxPreset::new(EffectKind::Trans, EchoDivision::Eighth, 65);
+        settings.transition.release.kind = ReleaseKind::VinylBrake;
         settings.transition.build_sound = Some(TransitionSound { bank: 1, pad: 2 });
         settings.transition.drop_sound = Some(TransitionSound { bank: 1, pad: 3 });
         settings.save(&path).unwrap();

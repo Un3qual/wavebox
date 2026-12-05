@@ -1,4 +1,4 @@
-use super::echo::{EffectControl, EffectKind, EffectTempo, FxFrame};
+use super::echo::{EffectControl, EffectKind, EffectTempo, FxFrame, FxTiming};
 
 pub(super) struct BeatEffects {
     tempo: EffectTempo,
@@ -46,7 +46,7 @@ impl BeatEffects {
         &mut self,
         control: &EffectControl,
         frame: FxFrame,
-        source_frame: f64,
+        timing: FxTiming,
         echo_out: bool,
     ) {
         let (mut trans_gain, mut flanger_mix, mut phaser_mix) = (1.0, 0.0, 0.0);
@@ -54,9 +54,15 @@ impl BeatEffects {
         let flanger = frame.effect(EffectKind::Flanger);
         let phaser = frame.effect(EffectKind::Phaser);
         if !echo_out && (trans.is_some() || flanger.is_some() || phaser.is_some()) {
-            control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
-            let source_us = source_frame * 1_000_000.0 / self.rate;
-            if let Some(beats) = self.tempo.beat_position(source_us) {
+            let beat_position = match timing {
+                FxTiming::Deck { source_frame, .. } => {
+                    control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
+                    let source_us = source_frame * 1_000_000.0 / self.rate;
+                    self.tempo.beat_position(source_us)
+                }
+                FxTiming::Tap { beat, .. } => Some(beat),
+            };
+            if let Some(beats) = beat_position {
                 let cycle = |division: super::echo::EchoDivision| {
                     (beats / division.beats()).rem_euclid(1.0)
                 };
@@ -154,7 +160,11 @@ mod tests {
             let mut effects = BeatEffects::new(rate, 2);
             let mut output = Vec::new();
             for frame in 0..64 {
-                effects.begin_frame(&control, control.frame(), source_frame, false);
+                let timing = FxTiming::Deck {
+                    source_frame,
+                    speed: 1.0,
+                };
+                effects.begin_frame(&control, control.frame(), timing, false);
                 output.push(effects.sample(0, if frame == 0 { 0.5 } else { 0.0 }));
                 assert_eq!(effects.sample(1, 0.0), 0.0);
             }

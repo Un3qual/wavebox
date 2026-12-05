@@ -10,17 +10,39 @@ use crate::{TrackPreparation, desktop::beatgrid::bpm_at};
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum EchoDivision {
-    Quarter,
-    Half,
-    One,
-    Two,
+    Quarter = 0,
+    Half = 1,
+    One = 2,
+    Two = 3,
+    Sixteenth = 4,
+    Eighth = 5,
+    Four = 6,
+    Eight = 7,
 }
 
 impl EchoDivision {
-    pub(super) const ALL: [Self; 4] = [Self::Quarter, Self::Half, Self::One, Self::Two];
+    pub(super) const ALL: [Self; 8] = [
+        Self::Quarter,
+        Self::Half,
+        Self::One,
+        Self::Two,
+        Self::Sixteenth,
+        Self::Eighth,
+        Self::Four,
+        Self::Eight,
+    ];
 
     pub fn next(self) -> Self {
-        Self::ALL[(self as usize + 1) % Self::ALL.len()]
+        match self {
+            Self::Sixteenth => Self::Eighth,
+            Self::Eighth => Self::Quarter,
+            Self::Quarter => Self::Half,
+            Self::Half => Self::One,
+            Self::One => Self::Two,
+            Self::Two => Self::Four,
+            Self::Four => Self::Eight,
+            Self::Eight => Self::Sixteenth,
+        }
     }
 
     pub fn label(self) -> &'static str {
@@ -29,11 +51,15 @@ impl EchoDivision {
             Self::Half => "½",
             Self::One => "1",
             Self::Two => "2",
+            Self::Sixteenth => "1/16",
+            Self::Eighth => "⅛",
+            Self::Four => "4",
+            Self::Eight => "8",
         }
     }
 
     pub(in crate::desktop) fn beats(self) -> f64 {
-        [0.25, 0.5, 1.0, 2.0][self as usize]
+        [0.25, 0.5, 1.0, 2.0, 0.0625, 0.125, 4.0, 8.0][self as usize]
     }
 }
 
@@ -66,6 +92,36 @@ impl EffectTempo {
         };
         (time_us.is_finite() && bpm.is_finite() && bpm > 0.0)
             .then(|| (time_us - origin) * bpm / 60_000_000.0 + offset)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FxTiming {
+    Deck { source_frame: f64, speed: f64 },
+    Tap { bpm: f64, beat: f64 },
+}
+
+impl FxTiming {
+    pub fn bpm(self, rate: f64, tempo: &EffectTempo) -> Option<f64> {
+        match self {
+            Self::Deck {
+                source_frame,
+                speed,
+            } => {
+                let source_us = (source_frame * 1_000_000.0 / rate).round() as i64;
+                tempo.bpm_at(source_us).map(|bpm| bpm * speed)
+            }
+            Self::Tap { bpm, .. } => Some(bpm),
+        }
+    }
+
+    pub fn release_bpm(self, rate: f64, tempo: &EffectTempo) -> f64 {
+        self.bpm(rate, tempo)
+            .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
+            .unwrap_or_else(|| match self {
+                Self::Deck { speed, .. } if speed.is_finite() && speed > 0.0 => 120.0 * speed,
+                _ => 120.0,
+            })
     }
 }
 
@@ -142,9 +198,10 @@ impl ActiveFx {
 }
 
 const PAD_DEPTH_MASK: u64 = 0x7f;
-const PAD_BITS: usize = 9;
+const PAD_BITS: usize = 10;
 const PAD_MASK: u64 = (1 << PAD_BITS) - 1;
 const _: () = assert!(EffectKind::ALL.len() * PAD_BITS <= 64);
+const _: () = assert!(EchoDivision::ALL.len() << 7 <= 1 << PAD_BITS);
 
 #[derive(Clone, Copy)]
 pub(super) struct FxFrame {
@@ -376,8 +433,7 @@ impl Echo {
         &mut self,
         control: &EffectControl,
         active: Option<ActiveFx>,
-        phase: f64,
-        speed: f64,
+        timing: FxTiming,
         release: Option<EchoDivision>,
     ) {
         let echo_out = release.is_some();
@@ -401,20 +457,13 @@ impl Echo {
             return;
         }
 
-        control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
+        if matches!(timing, FxTiming::Deck { .. }) {
+            control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
+        }
         let rate = f64::from(self.rate);
-        let time_us = (phase * 1_000_000.0 / rate).round() as i64;
-        let bpm = self.tempo.bpm_at(time_us);
         if let Some(division) = release {
-            let bpm = bpm
-                .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
-                .unwrap_or(120.0);
-            let speed = if speed.is_finite() && speed > 0.0 {
-                speed
-            } else {
-                1.0
-            };
-            let tap = (60.0 * division.beats() * rate / (bpm * speed)).round() as usize;
+            let bpm = timing.release_bpm(rate, &self.tempo);
+            let tap = (60.0 * division.beats() * rate / bpm).round() as usize;
             let tap = tap.clamp(1, self.capacity - 1);
             self.out = Some(EchoOut { tap, elapsed: 0 });
             self.target_tap = tap;
@@ -426,8 +475,8 @@ impl Echo {
             self.target_mix = 0.0;
             return;
         };
-        let delay = bpm.and_then(|bpm| {
-            let frames = (60.0 * rate * active.division.beats() / (bpm * speed)).round();
+        let delay = timing.bpm(rate, &self.tempo).and_then(|bpm| {
+            let frames = (60.0 * rate * active.division.beats() / bpm).round();
             (1.0..self.capacity as f64)
                 .contains(&frames)
                 .then_some(frames as usize)
@@ -444,12 +493,11 @@ impl Echo {
         &mut self,
         control: &EffectControl,
         active: Option<ActiveFx>,
-        phase: f64,
-        speed: f64,
+        timing: FxTiming,
         release: Option<EchoDivision>,
     ) {
         if self.until_update == 0 || release.is_some() != self.out.is_some() {
-            self.update(control, active, phase, speed, release);
+            self.update(control, active, timing, release);
             self.until_update = 64;
         }
         self.until_update -= 1;
@@ -549,6 +597,46 @@ impl Echo {
 #[cfg(test)]
 mod pad_tests {
     use super::*;
+
+    #[test]
+    fn original_division_ordinals_and_json_names_are_stable() {
+        for (index, (json, division)) in [
+            ("\"quarter\"", EchoDivision::Quarter),
+            ("\"half\"", EchoDivision::Half),
+            ("\"one\"", EchoDivision::One),
+            ("\"two\"", EchoDivision::Two),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(division as usize, index);
+            assert_eq!(
+                serde_json::from_str::<EchoDivision>(json).unwrap(),
+                division
+            );
+            assert_eq!(serde_json::to_string(&division).unwrap(), json);
+        }
+    }
+
+    #[test]
+    fn packed_pad_fields_hold_both_original_and_extended_divisions() {
+        let control = EffectControl::default();
+        control.set_pads([
+            FxPreset::new(EffectKind::Echo, EchoDivision::Quarter, 75),
+            FxPreset::new(EffectKind::Trans, EchoDivision::Eight, 41),
+            FxPreset::new(EffectKind::Phaser, EchoDivision::Sixteenth, 100),
+        ]);
+        let frame = control.frame();
+        assert_eq!(frame.delay().unwrap().division, EchoDivision::Quarter);
+        assert_eq!(
+            frame.effect(EffectKind::Trans).unwrap().division,
+            EchoDivision::Eight
+        );
+        assert_eq!(
+            frame.effect(EffectKind::Phaser).unwrap().division,
+            EchoDivision::Sixteenth
+        );
+    }
 
     #[test]
     fn held_pad_effects_compose_with_the_mixer_and_restore_it_on_release() {
