@@ -52,9 +52,10 @@ mode after the test.
 
 ## Rear USB connection
 
-In Wavebox’s USB options, run **Check XDJ-RX3 USB connection** with the cable
-disconnected and connected. It reports whether macOS enumerates an RX3.
-To verify Link Export, use the rear USB connection in rekordbox Export mode
-with the vendor’s supported setup and browse and play a prepared track on the
-RX3. Wavebox’s network discovery listens for IP announcements.
+In **Preparation → Devices**, run **Check RX3 USB connection** near the
+bottom of the sidebar with the cable disconnected and connected. It reports
+whether macOS enumerates an RX3.
+Use the [hardware test session](rx3-batch.md) for the audio check. Wavebox's
+network discovery listens for IP announcements. USB Link Export playback
+currently uses rekordbox Export mode with the vendor's supported setup.
 [XDJ-RX3 Link Export setup](https://downloads.support.alphatheta.com/manuals/XDJ_RX3_DRI1702C_manual.pdf#page=32)
