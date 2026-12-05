@@ -5,6 +5,7 @@ mod beats;
 mod crossfader;
 mod cue;
 mod decks;
+mod dual_player;
 mod filter;
 mod marks;
 mod meter;
@@ -50,6 +51,7 @@ use super::{
 const TEMPO_RANGE: f32 = 0.08;
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
+use dual_player::Workspace;
 use filter::FilterDrag;
 use meter::Level;
 
@@ -206,6 +208,7 @@ pub(super) struct Performance {
     pub target: Side,
     channels: [Channel; Side::ALL.len()],
     layout: DeckLayout,
+    dual_player_return: Option<(DeckLayout, Side)>,
     wave_axis: WaveAxis,
     browse_view: bool,
     all_deck_controls: bool,
@@ -238,6 +241,7 @@ impl Default for Performance {
             target: Side::A,
             channels: Side::ALL.map(Channel::new),
             layout: DeckLayout::default(),
+            dual_player_return: None,
             wave_axis: WaveAxis::default(),
             browse_view: false,
             all_deck_controls: false,
@@ -1185,27 +1189,43 @@ impl PreviewDeck {
                             .h_7()
                             .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_performance(false, window, cx)
+                                deck.switch_workspace(Workspace::Preparation, window, cx)
+                            })),
+                    )
+                    .child(
+                        icon_label("dual-player-mode", Icon::Wave, "Dual Player")
+                            .h_7()
+                            .when(self.performance.dual_player_active(), |button| {
+                                button.bg(rgb(SELECTED))
+                            })
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.switch_workspace(Workspace::DualPlayer, window, cx)
                             })),
                     )
                     .child(
                         icon_label("performance-mode", Icon::Mixer, "Performance")
                             .h_7()
-                            .when(self.performance.active, |button| button.bg(rgb(SELECTED)))
+                            .when(
+                                self.performance.active && !self.performance.dual_player_active(),
+                                |button| button.bg(rgb(SELECTED)),
+                            )
                             .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_performance(true, window, cx)
+                                deck.switch_workspace(Workspace::Performance, window, cx)
                             })),
                     ),
             )
             .child(self.cue_bank_toggle(cx))
-            .when(self.performance.active, |bar| {
-                let bar = bar.when(!self.output.route().is_external(), |bar| {
-                    bar.child(self.render_automix_button(cx))
-                });
-                #[cfg(target_os = "macos")]
-                let bar = bar.child(self.render_ableton_link(cx));
-                bar
-            })
+            .when(
+                self.performance.active && !self.performance.dual_player_active(),
+                |bar| {
+                    let bar = bar.when(!self.output.route().is_external(), |bar| {
+                        bar.child(self.render_automix_button(cx))
+                    });
+                    #[cfg(target_os = "macos")]
+                    let bar = bar.child(self.render_ableton_link(cx));
+                    bar
+                },
+            )
             .child(drag_region(
                 div()
                     .flex_1()

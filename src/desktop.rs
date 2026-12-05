@@ -1923,12 +1923,17 @@ impl Render for PreviewDeck {
             }))
             .children(self.render_track_menu(cx))
             .child(self.render_mode_bar(cx))
-            .when(self.performance.active, |view| {
-                view.child(self.render_performance(waveform_height, cx))
+            .when(
+                self.performance.active && !self.performance.dual_player_active(),
+                |view| view.child(self.render_performance(waveform_height, cx)),
+            )
+            .when(self.performance.dual_player_active(), |view| {
+                view.child(self.render_dual_player(waveform_height, cx))
             })
-            .when(self.recording_visible(), |view| {
-                view.child(self.recording_panel(cx))
-            })
+            .when(
+                self.recording_visible() && !self.performance.dual_player_active(),
+                |view| view.child(self.recording_panel(cx)),
+            )
             .when(!self.performance.active, |view| {
                 view.child(
                     div()
