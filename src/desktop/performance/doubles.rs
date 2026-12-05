@@ -109,8 +109,10 @@ mod tests {
 
     #[test]
     fn instant_doubles_shares_audio_and_preparation_and_starts_at_the_source_transport() {
-        let mut performance = Performance::default();
-        performance.active = true;
+        let mut performance = Performance {
+            active: true,
+            ..Performance::default()
+        };
         let mut track = TrackRow::fixture(FIXTURE_TRACKS[0]);
         track.key = MusicalKey::from_code(0);
         let prep = Arc::new(TrackPreparation {
@@ -172,8 +174,10 @@ mod tests {
 
     #[test]
     fn instant_doubles_keeps_a_playing_destination_and_copies_a_parked_source_as_parked() {
-        let mut performance = Performance::default();
-        performance.active = true;
+        let mut performance = Performance {
+            active: true,
+            ..Performance::default()
+        };
         for (i, side) in [Side::A, Side::B].into_iter().enumerate() {
             assert!(performance.replace_track(
                 side,

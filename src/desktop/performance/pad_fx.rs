@@ -7,6 +7,7 @@ use crate::desktop::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING,
     audio::{EchoDivision, EffectKind, FxPreset},
     header_button,
+    style::ControlHint,
 };
 
 use super::{Channel, LoadedTrack, Performance, Side, pads::SlicerHold};
@@ -279,13 +280,18 @@ impl PreviewDeck {
                     .children(pads.into_iter().enumerate().map(|(slot, pad)| {
                         let enabled = channel.load.is_none() && pad.available(channel, loaded);
                         let held = channel.fx.held.iter().any(|(hold, _)| hold.slot() == slot);
-                        header_button(("effect-pad", slot), pad.label())
+                        let label = match pad {
+                            FxPad::Effect(effect) if effect.kind == EffectKind::PingPong => "Ping",
+                            _ => pad.label(),
+                        };
+                        header_button(("effect-pad", slot), label)
                             .flex_1()
                             .min_w_0()
                             .truncate()
                             .h_7()
                             .px_1()
                             .text_xs()
+                            .tooltip(move |_, cx| cx.new(|_| ControlHint(pad.label())).into())
                             .when(held || editing == Some(slot), |button| {
                                 button.bg(rgb(SELECTED))
                             })

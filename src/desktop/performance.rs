@@ -1067,11 +1067,7 @@ impl PreviewDeck {
             Action::DeckCue(side) if pressed => self.press_deck_cue(side, cx),
             Action::DeckCue(side) => self.release_deck_cue(side, cx),
             Action::JogTouch(side) if pressed => self.press_midi_jog(side, cx),
-            Action::JogTouch(side) => {
-                if self.release_midi_jog(side) {
-                    cx.notify();
-                }
-            }
+            Action::JogTouch(side) if self.release_midi_jog(side) => cx.notify(),
             _ => (),
         }
     }
@@ -1449,7 +1445,7 @@ impl PreviewDeck {
                     .flex()
                     .flex_col()
                     .overflow_y_scroll()
-                    .max_h((viewport_height - px(360.0)).max(px(134.0)))
+                    .max_h((viewport_height - px(415.0)).max(px(134.0)))
             })
             .child(controls);
         let panel = panel
