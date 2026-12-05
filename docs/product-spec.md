@@ -133,6 +133,8 @@ The priority is local library management, set preparation, USB and SD export, an
 - CoreMIDI mappings can learn relative jog movement and send generic play and pad feedback to an explicitly selected destination. DJ Link discovery listens for local device announcements from the USB panel. [Device controls and discovery](superpowers/plans/2026-12-04-wavebox-sampler-sequences-and-device-controls.md#hardware)
 - Wavebox exports portable MIDI profiles and maps their sources explicitly on import. Additional learned actions cover pad modes, memory cue navigation, loop transport, and beat sync. Matching MIDI releases stop held Slicer pads. [MIDI workflow](superpowers/plans/2026-12-04-wavebox-native-parity-workflows.md#midi-profiles)
 
+- A portable XDJ-RX3 profile maps documented software-control MIDI for two decks. Profile import and event dispatch passed in software. [RX3 MIDI check](testing/rx3-midi-control.md)
+
 - macOS Performance can join an Ableton Link session, publish a deck tempo, and sync prepared decks to the output clock. Track starts and stops stay local. [Ableton Link workflow](superpowers/plans/2026-12-04-wavebox-native-parity-workflows.md#ableton-link)
 
 - Support MIDI and HID device discovery and mappings, MIDI Learn, editable pad modes and mappings, preset import and export, LED and display feedback, jog and platter behavior, and audio routing for controllers, players, mixers, and all-in-ones. Include each applicable display feature in the compatibility matrix. Start with an available device, using the RX3 where it supports the workflow.

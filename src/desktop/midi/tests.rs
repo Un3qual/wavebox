@@ -500,3 +500,76 @@ fn midi_disconnect_releases_only_the_held_pad_on_the_missing_source() {
     );
     assert_eq!(mapper.receive(message(NOTE_OFF)), None);
 }
+
+#[test]
+fn rx3_profile_dispatches_the_documented_messages_after_source_remapping() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/midi/xdj-rx3.json");
+    let profile = Profile::load(&path).unwrap();
+    assert_eq!(profile.sources.len(), 1);
+    assert_eq!(profile.bindings.len(), 37);
+    let reference = *profile.sources.keys().next().unwrap();
+    assert_ne!(reference, SOURCE);
+    let mut mapper = Mapper::default();
+    mapper.update_bindings(
+        profile
+            .merge(&Bindings::default(), &BTreeMap::from([(reference, SOURCE)]))
+            .unwrap(),
+    );
+    let mut receive = |source, status, number, value| {
+        let packet = [u32::from_be_bytes([0x20, status, number, value])];
+        mapper.receive(decode_packet(source, &packet).next().unwrap())
+    };
+
+    assert_eq!(receive(reference, 0x90, 0x00, 0x7f), None);
+    for (side, deck_note, pad_note, jog_cc, fader_number) in [
+        (Side::A, 0x90, 0x95, 0xb0, 0x11),
+        (Side::B, 0x91, 0x96, 0xb1, 0x12),
+    ] {
+        for (number, action) in [
+            (0x00, Action::Play(side)),
+            (0x06, Action::ManualLoop(side, ManualLoopAction::In)),
+            (0x07, Action::ManualLoop(side, ManualLoopAction::Out)),
+            (0x08, Action::ExitLoop(side)),
+            (0x0b, Action::MemoryCue(side, MemoryStep::Next)),
+            (0x0c, Action::MemoryCue(side, MemoryStep::Previous)),
+            (0x1e, Action::Master(side)),
+            (0x1f, Action::Sync(side)),
+        ] {
+            let pressed = Some(InputEvent::Run(action, 1.0));
+            assert_eq!(receive(SOURCE, deck_note, number, 0x7f), pressed);
+            assert_eq!(receive(SOURCE, deck_note, number, 0x7f), None);
+            assert_eq!(receive(SOURCE, deck_note, number, 0x00), None);
+            assert_eq!(receive(SOURCE, deck_note, number, 0x7f), pressed);
+        }
+        for slot in 0..8 {
+            assert_eq!(
+                receive(SOURCE, pad_note, slot, 0x7f),
+                Some(InputEvent::Run(Action::HotCue(side, slot), 1.0))
+            );
+            assert_eq!(receive(SOURCE, pad_note, slot + 8, 0x7f), None);
+        }
+        let jog = Action::Jog(side, RelativeCc::BinaryOffset);
+        assert_eq!(
+            receive(SOURCE, jog_cc, 0x21, 0x3f),
+            Some(InputEvent::Run(jog, -1.0))
+        );
+        assert_eq!(receive(SOURCE, jog_cc, 0x21, 0x40), None);
+        assert_eq!(
+            receive(SOURCE, jog_cc, 0x21, 0x41),
+            Some(InputEvent::Run(jog, 1.0))
+        );
+        assert_eq!(receive(SOURCE, jog_cc, 0x22, 0x41), None);
+        assert_eq!(receive(SOURCE, jog_cc, 0x00, 0x40), None);
+        assert_eq!(receive(SOURCE, jog_cc, 0x20, 0x40), None);
+        assert_eq!(
+            receive(SOURCE, 0xb4, fader_number, 0x7f),
+            Some(InputEvent::Run(Action::Gain(side), 1.0))
+        );
+    }
+    for (value, position) in [(0x00, 0.0), (0x40, 0.5), (0x7f, 1.0)] {
+        assert_eq!(
+            receive(SOURCE, 0xb4, 0x0b, value),
+            Some(InputEvent::Run(Action::Crossfader, position))
+        );
+    }
+}
