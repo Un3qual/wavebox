@@ -116,30 +116,34 @@ impl PreviewDeck {
             .items_center()
             .gap_1()
             .child(
-                header_button("four-decks-toggle", "4 Decks")
-                    .h_6()
-                    .text_xs()
-                    .when(layout.four(), |button| button.bg(rgb(SELECTED)))
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            ControlHint(if layout.four() {
-                                "Return to two decks and pause C and D"
-                            } else {
-                                "Show decks C and D"
-                            })
+                header_button(
+                    "four-decks-toggle",
+                    if layout.four() { "4 decks" } else { "2 decks" },
+                )
+                .h_7()
+                .px_2()
+                .text_xs()
+                .when(layout.four(), |button| button.bg(rgb(SELECTED)))
+                .tooltip(move |_, cx| {
+                    cx.new(|_| {
+                        ControlHint(if layout.four() {
+                            "Return to two decks and pause C and D"
+                        } else {
+                            "Switch to four decks"
                         })
-                        .into()
                     })
-                    .on_click(cx.listener(move |deck, _, _, cx| {
-                        if layout.four() {
-                            for side in Side::EXTRA {
-                                deck.finish_wave_for(WaveDeck::Performance(side));
-                            }
+                    .into()
+                })
+                .on_click(cx.listener(move |deck, _, _, cx| {
+                    if layout.four() {
+                        for side in Side::EXTRA {
+                            deck.finish_wave_for(WaveDeck::Performance(side));
                         }
-                        deck.performance.set_four_decks(!layout.four());
-                        deck.save_performance_workspace();
-                        cx.notify();
-                    })),
+                    }
+                    deck.performance.set_four_decks(!layout.four());
+                    deck.save_performance_workspace();
+                    cx.notify();
+                })),
             )
             .when(layout.four(), |row| {
                 row.children(

@@ -37,8 +37,8 @@ use crate::catalog::{
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_track_preparation};
 
 use super::{
-    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
-    TrackRow, WARNING, WELL,
+    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, ToolbarMenu,
+    TrackId, TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
@@ -1236,7 +1236,7 @@ impl PreviewDeck {
         };
         let mode_button = |id, glyph, label| {
             if compact {
-                icon_button(id, glyph, label)
+                header_button(id, label).px_2().text_xs()
             } else {
                 icon_label(id, glyph, label)
             }
@@ -1247,7 +1247,9 @@ impl PreviewDeck {
             .flex()
             .items_center()
             .px_4()
-            .gap_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
             .child(drag_region(
                 div()
                     .when(cfg!(target_os = "macos"), |brand| brand.pl(px(71.0)))
@@ -1276,8 +1278,6 @@ impl PreviewDeck {
                     .items_center()
                     .p_1()
                     .rounded_lg()
-                    .border_1()
-                    .border_color(rgb(LINE))
                     .bg(rgb(WELL))
                     .child(
                         mode_button("preparation-mode", Icon::Sliders, "Preparation")
@@ -1318,18 +1318,67 @@ impl PreviewDeck {
             ))
     }
 
+    pub(super) fn performance_layout_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let performance = &self.performance;
+        div()
+            .flex()
+            .flex_col()
+            .when(!performance.browse_view, |menu| {
+                menu.children(self.workspace_panel_buttons(cx))
+                    .when(performance.layout.four(), |menu| {
+                        menu.child(self.toolbar_toggle(
+                            "performance-all-decks",
+                            "Deck details",
+                            performance.all_deck_controls,
+                            |deck, _, _| {
+                                deck.performance.cancel_interaction();
+                                deck.performance.all_deck_controls =
+                                    !deck.performance.all_deck_controls;
+                                deck.save_performance_workspace();
+                            },
+                            cx,
+                        ))
+                    })
+                    .child(div().my_1().border_t_1().border_color(rgb(LINE)))
+                    .children(
+                        [
+                            (WaveAxis::Horizontal, "Horizontal waveforms"),
+                            (WaveAxis::Vertical, "Vertical waveforms"),
+                        ]
+                        .map(|(axis, label)| {
+                            self.toolbar_toggle(
+                                ("wave-axis", axis as usize),
+                                label,
+                                performance.wave_axis == axis,
+                                move |deck, _, _| {
+                                    deck.finish_wave();
+                                    deck.performance.wave_axis = axis;
+                                    deck.save_performance_workspace();
+                                },
+                                cx,
+                            )
+                        }),
+                    )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .px_2()
+                    .py_1()
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Wave color"))
+                    .child(self.wave_color_controls(cx)),
+            )
+    }
+
     fn render_performance_views(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let performance = &self.performance;
-        let wave_axis = performance.wave_axis;
-        let (button_text, next_axis) = match wave_axis {
-            WaveAxis::Horizontal => ("Horizontal waves", WaveAxis::Vertical),
-            WaveAxis::Vertical => ("Vertical waves", WaveAxis::Horizontal),
-        };
         div()
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_2()
+            .gap_1()
             .px_3()
             .py_1()
             .border_b_1()
@@ -1344,7 +1393,8 @@ impl PreviewDeck {
                         "Browse"
                     },
                 )
-                .h_6()
+                .h_7()
+                .px_2()
                 .text_xs()
                 .when(performance.browse_view, |button| button.bg(rgb(SELECTED)))
                 .on_click(cx.listener(|deck, _, _, cx| {
@@ -1358,51 +1408,12 @@ impl PreviewDeck {
                     cx.notify();
                 })),
             )
-            .when(!performance.browse_view, |row| {
-                row.child(
-                    header_button("performance-waveform-axis", button_text)
-                        .h_6()
-                        .text_xs()
-                        .tooltip(|_, cx| {
-                            cx.new(|_| {
-                                ControlHint("Switch between horizontal and vertical waveforms")
-                            })
-                            .into()
-                        })
-                        .on_click(cx.listener(move |deck, _, _, cx| {
-                            deck.finish_wave();
-                            deck.performance.wave_axis = next_axis;
-                            deck.save_performance_workspace();
-                            cx.notify();
-                        })),
-                )
-            })
             .when(self.output.route() != OutputRoute::ExternalTwo, |row| {
                 row.child(self.render_deck_layout_controls(cx))
             })
-            .when(
-                performance.layout.four() && !performance.browse_view,
-                |row| {
-                    row.child(
-                        header_button("performance-all-decks", "Deck details")
-                            .h_6()
-                            .text_xs()
-                            .when(performance.all_deck_controls, |button| {
-                                button.bg(rgb(SELECTED))
-                            })
-                            .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.performance.cancel_interaction();
-                                deck.performance.all_deck_controls =
-                                    !deck.performance.all_deck_controls;
-                                deck.save_performance_workspace();
-                                cx.notify();
-                            })),
-                    )
-                },
-            )
+            .child(div().flex_1())
             .when(!performance.browse_view, |row| {
-                row.children(self.workspace_panel_buttons(cx))
-                    .child(self.fx_units_toggle(cx))
+                row.child(self.fx_units_toggle(cx))
             })
             .when(
                 performance.layout.four() && !performance.browse_view,
@@ -1415,7 +1426,7 @@ impl PreviewDeck {
                     row.child(self.deck_grid_button(side, format!("Grid {}", side.label()), cx))
                 },
             )
-            .child(self.wave_color_controls(cx))
+            .child(self.toolbar_menu_button(ToolbarMenu::PerformanceLayout, cx))
             .when_some(performance.workspace_error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
             })
@@ -1899,9 +1910,31 @@ impl PreviewDeck {
         let Some(loaded) = loaded else {
             return panel
                 .child(title.h(px(36.0)))
-                .when(!self.performance.layout.four(), |panel| {
-                    panel.child(self.render_deck_overview(side, cx))
-                })
+                .when(
+                    !self.performance.layout.four()
+                        && channel.load.is_none()
+                        && self.browser.selected.is_some(),
+                    |panel| {
+                        panel.child(
+                            div().flex().child(
+                                header_button(
+                                    ("empty-deck-load", side as usize),
+                                    "Load selected track",
+                                )
+                                .h_7()
+                                .px_2()
+                                .text_xs()
+                                .bg(rgb(SELECTED))
+                                .on_click(cx.listener(
+                                    move |deck, _, window, cx| {
+                                        deck.table_focus.focus(window);
+                                        deck.load_performance(side, cx);
+                                    },
+                                )),
+                            ),
+                        )
+                    },
+                )
                 .when_some(
                     channel
                         .error
@@ -2252,7 +2285,7 @@ impl PreviewDeck {
             Fader::EffectMix | Fader::Sampler | Fader::HeadphoneMix | Fader::HeadphoneLevel
         );
         div()
-            .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
+            .when(vertical, |slider| slider.cursor_ns_resize().h(px(46.0)).w(px(24.0)))
             .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if compact { 19.0 } else { 26.0 })).w_full())
             .child(canvas(
                 |_, _, _| (),

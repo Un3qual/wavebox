@@ -5,8 +5,7 @@ use gpui::{Context, IntoElement, ScrollStrategy, div, prelude::*, px, rgb};
 use crate::{
     catalog::{catalog_metadata_rows, reload_file_tags},
     desktop::{
-        LINE, MUTED, Media, PreviewDeck, SELECTED, SortColumn, TrackId, TrackRow, WELL,
-        header_button,
+        LINE, MUTED, Media, PreviewDeck, SortColumn, TrackId, TrackRow, WELL, header_button,
     },
 };
 
@@ -39,20 +38,15 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        header_button("track-inspector-toggle", "Info")
-            .px_2()
-            .text_xs()
-            .when(self.track_inspector_visible(), |button| {
-                button.bg(rgb(SELECTED))
-            })
-            .tooltip(|_, cx| {
-                cx.new(|_| crate::desktop::style::ControlHint("Track inspector"))
-                    .into()
-            })
-            .on_click(cx.listener(|deck, _, _, cx| {
+        self.toolbar_toggle(
+            "track-inspector-toggle",
+            "Track info",
+            self.track_inspector_visible(),
+            |deck, _, _| {
                 deck.set_track_inspector(!deck.track_inspector_visible());
-                cx.notify();
-            }))
+            },
+            cx,
+        )
     }
 
     pub(in crate::desktop) fn render_track_inspector(
@@ -67,7 +61,7 @@ impl PreviewDeck {
         });
         let reload_id =
             catalog_id.filter(|_| matches!(track.map(|track| &track.media), Some(Media::Local(_))));
-        div().w(px(218.0)).flex_none().min_h_0().flex().flex_col().bg(rgb(WELL)).border_l_1().border_color(rgb(LINE))
+        div().w(px(crate::desktop::TRACK_INFO_WIDTH)).flex_none().min_h_0().flex().flex_col().bg(rgb(WELL)).border_l_1().border_color(rgb(LINE))
             .child(div().h(px(41.0)).flex_none().flex().items_center().gap_1().px_2()
                 .border_b_1().border_color(rgb(LINE))
                 .child(div().flex_1().min_w_0().text_sm().truncate().child("Track Info"))

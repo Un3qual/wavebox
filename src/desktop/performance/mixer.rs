@@ -76,11 +76,7 @@ impl PreviewDeck {
                                 .rounded_md()
                                 .pt_2()
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("Master"))
-                                .child(
-                                    div()
-                                        .h(px(if multi { 96.0 } else { 116.0 }))
-                                        .child(master.vertical()),
-                                )
+                                .child(master.vertical(px(if multi { 96.0 } else { 116.0 })))
                                 .child(
                                     div()
                                         .font_family("Menlo")
@@ -523,11 +519,11 @@ impl PreviewDeck {
                                         .flex_col()
                                         .items_center()
                                         .w(px(37.0))
-                                        .child(div().h(px(46.0)).child(self.mixer_slider(
+                                        .child(self.mixer_slider(
                                             Fader::Gain(side),
                                             channel.gain,
                                             cx,
-                                        )))
+                                        ))
                                         .child(div().whitespace_nowrap().child("Level")),
                                 )
                             })
@@ -537,7 +533,7 @@ impl PreviewDeck {
                                     .flex_col()
                                     .items_center()
                                     .w(px(39.0))
-                                    .child(div().h(px(46.0)).child(channel.level.vertical()))
+                                    .child(channel.level.vertical(px(46.0)))
                                     .child(
                                         div()
                                             .font_family("Menlo")

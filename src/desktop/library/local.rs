@@ -294,37 +294,34 @@ impl PreviewDeck {
         });
     }
 
-    pub(in crate::desktop) fn playlist_edit_buttons(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(in crate::desktop) fn playlist_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .flex()
-            .flex_none()
-            .gap_1()
+            .flex_col()
             .when(self.manual_playlist().is_some(), |row| {
-                row.child(
-                    icon_button("add-local-audio", Icon::Plus, "Add audio files or folders")
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_local_audio(cx))),
-                )
+                row.child(self.toolbar_item(
+                    "add-local-audio",
+                    "Add files or folders…",
+                    |deck, _, cx| deck.choose_local_audio(cx),
+                    cx,
+                ))
             })
-            .child(
-                icon_button("organize-playlist", Icon::Playlist, "Organize playlist")
-                    .when(self.library.organizer.open, |button| {
-                        button.bg(rgb(SELECTED))
-                    })
-                    .on_click(cx.listener(|deck, _, _, cx| {
-                        if deck.library.busy {
-                            return;
-                        }
-                        let open = !deck.library.organizer.open;
-                        deck.library.organizer.open = open;
-                        if !open {
-                            deck.library.organizer.destination = None;
-                        }
-                        cx.notify();
-                    })),
-            )
+            .child(self.toolbar_toggle(
+                "organize-playlist",
+                "Organize playlist",
+                self.library.organizer.open,
+                |deck, _, _| {
+                    if deck.library.busy {
+                        return;
+                    }
+                    let open = !deck.library.organizer.open;
+                    deck.library.organizer.open = open;
+                    if !open {
+                        deck.library.organizer.destination = None;
+                    }
+                },
+                cx,
+            ))
     }
 
     pub(in crate::desktop) fn playlist_organizer(

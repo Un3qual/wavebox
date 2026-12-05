@@ -166,8 +166,8 @@ impl PreviewDeck {
             .filter(|_| !self.library.busy && selection > 0);
         div()
             .w_1_3()
-            .min_w(px(258.0))
-            .max_w(px(470.0))
+            .min_w(px(crate::desktop::SECONDARY_PANE_MIN_WIDTH))
+            .max_w(px(crate::desktop::SECONDARY_PANE_MAX_WIDTH))
             .flex_none()
             .min_h_0()
             .flex()

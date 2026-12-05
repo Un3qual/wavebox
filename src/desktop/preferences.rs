@@ -184,6 +184,7 @@ impl PreviewDeck {
         self.preferences.capture = None;
         if self.preferences.open {
             self.library.track_menu = None;
+            self.toolbar_menu = None;
             self.preferences.capture_focus.focus(window);
         } else {
             self.table_focus.focus(window);

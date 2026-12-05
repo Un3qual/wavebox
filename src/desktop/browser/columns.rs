@@ -28,6 +28,25 @@ const COLUMN_ORDER: [SortColumn; 9] = [
     SortColumn::Comment,
 ];
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(in crate::desktop) enum TableDensity {
+    Full,
+    Compact,
+    Title,
+}
+
+impl TableDensity {
+    pub fn for_width(width: Pixels) -> Self {
+        if width >= px(610.0) {
+            Self::Full
+        } else if width >= px(230.0) {
+            Self::Compact
+        } else {
+            Self::Title
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(default)]
 struct Layout {
@@ -160,14 +179,15 @@ impl TableColumns {
 
     pub(in crate::desktop) fn table_columns(
         &self,
-        compact: bool,
+        density: TableDensity,
     ) -> impl Iterator<Item = SortColumn> + '_ {
-        self.ordered_visible().filter(move |column| {
-            !compact
-                || matches!(
-                    column,
-                    SortColumn::Title | SortColumn::Artist | SortColumn::Key | SortColumn::Bpm
-                )
+        self.ordered_visible().filter(move |column| match density {
+            TableDensity::Full => true,
+            TableDensity::Compact => matches!(
+                column,
+                SortColumn::Title | SortColumn::Artist | SortColumn::Key | SortColumn::Bpm
+            ),
+            TableDensity::Title => *column == SortColumn::Title,
         })
     }
 
@@ -257,6 +277,7 @@ impl PreviewDeck {
         let entity = cx.weak_entity();
         self.columns
             .cell(column)
+            .overflow_hidden()
             .id(("track-column", column as usize))
             .relative()
             .flex()
@@ -474,6 +495,25 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_browser_uses_a_subset_without_changing_saved_visibility() {
+        let mut columns = TableColumns::default();
+        columns.toggle(SortColumn::Key);
+        let at = |width| {
+            columns
+                .table_columns(TableDensity::for_width(px(width)))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(at(178.0), vec![SortColumn::Title]);
+        assert_eq!(
+            at(395.0),
+            vec![SortColumn::Title, SortColumn::Artist, SortColumn::Bpm]
+        );
+        let full = at(900.0);
+        assert!(full.contains(&SortColumn::Album));
+        assert!(!full.contains(&SortColumn::Key));
+    }
 
     #[test]
     fn legacy_visibility_is_preserved_when_column_widths_and_order_are_saved() -> io::Result<()> {

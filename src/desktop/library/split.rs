@@ -145,11 +145,11 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        header_button("split-browser", "Split")
-            .px_2()
-            .text_xs()
-            .when(self.library.split.open, |button| button.bg(rgb(SELECTED)))
-            .on_click(cx.listener(|deck, _, window, cx| {
+        self.toolbar_toggle(
+            "split-browser",
+            "Split browser",
+            self.library.split.open,
+            |deck, window, cx| {
                 let split = &mut deck.library.split;
                 let focused = split.focus.is_focused(window) || split.search_focused(window, cx);
                 split.open = !split.open;
@@ -163,8 +163,9 @@ impl PreviewDeck {
                         deck.table_focus.focus(window);
                     }
                 }
-                cx.notify();
-            }))
+            },
+            cx,
+        )
     }
 
     pub(in crate::desktop) fn refresh_split_browser(&mut self, cx: &mut Context<Self>) {
@@ -363,8 +364,8 @@ impl PreviewDeck {
         div()
             .id("split-browser-pane")
             .w_1_3()
-            .min_w(px(258.0))
-            .max_w(px(470.0))
+            .min_w(px(crate::desktop::SECONDARY_PANE_MIN_WIDTH))
+            .max_w(px(crate::desktop::SECONDARY_PANE_MAX_WIDTH))
             .flex_none()
             .min_h_0()
             .flex()

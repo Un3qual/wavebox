@@ -33,7 +33,7 @@ use crate::{
     import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackId, TrackRow};
+use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow};
 pub(super) use navigation::Category;
 pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
@@ -461,7 +461,7 @@ impl PreviewDeck {
 
     fn sidebar_frame() -> gpui::Div {
         div()
-            .w(px(184.0))
+            .w(px(super::LIBRARY_WIDTH))
             .flex_none()
             .min_h_0()
             .flex()
@@ -469,6 +469,46 @@ impl PreviewDeck {
             .bg(gpui::rgba(0x131315c4))
             .border_r_1()
             .border_color(rgb(LINE))
+    }
+
+    pub(super) fn library_tools_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(self.toolbar_item(
+                "import-xml",
+                "Import Rekordbox…",
+                |deck, _, cx| deck.choose_rekordbox(cx),
+                cx,
+            ))
+            .when(!self.performance.active, |menu| {
+                menu.child(self.toolbar_item(
+                    "import-apple-music-xml",
+                    "Import Apple Music XML…",
+                    |deck, _, cx| deck.choose_apple_music_xml(cx),
+                    cx,
+                ))
+                .child(self.toolbar_item(
+                    "import-m3u-playlist",
+                    "Import playlist file…",
+                    |deck, _, cx| deck.choose_import_playlist_file(cx),
+                    cx,
+                ))
+                .child(div().my_1().border_t_1().border_color(rgb(LINE)))
+                .child(self.toolbar_item(
+                    "export-rekordbox-xml",
+                    "Export Rekordbox XML…",
+                    |deck, _, cx| deck.choose_export_rekordbox_collection(cx),
+                    cx,
+                ))
+                .child(self.duplicate_review_button(cx))
+                .child(self.toolbar_item(
+                    "catalog-backup",
+                    "Catalog backup…",
+                    |deck, window, cx| deck.choose_catalog_backup(window, cx),
+                    cx,
+                ))
+            })
     }
 
     pub(super) fn library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -551,6 +591,7 @@ impl PreviewDeck {
             content = content.children(self.m3u_issue_rows());
             "Playlist file issues"
         } else if !playlist_query.is_empty() {
+            content = content.child(self.playlist_palette_panel(cx));
             let matches = self
                 .library
                 .playlists
@@ -601,7 +642,7 @@ impl PreviewDeck {
                     row
                 }
             }));
-            "Playlists"
+            "Library"
         } else {
             content = content
                 .child(
@@ -626,7 +667,18 @@ impl PreviewDeck {
                     sidebar
                         .child(self.local_files_row(cx))
                         .child(self.folder_columns_toggle(cx))
-                });
+                })
+                .child(
+                    div()
+                        .pt_3()
+                        .pb_1()
+                        .px_2()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child("Playlists"),
+                )
+                .child(self.playlist_palette_panel(cx));
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
@@ -721,7 +773,7 @@ impl PreviewDeck {
                         .child("No saved playlists"),
                 );
             }
-            "Playlists"
+            "Library"
         };
 
         Self::sidebar_frame()
@@ -799,141 +851,76 @@ impl PreviewDeck {
                         }),
                 )
             })
-            .when(show_search, |sidebar| {
-                sidebar.child(self.playlist_palette_panel(cx))
-            })
             .child(content)
-            .when(
-                !self.performance.active && self.library.import.is_none(),
-                |sidebar| sidebar.child(self.duplicate_review_button(cx)),
-            )
-            .when(
-                !self.performance.active && self.library.import.is_none(),
-                |sidebar| {
-                    sidebar.child(
-                        div().px_2().child(
-                            super::icon_label("devices", super::Icon::Disc, "Devices")
+            .child(
+                div()
+                    .p_2()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .when(show_search, |footer| {
+                        footer
+                            .when(!self.performance.active, |footer| {
+                                footer.child(
+                                    super::icon_label("devices", super::Icon::Disc, "Devices")
+                                        .w_full()
+                                        .h_7()
+                                        .px_2()
+                                        .text_xs()
+                                        .justify_start()
+                                        .on_click(cx.listener(|deck, _, _, cx| {
+                                            if !deck.library.busy {
+                                                deck.library.usb_sync_mode = true;
+                                                deck.toggle_usb_options(cx);
+                                            }
+                                        })),
+                                )
+                            })
+                            .child(
+                                self.toolbar_menu_button(ToolbarMenu::LibraryTools, cx)
+                                    .w_full()
+                                    .justify_between(),
+                            )
+                    })
+                    .when(!show_search, |footer| {
+                        footer.child(if self.library.organizer.destination.is_some() {
+                            super::icon_label(
+                                "cancel-playlist-destination",
+                                super::Icon::Close,
+                                "Cancel",
+                            )
+                            .w_full()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if !deck.library.busy {
+                                    deck.library.organizer.destination = None;
+                                    cx.notify();
+                                }
+                            }))
+                        } else if self.library.import.is_some() {
+                            super::icon_label("cancel-import", super::Icon::Close, "Cancel import")
                                 .w_full()
-                                .px_1()
-                                .h_7()
-                                .text_xs()
                                 .on_click(cx.listener(|deck, _, _, cx| {
                                     if !deck.library.busy {
-                                        deck.library.usb_sync_mode = true;
-                                        deck.toggle_usb_options(cx);
+                                        deck.library.import = None;
+                                        cx.notify();
                                     }
-                                })),
-                        ),
-                    )
-                },
-            )
-            .when(show_search && !self.performance.active, |sidebar| {
-                sidebar.child(
-                    div().px_2().child(
-                        super::icon_label("catalog-backup", super::Icon::Disc, "Catalog backup…")
+                                }))
+                        } else {
+                            super::icon_label(
+                                "dismiss-m3u-issues",
+                                super::Icon::Close,
+                                "Back to playlists",
+                            )
                             .w_full()
-                            .px_1()
-                            .h_7()
-                            .text_xs()
-                            .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.choose_catalog_backup(window, cx)
-                            })),
-                    ),
-                )
-            })
-            .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
-                if self.library.organizer.destination.is_some() {
-                    super::icon_label("cancel-playlist-destination", super::Icon::Close, "Cancel")
-                        .w_full()
-                        .on_click(cx.listener(|deck, _, _, cx| {
-                            if !deck.library.busy {
-                                deck.library.organizer.destination = None;
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.library.m3u_issues.clear();
                                 cx.notify();
-                            }
-                        }))
-                } else if self.library.import.is_some() {
-                    super::icon_label("cancel-import", super::Icon::Close, "Cancel import")
-                        .w_full()
-                        .on_click(cx.listener(|deck, _, _, cx| {
-                            if !deck.library.busy {
-                                deck.library.import = None;
-                                cx.notify();
-                            }
-                        }))
-                } else if showing_m3u_issues {
-                    super::icon_label(
-                        "dismiss-m3u-issues",
-                        super::Icon::Close,
-                        "Back to playlists",
-                    )
-                    .w_full()
-                    .on_click(cx.listener(|deck, _, _, cx| {
-                        deck.library.m3u_issues.clear();
-                        cx.notify();
-                    }))
-                } else {
-                    super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox…")
-                        .w_full()
-                        .px_1()
-                        .h_7()
-                        .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_rekordbox(cx)))
-                },
-            ))
-            .when(show_search && !self.performance.active, |sidebar| {
-                sidebar.child(
-                    div().px_2().child(
-                        super::icon_label(
-                            "export-rekordbox-xml",
-                            super::Icon::Export,
-                            "Export Rekordbox XML…",
-                        )
-                        .w_full()
-                        .px_1()
-                        .h_7()
-                        .text_xs()
-                        .on_click(
-                            cx.listener(|deck, _, _, cx| {
-                                deck.choose_export_rekordbox_collection(cx)
-                            }),
-                        ),
-                    ),
-                )
-            })
-            .when(show_search && !self.performance.active, |sidebar| {
-                sidebar.child(
-                    div().px_2().child(
-                        super::icon_label(
-                            "import-apple-music-xml",
-                            super::Icon::Import,
-                            "Import Apple Music XML…",
-                        )
-                        .w_full()
-                        .px_1()
-                        .h_7()
-                        .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_apple_music_xml(cx))),
-                    ),
-                )
-            })
-            .when(show_search && !self.performance.active, |sidebar| {
-                sidebar.child(
-                    div().px_2().pb_2().child(
-                        super::icon_label(
-                            "import-m3u-playlist",
-                            super::Icon::Import,
-                            "Import Playlist File…",
-                        )
-                        .w_full()
-                        .px_1()
-                        .h_7()
-                        .text_xs()
-                        .on_click(
-                            cx.listener(|deck, _, _, cx| deck.choose_import_playlist_file(cx)),
-                        ),
-                    ),
-                )
-            })
+                            }))
+                        })
+                    }),
+            )
     }
 }
 
@@ -948,8 +935,6 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .h_7()
         .text_sm()
         .rounded_sm()
-        .border_b_1()
-        .border_color(rgb(LINE))
         .cursor_pointer()
         .hover(|row| row.bg(rgb(SURFACE)))
         .child(div().w_full().min_w_0().truncate().child(title))

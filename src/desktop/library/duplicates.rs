@@ -6,9 +6,7 @@ use crate::{
 };
 
 use super::{PreviewDeck, TrackRow, TrackSource, load_playlist_rows};
-use crate::desktop::{
-    ACCENT, Icon, LINE, MUTED, SELECTED, TrackId, WARNING, header_button, icon_label,
-};
+use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, WARNING, header_button};
 
 pub(in crate::desktop) struct DuplicateReview {
     scan: CatalogDuplicateReview,
@@ -20,16 +18,11 @@ pub(in crate::desktop) struct DuplicateReview {
 
 impl PreviewDeck {
     pub(super) fn duplicate_review_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div().px_2().child(
-            icon_label("scan-duplicates", Icon::Search, "Find duplicates…")
-                .w_full()
-                .px_1()
-                .h_7()
-                .text_xs()
-                .when(self.library.duplicates.is_some(), |button| {
-                    button.bg(rgb(SELECTED))
-                })
-                .on_click(cx.listener(|deck, _, _, cx| deck.scan_duplicate_tracks(cx))),
+        self.toolbar_item(
+            "scan-duplicates",
+            "Find duplicates…",
+            |deck, _, cx| deck.scan_duplicate_tracks(cx),
+            cx,
         )
     }
 

@@ -1,9 +1,7 @@
 use gpui::{Context, MouseButton, Pixels, div, prelude::*, px, rgb};
 use serde::{Deserialize, Serialize};
 
-use crate::desktop::{
-    PreviewDeck, SELECTED, header_button, preferences, wave_colors::Mode, waveform::WaveAxis,
-};
+use crate::desktop::{PreviewDeck, SELECTED, preferences, wave_colors::Mode, waveform::WaveAxis};
 
 use super::{DeckLayout, Performance, Side, tempo::TempoRange};
 
@@ -182,35 +180,36 @@ impl PreviewDeck {
         let panels: [(&str, &str, bool, Visibility); 3] = [
             (
                 "show-mixer",
-                "Mixer",
+                "Show mixer",
                 self.performance.workspace.mixer,
                 |layout| &mut layout.mixer,
             ),
             (
                 "show-waveforms",
-                "Waveforms",
+                "Show waveforms",
                 self.performance.workspace.waveforms,
                 |layout| &mut layout.waveforms,
             ),
             (
                 "show-recording",
-                "Recording",
+                "Show recording panel",
                 self.performance.workspace.recording,
                 |layout| &mut layout.recording,
             ),
         ];
         panels.map(|(id, label, visible, toggle)| {
-            header_button(id, label)
-                .h_6()
-                .text_xs()
-                .when(visible, |button| button.bg(rgb(SELECTED)))
-                .on_click(cx.listener(move |deck, _, _, cx| {
+            self.toolbar_toggle(
+                id,
+                label,
+                visible,
+                move |deck, _, _| {
                     deck.finish_wave();
                     let visible = toggle(&mut deck.performance.workspace);
                     *visible = !*visible;
                     deck.save_performance_workspace();
-                    cx.notify();
-                }))
+                },
+                cx,
+            )
         })
     }
 }

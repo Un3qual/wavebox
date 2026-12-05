@@ -16,6 +16,7 @@ mod recording;
 mod smart_rules;
 mod style;
 mod text_field;
+mod toolbar_menu;
 mod track_analysis;
 mod wave_colors;
 mod wave_pointer;
@@ -39,12 +40,13 @@ use crate::{
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
-use browser::{Browser, SelectGesture, SortColumn, TableColumns, parse_bpm_bound};
+use browser::{Browser, SelectGesture, SortColumn, TableColumns, TableDensity, parse_bpm_bound};
 use library::Library;
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
+use toolbar_menu::{OpenMenu, ToolbarMenu};
 use wave_colors::{WaveColors, WaveView, paint_playhead};
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
 use waveform::{WaveRange, Waveform};
@@ -145,6 +147,12 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             |window, cx| {
                 let deck = cx.new(|cx| {
                     let deck = PreviewDeck::new(catalog, cx);
+                    cx.observe_window_bounds(window, |deck, _, cx| {
+                        if deck.toolbar_menu.take().is_some() {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
                     cx.observe_window_activation(window, |deck, window, cx| {
                         let active = window.is_window_active();
                         #[cfg(target_os = "macos")]
@@ -156,6 +164,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                             if deck.performance.cancel_interaction()
                                 | deck.release_held_fx()
                                 | waveform
+                                | deck.toolbar_menu.take().is_some()
                             {
                                 cx.notify();
                             }
@@ -514,6 +523,7 @@ impl TrackFilters {
 
 struct PreviewDeck {
     library: Library,
+    toolbar_menu: Option<OpenMenu>,
     cue_banks: cue_banks::CueBanks,
     playlist: String,
     browser: Browser,
@@ -544,6 +554,10 @@ struct PreviewDeck {
 }
 
 const TRACK_NUMBER_WIDTH: f32 = 36.0;
+const LIBRARY_WIDTH: f32 = 184.0;
+const TRACK_INFO_WIDTH: f32 = 218.0;
+const SECONDARY_PANE_MIN_WIDTH: f32 = 258.0;
+const SECONDARY_PANE_MAX_WIDTH: f32 = 470.0;
 
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
@@ -576,6 +590,7 @@ impl PreviewDeck {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
             library: Library::new(catalog, cx),
+            toolbar_menu: None,
             cue_banks: cue_banks::CueBanks::new(cx),
             playlist: "Fixture tracks".into(),
             browser,
@@ -1075,30 +1090,15 @@ impl PreviewDeck {
             let message = self.error.as_deref().unwrap_or(if self.load.is_some() {
                 "Loading track…"
             } else {
-                "Load a track to preview it"
+                "Double-click a track to preview it."
             });
-            return deck
-                .child(header.h_8().child(self.wave_color_controls(cx)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(rgb(WELL))
-                        .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
-                        .text_sm()
-                        .px_4()
-                        .child(div().truncate().child(message.to_owned())),
-                )
-                .child(self.full_track_waveform(
-                    WaveDeck::Preview,
-                    None,
-                    &self.transport,
-                    &self.wave_colors,
-                    cx,
-                ));
+            return deck.h(px(92.0)).child(header.h_7()).child(
+                div()
+                    .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
+                    .text_sm()
+                    .truncate()
+                    .child(message.to_owned()),
+            );
         };
         let audio = &loaded.audio;
         let frame = self.transport.frame();
@@ -1362,26 +1362,183 @@ impl PreviewDeck {
             }))
     }
 
+    fn browser_view_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .child(self.split_browser_toggle(cx))
+            .when(!self.performance.active, |menu| {
+                menu.child(self.track_inspector_toggle(cx))
+            })
+            .child(self.my_tag_toggle(cx))
+            .child(self.toolbar_toggle(
+                "track-columns",
+                "Track columns",
+                self.columns.open,
+                |deck, _, _| deck.columns.open = !deck.columns.open,
+                cx,
+            ))
+    }
+
+    fn can_export_playlists(&self) -> bool {
+        self.library
+            .playlists
+            .iter()
+            .any(|playlist| !playlist.is_collection())
+    }
+
+    fn has_track_actions(&self) -> bool {
+        self.key_reference().is_some()
+            || (!self.performance.active
+                && (self.library.playlist_id().is_some()
+                    || self.has_metadata_selection()
+                    || self.can_export_playlists()))
+    }
+
+    fn track_actions_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_col()
+            .when_some(self.key_reference(), |menu, key| {
+                menu.child(self.toolbar_toggle(
+                    "filter-harmonic",
+                    format!("Mix in key {key}"),
+                    self.harmonic_enabled,
+                    |deck, _, cx| {
+                        deck.harmonic_enabled = !deck.harmonic_enabled;
+                        if deck.harmonic_enabled {
+                            deck.filters
+                                .fields
+                                .key
+                                .update(cx, |input, cx| input.set_text(String::new(), cx));
+                        }
+                    },
+                    cx,
+                ))
+            })
+            .when(!self.performance.active, |menu| {
+                menu.when(self.library.playlist_id().is_some(), |menu| {
+                    menu.child(self.playlist_actions(cx))
+                })
+                .when(self.has_metadata_selection(), |menu| {
+                    menu.child(self.toolbar_item(
+                        "edit-track-metadata",
+                        "Edit track metadata…",
+                        |deck, _, cx| deck.open_metadata(cx),
+                        cx,
+                    ))
+                })
+                .when(
+                    self.library.playlist_id().is_some() && self.browser.track_count() > 0,
+                    |menu| {
+                        menu.child(self.toolbar_item(
+                            "batch-analysis",
+                            "Analyze playlist…",
+                            |deck, _, cx| deck.toggle_analysis_panel(cx),
+                            cx,
+                        ))
+                    },
+                )
+                .when(
+                    self.library.playlist_id().is_some() && !self.has_native_playlist(),
+                    |menu| {
+                        menu.child(self.toolbar_item(
+                            "missing-media",
+                            "Find missing files…",
+                            |deck, _, cx| deck.show_missing_media(cx),
+                            cx,
+                        ))
+                    },
+                )
+                .when(self.can_export_playlists(), |menu| {
+                    menu.child(self.toolbar_item(
+                        "export-usb",
+                        "Export or sync playlists…",
+                        |deck, _, cx| deck.toggle_usb_options(cx),
+                        cx,
+                    ))
+                })
+            })
+    }
+
+    fn browser_load_controls(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let buttons = div().flex().flex_none().items_center().gap_0p5();
+        if self.performance.active {
+            buttons
+                .child(div().pl_1().text_xs().text_color(rgb(MUTED)).child("Load"))
+                .children(self.performance.shown_decks().map(|side| {
+                    let id =
+                        ["load-deck-a", "load-deck-b", "load-deck-c", "load-deck-d"][side as usize];
+                    header_button(id, side.label())
+                        .h_7()
+                        .px_2()
+                        .text_xs()
+                        .when(self.performance.target == side, |button| {
+                            button.bg(rgb(SELECTED))
+                        })
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.table_focus.focus(window);
+                            deck.load_performance(side, cx);
+                        }))
+                }))
+        } else {
+            buttons.child(
+                header_button("load-track", if compact { "Load" } else { "Load track" })
+                    .h_7()
+                    .px_2()
+                    .text_xs()
+                    .when(self.browser.selected.is_none(), |button| {
+                        button.text_color(rgb(MUTED))
+                    })
+                    .when(self.browser.selected.is_some(), |button| {
+                        button.bg(rgb(SELECTED))
+                    })
+                    .on_click(cx.listener(|deck, _, window, cx| {
+                        deck.table_focus.focus(window);
+                        deck.load_selected(cx);
+                    })),
+            )
+        }
+    }
+
     fn render_tracks(&self, viewport_width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.track_count();
         let secondary = self.library.split.open() || self.local_files_visible();
         let inspector = self.track_inspector_visible();
         let split = secondary || inspector;
-        let compact = secondary && inspector && viewport_width < px(1370.0);
+        let mut table_width = viewport_width - px(LIBRARY_WIDTH);
+        if secondary {
+            table_width -= (viewport_width / 3.0)
+                .clamp(px(SECONDARY_PANE_MIN_WIDTH), px(SECONDARY_PANE_MAX_WIDTH));
+        }
+        if inspector {
+            table_width -= px(TRACK_INFO_WIDTH);
+        }
+        let density = TableDensity::for_width(table_width);
+        let compact = density != TableDensity::Full;
         let number_width = px(if compact { 23.0 } else { TRACK_NUMBER_WIDTH });
         let smart = self
             .library
             .active_playlist()
             .is_some_and(|playlist| playlist.smart_rules.is_some());
         let related = self.library.related_tracks().is_some();
+        let stacked = split || viewport_width < px(880.0);
+        let title = || {
+            div()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(self.playlist.clone())
+        };
         let mut table = div()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .when(split, |table| {
+            .when(stacked, |table| {
                 table.child(
                     div()
                         .h(px(41.0))
@@ -1390,14 +1547,7 @@ impl PreviewDeck {
                         .items_center()
                         .gap_2()
                         .px_3()
-                        .child(
-                            div()
-                                .w_1_2()
-                                .min_w_0()
-                                .truncate()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.playlist.clone()),
-                        )
+                        .child(title().w_1_2())
                         .child(div().flex_1().min_w_0().child(self.search.clone())),
                 )
             })
@@ -1406,41 +1556,29 @@ impl PreviewDeck {
                     .id("tracks-toolbar")
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1()
                     .px_3()
-                    .h(px(41.0))
+                    .min_h(px(39.0))
                     .flex_none()
-                    .when(split, |toolbar| toolbar.overflow_x_scroll())
-                    .when(!split, |toolbar| {
+                    .bg(rgb(WELL))
+                    .when(stacked, |toolbar| {
                         toolbar
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(self.playlist.clone()),
-                            )
-                            .child(div().w_1_4().min_w_0().child(self.search.clone()))
+                            .flex_wrap()
+                            .py_1()
+                            .child(self.browser_load_controls(true, cx))
                     })
-                    .child(self.queue_toggle(cx))
-                    .child(self.split_browser_toggle(cx))
-                    .when(!self.performance.active, |toolbar| {
-                        toolbar.child(self.track_inspector_toggle(cx))
+                    .when(!stacked, |toolbar| {
+                        toolbar.h(px(39.0)).child(title().flex_1()).child(
+                            div()
+                                .w(relative(0.30))
+                                .max_w(px(280.0))
+                                .min_w_0()
+                                .child(self.search.clone()),
+                        )
                     })
-                    .child(self.my_tag_toggle(cx))
-                    .child(
-                        header_button("track-columns", "Columns")
-                            .px_2()
-                            .text_xs()
-                            .when(self.columns.open, |button| button.bg(rgb(SELECTED)))
-                            .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.columns.open = !deck.columns.open;
-                                cx.notify();
-                            })),
-                    )
                     .child(
                         header_button("track-filters", "Filters")
+                            .h_7()
                             .px_2()
                             .text_xs()
                             .when(
@@ -1458,107 +1596,13 @@ impl PreviewDeck {
                                 cx.notify();
                             })),
                     )
-                    .when_some(self.key_reference(), |toolbar, key| {
-                        toolbar.child(
-                            header_button("filter-harmonic", format!("Mix {key}"))
-                                .px_2()
-                                .text_xs()
-                                .when(self.harmonic_enabled, |button| button.bg(rgb(SELECTED)))
-                                .on_click(cx.listener(|deck, _, _, cx| {
-                                    deck.harmonic_enabled = !deck.harmonic_enabled;
-                                    if deck.harmonic_enabled {
-                                        deck.filters.fields.key.update(cx, |input, cx| {
-                                            input.set_text(String::new(), cx)
-                                        });
-                                    }
-                                    cx.notify();
-                                })),
-                        )
+                    .child(self.toolbar_menu_button(ToolbarMenu::BrowserView, cx))
+                    .when(self.has_track_actions(), |toolbar| {
+                        toolbar.child(self.toolbar_menu_button(ToolbarMenu::TrackActions, cx))
                     })
-                    .when(
-                        self.library.playlist_id().is_some() && !self.performance.active,
-                        |toolbar| toolbar.child(self.playlist_edit_buttons(cx)),
-                    )
-                    .when(
-                        !self.performance.active && self.has_metadata_selection(),
-                        |toolbar| {
-                            toolbar.child(
-                                icon_button(
-                                    "edit-track-metadata",
-                                    Icon::Sliders,
-                                    "Edit track metadata",
-                                )
-                                .when(self.metadata.is_open(), |button| button.bg(rgb(SELECTED)))
-                                .on_click(cx.listener(|deck, _, _, cx| deck.open_metadata(cx))),
-                            )
-                        },
-                    )
-                    .when(
-                        !self.performance.active
-                            && self
-                                .library
-                                .playlists
-                                .iter()
-                                .any(|playlist| !playlist.is_collection()),
-                        |toolbar| {
-                            toolbar.child(
-                                icon_button("export-usb", Icon::Export, "Export or sync playlists")
-                                    .on_click(
-                                        cx.listener(|deck, _, _, cx| deck.toggle_usb_options(cx)),
-                                    ),
-                            )
-                        },
-                    )
-                    .when(
-                        !self.performance.active
-                            && self.library.playlist_id().is_some()
-                            && tracks > 0,
-                        |toolbar| {
-                            toolbar.child(
-                                icon_button("batch-analysis", Icon::Wave, "Analyze playlist")
-                                    .on_click(
-                                        cx.listener(|deck, _, _, cx| {
-                                            deck.toggle_analysis_panel(cx)
-                                        }),
-                                    ),
-                            )
-                        },
-                    )
-                    .when(
-                        !self.performance.active
-                            && self.library.playlist_id().is_some()
-                            && !self.has_native_playlist(),
-                        |toolbar| {
-                            toolbar.child(header_button("missing-media", "Missing").on_click(
-                                cx.listener(|deck, _, _, cx| deck.show_missing_media(cx)),
-                            ))
-                        },
-                    )
-                    .when(!self.performance.active, |toolbar| {
-                        toolbar.child(
-                            icon_button("load-track", Icon::Load, "Load selected track")
-                                .when(self.browser.selected.is_none(), |button| {
-                                    button.text_color(rgb(MUTED))
-                                })
-                                .on_click(cx.listener(|deck, _, window, cx| {
-                                    deck.table_focus.focus(window);
-                                    deck.load_selected(cx);
-                                })),
-                        )
-                    })
-                    .when(self.performance.active, |toolbar| {
-                        toolbar.children(self.performance.shown_decks().map(|side| {
-                            let id = ["load-deck-a", "load-deck-b", "load-deck-c", "load-deck-d"]
-                                [side as usize];
-                            icon_label(id, Icon::Load, side.label())
-                                .when(self.performance.target == side, |button| {
-                                    button.bg(rgb(SELECTED))
-                                })
-                                .on_click(cx.listener(move |deck, _, window, cx| {
-                                    deck.table_focus.focus(window);
-                                    deck.load_performance(side, cx);
-                                }))
-                        }))
+                    .child(self.queue_toggle(cx))
+                    .when(!stacked, |toolbar| {
+                        toolbar.child(self.browser_load_controls(false, cx))
                     }),
             )
             .when(self.folder_columns_visible(), |table| {
@@ -1603,11 +1647,20 @@ impl PreviewDeck {
                     .when(!compact && self.inline_preview_visible(), |row| {
                         row.child(div().w_6().flex_none())
                     })
-                    .children(
-                        self.columns
-                            .table_columns(compact)
-                            .map(|column| self.resizable_track_heading(column, cx)),
-                    )
+                    .when(density == TableDensity::Title, |row| {
+                        row.child(
+                            self.sort_heading(Some(SortColumn::Title), "Title", cx)
+                                .flex_1()
+                                .min_w_0(),
+                        )
+                    })
+                    .when(density != TableDensity::Title, |row| {
+                        row.children(
+                            self.columns
+                                .table_columns(density)
+                                .map(|column| self.resizable_track_heading(column, cx)),
+                        )
+                    })
                     .when(!compact && self.inline_preview_visible(), |row| {
                         row.child(
                             div()
@@ -1678,7 +1731,7 @@ impl PreviewDeck {
                         }
                         range
                             .filter_map(|visible| deck.browser.matches.get(visible).copied())
-                            .map(|index| deck.render_track_row(index, compact, number_width, cx))
+                            .map(|index| deck.render_track_row(index, density, number_width, cx))
                             .collect()
                     }),
                 )
@@ -1728,11 +1781,12 @@ impl PreviewDeck {
     fn render_track_row(
         &self,
         index: usize,
-        compact: bool,
+        density: TableDensity,
         number_width: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let track = &self.browser.tracks[index];
+        let compact = density != TableDensity::Full;
         let selected = self.browser.is_selected(index);
         let generation = self.browser.generation;
         let assignment = if self.performance.active {
@@ -1789,10 +1843,14 @@ impl PreviewDeck {
             .when(!compact && self.inline_preview_visible(), |row| {
                 row.child(self.render_library_cover(track.id))
             })
-            .children(self.columns.table_columns(compact).map(|column| {
+            .children(self.columns.table_columns(density).map(|column| {
                 self.columns
                     .cell(column)
+                    .when(density == TableDensity::Title, |cell| {
+                        cell.flex_1().min_w_0()
+                    })
                     .pr_2()
+                    .overflow_hidden()
                     .truncate()
                     .when(column != SortColumn::Title, |cell| {
                         cell.text_xs().text_color(rgb(MUTED))
@@ -1990,7 +2048,10 @@ impl Render for PreviewDeck {
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "escape" && deck.library.track_menu.take().is_some() {
+                if event.keystroke.key == "escape"
+                    && (deck.library.track_menu.take().is_some()
+                        | deck.toolbar_menu.take().is_some())
+                {
                     cx.stop_propagation();
                     cx.notify();
                 }
@@ -2001,6 +2062,7 @@ impl Render for PreviewDeck {
                 }
             }))
             .children(self.render_track_menu(cx))
+            .children(self.render_toolbar_menu(window.viewport_size().height, cx))
             .child(self.render_mode_bar(window.viewport_size().width < px(960.0), cx));
         if self.preferences.open {
             return view.child(self.render_preferences(cx));

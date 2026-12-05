@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use gpui::{div, prelude::*, px, relative, rgb};
+use gpui::{Pixels, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, WELL};
 
@@ -53,12 +53,12 @@ impl Level {
         }
     }
 
-    pub fn vertical(&self) -> impl IntoElement {
+    pub fn vertical(&self, height: Pixels) -> impl IntoElement {
         let fraction = ((self.db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
         div()
             .relative()
             .w(px(6.0))
-            .h_full()
+            .h(height)
             .overflow_hidden()
             .rounded_sm()
             .border_1()

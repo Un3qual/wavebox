@@ -230,13 +230,11 @@ impl PreviewDeck {
         } else {
             format!("My Tag · {}", state.filters.len())
         };
-        header_button("toggle-my-tag", label)
-            .px_2()
-            .text_xs()
-            .when(state.open || !state.filters.is_empty(), |button| {
-                button.bg(rgb(SELECTED))
-            })
-            .on_click(cx.listener(|deck, _, window, cx| {
+        self.toolbar_toggle(
+            "toggle-my-tag",
+            label,
+            state.open || !state.filters.is_empty(),
+            |deck, window, cx| {
                 let state = &mut deck.library.tags;
                 state.open = !state.open;
                 if state.open {
@@ -245,8 +243,9 @@ impl PreviewDeck {
                 } else {
                     deck.table_focus.focus(window);
                 }
-                cx.notify();
-            }))
+            },
+            cx,
+        )
     }
 
     pub(in crate::desktop) fn render_my_tags(&self, cx: &mut Context<Self>) -> impl IntoElement {

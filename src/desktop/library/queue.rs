@@ -107,7 +107,13 @@ impl PreviewDeck {
 
     pub(in crate::desktop) fn queue_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let count = self.library.queue.entries.len();
-        header_button("set-queue-toggle", format!("Set queue ({count})"))
+        let label = if count == 0 {
+            "Set queue".to_owned()
+        } else {
+            format!("Set queue ({count})")
+        };
+        header_button("set-queue-toggle", label)
+            .h_7()
             .px_2()
             .text_xs()
             .when(self.queue_is_open(), |button| button.bg(rgb(SELECTED)))
