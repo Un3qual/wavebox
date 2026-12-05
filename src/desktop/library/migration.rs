@@ -8,7 +8,7 @@ use crate::{
     import_rekordbox_database, relink_missing_media,
 };
 
-use super::{PreviewDeck, prepare_catalog};
+use super::{PreviewDeck, analysis::AnalysisScope, prepare_catalog};
 use crate::desktop::{LINE, MUTED, header_button};
 
 pub(super) fn is_rekordbox_database(path: &Path) -> bool {
@@ -132,6 +132,7 @@ impl PreviewDeck {
                         }
                         deck.library.playlists = playlists;
                         deck.open_playlist(selected, cx);
+                        deck.analyze_imported(AnalysisScope::playlists([report.collection_id]), cx);
                         let warnings = report
                             .warnings
                             .iter()

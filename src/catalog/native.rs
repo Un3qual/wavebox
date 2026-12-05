@@ -593,23 +593,36 @@ pub fn add_local_audio(
     playlist_id: i64,
     paths: &[PathBuf],
 ) -> Result<LocalImportReport> {
+    add_local_audio_with_ids(path, playlist_id, paths).map(|(report, _)| report)
+}
+
+pub(crate) fn add_local_audio_with_ids(
+    path: &Path,
+    playlist_id: i64,
+    paths: &[PathBuf],
+) -> Result<(LocalImportReport, Vec<i64>)> {
     let mut skipped = 0;
     let tracks = collect_tracks(paths, &mut skipped);
     update_catalog(path, |connection| {
         let source = manual_playlist_source(connection, playlist_id)?;
         if tracks.is_empty() {
-            return Ok(LocalImportReport { added: 0, skipped });
+            return Ok((LocalImportReport { added: 0, skipped }, Vec::new()));
         }
         ensure_local_media_tables(connection)?;
         let end = next_playlist_position(connection, playlist_id)?;
+        let mut ids = Vec::with_capacity(tracks.len());
         for (offset, track) in tracks.iter().enumerate() {
             let id = track.lookup_or_insert(connection, source)?;
             insert_playlist_entry(connection, playlist_id, end + offset, id)?;
+            ids.push(id);
         }
-        Ok(LocalImportReport {
-            added: tracks.len(),
-            skipped,
-        })
+        Ok((
+            LocalImportReport {
+                added: ids.len(),
+                skipped,
+            },
+            ids,
+        ))
     })
 }
 

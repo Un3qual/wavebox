@@ -1,6 +1,6 @@
 use std::{
-    collections::HashSet,
-    path::PathBuf,
+    collections::{HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -24,6 +24,74 @@ enum Analysis {
     Key,
 }
 
+pub(super) struct AnalysisScope {
+    playlists: Vec<i64>,
+    imported: Option<HashSet<i64>>,
+}
+
+impl AnalysisScope {
+    pub(super) fn playlists(ids: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            playlists: ids.into_iter().collect(),
+            imported: None,
+        }
+    }
+
+    pub(super) fn appended(playlist: i64, tracks: impl IntoIterator<Item = i64>) -> Self {
+        Self {
+            playlists: vec![playlist],
+            imported: Some(tracks.into_iter().collect()),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PreparedWork {
+    work: Vec<(i64, PathBuf)>,
+    existing: usize,
+    locked: usize,
+    unavailable: usize,
+}
+
+fn prepare_work(
+    path: &Path,
+    scope: &AnalysisScope,
+    keys: bool,
+) -> crate::catalog::Result<PreparedWork> {
+    let mut prepared = PreparedWork::default();
+    let mut seen = HashSet::new();
+    for &playlist in &scope.playlists {
+        for track in catalog_playlist_tracks(path, playlist)? {
+            if scope
+                .imported
+                .as_ref()
+                .is_some_and(|tracks| !tracks.contains(&track.id))
+                || !seen.insert(track.id)
+            {
+                continue;
+            }
+            if track.analysis_locked {
+                prepared.locked += 1;
+            } else if if keys {
+                track.key_code.is_some()
+            } else {
+                track.bpm.is_some()
+            } {
+                prepared.existing += 1;
+            } else if let Some(path) = track
+                .local_path
+                .map(PathBuf::from)
+                .filter(|path| path.is_file())
+            {
+                prepared.work.push((track.id, path));
+            } else {
+                prepared.unavailable += 1;
+            }
+        }
+    }
+    Ok(prepared)
+}
+
 enum Analyzed {
     Grid(TrackPreparation, bool),
     Key(MusicalKey),
@@ -34,6 +102,7 @@ pub(in crate::desktop) struct BatchAnalysis {
     open: bool,
     cancel: Option<Arc<AtomicBool>>,
     status: Option<String>,
+    imported: VecDeque<(Analysis, Arc<AnalysisScope>)>,
 }
 
 impl BatchAnalysis {
@@ -92,6 +161,7 @@ impl PreviewDeck {
                         |deck, _, _, cx| {
                             if let Some(cancel) = &deck.library.analysis.cancel {
                                 cancel.store(true, Ordering::Relaxed);
+                                deck.library.analysis.imported.clear();
                                 deck.library.analysis.status = Some("Stopping analysis…".into());
                                 cx.notify();
                             }
@@ -143,6 +213,40 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    pub(super) fn analyze_imported(&mut self, scope: AnalysisScope, cx: &mut Context<Self>) {
+        let (bpm, key) = self.preferences.analyze_on_import();
+        if !(bpm || key)
+            || scope.playlists.is_empty()
+            || scope.imported.as_ref().is_some_and(HashSet::is_empty)
+        {
+            return;
+        }
+        let scope = Arc::new(scope);
+        let analysis = &mut self.library.analysis;
+        analysis.open = true;
+        if bpm {
+            analysis
+                .imported
+                .push_back((Analysis::Grid(None), scope.clone()));
+        }
+        if key {
+            analysis.imported.push_back((Analysis::Key, scope));
+        }
+        self.start_import_analysis(cx);
+    }
+
+    fn start_import_analysis(&mut self, cx: &mut Context<Self>) {
+        if self.library.analysis.cancel.is_none()
+            && let Some((job, scope)) = self.library.analysis.imported.pop_front()
+        {
+            let title = match job {
+                Analysis::Grid(_) => "On import · BPM",
+                Analysis::Key => "On import · Key",
+            };
+            self.start_analysis(job, scope, title.into(), cx);
+        }
+    }
+
     fn analyze_playlist(&mut self, analysis: Analysis, cx: &mut Context<Self>) {
         let Some(playlist) = self
             .library
@@ -151,6 +255,21 @@ impl PreviewDeck {
         else {
             return;
         };
+        self.start_analysis(
+            analysis,
+            Arc::new(AnalysisScope::playlists([playlist])),
+            self.playlist.clone(),
+            cx,
+        );
+    }
+
+    fn start_analysis(
+        &mut self,
+        analysis: Analysis,
+        scope: Arc<AnalysisScope>,
+        title: String,
+        cx: &mut Context<Self>,
+    ) {
         let keys = matches!(analysis, Analysis::Key);
         let model_path = match analysis {
             Analysis::Grid(path) => path,
@@ -159,35 +278,20 @@ impl PreviewDeck {
         let catalog = Arc::new(self.library.path.clone());
         let cancel = Arc::new(AtomicBool::new(false));
         self.library.analysis.cancel = Some(cancel.clone());
-        let title = self.playlist.clone();
         self.library.analysis.status = Some(format!("{title} · Preparing analysis…"));
         cx.spawn(async move |view, cx| {
             let prepare_catalog = catalog.clone();
             let prepare_cancel = cancel.clone();
             let prepared = cx.background_executor().spawn(async move {
-                let mut seen = HashSet::new();
-                let mut existing = 0;
-                let mut locked = 0;
-                let mut unavailable = 0;
-                let mut work = Vec::new();
-                for track in catalog_playlist_tracks(&prepare_catalog, playlist)? {
-                    if !seen.insert(track.id) { continue; }
-                    if track.analysis_locked { locked += 1; continue; }
-                    let analyzed = if keys { track.key_code.is_some() } else { track.bpm.is_some() };
-                    if analyzed { existing += 1; continue; }
-                    match track.local_path.map(PathBuf::from).filter(|path| path.is_file()) {
-                        Some(path) => work.push((track.id, path)),
-                        None => unavailable += 1,
-                    }
-                }
-                let model = match model_path.filter(|_| !work.is_empty()) {
+                let prepared = prepare_work(&prepare_catalog, &scope, keys)?;
+                let model = match model_path.filter(|_| !prepared.work.is_empty()) {
                     Some(path) => Some(Box::new(BeatModel::load(&path, prepare_cancel).map_err(|e| format!("{e:#}"))?)),
                     None => None,
                 };
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((work, existing, locked, unavailable, model))
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((prepared, model))
             }).await;
             let status = match prepared {
-                Ok((work, existing, mut locked, unavailable, mut model)) => {
+                Ok((PreparedWork { work, existing, mut locked, unavailable }, mut model)) => {
                     let total = work.len();
                     let mut saved = 0;
                     let mut failed = 0;
@@ -258,6 +362,7 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.library.analysis.cancel = None;
                 deck.library.analysis.status = Some(format!("{status} · {title}"));
+                deck.start_import_analysis(cx);
                 cx.notify();
             });
         }).detach();
@@ -280,5 +385,73 @@ impl PreviewDeck {
             self.browser
                 .refresh_metadata(crate::desktop::SortColumn::Key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        GridAnchor, PreparationEdit, add_local_audio, create_native_playlist,
+        save_track_preparation,
+    };
+
+    #[test]
+    fn import_analysis_skips_existing_jobs_locks_and_preexisting_playlist_members()
+    -> crate::catalog::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let playlist = create_native_playlist(&catalog, "Imports")?;
+        let mut paths = Vec::new();
+        for name in ["existing", "new", "locked"] {
+            let path = directory.path().join(format!("{name}.wav"));
+            let mut writer = hound::WavWriter::create(
+                &path,
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 44_100,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )?;
+            writer.write_sample(1_i16)?;
+            writer.finalize()?;
+            paths.push(path);
+        }
+        add_local_audio(&catalog, playlist, &paths)?;
+        let tracks = catalog_playlist_tracks(&catalog, playlist)?;
+        let new_id = tracks[1].id;
+        let locked_id = tracks[2].id;
+        save_track_preparation(
+            &catalog,
+            new_id,
+            PreparationEdit::Grid {
+                before: &[],
+                after: &[GridAnchor {
+                    start_us: 0,
+                    bpm: 120.0,
+                    beat: 1,
+                    meter: "4/4".into(),
+                }],
+            },
+        )?;
+        save_track_preparation(
+            &catalog,
+            locked_id,
+            PreparationEdit::AnalysisLock {
+                before: false,
+                after: true,
+            },
+        )?;
+        let scope = AnalysisScope::appended(playlist, [new_id, locked_id, new_id]);
+        let bpm = prepare_work(&catalog, &scope, false)?;
+        assert_eq!((bpm.work.len(), bpm.existing, bpm.locked), (0, 1, 1));
+        let key = prepare_work(&catalog, &scope, true)?;
+        assert_eq!(
+            key.work.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            [new_id]
+        );
+        assert_eq!(key.locked, 1);
+        Ok(())
     }
 }

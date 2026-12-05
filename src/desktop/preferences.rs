@@ -68,6 +68,8 @@ struct Settings {
     quantize_on_load: bool,
     quantized_loop_exit: bool,
     hot_cue_snap: bool,
+    analyze_import_bpm: bool,
+    analyze_import_key: bool,
     bindings: Vec<Binding>,
 }
 
@@ -78,6 +80,8 @@ impl Default for Settings {
             quantize_on_load: true,
             quantized_loop_exit: true,
             hot_cue_snap: false,
+            analyze_import_bpm: false,
+            analyze_import_key: false,
             bindings: shortcuts::defaults(),
         }
     }
@@ -144,6 +148,13 @@ impl Preferences {
             scope: None,
             held: Vec::new(),
         }
+    }
+
+    pub fn analyze_on_import(&self) -> (bool, bool) {
+        (
+            self.settings.analyze_import_bpm,
+            self.settings.analyze_import_key,
+        )
     }
 
     pub fn auto_cue(&self) -> AutoCue {
@@ -318,6 +329,7 @@ impl PreviewDeck {
                     )),
             )
             .child(self.preference_playback_controls(cx))
+            .child(self.preference_import_analysis(cx))
             .child(
                 div()
                     .flex()
@@ -430,6 +442,35 @@ impl PreviewDeck {
                             )
                         }),
                 )
+            }))
+    }
+
+    fn preference_import_analysis(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let (bpm, key) = self.preferences.analyze_on_import();
+        type SettingToggle = fn(&mut Settings) -> &mut bool;
+        let toggles: [(&str, &str, bool, SettingToggle); 2] = [
+            ("analyze-import-bpm", "BPM", bpm, |settings| {
+                &mut settings.analyze_import_bpm
+            }),
+            ("analyze-import-key", "Key", key, |settings| {
+                &mut settings.analyze_import_key
+            }),
+        ];
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_sm().child("Analyze after import"))
+            .children(toggles.map(|(id, label, enabled, field)| {
+                header_button(id, label)
+                    .h_6()
+                    .text_xs()
+                    .when(enabled, |button| button.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        *field(&mut deck.preferences.settings) = !enabled;
+                        deck.save_preferences();
+                        cx.notify();
+                    }))
             }))
     }
 

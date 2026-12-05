@@ -4,7 +4,7 @@ use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
 
 use crate::{M3uIssueKind, export_m3u_playlist, import_m3u_playlist, import_pls_playlist};
 
-use super::{LINE, MUTED, PreviewDeck, local::Change, prepare_catalog};
+use super::{LINE, MUTED, PreviewDeck, analysis::AnalysisScope, local::Change, prepare_catalog};
 
 impl PreviewDeck {
     pub(super) fn choose_import_playlist_file(&mut self, cx: &mut Context<Self>) {
@@ -54,6 +54,7 @@ impl PreviewDeck {
                         deck.library.m3u_issues = report.issues;
                         if let Some(id) = report.playlist_id {
                             let mut change = Change::open(id);
+                            change.import_analysis = Some(AnalysisScope::playlists([id]));
                             let mut message =
                                 format!("Imported {} playlist entries", report.entries);
                             if skipped != 0 {

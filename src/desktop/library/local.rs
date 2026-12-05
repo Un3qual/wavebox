@@ -5,7 +5,7 @@ use gpui::{
 };
 
 use crate::catalog::{
-    PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio,
+    PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio_with_ids,
     append_catalog_tracks, catalog_native_folders, catalog_playlists, create_native_folder,
     create_native_playlist_in, create_smart_playlist, move_playlist_entries,
     organize_native_playlist, remove_playlist_entries, save_setlist_playlist,
@@ -13,7 +13,8 @@ use crate::catalog::{
 };
 
 use super::{
-    PreviewDeck, TrackSource, library_row, load_playlist_rows, playlist_label, prepare_catalog,
+    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, load_playlist_rows,
+    playlist_label, prepare_catalog,
 };
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
@@ -72,6 +73,7 @@ pub(super) struct Change {
     pub(super) message: Option<String>,
     select: Vec<usize>,
     folder: Option<Vec<String>>,
+    pub(super) import_analysis: Option<AnalysisScope>,
 }
 
 impl Change {
@@ -81,6 +83,7 @@ impl Change {
             message: Some(message),
             select: Vec::new(),
             folder: None,
+            import_analysis: None,
         }
     }
 
@@ -90,6 +93,7 @@ impl Change {
             message: None,
             select: Vec::new(),
             folder: None,
+            import_analysis: None,
         }
     }
 }
@@ -283,6 +287,7 @@ impl PreviewDeck {
                     folder: Some(create_native_folder(&catalog, &name, &parent)?),
                     message: None,
                     select: Vec::new(),
+                    import_analysis: None,
                 }),
             }
         });
@@ -747,7 +752,7 @@ impl PreviewDeck {
             return;
         }
         self.change_playlist(cx, move |catalog| {
-            let report = add_local_audio(&catalog, playlist, &paths)?;
+            let (report, ids) = add_local_audio_with_ids(&catalog, playlist, &paths)?;
             let unit = if report.added == 1 { "track" } else { "tracks" };
             let mut message = format!("Added {} {unit}", report.added);
             if report.skipped != 0 {
@@ -755,6 +760,7 @@ impl PreviewDeck {
             }
             Ok(Change {
                 message: Some(message),
+                import_analysis: Some(AnalysisScope::appended(playlist, ids)),
                 ..Change::open(playlist)
             })
         });
@@ -831,6 +837,9 @@ impl PreviewDeck {
                                     deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
                                 }
                             }
+                        }
+                        if let Some(scope) = change.import_analysis {
+                            deck.analyze_imported(scope, cx);
                         }
                     }
                     Err(error) => {

@@ -10,7 +10,7 @@ use crate::{
     preview_usb_playlist, preview_usb_reconciliation,
 };
 
-use super::{PreviewDeck, usb::AdoptionReview};
+use super::{PreviewDeck, analysis::AnalysisScope, usb::AdoptionReview};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
@@ -630,6 +630,12 @@ impl PreviewDeck {
                         deck.library.device_review = None;
                         if let Some(&id) = report.playlist_ids.first() {
                             deck.open_playlist(id, cx);
+                        }
+                        if playlist {
+                            deck.analyze_imported(
+                                AnalysisScope::playlists(report.playlist_ids.iter().copied()),
+                                cx,
+                            );
                         }
                         let entries = if playlist {
                             format!(

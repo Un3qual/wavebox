@@ -336,6 +336,7 @@ impl PreviewDeck {
                             }
                         });
                         deck.replace_tracks(playlist_label(&report.path), tracks, cx);
+                        deck.analyze_imported(analysis::AnalysisScope::playlists([report.playlist_id]), cx);
                     }
                     Ok((_, Err(error))) => deck.library.message = Some(format!("Playlist saved. Could not reopen the catalog: {error}")),
                     Err(error) => deck.library.message = Some(format!("Import failed: {error}")),
