@@ -22,6 +22,53 @@ pub(super) struct WaveDeckAudio<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub(super) struct WaveAnchor {
+    frame: usize,
+    rate: u32,
+    pub frames: usize,
+}
+
+impl WaveAnchor {
+    pub fn new(audio: &PreviewAudio, transport: &Transport) -> Self {
+        Self {
+            frame: transport.frame(),
+            rate: audio.sample_rate.get(),
+            frames: audio.frames,
+        }
+    }
+
+    fn seconds(self, frame: usize) -> f64 {
+        (frame as f64 - self.frame as f64) / f64::from(self.rate)
+    }
+
+    fn shifted(self, seconds: f64) -> usize {
+        (self.frame as f64 + seconds * f64::from(self.rate))
+            .round()
+            .clamp(0.0, self.frames as f64) as usize
+    }
+}
+
+pub(super) fn linked_wave_frames(
+    source: WaveAnchor,
+    peer: WaveAnchor,
+    target: usize,
+) -> (usize, usize) {
+    let seconds = source.seconds(target).clamp(
+        source.seconds(0).max(peer.seconds(0)),
+        source.seconds(source.frames).min(peer.seconds(peer.frames)),
+    );
+    (source.shifted(seconds), peer.shifted(seconds))
+}
+
+#[derive(Clone, Copy)]
+struct LinkedWave {
+    source: WaveAnchor,
+    peer_deck: WaveDeck,
+    peer: WaveAnchor,
+    acquired: bool,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct WavePointer {
     deck: WaveDeck,
     area: WaveArea,
@@ -34,9 +81,14 @@ pub(super) struct WavePointer {
     motion: WaveMotion,
     dragging: bool,
     acquired: bool,
+    linked: Option<LinkedWave>,
 }
 
 impl WavePointer {
+    fn includes(self, deck: WaveDeck) -> bool {
+        self.deck == deck || self.linked.is_some_and(|linked| linked.peer_deck == deck)
+    }
+
     fn target(&mut self, x: Pixels) -> Option<usize> {
         if !self.dragging && (x - self.pressed_at).abs() < px(3.0) {
             return None;
@@ -152,6 +204,9 @@ impl PreviewDeck {
             }
             WaveDeck::Performance(side) if self.performance.active => {
                 self.performance.zoom_wave(side, factor);
+                if let Some(peer) = self.performance.dual_linked_peer(side) {
+                    self.performance.zoom_wave(peer, factor);
+                }
             }
             _ => return,
         }
@@ -172,8 +227,13 @@ impl PreviewDeck {
         if let WaveDeck::Performance(side) = deck {
             self.release_midi_jog(side);
         }
+        let peer = match deck {
+            WaveDeck::Performance(side) => self.performance.dual_linked_peer(side),
+            WaveDeck::Preview => None,
+        };
         if let Some((state, output)) = self.wave_audio(deck) {
-            let frame = state.transport.frame();
+            let source = WaveAnchor::new(state.audio, state.transport);
+            let frame = source.frame;
             let acquired = state.transport.is_playing();
             if acquired
                 && let Err(error) = state
@@ -184,6 +244,29 @@ impl PreviewDeck {
                 cx.notify();
                 return;
             }
+            let linked = peer.and_then(|side| {
+                #[cfg(target_os = "macos")]
+                self.release_midi_jog(side);
+                let peer_deck = WaveDeck::Performance(side);
+                let (state, output) = self.wave_audio(peer_deck)?;
+                let peer = WaveAnchor::new(state.audio, state.transport);
+                let acquired = state.transport.is_playing();
+                if acquired
+                    && let Err(error) =
+                        state
+                            .transport
+                            .begin_wave(state.audio, output, motion, peer.frame)
+                {
+                    *state.error = Some(format!("Waveform audition failed: {error}"));
+                    return None;
+                }
+                Some(LinkedWave {
+                    source,
+                    peer_deck,
+                    peer,
+                    acquired,
+                })
+            });
             self.wave_pointer = Some(WavePointer {
                 deck,
                 area,
@@ -192,10 +275,11 @@ impl PreviewDeck {
                 last_position: x,
                 frame: frame as f64,
                 anchor: frame,
-                frames: state.audio.frames,
+                frames: source.frames,
                 motion,
                 dragging: false,
                 acquired,
+                linked,
             });
             if let WaveDeck::Performance(side) = deck {
                 self.performance.select_deck(side);
@@ -209,11 +293,19 @@ impl PreviewDeck {
         let Some(mut pointer) = self.wave_pointer else {
             return;
         };
-        let Some(frame) = pointer.target(x) else {
+        let Some(mut frame) = pointer.target(x) else {
             return;
         };
+        let peer_frame = pointer.linked.map(|linked| {
+            let (target, peer_target) = linked_wave_frames(linked.source, linked.peer, frame);
+            if target != frame {
+                pointer.frame = target as f64;
+                frame = target;
+            }
+            peer_target
+        });
         let Some((state, output)) = self.wave_audio(pointer.deck) else {
-            self.wave_pointer = None;
+            self.finish_wave();
             return;
         };
         if pointer.acquired {
@@ -225,13 +317,35 @@ impl PreviewDeck {
                     .begin_wave(state.audio, output, pointer.motion, frame)
             {
                 *state.error = Some(format!("Waveform audition failed: {error}"));
-                self.wave_pointer = None;
+                self.finish_wave();
                 cx.notify();
                 return;
             }
             *state.error = None;
             pointer.acquired = true;
             cx.notify();
+        }
+
+        if let (Some(linked), Some(frame)) = (&mut pointer.linked, peer_frame)
+            && let Some((state, output)) = self.wave_audio(linked.peer_deck)
+        {
+            if linked.acquired {
+                state.transport.move_wave(pointer.motion, frame);
+            } else {
+                match state
+                    .transport
+                    .begin_wave(state.audio, output, pointer.motion, frame)
+                {
+                    Ok(()) => {
+                        linked.acquired = true;
+                        *state.error = None;
+                    }
+                    Err(error) => {
+                        *state.error = Some(format!("Waveform audition failed: {error}"));
+                    }
+                }
+                cx.notify();
+            }
         }
 
         if pointer.deck == WaveDeck::Preview {
@@ -249,6 +363,11 @@ impl PreviewDeck {
         {
             state.transport.finish_wave();
         }
+        if let Some(linked) = pointer.linked.filter(|linked| linked.acquired)
+            && let Some((state, _)) = self.wave_audio(linked.peer_deck)
+        {
+            state.transport.finish_wave();
+        }
         true
     }
 
@@ -257,8 +376,11 @@ impl PreviewDeck {
         if let WaveDeck::Performance(side) = deck {
             self.midi.jogging[side as usize] = false;
         }
-        if self.waveform_grabbed(deck) {
-            self.wave_pointer = None;
+        if self
+            .wave_pointer
+            .is_some_and(|pointer| pointer.includes(deck))
+        {
+            self.finish_wave();
         }
     }
 
@@ -270,7 +392,10 @@ impl PreviewDeck {
         if matches!(deck, WaveDeck::Performance(_)) {
             self.performance.cancel_rehearsal();
         }
-        if self.waveform_grabbed(deck) {
+        if self
+            .wave_pointer
+            .is_some_and(|pointer| pointer.includes(deck))
+        {
             self.finish_wave();
         }
     }
@@ -281,6 +406,29 @@ mod tests {
     use gpui::{Bounds, point, size};
 
     use super::*;
+
+    #[test]
+    fn linked_wave_positions_stay_relative_across_sample_rates_and_edges() {
+        let primary = WaveAnchor {
+            frame: 44_100,
+            rate: 44_100,
+            frames: 441_000,
+        };
+        let partner = WaveAnchor {
+            frame: 96_000,
+            rate: 48_000,
+            frames: 144_000,
+        };
+        assert_eq!(
+            linked_wave_frames(primary, partner, 66_150),
+            (66_150, 120_000)
+        );
+        assert_eq!(
+            linked_wave_frames(primary, partner, 220_500),
+            (88_200, 144_000)
+        );
+        assert_eq!(linked_wave_frames(primary, partner, 0), (0, 48_000));
+    }
 
     #[test]
     fn both_wave_modes_follow_pointer_motion_without_a_jump_at_press() {
@@ -300,6 +448,7 @@ mod tests {
                 motion,
                 dragging: false,
                 acquired: false,
+                linked: None,
             };
             assert_eq!(pointer.target(px(240.0)), None);
             assert_eq!(pointer.target(px(242.0)), None);

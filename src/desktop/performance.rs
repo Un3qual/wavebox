@@ -221,6 +221,7 @@ pub(super) struct Performance {
     channels: [Channel; Side::ALL.len()],
     layout: DeckLayout,
     dual_player_return: Option<(DeckLayout, Side)>,
+    dual_link_movement: bool,
     wave_axis: WaveAxis,
     browse_view: bool,
     all_deck_controls: bool,
@@ -257,6 +258,7 @@ impl Default for Performance {
             channels: Side::ALL.map(Channel::new),
             layout: DeckLayout::default(),
             dual_player_return: None,
+            dual_link_movement: false,
             wave_axis: WaveAxis::default(),
             browse_view: false,
             all_deck_controls: false,
@@ -1707,7 +1709,7 @@ impl PreviewDeck {
                         {
                             let fraction = (event.position.x - bounds.left()) / bounds.size.width;
                             let _ = entity
-                                .update(cx, |deck, cx| deck.seek_performance(side, fraction, cx));
+                                .update(cx, |deck, cx| deck.seek_deck_overview(side, fraction, cx));
                         }
                     });
                 },

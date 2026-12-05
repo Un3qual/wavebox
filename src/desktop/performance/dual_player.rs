@@ -1,5 +1,12 @@
 use gpui::{Context, IntoElement, Pixels, Window, div, prelude::*, rgb};
 
+use crate::desktop::{
+    SELECTED,
+    audio::frame_at,
+    style::ControlHint,
+    wave_pointer::{WaveAnchor, linked_wave_frames},
+};
+
 use super::{
     LINE, MUTED, Performance, PreviewDeck, Side, WARNING, WELL, WaveAxis, glass, header_button,
 };
@@ -14,6 +21,14 @@ pub(super) enum Workspace {
 impl Performance {
     pub(in crate::desktop) fn dual_player_active(&self) -> bool {
         self.dual_player_return.is_some()
+    }
+
+    pub(in crate::desktop) fn dual_linked_peer(&self, side: Side) -> Option<Side> {
+        (self.dual_player_active()
+            && self.dual_link_movement
+            && Side::MAIN.contains(&side)
+            && self.dual_ready())
+        .then(|| side.other())
     }
 
     fn enter_dual_player(&mut self) {
@@ -63,6 +78,26 @@ impl PreviewDeck {
             }
         }
         self.switch_performance(mode != Workspace::Preparation, window, cx);
+    }
+
+    pub(super) fn seek_deck_overview(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
+        if let Some(peer) = self.performance.dual_linked_peer(side) {
+            let anchor = |side: Side| {
+                let channel = &self.performance.channels[side as usize];
+                channel
+                    .loaded
+                    .as_ref()
+                    .map(|loaded| WaveAnchor::new(&loaded.audio, &channel.transport))
+            };
+            if let (Some(primary), Some(partner)) = (anchor(side), anchor(peer)) {
+                let (target, peer_target) =
+                    linked_wave_frames(primary, partner, frame_at(fraction, primary.frames));
+                self.seek_performance_with(peer, cx, |_, _| peer_target);
+                self.seek_performance_with(side, cx, |_, _| target);
+                return;
+            }
+        }
+        self.seek_performance(side, fraction, cx);
     }
 
     fn toggle_dual_playback(&mut self, cx: &mut Context<Self>) {
@@ -164,6 +199,28 @@ impl PreviewDeck {
                                 cx.listener(|deck, _, _, cx| deck.toggle_dual_playback(cx)),
                             )
                         }),
+                    )
+                    .child(
+                        header_button("dual-player-link-movement", "Link movement")
+                            .h_6()
+                            .text_xs()
+                            .when(self.performance.dual_link_movement, |button| {
+                                button.bg(rgb(SELECTED))
+                            })
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    ControlHint(
+                                        "Move both waveforms and use Beat Jump on both decks",
+                                    )
+                                })
+                                .into()
+                            })
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.finish_wave();
+                                deck.performance.dual_link_movement =
+                                    !deck.performance.dual_link_movement;
+                                cx.notify();
+                            })),
                     )
                     .when(!can_play, |row| {
                         row.child(
