@@ -1,10 +1,10 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    MissingMediaTrack, catalog_missing_media, catalog_playlists, import_rekordbox_collection,
-    relink_missing_media,
+    MissingMediaTrack, catalog_missing_media, catalog_playlists, export_rekordbox_collection,
+    import_rekordbox_collection, relink_missing_media,
 };
 
 use super::{PreviewDeck, prepare_catalog};
@@ -57,6 +57,77 @@ impl PreviewDeck {
                     }
                     Err(error) => {
                         deck.library.message = Some(format!("Collection import failed: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn choose_export_rekordbox_collection(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let catalog = self.library.path.clone();
+        let folder = catalog
+            .parent()
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| Path::new("."));
+        let chooser = cx.prompt_for_new_path(folder, Some("Wavebox Collection.xml"));
+        self.library.busy = true;
+        self.library.message = None;
+        self.library.exported = None;
+        cx.spawn(async move |view, cx| {
+            let result: crate::catalog::Result<_> = match chooser.await {
+                Ok(Ok(Some(mut destination))) => {
+                    if destination.extension().is_none() {
+                        destination.set_extension("xml");
+                    }
+                    let _ = view.update(cx, |deck, cx| {
+                        deck.library.message = Some("Exporting collection…".into());
+                        cx.notify();
+                    });
+                    cx.background_executor()
+                        .spawn(async move {
+                            let report = export_rekordbox_collection(&catalog, &destination)?;
+                            Ok(Some((destination, report)))
+                        })
+                        .await
+                }
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string().into()),
+                Err(error) => Err(error.to_string().into()),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(Some((destination, report))) => {
+                        deck.library.exported = Some(destination);
+                        let mut message = format!(
+                            "Exported {} tracks · {} playlists",
+                            report.tracks, report.playlists
+                        );
+                        for (count, label) in [
+                            (report.missing_media, "missing files"),
+                            (report.unavailable_media, "tracks without local links"),
+                            (report.smart_playlists, "smart playlists saved as static"),
+                            (report.renamed_playlists, "name conflicts resolved"),
+                            (report.omitted_marks, "marks omitted"),
+                            (report.omitted_grid_anchors, "grid anchors omitted"),
+                            (report.omitted_cue_colors, "cue colors omitted"),
+                            (report.replaced_text_fields, "text values normalized"),
+                        ] {
+                            if count > 0 {
+                                message.push_str(&format!(" · {count} {label}"));
+                            }
+                        }
+                        deck.library.message = Some(message);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        deck.library.message = Some(format!("Collection export failed: {error}"));
                     }
                 }
                 cx.notify();

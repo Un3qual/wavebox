@@ -21,6 +21,7 @@ pub use catalog::{
     catalog_tracks, create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
     rekordbox_playlist_paths, save_track_preparation,
 };
+pub use catalog::{RekordboxExportReport, export_rekordbox_collection};
 pub use catalog::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
     import_rekordbox_collection, relink_missing_media,

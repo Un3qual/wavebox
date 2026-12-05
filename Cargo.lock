@@ -6798,6 +6798,7 @@ dependencies = [
  "gpui",
  "hound",
  "objc2-core-foundation",
+ "quick-xml",
  "rand 0.9.5",
  "rbox",
  "rodio",

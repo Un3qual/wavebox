@@ -68,11 +68,15 @@ fn folder_table(connection: &mut SqliteConnection) -> Result<bool> {
 /// Read the Wavebox folder hierarchy, including folders that do not contain any playlists.
 pub fn catalog_native_folders(path: &Path) -> Result<Vec<Vec<String>>> {
     let mut connection = open_read_only(path)?;
-    if !folder_table(&mut connection)? {
+    native_folders_in(&mut connection)
+}
+
+pub(super) fn native_folders_in(connection: &mut SqliteConnection) -> Result<Vec<Vec<String>>> {
+    if !folder_table(connection)? {
         return Ok(Vec::new());
     }
     let mut folders = sql_query("SELECT path_json FROM native_playlist_folders")
-        .load::<FolderPath>(&mut connection)?
+        .load::<FolderPath>(connection)?
         .into_iter()
         .map(|row| serde_json::from_str::<Vec<String>>(&row.path_json))
         .collect::<std::result::Result<Vec<_>, _>>()?;

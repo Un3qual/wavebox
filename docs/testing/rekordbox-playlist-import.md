@@ -25,4 +25,21 @@ If the playlist is at the top level, pass its name as a single argument after th
 - Reimporting that playlist preserved its IDs and counts. A separate copy with one local path changed to a missing file preserved playlist order and reported the missing media. SQLite integrity and foreign key checks passed, and the original XML hash was unchanged. The private XML, audio, and catalog stayed local.
 - The generated test playlist also covers memory loops, repeated entries, missing media, and malformed XML on reimport. The native deck showed the saved track order and metadata, parked at the waveform midpoint when clicked, advanced after Play, and identified a missing track without removing it.
 
-Cues, loops, and grid anchors are persisted in SQLite. The current deck shows the audio waveform and first grid BPM. Preparation editing and USB export from this catalog come later.
+Cues, loops, and grid anchors are persisted in SQLite.
+
+## Collection XML export
+
+In the Wavebox library sidebar, choose **Export Rekordbox XML…** and
+save to a new filename. Wavebox exports the collection and nested
+playlists, including repeated entries and the supported cue, loop, and
+grid fields. The XML references audio files at their existing paths.
+
+Smart Playlists export as snapshots of their current matches. The
+published XML format leaves out cue colors, My Tags, and analysis
+locks. Wavebox shows counts for unavailable media, resolved playlist
+name collisions, and preparation fields it omitted. The same-directory
+save publishes the file only after writing the complete XML.
+
+Automated checks parse the XML and import it back into Wavebox,
+including escaped Unicode paths, repeated tracks, and saved
+preparation. Import into the Rekordbox desktop app remains unverified.

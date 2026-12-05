@@ -806,6 +806,24 @@ impl PreviewDeck {
             ))
             .when(show_search && !self.performance.active, |sidebar| {
                 sidebar.child(
+                    div().px_2().child(
+                        super::icon_label(
+                            "export-rekordbox-xml",
+                            super::Icon::Export,
+                            "Export Rekordbox XML…",
+                        )
+                        .w_full()
+                        .px_1()
+                        .h_7()
+                        .text_xs()
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            deck.choose_export_rekordbox_collection(cx)
+                        })),
+                    ),
+                )
+            })
+            .when(show_search && !self.performance.active, |sidebar| {
+                sidebar.child(
                     div().px_2().pb_2().child(
                         super::icon_label(
                             "import-m3u-playlist",

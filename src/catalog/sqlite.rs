@@ -191,7 +191,7 @@ pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
     })
 }
 
-fn catalog_tracks_in(connection: &mut SqliteConnection, version: i64) -> Result<Vec<CatalogTrack>> {
+pub(super) fn catalog_tracks_in(connection: &mut SqliteConnection, version: i64) -> Result<Vec<CatalogTrack>> {
     let query = track_query(connection, version, "")?;
     let active = active_tracks_filter(connection)?;
     Ok(sql_query(format!("{query} WHERE 1 = 1 {active} ORDER BY t.id")).load(connection)?)

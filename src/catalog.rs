@@ -18,6 +18,7 @@ pub(crate) mod performance_pads;
 mod preparation;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod rehearsal;
+mod rekordbox_export;
 mod rekordbox_xml;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod sampler;
@@ -184,6 +185,7 @@ pub use native::{
 };
 #[cfg(feature = "desktop")]
 pub(crate) use preparation::{AnalysisLocked, ensure_analysis_unlocked as check_analysis_lock};
+pub use rekordbox_export::{RekordboxExportReport, export_rekordbox_collection};
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
 pub use sqlite::{
     CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
