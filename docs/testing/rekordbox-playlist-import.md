@@ -47,20 +47,33 @@ preparation. Import into the Rekordbox desktop app remains unverified.
 ## Native database import
 
 Choose **Import Rekordbox…** and select a Rekordbox 6 or 7
-`master.db` file or an unpacked backup folder containing that file.
+`master.db` file, a backup ZIP with `master.db` at its root, or an
+unpacked backup folder containing that file.
 Close Rekordbox before opening a current database. The reader rejects
 an outstanding database journal or WAL and opens a verified private
 copy. Reimport applies the same catalog refresh rules as XML.
 
 Supported fields include track titles, artists, albums, genre,
 comments, rating, color, BPM, key, cue and loop timing, cue colors,
-and nearby fixed analysis grids. A track can retain BPM without a grid. Regular playlists preserve their nested
-paths and entry order. Flat play histories become ordered playlists
+and nearby fixed analysis grids. A track can retain BPM without a grid.
+Regular playlists preserve their nested paths and entry order. Flat play histories become ordered playlists
 under **Rekordbox History**, including repeated plays. Wavebox reports
 unsupported history folders, unavailable analysis, and playlist rules
 it cannot convert.
 
+The ZIP importer reads the root database and matching analysis files
+under `PIONEER/USBANLZ` or `share/PIONEER/USBANLZ`. Use **Missing**
+to relink to existing audio or a separate Rekordbox audio backup.
+For other backup layouts, unpack the archive and select the database
+file directly.
+[AlphaTheta collection backup guide](https://cdn.rekordbox.com/files/20241213141602/rekordbox7.0.7_manual_EN.pdf#page=21)
+
 The Rekordbox 6 demo fixture imported six tracks and a nested playlist.
 The Rekordbox 7 demo fixture imported 32 tracks and two playlists,
 including ten fixed grids and six marks. Both source databases remained
-byte-identical. Local media paths in those demos require relinking.
+byte-identical. Repacking those genuine database and analysis files
+into test ZIPs produced the same import results. The macOS import
+picker opened the Rekordbox 7 test ZIP and imported 32 tracks, two
+playlists, ten grids, and six marks. The archive hash stayed the same.
+A ZIP produced by the Rekordbox app still needs verification. Local
+media paths in those demos require relinking.

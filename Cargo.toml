@@ -41,6 +41,7 @@ sha2 = "0.10"
 symphonia = { version = "=0.5.5", default-features = false }
 tempfile = "3.27"
 url = "2.5"
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = { version = "0.6.2", optional = true }

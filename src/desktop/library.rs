@@ -225,7 +225,9 @@ impl PreviewDeck {
             files: true,
             directories: true,
             multiple: false,
-            prompt: Some("Choose Rekordbox XML, master.db, or an unpacked backup folder".into()),
+            prompt: Some(
+                "Choose Rekordbox XML, master.db, or a library backup ZIP or folder".into(),
+            ),
         });
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {

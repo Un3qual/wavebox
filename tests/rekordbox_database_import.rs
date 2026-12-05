@@ -181,3 +181,110 @@ fn imports_flat_native_history_in_play_order_with_repeats() -> Result {
     );
     Ok(())
 }
+
+fn write_backup_zip(path: &Path, files: &[(&str, &[u8])]) -> Result {
+    use std::io::Write as _;
+    let mut zip = zip::ZipWriter::new(fs::File::create(path)?);
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    for (name, bytes) in files {
+        zip.start_file(*name, options)?;
+        zip.write_all(bytes)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+#[test]
+fn imports_a_backup_zip_with_matched_analysis_and_keeps_its_source_identity() -> Result {
+    use rbox::anlz::{Anlz, BeatGrid};
+    let root = tempfile::tempdir()?;
+    let raw_database = root.path().join("source.db");
+    create_database(&raw_database, &root.path().join("unavailable.wav"))?;
+    let dat = "PIONEER/USBANLZ/378/38188-2cab-4c9e-b555-af14893be959/ANLZ0000.DAT";
+    let absent = "PIONEER/USBANLZ/999/absent-analysis/ANLZ0000.DAT";
+    let mut connection =
+        masterdb::establish_connection(&raw_database, &ConnectionOptions::default())?;
+    for (id, name) in [("11", dat), ("22", absent)] {
+        sql_query("UPDATE djmdContent SET AnalysisDataPath = ? WHERE id = ?")
+            .bind::<Text, _>(format!("/{name}"))
+            .bind::<Text, _>(id)
+            .execute(&mut connection)?;
+    }
+    drop(connection);
+    let analysis = root.path().join("ANLZ0000.DAT");
+    let mut anlz = Anlz::new_dat(&analysis)?;
+    anlz.set_beat_grid(BeatGrid::new_static_bpm(120.0, 250, 2_000)?)?;
+    anlz.dump_copy(&analysis)?;
+    let database_bytes = fs::read(&raw_database)?;
+    let expected_dat = fs::read(analysis)?;
+    let zip = root.path().join("rekordbox_bak.ZIP");
+    write_backup_zip(
+        &zip,
+        &[
+            ("master.db", &database_bytes),
+            (&format!("share/{dat}"), &expected_dat),
+            ("rekordbox_bak/Copied Music.wav", b"optional audio"),
+        ],
+    )?;
+    let initial_zip = fs::read(&zip)?;
+    let catalog = root.path().join("catalog.sqlite");
+    let first = import_rekordbox_database(&zip, &catalog)?;
+    assert_eq!((first.tracks, first.playlists, first.missing), (2, 2, 2));
+    assert!(
+        first
+            .warnings
+            .iter()
+            .any(|warning| warning.track_key == "22" && warning.kind == "beatgrid_unavailable")
+    );
+    let rows = catalog_playlist_tracks(&catalog, first.collection_id)?;
+    let track = rows
+        .iter()
+        .find(|track| track.title.as_deref() == Some("Prepared"))
+        .unwrap();
+    let grid = catalog_track_preparation(&catalog, track.id)?.grid;
+    assert_eq!(grid.len(), 1);
+    assert_eq!((grid[0].bpm, grid[0].start_us), (120.0, 250_000));
+    assert_eq!(
+        catalog_playlists(&catalog)?[0].source,
+        zip.canonicalize()?.display().to_string()
+    );
+    assert_eq!(
+        import_rekordbox_database(&zip, &catalog)?.collection_id,
+        first.collection_id
+    );
+    assert_eq!(fs::read(&zip)?, initial_zip);
+    assert!(!root.path().join("rekordbox_bak").exists());
+    Ok(())
+}
+
+#[test]
+fn rejects_unsafe_or_partial_backup_archives_before_creating_the_catalog() -> Result {
+    let root = tempfile::tempdir()?;
+    let zip = root.path().join("backup.zip");
+    let catalog = root.path().join("catalog.sqlite");
+    for (entries, diagnostic) in [
+        (&[("music.wav", &b"foo"[..])][..], "master.db at its root"),
+        (
+            &[("master.db", &b"foo"[..]), ("MASTER.DB", &b"foo"[..])][..],
+            "duplicate",
+        ),
+        (
+            &[("master.db", &b"foo"[..]), ("master.db-wal", &b"foo"[..])][..],
+            "journal",
+        ),
+        (
+            &[("master.db", &b"foo"[..]), ("../unwanted.wav", &b"foo"[..])][..],
+            "unsafe",
+        ),
+    ] {
+        write_backup_zip(&zip, entries)?;
+        let error = import_rekordbox_database(&zip, &catalog).unwrap_err();
+        assert!(error.to_string().contains(diagnostic), "{error}");
+        assert!(!catalog.exists());
+    }
+    fs::write(&zip, b"PK\x03\x04unfinished archive")?;
+    assert!(import_rekordbox_database(&zip, &catalog).is_err());
+    assert!(!catalog.exists());
+    Ok(())
+}

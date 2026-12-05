@@ -15,7 +15,7 @@ pub(super) fn is_rekordbox_database(path: &Path) -> bool {
         || path
             .extension()
             .and_then(|ext| ext.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("zip"))
 }
 
 impl PreviewDeck {

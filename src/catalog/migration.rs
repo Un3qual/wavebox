@@ -68,7 +68,8 @@ pub fn import_rekordbox_collection(
     write_collection(read_collection(xml_path)?, catalog_path)
 }
 
-/// Import a Rekordbox 6 or 7 master database, or locate it in an unpacked backup folder.
+/// Import a Rekordbox 6 or 7 master database from a file, backup folder, or Backup Library ZIP.
+/// ZIP input uses the root `master.db` and matching DAT analysis. Audio remains in place.
 /// Flat history lists are included under a Rekordbox History folder.
 /// Source files are read-only. Native smart rules, cloud state, empty folders,
 /// and variable grids are outside Wavebox's native migration support.

@@ -25,6 +25,8 @@ use super::{
     rekordbox_xml::local_file_path,
 };
 
+mod backup;
+
 #[derive(QueryableByName)]
 struct TrackRow {
     #[diesel(sql_type = Text)]
@@ -95,6 +97,14 @@ struct PlaylistEntry {
 
 pub(super) fn read_database(path: &Path) -> Result<CollectionImport> {
     let source = find_database(path)?;
+    if path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        && path.is_file()
+    {
+        return backup::read_backup(source);
+    }
     check_sidecars(&source)?;
     let fingerprint = read_fingerprint(&source)?;
     let scratch = tempfile::tempdir()?;
@@ -107,13 +117,50 @@ pub(super) fn read_database(path: &Path) -> Result<CollectionImport> {
         )
         .into());
     }
+    let database_dir = source
+        .parent()
+        .ok_or_else(|| invalid("Missing Rekordbox database directory"))?;
+    let analysis_root = database_dir
+        .join("share/PIONEER/USBANLZ")
+        .canonicalize()
+        .ok()
+        .filter(|directory| directory.starts_with(database_dir) && directory.is_dir());
+    read_database_copy(source, &copy, |path| {
+        Ok(analysis_root
+            .as_deref()
+            .and_then(|root| local_grid(root, path)))
+    })
+}
+
+fn local_grid(root: &Path, path: &str) -> Option<GridAnchor> {
+    let relative = Path::new(path.trim_start_matches('/'))
+        .strip_prefix("PIONEER/USBANLZ")
+        .ok()?;
+    if relative
+        .components()
+        .any(|component| !matches!(component, Component::Normal(_)))
+    {
+        return None;
+    }
+    let resolved = root.join(relative).canonicalize().ok()?;
+    if !resolved.starts_with(root) || !resolved.is_file() {
+        return None;
+    }
+    read_fixed_anlz_grid(&resolved).ok().flatten()
+}
+
+fn read_database_copy(
+    source: PathBuf,
+    copy: &Path,
+    read_grid: impl FnMut(&str) -> Result<Option<GridAnchor>>,
+) -> Result<CollectionImport> {
     // SQLite can create sidecars even on a read-only connection. Only open the private copy.
     let options = ConnectionOptions {
         open_mode: OpenMode::ReadOnly,
         ..Default::default()
     };
-    let mut connection = masterdb::establish_connection(&copy, &options)?;
-    connection.transaction(|connection| read_snapshot(source, connection))
+    let mut connection = masterdb::establish_connection(copy, &options)?;
+    connection.transaction(|connection| read_snapshot(source, connection, read_grid))
 }
 
 fn find_database(path: &Path) -> Result<PathBuf> {
@@ -155,15 +202,11 @@ fn check_sidecars(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_snapshot(source: PathBuf, connection: &mut SqliteConnection) -> Result<CollectionImport> {
-    let database_dir = source
-        .parent()
-        .ok_or_else(|| invalid("Missing Rekordbox database directory"))?;
-    let analysis_root = database_dir
-        .join("share/PIONEER/USBANLZ")
-        .canonicalize()
-        .ok()
-        .filter(|directory| directory.starts_with(database_dir) && directory.is_dir());
+fn read_snapshot(
+    source: PathBuf,
+    connection: &mut SqliteConnection,
+    mut read_grid: impl FnMut(&str) -> Result<Option<GridAnchor>>,
+) -> Result<CollectionImport> {
     let mut imported = CollectionImport {
         source,
         tracks: Vec::new(),
@@ -184,27 +227,10 @@ fn read_snapshot(source: PathBuf, connection: &mut SqliteConnection) -> Result<C
     for row in tracks {
         let id = row.id;
         let (location, local_path) = media_path(row.location.unwrap_or_default());
-        let grid = row
-            .analysis_path
-            .as_deref()
-            .filter(|path| !path.is_empty())
-            .and_then(|path| {
-                let relative = Path::new(path.trim_start_matches('/'))
-                    .strip_prefix("PIONEER/USBANLZ")
-                    .ok()?;
-                let root = analysis_root.as_deref()?;
-                if relative
-                    .components()
-                    .any(|component| !matches!(component, Component::Normal(_)))
-                {
-                    return None;
-                }
-                let resolved = root.join(relative).canonicalize().ok()?;
-                if !resolved.starts_with(root) || !resolved.is_file() {
-                    return None;
-                }
-                read_fixed_anlz_grid(&resolved).ok().flatten()
-            });
+        let grid = match row.analysis_path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => read_grid(path)?,
+            None => None,
+        };
         if grid.is_none() && row.analysis_path.is_some_and(|path| !path.is_empty()) {
             warn(
                 &mut imported,
