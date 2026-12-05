@@ -178,6 +178,7 @@ fn managed_catalog_sync_keeps_unchanged_file_and_updates_both_libraries() -> Res
     assert_eq!(preview.playlist_name(), "Original");
     assert_eq!(preview.destination(), volume.canonicalize()?);
     assert_eq!(preview.changes().added, 3);
+    assert_eq!(preview.audio_changes().len(), 3);
     assert_eq!(fs::read_dir(&volume)?.count(), 1);
     sync_catalog_playlist(preview)?;
 
@@ -187,11 +188,31 @@ fn managed_catalog_sync_keeps_unchanged_file_and_updates_both_libraries() -> Res
     let keep_handle = same_file::Handle::from_path(path_for(0))?;
     let stale = preview_catalog_sync(&catalog, first, &volume, layout)?;
     assert_eq!(stale.changes().unchanged, 3);
+    assert!(stale.playlist_changes().is_empty());
     assert_eq!(stale.changes().bytes_to_copy, 0);
     sync_wave(&change, 3_001)?;
     let second = crate::create_native_playlist(&catalog, "Edited")?;
     crate::add_local_audio(&catalog, second, &[change.clone(), keep, add])?;
     let update = preview_catalog_sync(&catalog, second, &volume, layout)?;
+    use super::sync::CatalogSyncChangeKind::{Add, Remove, Update};
+    assert_eq!(update.audio_changes().len(), 3);
+    for (kind, title) in [(Add, "add"), (Update, "change"), (Remove, "remove")] {
+        assert!(
+            update
+                .audio_changes()
+                .iter()
+                .any(|change| { change.kind == kind && change.title.as_deref() == Some(title) })
+        );
+    }
+    assert_eq!(update.playlist_changes().len(), 2);
+    for (kind, name) in [(Add, "Edited"), (Remove, "Original")] {
+        assert!(
+            update
+                .playlist_changes()
+                .iter()
+                .any(|change| { change.kind == kind && change.playlist.path == [name] })
+        );
+    }
     assert_eq!(
         *update.changes(),
         CatalogSyncChanges {
@@ -229,6 +250,29 @@ fn managed_catalog_sync_keeps_unchanged_file_and_updates_both_libraries() -> Res
             .to_string()
             .contains("since preview")
     );
+    Ok(())
+}
+
+#[test]
+fn managed_sync_preview_detects_playlist_reorder_without_copying_audio() -> Result<()> {
+    use super::sync::CatalogSyncChangeKind::Update;
+    let dir = tempfile::tempdir()?;
+    let volume = dir.path().join("drive");
+    fs::create_dir(&volume)?;
+    let catalog = dir.path().join("catalog.sqlite");
+    let files = ["a.wav", "b.wav"].map(|name| dir.path().join(name));
+    for path in &files {
+        sync_wave(path, 1_000)?;
+    }
+    let playlist = crate::create_native_playlist(&catalog, "Set")?;
+    crate::add_local_audio(&catalog, playlist, &files)?;
+    sync_catalog_playlist(preview_catalog_sync(&catalog, playlist, &volume, false)?)?;
+    crate::move_playlist_entry(&catalog, playlist, 0, crate::PlaylistMove::Down)?;
+    let changes = preview_catalog_sync(&catalog, playlist, &volume, false)?;
+    assert!(changes.audio_changes().is_empty());
+    assert_eq!(changes.playlist_changes().len(), 1);
+    assert_eq!(changes.playlist_changes()[0].kind, Update);
+    assert_eq!(changes.playlist_changes()[0].playlist.path, ["Set"]);
     Ok(())
 }
 

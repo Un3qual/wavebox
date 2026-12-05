@@ -285,6 +285,14 @@ impl SyncTarget {
         self.previous.as_ref().map(|inventory| &inventory.audio)
     }
 
+    pub(super) fn managed_library(&self) -> Option<&Tree> {
+        let previous = self
+            .previous
+            .as_ref()
+            .filter(|inventory| !inventory.is_adoption())?;
+        Some(self.reviewed_library.as_ref().unwrap_or(&previous.library))
+    }
+
     pub(super) fn publish(
         self,
         next_audio: Tree,

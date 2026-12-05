@@ -80,6 +80,7 @@ pub struct UsbPlaylists {
     databases: Vec<DatabaseSnapshot>,
     choices: Vec<UsbPlaylistChoice>,
     contents: Vec<PlaylistContents>,
+    titles: HashMap<PathBuf, String>,
 }
 
 impl UsbPlaylists {
@@ -89,6 +90,22 @@ impl UsbPlaylists {
 
     pub fn has_both_formats(&self) -> bool {
         self.databases.len() == 2
+    }
+
+    pub(crate) fn audio_paths(&self, choice: &UsbPlaylistChoice) -> &[Option<PathBuf>] {
+        self.contents[choice.source]
+            .get(&choice.id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(crate) fn audio_title(&self, path: &Path) -> Option<&str> {
+        self.titles.get(path).map(String::as_str)
+    }
+
+    pub(crate) fn fingerprints(&self) -> impl Iterator<Item = (&Path, &[u8; 32])> {
+        self.databases
+            .iter()
+            .map(|database| (database.path.as_path(), &database.fingerprint))
     }
 }
 
@@ -304,6 +321,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
     let mut databases = Vec::new();
     let mut choices = Vec::new();
     let mut contents = Vec::new();
+    let mut titles = HashMap::new();
     for (format, snapshot) in sources {
         let (nodes, tracks, entries) = match format {
             UsbLibraryFormat::DeviceLibrary => {
@@ -373,7 +391,13 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
         };
         let paths = playlist_paths(nodes)?;
         if dual_format {
-            contents.push(playlist_contents(&root, snapshot.layout, tracks, entries));
+            contents.push(playlist_contents(
+                &root,
+                snapshot.layout,
+                tracks,
+                entries,
+                &mut titles,
+            ));
         }
         snapshot.verify(&root)?;
         let source = databases.len();
@@ -394,6 +418,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
         databases,
         choices,
         contents,
+        titles,
     })
 }
 
@@ -404,12 +429,17 @@ fn playlist_contents(
     layout: &str,
     tracks: Vec<Track>,
     entries: Vec<(i64, i64)>,
+    titles: &mut HashMap<PathBuf, String>,
 ) -> PlaylistContents {
     let tracks: HashMap<_, _> = tracks
         .into_iter()
         .filter_map(|track| {
             let id = track.id.as_deref()?.parse::<i64>().ok()?;
-            Some((id, rooted_file(root, &track.path, layout, true).ok()))
+            let audio = rooted_file(root, &track.path, layout, true).ok();
+            if let (Some(path), Some(title)) = (&audio, track.title) {
+                titles.entry(path.clone()).or_insert(title);
+            }
+            Some((id, audio))
         })
         .collect();
     let mut contents = PlaylistContents::new();

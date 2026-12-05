@@ -36,7 +36,8 @@ use super::{
 mod sync;
 pub use sync::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use sync::{
-    CatalogSyncChanges, CatalogSyncPlan, preview_catalog_sync, preview_catalog_tree_sync,
+    CatalogSyncAudioChange, CatalogSyncChangeKind, CatalogSyncChanges, CatalogSyncPlan,
+    CatalogSyncPlaylistChange, preview_catalog_sync, preview_catalog_tree_sync,
     preview_catalog_tree_sync_with_settings, sync_catalog_playlist,
 };
 

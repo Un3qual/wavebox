@@ -3,13 +3,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
+use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    BackedUpUsbAdoption, CatalogExportSelection, UsbAdoptionPreview, UsbMySettingsProfile,
-    UsbPlayerSetting, UsbPlaylistInventory, UsbTempoRange, export_catalog_tree,
-    export_catalog_tree_with_settings, preview_catalog_tree_sync, preview_usb_adoption,
-    recover_managed_export, sync_catalog_playlist,
+    BackedUpUsbAdoption, CatalogExportSelection, CatalogSyncChangeKind, UsbAdoptionPreview,
+    UsbMySettingsProfile, UsbPlayerSetting, UsbPlaylistInventory, UsbTempoRange,
+    export_catalog_tree, export_catalog_tree_with_settings, preview_catalog_tree_sync,
+    preview_usb_adoption, recover_managed_export, sync_catalog_playlist,
 };
 
 use super::{PreviewDeck, volumes::DriveId};
@@ -18,6 +18,14 @@ use crate::desktop::{LINE, MUTED, SELECTED, header_button};
 pub(in crate::desktop) enum AdoptionReview {
     Inspected(UsbAdoptionPreview),
     BackedUp(BackedUpUsbAdoption),
+}
+
+fn sync_action(kind: CatalogSyncChangeKind) -> &'static str {
+    match kind {
+        CatalogSyncChangeKind::Add => "Add",
+        CatalogSyncChangeKind::Update => "Update",
+        CatalogSyncChangeKind::Remove => "Remove",
+    }
 }
 
 pub(super) async fn resolve_drive<E: std::fmt::Display>(
@@ -592,7 +600,7 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let changes = plan.changes();
         let player_edits = plan.has_player_edits();
-        let playlists = plan.playlists();
+        let rows = plan.playlist_changes().len() + plan.audio_changes().len();
         div()
             .flex()
             .items_center()
@@ -615,7 +623,7 @@ impl PreviewDeck {
                         plan.destination().display()
                     )))
                     .child(div().text_xs().text_color(rgb(MUTED)).truncate().child(format!(
-                        "{} added · {} changed · {} removed · {} unchanged · {:.1} MiB to copy",
+                        "Audio · {} add · {} update · {} remove · {} reuse · {:.1} MiB to copy",
                         changes.added, changes.changed, changes.removed, changes.unchanged,
                         changes.bytes_to_copy as f64 / 1_048_576.0
                     )))
@@ -631,16 +639,39 @@ impl PreviewDeck {
                             free as f64 / 1_048_576.0
                         )))
                     })
-                    .child(
-                        div()
-                            .id("usb-sync-contents")
-                            .overflow_y_scroll()
-                            .max_h(px(68.0))
-                            .text_xs()
-                            .children(playlists.iter().map(|playlist| {
-                                div().truncate().child(adoption_playlist_label(playlist))
-                            })),
-                    )
+                    .child(div().text_xs().child(format!(
+                        "Rebuild both libraries with {} playlists and their metadata, cues, and analysis",
+                        plan.playlist_count()
+                    )))
+                    .when(rows > 0, |summary| {
+                        summary.child(uniform_list(
+                            "usb-sync-changes",
+                            rows,
+                            cx.processor(|deck, range: std::ops::Range<usize>, _, _| {
+                                let Some(plan) = &deck.library.sync_plan else {
+                                    return Vec::new();
+                                };
+                                let playlists = plan.playlist_changes();
+                                range.filter_map(|index| {
+                                    let (action, kind, name, path) = if let Some(change) = playlists.get(index) {
+                                        (sync_action(change.kind), "playlist", adoption_playlist_label(&change.playlist), None)
+                                    } else {
+                                        let change = plan.audio_changes().get(index - playlists.len())?;
+                                        (sync_action(change.kind), "audio", change.title.clone().unwrap_or_else(|| "Audio file".into()), Some(change.path.display().to_string()))
+                                    };
+                                    Some(div()
+                                        .h_8()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .justify_center()
+                                        .text_xs()
+                                        .child(div().truncate().child(format!("{action} {kind} · {name}")))
+                                        .when_some(path, |row, path| row.child(div().truncate().text_color(rgb(MUTED)).child(path))))
+                                }).collect()
+                            }),
+                        ).h(px(32.0 * rows.min(4) as f32)))
+                    })
                     .when(player_edits, |summary| {
                         summary.child(div().text_xs().child(
                             "Player edits are in the catalog. Resync rebuilds both libraries and clears device history.",

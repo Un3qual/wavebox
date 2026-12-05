@@ -34,7 +34,8 @@ pub use catalog::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};
 pub use export::{
-    CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,
+    CatalogSyncAudioChange, CatalogSyncChangeKind, CatalogSyncChanges, CatalogSyncPlan,
+    CatalogSyncPlaylistChange, UsbMediaIssues, export_catalog_playlist,
     managed::recover_managed_export, preview_catalog_sync, sync_catalog_playlist,
 };
 pub use fixture::{

@@ -6,6 +6,8 @@ use std::{
 
 use sha2::{Digest, Sha256};
 
+use crate::{UsbLibraryFormat, UsbPlaylistComparison, UsbPlaylists, browse_usb_playlists};
+
 use super::super::managed::{
     SyncTarget, Tree, add_file,
     adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
@@ -25,6 +27,26 @@ pub struct CatalogSyncChanges {
     pub bytes_to_copy: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CatalogSyncChangeKind {
+    Add,
+    Update,
+    Remove,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CatalogSyncAudioChange {
+    pub kind: CatalogSyncChangeKind,
+    pub path: PathBuf,
+    pub title: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CatalogSyncPlaylistChange {
+    pub kind: CatalogSyncChangeKind,
+    pub playlist: UsbPlaylistInventory,
+}
+
 /// A read-only preview tied to the selected catalog snapshot and destination.
 pub struct CatalogSyncPlan {
     target: SyncTarget,
@@ -35,6 +57,8 @@ pub struct CatalogSyncPlan {
     audio: BTreeMap<String, SyncAudio>,
     inventory: Tree,
     changes: CatalogSyncChanges,
+    audio_changes: Vec<CatalogSyncAudioChange>,
+    playlist_changes: Vec<CatalogSyncPlaylistChange>,
     free_bytes: Option<u64>,
     settings: Option<UsbMySettingsProfile>,
 }
@@ -158,6 +182,14 @@ impl CatalogSyncPlan {
         &self.changes
     }
 
+    pub fn audio_changes(&self) -> &[CatalogSyncAudioChange] {
+        &self.audio_changes
+    }
+
+    pub fn playlist_changes(&self) -> &[CatalogSyncPlaylistChange] {
+        &self.playlist_changes
+    }
+
     pub fn free_bytes(&self) -> Option<u64> {
         self.free_bytes
     }
@@ -171,23 +203,10 @@ impl CatalogSyncPlan {
 
     /// Playlists whose tracks and preparation will be published to both formats.
     pub fn playlists(&self) -> Vec<UsbPlaylistInventory> {
-        self.tree
-            .playlists
-            .iter()
-            .filter_map(|playlist| {
-                let entries = playlist.entries.as_ref()?;
-                let mut path = vec![playlist.name.clone()];
-                let mut parent = playlist.parent;
-                while let Some(index) = parent {
-                    let folder = &self.tree.playlists[index];
-                    path.push(folder.name.clone());
-                    parent = folder.parent;
-                }
-                path.reverse();
-                Some(UsbPlaylistInventory {
-                    path,
-                    track_count: entries.len(),
-                })
+        playlist_entries(&self.tree)
+            .map(|(path, entries)| UsbPlaylistInventory {
+                path,
+                track_count: entries.len(),
             })
             .collect()
     }
@@ -251,9 +270,14 @@ fn preview(
 ) -> Result<CatalogSyncPlan> {
     let tree = ExportTree::load(&catalog, selection, preserve_folders)?;
     verify_player_import(&target, &catalog)?;
+    let previous_playlists = verified_playlists(&target)?;
+    let source_paths = tree.sources.iter().map(managed_path).collect::<Vec<_>>();
+    let playlist_changes =
+        playlist_changes(&target, &tree, &source_paths, previous_playlists.as_ref())?;
     let previous = target.previous_audio();
     let mut inventory = Tree::new();
     let mut changes = CatalogSyncChanges::default();
+    let mut audio_changes = Vec::new();
     // Keeping these existing directories allows unchanged files to stay in place.
     if let Some(previous) = previous {
         inventory.extend(
@@ -264,8 +288,7 @@ fn preview(
         );
     }
     let mut audio = BTreeMap::new();
-    for source in &tree.sources {
-        let path = managed_path(source);
+    for (source, path) in tree.sources.iter().zip(source_paths) {
         let Entry::Vacant(entry) = audio.entry(path.clone()) else {
             continue;
         };
@@ -273,28 +296,54 @@ fn preview(
         let (digest, size) = digest_media(&source.path)?;
         let old = previous.and_then(|tree| tree.get(relative));
         let unchanged = old == Some(&Some(digest));
-        match old {
-            None => changes.added += 1,
-            Some(Some(_)) if unchanged => changes.unchanged += 1,
-            Some(Some(_)) => changes.changed += 1,
+        let kind = match old {
+            None => {
+                changes.added += 1;
+                Some(CatalogSyncChangeKind::Add)
+            }
+            Some(Some(_)) if unchanged => {
+                changes.unchanged += 1;
+                None
+            }
+            Some(Some(_)) => {
+                changes.changed += 1;
+                Some(CatalogSyncChangeKind::Update)
+            }
             Some(None) => {
                 return Err(invalid(format!(
                     "Managed audio path conflicts with a directory: {path}"
                 ))
                 .into());
             }
-        }
-        if !unchanged {
+        };
+        if let Some(kind) = kind {
             changes.bytes_to_copy += size;
+            audio_changes.push(CatalogSyncAudioChange {
+                kind,
+                path: transfer_path(&path)?.to_owned(),
+                title: Some(source.track.name.clone()),
+            });
         }
         add_file(&mut inventory, relative, digest);
         entry.insert(SyncAudio { digest, unchanged });
     }
     if let Some(previous) = previous {
-        changes.removed = previous
+        for (path, _) in previous
             .iter()
             .filter(|(path, digest)| digest.is_some() && !inventory.contains_key(*path))
-            .count();
+        {
+            changes.removed += 1;
+            let path = Path::new("Contents").join(path);
+            audio_changes.push(CatalogSyncAudioChange {
+                kind: CatalogSyncChangeKind::Remove,
+                title: previous_playlists.as_ref().and_then(|playlists| {
+                    playlists
+                        .audio_title(&target.path().join(&path))
+                        .map(str::to_owned)
+                }),
+                path,
+            });
+        }
     }
     let free_bytes = verify_transfer_space(target.path(), changes.bytes_to_copy)?;
     Ok(CatalogSyncPlan {
@@ -306,9 +355,111 @@ fn preview(
         audio,
         inventory,
         changes,
+        audio_changes,
+        playlist_changes,
         free_bytes,
         settings: None,
     })
+}
+
+fn verified_playlists(target: &SyncTarget) -> Result<Option<UsbPlaylists>> {
+    let Some(inventory) = target.managed_library() else {
+        return Ok(None);
+    };
+    let playlists = browse_usb_playlists(target.path())?;
+    let library = target.path().join(target.library_dir());
+    if !playlists.has_both_formats()
+        || !playlists.fingerprints().all(|(path, digest)| {
+            path.strip_prefix(&library)
+                .is_ok_and(|relative| inventory.get(relative) == Some(&Some(*digest)))
+        })
+    {
+        return Err(invalid(
+            "The USB databases changed while checking playlists. Preview the sync again.",
+        )
+        .into());
+    }
+    Ok(Some(playlists))
+}
+
+fn playlist_entries(tree: &ExportTree) -> impl Iterator<Item = (Vec<String>, &[usize])> {
+    tree.playlists.iter().filter_map(|playlist| {
+        let entries = playlist.entries.as_deref()?;
+        let mut path = vec![playlist.name.clone()];
+        let mut parent = playlist.parent;
+        while let Some(index) = parent {
+            let folder = &tree.playlists[index];
+            path.push(folder.name.clone());
+            parent = folder.parent;
+        }
+        path.reverse();
+        Some((path, entries))
+    })
+}
+
+fn playlist_changes(
+    target: &SyncTarget,
+    tree: &ExportTree,
+    source_paths: &[String],
+    previous: Option<&UsbPlaylists>,
+) -> Result<Vec<CatalogSyncPlaylistChange>> {
+    use CatalogSyncChangeKind::{Add, Remove, Update};
+    let mut before = BTreeMap::new();
+    if let Some(previous) = previous {
+        for choice in previous
+            .playlists()
+            .iter()
+            .filter(|playlist| playlist.format == UsbLibraryFormat::DeviceLibrary)
+        {
+            if choice.comparison != UsbPlaylistComparison::Same {
+                return Err(
+                    invalid("The managed USB libraries disagree on playlist contents").into(),
+                );
+            }
+            before.insert(choice.path.as_slice(), previous.audio_paths(choice));
+        }
+        if before.len() * 2 != previous.playlists().len() {
+            return Err(invalid("The managed USB libraries disagree on playlist names").into());
+        }
+    }
+    let destination = source_paths
+        .iter()
+        .map(|path| transfer_path(path).map(|path| target.path().join(path)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut changes = Vec::new();
+    for (path, entries) in playlist_entries(tree) {
+        let kind = match before.remove(path.as_slice()) {
+            None => Add,
+            Some(old)
+                if old
+                    .iter()
+                    .map(Option::as_ref)
+                    .eq(entries.iter().map(|&i| Some(&destination[i]))) =>
+            {
+                continue;
+            }
+            Some(_) => Update,
+        };
+        changes.push(CatalogSyncPlaylistChange {
+            kind,
+            playlist: UsbPlaylistInventory {
+                path,
+                track_count: entries.len(),
+            },
+        });
+    }
+    changes.extend(
+        before
+            .into_iter()
+            .map(|(path, entries)| CatalogSyncPlaylistChange {
+                kind: Remove,
+                playlist: UsbPlaylistInventory {
+                    path: path.to_owned(),
+                    track_count: entries.len(),
+                },
+            }),
+    );
+    Ok(changes)
 }
 
 /// Publish the approved preview. A changed catalog, source file, or destination
