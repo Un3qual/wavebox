@@ -66,34 +66,10 @@ actions!(
         NextTrack,
         ExtendPreviousTrack,
         ExtendNextTrack,
-        DecreaseTempo,
-        IncreaseTempo,
+        OpenPreferences,
         Quit
     ]
 );
-
-#[derive(Debug, PartialEq)]
-enum PerformanceMarkKey {
-    Pad(usize),
-    Loop,
-}
-
-fn performance_pad_slot(key: &str) -> Option<usize> {
-    match key.as_bytes() {
-        [key @ b'1'..=b'8'] => Some(usize::from(*key - b'1')),
-        _ => None,
-    }
-}
-
-fn performance_mark_key(event: &KeyDownEvent) -> Option<PerformanceMarkKey> {
-    if event.is_held || event.keystroke.modifiers.modified() {
-        return None;
-    }
-    match event.keystroke.key.as_str() {
-        "l" => Some(PerformanceMarkKey::Loop),
-        key => performance_pad_slot(key).map(PerformanceMarkKey::Pad),
-    }
-}
 
 /// Open the Wavebox preparation deck with the default catalog.
 pub fn run_preview_deck() -> ExitCode {
@@ -110,7 +86,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "space",
                 TogglePlayback,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
+                Some("PreviewDeck && !PerformanceWorkspace && !PreferencesWorkspace && !TextEntry"),
             ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable || SetQueue")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable || SetQueue")),
@@ -118,16 +94,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
             KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
-            KeyBinding::new(
-                "alt-left",
-                DecreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
-            ),
-            KeyBinding::new(
-                "alt-right",
-                IncreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
-            ),
+            KeyBinding::new("cmd-,", OpenPreferences, Some("PreviewDeck")),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
@@ -169,6 +136,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         #[cfg(target_os = "macos")]
                         deck.midi.set_window_active(active);
                         if !active {
+                            deck.release_preferences_keys(cx);
                             let waveform = deck.finish_wave();
                             if deck.performance.cancel_interaction() || waveform {
                                 cx.notify();
@@ -544,6 +512,7 @@ struct PreviewDeck {
     output: AudioOutput,
     audio_settings: audio_settings::AudioSettings,
     performance: Performance,
+    preferences: preferences::Preferences,
     #[cfg(target_os = "macos")]
     midi: midi::Midi,
     recording: recording::Recording,
@@ -582,6 +551,7 @@ impl PreviewDeck {
             columns.error = Some(format!("Could not read columns: {error}"));
             columns
         });
+        let preferences = preferences::Preferences::new(&catalog, cx);
         let mut deck = Self {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
@@ -602,6 +572,7 @@ impl PreviewDeck {
             output,
             audio_settings,
             performance,
+            preferences,
             recording: recording::Recording::default(),
             table_focus: cx.focus_handle(),
             search,
@@ -931,6 +902,11 @@ impl PreviewDeck {
         self.preview_wave = WaveRange::default();
         self.wave_colors.reset_track();
         self.transport.reset();
+        self.transport.park_at_cue(
+            self.preferences
+                .auto_cue()
+                .frame(&audio, preparation.as_ref()),
+        );
         if let Some(preparation) = &preparation {
             self.transport
                 .set_censor_regions(&audio, &preparation.censor_regions);
@@ -1839,7 +1815,7 @@ impl Render for PreviewDeck {
         } else {
             px(43.0)
         };
-        div()
+        let view = div()
             .size_full()
             .flex()
             .flex_col()
@@ -1849,7 +1825,13 @@ impl Render for PreviewDeck {
                 rgba(0x111112ff)
             })
             .text_color(rgb(FOREGROUND))
-            .key_context("PreviewDeck")
+            .key_context(if self.preferences.open {
+                "PreviewDeck PreferencesWorkspace"
+            } else if self.performance.active {
+                "PreviewDeck PerformanceWorkspace"
+            } else {
+                "PreviewDeck"
+            })
             .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
                 if event.button == MouseButton::Left
                     && (deck.performance.release_bend()
@@ -1919,163 +1901,146 @@ impl Render for PreviewDeck {
                     deck.add_cue_bank(cx);
                 }
             }))
-            .on_action(cx.listener(|deck, _: &DecreaseTempo, _, cx| {
-                deck.adjust_performance_tempo(-0.0001, cx)
-            }))
-            .on_action(cx.listener(|deck, _: &IncreaseTempo, _, cx| {
-                deck.adjust_performance_tempo(0.0001, cx)
+            .on_action(cx.listener(|deck, _: &OpenPreferences, window, cx| {
+                deck.toggle_preferences(window, cx)
             }))
             .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
+                if deck.preferences_key_down(event, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if event.keystroke.key == "escape" && deck.library.track_menu.take().is_some() {
                     cx.stop_propagation();
                     cx.notify();
-                    return;
                 }
-                if !deck.performance.active
-                    || deck.search.read(cx).focus.is_focused(window)
-                    || deck.library.split.search_focused(window, cx)
-                    || deck.filters.focused(window, cx)
-                    || deck.editor.tempo.read(cx).focus.is_focused(window)
-                    || deck.editor.cue_label.read(cx).focus.is_focused(window)
-                    || deck.cue_banks.name.read(cx).focus.is_focused(window)
-                    || deck.library.name.read(cx).focus.is_focused(window)
-                {
-                    return;
-                }
-                match performance_mark_key(event) {
-                    Some(PerformanceMarkKey::Pad(slot)) => {
-                        deck.trigger_keyboard_pad(slot, window, cx);
-                    }
-                    Some(PerformanceMarkKey::Loop) => deck.toggle_performance_loop(cx),
-                    None => return,
-                }
-                cx.stop_propagation();
             }))
             .on_key_up(cx.listener(|deck, event: &KeyUpEvent, _, cx| {
-                if let Some(slot) = performance_pad_slot(&event.keystroke.key)
-                    && deck.performance.release_key_slice(slot)
-                {
-                    cx.notify();
+                if deck.preferences_key_up(&event.keystroke.key, cx) {
                     cx.stop_propagation();
                 }
             }))
             .children(self.render_track_menu(cx))
-            .child(self.render_mode_bar(cx))
-            .when(
-                self.performance.active && !self.performance.dual_player_active(),
-                |view| {
-                    view.child(self.render_performance(
-                        waveform_height,
-                        window.viewport_size().height,
-                        cx,
-                    ))
-                },
-            )
-            .when(self.performance.dual_player_active(), |view| {
-                view.child(self.render_dual_player(waveform_height, cx))
-            })
-            .when(
-                self.recording_visible() && !self.performance.dual_player_active(),
-                |view| view.child(self.recording_panel(cx)),
-            )
-            .when(!self.performance.active, |view| {
-                view.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .flex_col()
-                        .bg(glass())
-                        .child(self.render_deck(cx))
-                        .when(self.editor.open, |workspace| {
-                            workspace.child(self.render_editor(cx))
-                        }),
-                )
-            })
-            .when(
-                !self.performance.active
-                    && self
-                        .library
-                        .analysis
-                        .visible(self.library.playlist_id().is_some()),
-                |workspace| workspace.child(self.analysis_panel(cx)),
-            )
-            .when(self.cue_banks.open, |view| {
-                view.child(self.render_cue_banks(cx))
-            })
-            .when_some(
-                self.library
-                    .sync_plan
-                    .as_ref()
-                    .filter(|_| !self.performance.active),
-                |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
-            )
-            .when(
-                !self.performance.active && !self.library.usb_check_issues.is_empty(),
-                |workspace| workspace.child(self.usb_check_issues(cx)),
-            )
-            .when(
-                !self.performance.active && self.library.usb_adoption.is_some(),
-                |workspace| workspace.child(self.usb_adoption_panel(cx)),
-            )
-            .when_some(self.library.message.clone(), |view, message| {
-                view.child(
-                    div()
-                        .px_4()
-                        .py_1()
-                        .text_xs()
-                        .text_color(rgb(WARNING))
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().min_w_0().truncate().child(message))
-                        .when_some(self.library.exported.clone(), |row, path| {
-                            row.child(
-                                header_button("show-usb-export", "Show export folder")
-                                    .h_6()
-                                    .on_click(move |_, _, cx| cx.reveal_path(&path)),
-                            )
-                        }),
-                )
-            })
-            .child(
+            .child(self.render_mode_bar(cx));
+        if self.preferences.open {
+            return view.child(self.render_preferences(cx));
+        }
+        view.when(
+            self.performance.active && !self.performance.dual_player_active(),
+            |view| {
+                view.child(self.render_performance(
+                    waveform_height,
+                    window.viewport_size().height,
+                    cx,
+                ))
+            },
+        )
+        .when(self.performance.dual_player_active(), |view| {
+            view.child(self.render_dual_player(waveform_height, cx))
+        })
+        .when(
+            self.recording_visible() && !self.performance.dual_player_active(),
+            |view| view.child(self.recording_panel(cx)),
+        )
+        .when(!self.performance.active, |view| {
+            view.child(
                 div()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_hidden()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
+                    .flex_none()
                     .flex()
-                    .child(self.library_panel(cx))
-                    .when(
-                        !self.performance.active && self.library.duplicates.is_some(),
-                        |library| library.child(self.duplicate_review_panel(cx)),
-                    )
-                    .when_some(
-                        self.library.device_review.as_ref().filter(|_| {
-                            !self.performance.active && self.library.duplicates.is_none()
-                        }),
-                        |library, device| library.child(self.device_review_panel(device, cx)),
-                    )
-                    .when_some(
-                        self.library.missing.as_deref().filter(|_| {
-                            !self.performance.active && self.library.duplicates.is_none()
-                        }),
-                        |library, tracks| library.child(self.missing_media_panel(tracks, cx)),
-                    )
-                    .when(
-                        (self.library.missing.is_none()
-                            && self.library.device_review.is_none()
-                            && self.library.duplicates.is_none())
-                            || self.performance.active,
-                        |library| {
-                            library
-                                .child(self.render_tracks(cx))
-                                .when(self.library.split.open(), |browser| {
-                                    browser.child(self.render_split_browser(cx))
-                                })
-                        },
-                    ),
+                    .flex_col()
+                    .bg(glass())
+                    .child(self.render_deck(cx))
+                    .when(self.editor.open, |workspace| {
+                        workspace.child(self.render_editor(cx))
+                    }),
             )
+        })
+        .when(
+            !self.performance.active
+                && self
+                    .library
+                    .analysis
+                    .visible(self.library.playlist_id().is_some()),
+            |workspace| workspace.child(self.analysis_panel(cx)),
+        )
+        .when(self.cue_banks.open, |view| {
+            view.child(self.render_cue_banks(cx))
+        })
+        .when_some(
+            self.library
+                .sync_plan
+                .as_ref()
+                .filter(|_| !self.performance.active),
+            |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
+        )
+        .when(
+            !self.performance.active && !self.library.usb_check_issues.is_empty(),
+            |workspace| workspace.child(self.usb_check_issues(cx)),
+        )
+        .when(
+            !self.performance.active && self.library.usb_adoption.is_some(),
+            |workspace| workspace.child(self.usb_adoption_panel(cx)),
+        )
+        .when_some(self.library.message.clone(), |view, message| {
+            view.child(
+                div()
+                    .px_4()
+                    .py_1()
+                    .text_xs()
+                    .text_color(rgb(WARNING))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().min_w_0().truncate().child(message))
+                    .when_some(self.library.exported.clone(), |row, path| {
+                        row.child(
+                            header_button("show-usb-export", "Show export folder")
+                                .h_6()
+                                .on_click(move |_, _, cx| cx.reveal_path(&path)),
+                        )
+                    }),
+            )
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .flex()
+                .child(self.library_panel(cx))
+                .when(
+                    !self.performance.active && self.library.duplicates.is_some(),
+                    |library| library.child(self.duplicate_review_panel(cx)),
+                )
+                .when_some(
+                    self.library
+                        .device_review
+                        .as_ref()
+                        .filter(|_| !self.performance.active && self.library.duplicates.is_none()),
+                    |library, device| library.child(self.device_review_panel(device, cx)),
+                )
+                .when_some(
+                    self.library
+                        .missing
+                        .as_deref()
+                        .filter(|_| !self.performance.active && self.library.duplicates.is_none()),
+                    |library, tracks| library.child(self.missing_media_panel(tracks, cx)),
+                )
+                .when(
+                    (self.library.missing.is_none()
+                        && self.library.device_review.is_none()
+                        && self.library.duplicates.is_none())
+                        || self.performance.active,
+                    |library| {
+                        library
+                            .child(self.render_tracks(cx))
+                            .when(self.library.split.open(), |browser| {
+                                browser.child(self.render_split_browser(cx))
+                            })
+                    },
+                ),
+        )
     }
 }
 
@@ -2121,29 +2086,5 @@ fn clock(position: Duration, fractional: bool) -> String {
         format!("{minutes}:{seconds:02}.{:03}", millis % 1_000)
     } else {
         format!("{minutes}:{seconds:02}")
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use gpui::Keystroke;
-
-    use super::*;
-
-    #[test]
-    fn performance_mark_shortcuts_trigger_only_on_initial_unmodified_press() {
-        let key = |keystroke, is_held| {
-            performance_mark_key(&KeyDownEvent {
-                keystroke: Keystroke::parse(keystroke).unwrap(),
-                is_held,
-            })
-        };
-        assert_eq!(key("1", false), Some(PerformanceMarkKey::Pad(0)));
-        assert_eq!(key("8", false), Some(PerformanceMarkKey::Pad(7)));
-        assert_eq!(key("l", false), Some(PerformanceMarkKey::Loop));
-        assert_eq!(key("8", true), None);
-        assert_eq!(key("l", true), None);
-        assert_eq!(key("cmd-l", false), None);
-        assert_eq!(key("9", false), None);
     }
 }

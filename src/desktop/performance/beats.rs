@@ -263,6 +263,7 @@ impl PreviewDeck {
             return;
         }
         if channel.quantize
+            && self.preferences.quantized_loop_exit()
             && let Some(range) = transport.loop_frames()
             && let Some(loaded) = &channel.loaded
             && let Some(beat) = {

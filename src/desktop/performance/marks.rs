@@ -246,6 +246,20 @@ impl PreviewDeck {
         let audio = &loaded.audio;
         let frame = channel.transport.frame().min(audio.frames - 1);
         let position_us = audio.duration_at(frame).as_micros() as i64;
+        let position_us = if channel.quantize && self.preferences.hot_cue_snap() {
+            let grid = crate::desktop::beatgrid::BeatGrid(super::beats::grid(loaded));
+            let at = position_us as f64;
+            [grid.at_or_before(at), grid.next(at)]
+                .into_iter()
+                .flatten()
+                .filter(|&beat| {
+                    beat >= 0.0 && audio.frame_at_us(beat.round() as i64) < audio.frames
+                })
+                .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+                .map_or(position_us, |beat| beat.round() as i64)
+        } else {
+            position_us
+        };
         let track_id = loaded.track.id;
         channel.error = None;
         let TrackId::Catalog(id) = track_id else {
@@ -341,9 +355,12 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    pub(in crate::desktop) fn toggle_performance_loop(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn toggle_performance_loop_at(
+        &mut self,
+        side: Side,
+        cx: &mut Context<Self>,
+    ) {
         if self.performance.active {
-            let side = self.performance.target;
             if self.performance.channels[side as usize]
                 .transport
                 .loop_frames()

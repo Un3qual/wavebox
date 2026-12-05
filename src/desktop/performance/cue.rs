@@ -10,6 +10,7 @@ use super::{Channel, Performance, Side};
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum CueInput {
     Pointer,
+    Keyboard,
     #[cfg(any(target_os = "macos", test))]
     Midi,
 }
@@ -113,6 +114,16 @@ impl PreviewDeck {
     #[cfg(target_os = "macos")]
     pub(in crate::desktop) fn press_deck_cue(&mut self, side: Side, cx: &mut Context<Self>) {
         self.press_cue(side, CueInput::Midi, cx);
+    }
+
+    pub(in crate::desktop) fn press_keyboard_cue(&mut self, side: Side, cx: &mut Context<Self>) {
+        self.press_cue(side, CueInput::Keyboard, cx);
+    }
+
+    pub(in crate::desktop) fn release_keyboard_cue(&mut self, side: Side, cx: &mut Context<Self>) {
+        if self.performance.channels[side as usize].release_cue(CueInput::Keyboard) {
+            cx.notify();
+        }
     }
 
     #[cfg(target_os = "macos")]

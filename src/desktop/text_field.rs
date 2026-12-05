@@ -248,7 +248,7 @@ impl Render for TextField {
         let focused = self.focus.is_focused(window);
         div()
             .id(self.id)
-            .key_context(self.scope)
+            .key_context(format!("{} TextEntry", self.scope).as_str())
             .track_focus(&self.focus)
             .cursor_text()
             .flex_1()

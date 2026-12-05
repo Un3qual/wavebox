@@ -74,6 +74,7 @@ pub(super) struct PreviewAudio {
     baked_reverse: Arc<[CensorFrames]>,
     channels: rodio::ChannelCount,
     auto_gain: f32,
+    first_audible_frame: usize,
     pub frames: usize,
     pub sample_rate: NonZeroU32,
     pub waveform: Arc<Waveform>,
@@ -113,6 +114,10 @@ impl PreviewAudio {
         Self {
             attacks: key_lock::attacks(&samples, channel_count, sample_rate.get()),
             auto_gain: auto_gain::estimate(&samples, channel_count, sample_rate.get()),
+            first_audible_frame: samples
+                .chunks_exact(channel_count)
+                .position(|frame| frame.iter().any(|sample| sample.abs() >= 0.001))
+                .unwrap_or_default(),
             samples: samples.into(),
             baked_reverse: Arc::default(),
             channels,
@@ -120,6 +125,10 @@ impl PreviewAudio {
             sample_rate,
             waveform,
         }
+    }
+
+    pub(super) fn first_audible_frame(&self) -> usize {
+        self.first_audible_frame
     }
 
     #[cfg(test)]

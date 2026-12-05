@@ -100,8 +100,11 @@ impl Performance {
         self.release_slices(|hold| matches!(hold, SlicerHold::Pointer(_)))
     }
 
-    pub(in crate::desktop) fn release_key_slice(&mut self, slot: usize) -> bool {
-        self.release_slices(|hold| hold == SlicerHold::Key(slot))
+    pub(in crate::desktop) fn release_key_slice(&mut self, side: Side, slot: usize) -> bool {
+        let channel = &mut self.channels[side as usize];
+        let hold = SlicerHold::Key(slot);
+        let fx = channel.release_fx_pads(|held| held == hold);
+        fx | (channel.slice_hold == Some(hold) && channel.release_slice())
     }
 
     #[cfg(target_os = "macos")]
@@ -271,11 +274,11 @@ impl PreviewDeck {
 
     pub(in crate::desktop) fn trigger_keyboard_pad(
         &mut self,
+        side: Side,
         slot: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let side = self.performance.target;
         match self.performance.channels[side as usize].pad_mode {
             PadMode::Slicer => {
                 self.table_focus.focus(window);

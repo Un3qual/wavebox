@@ -951,10 +951,18 @@ impl PreviewDeck {
             track.update_metadata_from(updated);
         }
         track.artwork = self.request_track_artwork(track.id, cx);
+        let cue_frame = self
+            .preferences
+            .auto_cue()
+            .frame(&audio, preparation.as_deref());
         if self
             .performance
             .replace_track(side, track, audio, preparation)
         {
+            let channel = &mut self.performance.channels[side as usize];
+            channel.quantize = self.preferences.quantize_on_load();
+            channel.cue.point = cue_frame;
+            channel.transport.park_at_cue(cue_frame);
             self.recording.track_loaded(side as usize);
             self.clear_wave(WaveDeck::Performance(side));
             self.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
@@ -1246,6 +1254,11 @@ impl PreviewDeck {
                     ),
             )
             .child(self.cue_bank_toggle(cx))
+            .child(
+                icon_button("preferences", Icon::Sliders, "Preferences").on_click(
+                    cx.listener(|deck, _, window, cx| deck.toggle_preferences(window, cx)),
+                ),
+            )
             .when(
                 self.performance.active && !self.performance.dual_player_active(),
                 |bar| {
