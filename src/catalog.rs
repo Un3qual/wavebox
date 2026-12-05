@@ -1,6 +1,8 @@
 mod apple_music;
 mod artwork;
 mod backup;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod crossfader;
 mod cue_bank;
 mod cue_color;
 mod device;

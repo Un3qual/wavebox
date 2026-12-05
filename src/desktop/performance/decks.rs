@@ -178,7 +178,7 @@ mod tests {
         desktop::{
             TrackRow,
             audio::{AudioOutput, PreviewAudio, recording},
-            performance::Fader,
+            performance::{CrossfaderAssignment, CrossfaderCurve, Fader},
         },
         fixture::FIXTURE_TRACKS,
     };
@@ -245,6 +245,23 @@ mod tests {
         assert_eq!(master.by_ref().nth(128), Some(0.625));
         assert_eq!(master.next(), Some(-0.625));
 
+        performance.set_curve(CrossfaderCurve::Cut);
+        performance.set_assignment(Side::A, CrossfaderAssignment::Thru);
+        performance.set_fader(Fader::Gain(Side::A), 0.5);
+        master.by_ref().take(128).for_each(drop);
+        performance.tick(0.0);
+        assert_eq!(
+            performance.recording_tracks().map(|track| track.is_some()),
+            [true, true, false, true]
+        );
+        assert_eq!(
+            [master.next(), master.next()],
+            [Some(0.65625), Some(-0.65625)]
+        );
+        performance.set_curve(CrossfaderCurve::Linear);
+        performance.set_assignment(Side::A, CrossfaderAssignment::A);
+        performance.set_fader(Fader::Gain(Side::A), 1.0);
+
         let c_frame = performance.channels[2].transport.frame();
         performance.set_four_decks(false);
         assert_eq!(performance.shown_decks(), Side::MAIN);
@@ -268,5 +285,10 @@ mod tests {
             .collect();
         assert_eq!(&recorded[..2], &[0.46875, -0.46875]);
         assert!(recorded.chunks_exact(2).any(|pair| pair == [0.625, -0.625]));
+        assert!(
+            recorded
+                .chunks_exact(2)
+                .any(|pair| pair == [0.65625, -0.65625])
+        );
     }
 }

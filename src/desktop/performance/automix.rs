@@ -16,7 +16,7 @@ use super::{
         header_button,
         style::ControlHint,
     },
-    Performance, Side, sorted_preparation,
+    CrossfaderAssignment, Performance, Side, sorted_preparation,
 };
 
 const MAX_FADE_SECONDS: f64 = 4.0;
@@ -185,6 +185,13 @@ impl Performance {
         if queue.is_empty() {
             return Err("Add tracks to Set queue to start Automix");
         }
+        if !matches!(
+            Side::MAIN.map(|side| self.crossfader_preferences.assignments[side as usize]),
+            [CrossfaderAssignment::A, CrossfaderAssignment::B]
+                | [CrossfaderAssignment::B, CrossfaderAssignment::A]
+        ) {
+            return Err("Assign the two Automix decks to opposite crossfader sides");
+        }
         if self.channels.iter().any(|channel| {
             channel.load.is_some()
                 || channel.transport.is_playing()
@@ -260,9 +267,10 @@ impl Performance {
     }
 
     fn move_mix(&mut self, side: Side, progress: f32) -> bool {
-        let position = match side {
-            Side::A | Side::C => 1.0 - progress,
-            Side::B | Side::D => progress,
+        let position = match self.crossfader_preferences.assignments[side as usize] {
+            CrossfaderAssignment::A => 1.0 - progress,
+            CrossfaderAssignment::B => progress,
+            CrossfaderAssignment::Thru => return false,
         };
         if position == self.crossfader {
             return false;
@@ -650,6 +658,46 @@ mod tests {
         assert_eq!(performance.crossfader, 0.5);
         performance.tick(0.0);
         assert!(!performance.channels[0].transport.is_playing());
+    }
+
+    #[test]
+    fn automix_follows_swapped_buses_and_the_selected_curve() {
+        use super::super::CrossfaderCurve;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(8_000));
+        let mut output = AudioOutput::with_test_mixer(mixer);
+        let mut performance = Performance::default();
+        performance.set_assignment(Side::A, CrossfaderAssignment::B);
+        assert!(performance.start_automix(vec![41, 17]).is_err());
+        performance.set_assignment(Side::B, CrossfaderAssignment::Thru);
+        assert!(performance.start_automix(vec![41, 17]).is_err());
+        performance.set_assignment(Side::B, CrossfaderAssignment::A);
+        performance.set_curve(CrossfaderCurve::EqualPower);
+        performance.start_automix(vec![41, 17]).unwrap();
+
+        install(&mut performance, dir.path(), 0.2);
+        assert!(performance.advance_automix(&mut output));
+        assert_eq!(performance.crossfader, 1.0);
+        install(&mut performance, dir.path(), 0.6);
+        assert_eq!(samples.by_ref().nth(5_999), Some(0.2));
+        assert!(performance.advance_automix(&mut output));
+        samples.by_ref().take(1_000).for_each(drop);
+        assert!(performance.advance_automix(&mut output));
+        let expected = 0.8 * std::f32::consts::FRAC_1_SQRT_2;
+        assert!((samples.by_ref().nth(999).unwrap() - expected).abs() < 1e-6);
+        assert!(performance.advance_automix(&mut output));
+        assert_eq!(performance.crossfader, 0.0);
+        assert_eq!(samples.next(), Some(0.6));
+
+        performance.set_curve(CrossfaderCurve::Cut);
+        assert!(!performance.automix.active());
+        assert!(
+            performance.channels[Side::B as usize]
+                .transport
+                .is_playing()
+        );
+        assert_eq!(performance.channel_gain(Side::B), 1.0);
     }
 
     #[test]

@@ -2,6 +2,7 @@
 mod ableton;
 mod automix;
 mod beats;
+mod crossfader;
 mod decks;
 mod filter;
 mod marks;
@@ -23,7 +24,10 @@ use gpui::{
     Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use crate::catalog::performance_pads::{DEFAULT_ORDER, PadOrders};
+use crate::catalog::{
+    crossfader::{CrossfaderAssignment, CrossfaderCurve, CrossfaderPreferences},
+    performance_pads::{DEFAULT_ORDER, PadOrders},
+};
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_track_preparation};
 
 use super::{
@@ -84,12 +88,6 @@ impl Side {
             Self::B => "Deck B",
             Self::C => "Deck C",
             Self::D => "Deck D",
-        }
-    }
-    fn crossfader_gain(self, crossfader: f32) -> f32 {
-        match self {
-            Self::A | Self::C => 1.0 - crossfader,
-            Self::B | Self::D => crossfader,
         }
     }
 }
@@ -197,6 +195,8 @@ pub(super) struct Performance {
     channels: [Channel; Side::ALL.len()],
     layout: DeckLayout,
     crossfader: f32,
+    crossfader_preferences: CrossfaderPreferences,
+    crossfader_error: Option<String>,
     auto_gain: bool,
     master: Level,
     headphones: Arc<HeadphoneMix>,
@@ -222,6 +222,8 @@ impl Default for Performance {
             channels: std::array::from_fn(|_| Channel::default()),
             layout: DeckLayout::default(),
             crossfader: 0.5,
+            crossfader_preferences: CrossfaderPreferences::default(),
+            crossfader_error: None,
             auto_gain: false,
             master: Level::default(),
             headphones: Arc::default(),
@@ -319,12 +321,31 @@ impl Performance {
             | self.release_all_slices()
     }
 
+    fn channel_gain(&self, side: Side) -> f32 {
+        self.channels[side as usize].gain
+            * self.crossfader_preferences.curve.gain(
+                self.crossfader_preferences.assignments[side as usize],
+                self.crossfader,
+            )
+    }
+
     fn update_volumes(&mut self) {
-        for (side, channel) in Side::ALL.into_iter().zip(&mut self.channels) {
-            channel
-                .transport
-                .set_volume(channel.gain * side.crossfader_gain(self.crossfader));
+        for side in Side::ALL {
+            let gain = self.channel_gain(side);
+            self.channels[side as usize].transport.set_volume(gain);
         }
+    }
+
+    fn set_curve(&mut self, curve: CrossfaderCurve) {
+        self.handoff_automix();
+        self.crossfader_preferences.curve = curve;
+        self.update_volumes();
+    }
+
+    fn set_assignment(&mut self, side: Side, assignment: CrossfaderAssignment) {
+        self.handoff_automix();
+        self.crossfader_preferences.assignments[side as usize] = assignment;
+        self.update_volumes();
     }
 
     fn set_auto_gain(&mut self, enabled: bool) {
@@ -388,10 +409,7 @@ impl Performance {
                 .filter(|_| {
                     self.layout.enables(side)
                         && channel.transport.is_playing()
-                        && channel.recorded_peak
-                            * channel.gain
-                            * side.crossfader_gain(self.crossfader)
-                            > 0.0001
+                        && channel.recorded_peak * self.channel_gain(side) > 0.0001
                 })
                 .map(|loaded| &loaded.track)
         })
@@ -1864,11 +1882,34 @@ mod tests {
     }
 
     #[test]
-    fn crossfader_applies_each_channel_gain_at_both_ends_and_center() {
-        let gains = |fader| Side::MAIN.map(|side| side.crossfader_gain(fader));
-        assert_eq!(gains(0.0), [1.0, 0.0]);
-        assert_eq!(gains(0.5), [0.5, 0.5]);
-        assert_eq!(gains(1.0), [0.0, 1.0]);
+    fn crossfader_curves_preserve_defaults_and_apply_track_assignments() {
+        use super::{CrossfaderAssignment, CrossfaderCurve};
+
+        let mut performance = Performance::default();
+        let gains =
+            |performance: &Performance| Side::ALL.map(|side| performance.channel_gain(side));
+        assert_eq!(gains(&performance), [0.5; 4]);
+        performance.set_fader(Fader::Crossfader, 0.0);
+        assert_eq!(gains(&performance), [1.0, 0.0, 1.0, 0.0]);
+        performance.set_fader(Fader::Crossfader, 1.0);
+        assert_eq!(gains(&performance), [0.0, 1.0, 0.0, 1.0]);
+
+        performance.set_curve(CrossfaderCurve::EqualPower);
+        performance.set_fader(Fader::Crossfader, 0.25);
+        let [left, right, _, _] = gains(&performance);
+        assert!((left - (std::f32::consts::PI * 0.125).cos()).abs() < 1e-6);
+        assert!((left * left + right * right - 1.0).abs() < 1e-6);
+
+        performance.set_curve(CrossfaderCurve::Cut);
+        assert_eq!(gains(&performance), [1.0; 4]);
+        performance.set_fader(Fader::Crossfader, 0.025);
+        assert_eq!(gains(&performance), [1.0, 0.5, 1.0, 0.5]);
+        performance.set_fader(Fader::Crossfader, 0.0);
+        assert_eq!(gains(&performance), [1.0, 0.0, 1.0, 0.0]);
+        performance.set_assignment(Side::A, CrossfaderAssignment::B);
+        performance.set_assignment(Side::D, CrossfaderAssignment::Thru);
+        performance.set_fader(Fader::Gain(Side::D), 0.25);
+        assert_eq!(gains(&performance), [0.0, 0.0, 1.0, 0.25]);
     }
 
     #[test]

@@ -1,24 +1,41 @@
 use gpui::{Context, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{
-    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WELL, audio::EqBand,
-    header_button, icon_button, style::ControlHint,
+    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WARNING, WELL,
+    audio::EqBand, header_button, icon_button, style::ControlHint,
 };
 
-use super::{Fader, Side};
+use super::{CrossfaderPreferences, Fader, Side};
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn restore_crossfader_settings(&mut self) {
+        match CrossfaderPreferences::load(&self.library.path) {
+            Ok(preferences) => {
+                self.performance.crossfader_preferences = preferences;
+                self.performance.update_volumes();
+            }
+            Err(error) => {
+                self.performance.crossfader_error =
+                    Some(format!("Could not read crossfader settings: {error}"));
+            }
+        }
+    }
+
+    fn save_crossfader_settings(&mut self) {
+        self.performance.crossfader_error = self
+            .performance
+            .crossfader_preferences
+            .save(&self.library.path)
+            .err()
+            .map(|error| format!("Could not save crossfader settings: {error}"));
+    }
+
     pub(super) fn render_mixer(
         &self,
         [left, right]: [Side; 2],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let master = &self.performance.master;
-        let (left_bus, right_bus) = if self.performance.layout.four() {
-            ("A + C", "B + D")
-        } else {
-            ("A", "B")
-        };
         div()
             .w(relative(0.26))
             .min_w(px(224.0))
@@ -78,14 +95,75 @@ impl PreviewDeck {
                     .border_color(rgb(LINE))
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(left_bus)
+                    .child("A")
                     .child(div().flex_1().min_w_0().child(self.mixer_slider(
                         Fader::Crossfader,
                         self.performance.crossfader,
                         cx,
                     )))
-                    .child(right_bus),
+                    .child("B"),
             )
+            .child(self.render_crossfader_settings([left, right], cx))
+            .when_some(self.performance.crossfader_error.clone(), |panel, error| {
+                panel.child(div().text_xs().text_color(rgb(WARNING)).child(error))
+            })
+    }
+
+    fn render_crossfader_settings(
+        &self,
+        pair: [Side; 2],
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let curve = self.performance.crossfader_preferences.curve;
+        let assignment = |side: Side| {
+            let current = self.performance.crossfader_preferences.assignments[side as usize];
+            header_button(
+                ("crossfader-assignment", side as usize),
+                format!("{} → {}", side.label(), current.label()),
+            )
+            .h_5()
+            .px_1()
+            .text_xs()
+            .tooltip(|_, cx| {
+                cx.new(|_| {
+                    ControlHint("Cycle the deck’s crossfader assignment through A, THRU, and B")
+                })
+                .into()
+            })
+            .on_click(cx.listener(move |deck, _, _, cx| {
+                let current = deck.performance.crossfader_preferences.assignments[side as usize];
+                deck.performance.set_assignment(side, current.next());
+                deck.save_crossfader_settings();
+                cx.notify();
+            }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap_1()
+            .child(assignment(pair[0]))
+            .child(
+                header_button("crossfader-curve", curve.label())
+                    .h_5()
+                    .px_1()
+                    .text_xs()
+                    .tooltip(|_, cx| {
+                        cx.new(|_| {
+                            ControlHint(
+                                "Cycle the crossfader curve through Linear, Equal Power, and Cut",
+                            )
+                        })
+                        .into()
+                    })
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        let curve = deck.performance.crossfader_preferences.curve;
+                        deck.performance.set_curve(curve.next());
+                        deck.save_crossfader_settings();
+                        cx.notify();
+                    })),
+            )
+            .child(assignment(pair[1]))
     }
 
     fn render_headphone_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
