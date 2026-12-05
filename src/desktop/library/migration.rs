@@ -4,11 +4,19 @@ use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     MissingMediaTrack, catalog_missing_media, catalog_playlists, export_rekordbox_collection,
-    import_rekordbox_collection, relink_missing_media,
+    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
 };
 
 use super::{PreviewDeck, prepare_catalog};
 use crate::desktop::{LINE, MUTED, header_button};
+
+pub(super) fn is_rekordbox_database(path: &Path) -> bool {
+    path.is_dir()
+        || path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("db"))
+}
 
 impl PreviewDeck {
     pub(super) fn import_collection(&mut self, source: PathBuf, cx: &mut Context<Self>) {
@@ -23,7 +31,11 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     prepare_catalog(&catalog)?;
-                    let report = import_rekordbox_collection(&source, &catalog)?;
+                    let report = if is_rekordbox_database(&source) {
+                        import_rekordbox_database(&source, &catalog)?
+                    } else {
+                        import_rekordbox_collection(&source, &catalog)?
+                    };
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                         report,
                         catalog_playlists(&catalog)?,

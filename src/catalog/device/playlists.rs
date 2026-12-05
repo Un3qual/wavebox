@@ -10,7 +10,6 @@ use std::{
 use diesel::{Connection, SqliteConnection, prelude::*};
 use rbox::{
     DeviceLibrary, OneLibrary, Track,
-    anlz::Anlz,
     core::enums::{HistoryType, PlaylistType},
     db::{ConnectionOptions, OpenMode},
     onelib::{
@@ -832,28 +831,8 @@ pub(super) fn track_marks(
 
 fn fixed_usb_grid(root: &Path, layout: &str, track: &Track) -> Option<Vec<GridAnchor>> {
     let path = rooted_file(root, track.analysis_data_path.as_deref()?, layout, false).ok()?;
-    let mut analysis = Anlz::load(path).ok()?;
-    let grid = analysis.get_beat_grid().ok()??;
-    let first = grid.beats.first()?;
-    if first.tempo == 0 || !(1..=4).contains(&first.beat_number) {
-        return None;
-    }
-    let interval_ms = 6_000_000.0 / f64::from(first.tempo);
-    if grid.beats.iter().enumerate().any(|(index, beat)| {
-        let measured = f64::from(beat.time) - f64::from(first.time);
-        let beat_number = (usize::from(first.beat_number) - 1 + index) % 4 + 1;
-        beat.tempo != first.tempo
-            || usize::from(beat.beat_number) != beat_number
-            || (measured - index as f64 * interval_ms).abs() > 2.0
-    }) {
-        return None;
-    }
-    Some(vec![GridAnchor {
-        start_us: (i64::from(first.time) + i64::from(grid.grid_offset())) * 1_000,
-        bpm: f64::from(first.tempo) / 100.0,
-        meter: "4/4".into(),
-        beat: i64::from(first.beat_number),
-    }])
+    let anchor = crate::catalog::preparation::read_fixed_anlz_grid(&path).ok()??;
+    Some(vec![anchor])
 }
 
 impl UsbAudioCopy {
@@ -883,6 +862,7 @@ impl UsbAudioCopy {
             comment: track.commnt.clone(),
             rating: track.rating.filter(|rating| (1..=5).contains(rating)),
             color: track.color.and_then(crate::TrackColor::from_device_id),
+            key: None,
             location: location.into(),
             local_path: Some(path.to_owned()),
             position_marks: self.marks.clone(),

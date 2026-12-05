@@ -27,6 +27,7 @@ pub(super) struct Browser {
     sort: Option<(SortColumn, bool)>,
     smart_rules: Option<SmartPlaylistRules>,
     related_reference: Option<TrackId>,
+    saved_related: Option<BTreeSet<TrackId>>,
     track_count: usize,
     pub tracks: Vec<TrackRow>,
     pub matches: Vec<usize>,
@@ -42,12 +43,14 @@ impl Browser {
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
         self.smart_rules = None;
         self.related_reference = None;
+        self.saved_related = None;
         self.replace_rows(tracks);
     }
 
     pub fn replace_smart(&mut self, tracks: Vec<TrackRow>, rules: SmartPlaylistRules) {
         self.smart_rules = Some(rules);
         self.related_reference = None;
+        self.saved_related = None;
         self.filters = SmartPlaylistRules::default();
         self.replace_rows(tracks);
     }
@@ -57,15 +60,23 @@ impl Browser {
         tracks: Vec<TrackRow>,
         id: TrackId,
         rules: SmartPlaylistRules,
+        saved: Option<BTreeSet<TrackId>>,
     ) {
         self.smart_rules = Some(rules);
         self.related_reference = Some(id);
+        self.saved_related = saved;
         self.replace_rows(tracks);
     }
 
-    pub fn filter_related(&mut self, id: TrackId, rules: SmartPlaylistRules) {
+    pub fn filter_related(
+        &mut self,
+        id: TrackId,
+        rules: SmartPlaylistRules,
+        saved: Option<BTreeSet<TrackId>>,
+    ) {
         self.smart_rules = Some(rules);
         self.related_reference = Some(id);
+        self.saved_related = saved;
         self.refresh();
     }
 
@@ -185,7 +196,12 @@ impl Browser {
             .iter()
             .enumerate()
             .filter_map(|(index, track)| {
-                if Some(track.id) == self.related_reference {
+                if Some(track.id) == self.related_reference
+                    || self
+                        .saved_related
+                        .as_ref()
+                        .is_some_and(|matches| !matches.contains(&track.id))
+                {
                     return None;
                 }
                 let values = TrackFilterValues {
@@ -418,6 +434,7 @@ mod tests {
                 key_code: reference.key.map(MusicalKey::code),
                 ..Default::default()
             },
+            None,
         );
         assert_eq!(browser.matches, [1]);
         assert_eq!(browser.track_count(), 1);
@@ -429,8 +446,18 @@ mod tests {
                 max_bpm: Some(127.0),
                 ..Default::default()
             },
+            None,
         );
         assert_eq!(browser.matches, [1, 2]);
+        browser.filter_related(
+            id,
+            SmartPlaylistRules::default(),
+            Some(BTreeSet::from([too_fast.id])),
+        );
+        assert_eq!(browser.matches, [2]);
+        browser.filter("compatible");
+        assert!(browser.matches.is_empty());
+        browser.filter("");
         browser.replace(vec![reference, compatible, too_fast]);
         assert_eq!(browser.matches, [0, 1, 2]);
     }

@@ -1,6 +1,10 @@
+use std::collections::BTreeSet;
+
 use gpui::{Context, ScrollStrategy, div, prelude::*, rgb};
 
-use crate::{MusicalKey, SmartCondition, SmartField, SmartOperator, SmartPlaylistRules};
+use crate::{
+    MusicalKey, SmartCondition, SmartField, SmartOperator, SmartPlaylistRules, catalog::matching,
+};
 
 use super::{PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows};
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, header_button};
@@ -14,7 +18,7 @@ struct Reference {
 }
 
 impl Reference {
-    fn candidate(track: &TrackRow, key: Option<MusicalKey>) -> Option<(Option<f64>, Option<&str>)> {
+    fn candidate(track: &TrackRow) -> Option<(Option<f64>, Option<&str>)> {
         if !matches!(track.id, TrackId::Catalog(_)) {
             return None;
         }
@@ -24,11 +28,11 @@ impl Reference {
             .as_deref()
             .map(str::trim)
             .filter(|genre| !genre.is_empty());
-        (bpm.is_some() || key.is_some() || genre.is_some()).then_some((bpm, genre))
+        Some((bpm, genre))
     }
 
     fn from_track(track: &TrackRow, key: Option<MusicalKey>) -> Option<Self> {
-        let (bpm, genre) = Self::candidate(track, key)?;
+        let (bpm, genre) = Self::candidate(track)?;
         Some(Self {
             id: track.id,
             title: track.title.clone(),
@@ -52,6 +56,8 @@ pub(in crate::desktop) struct RelatedTracks {
     key: bool,
     genre: bool,
     tolerance: u8,
+    saved_only: bool,
+    pairs: BTreeSet<[i64; 2]>,
     previous: TrackSource,
     selected: Option<TrackId>,
 }
@@ -60,12 +66,15 @@ impl RelatedTracks {
     fn new(reference: Reference, previous: TrackSource, selected: Option<TrackId>) -> Self {
         let tempo = reference.bpm.is_some();
         let key = reference.key.is_some();
+        let genre = !tempo && !key && reference.genre.is_some();
         Self {
             reference,
             tempo,
             key,
-            genre: !tempo && !key,
+            genre,
             tolerance: 5,
+            saved_only: !tempo && !key && !genre,
+            pairs: BTreeSet::new(),
             previous,
             selected,
         }
@@ -82,9 +91,46 @@ impl RelatedTracks {
         if self.selected.is_some_and(|id| merged.contains(&id)) {
             self.selected = Some(TrackId::Catalog(canonical));
         }
+        self.pairs = std::mem::take(&mut self.pairs)
+            .into_iter()
+            .filter_map(|pair| {
+                let [a, b] = pair.map(|id| {
+                    if merged.contains(&TrackId::Catalog(id)) {
+                        canonical
+                    } else {
+                        id
+                    }
+                });
+                (a != b).then_some([a.min(b), a.max(b)])
+            })
+            .collect();
+    }
+
+    pub(in crate::desktop) fn saved_filter(&self) -> Option<BTreeSet<TrackId>> {
+        self.saved_only.then(|| {
+            self.pairs
+                .iter()
+                .filter_map(|&[a, b]| {
+                    if self.reference.id == TrackId::Catalog(a) {
+                        Some(TrackId::Catalog(b))
+                    } else if self.reference.id == TrackId::Catalog(b) {
+                        Some(TrackId::Catalog(a))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        })
+    }
+
+    fn pair_is_saved(&self, [a, b]: [i64; 2]) -> bool {
+        self.pairs.contains(&[a.min(b), a.max(b)])
     }
 
     pub(in crate::desktop) fn rules(&self) -> SmartPlaylistRules {
+        if self.saved_only {
+            return SmartPlaylistRules::default();
+        }
         let mut conditions = Vec::new();
         if self.tempo
             && let Some(bpm) = self.reference.bpm
@@ -128,7 +174,10 @@ impl RelatedTracks {
         if !self.tempo && !self.key && !self.genre {
             self.tempo = reference.bpm.is_some();
             self.key = reference.key.is_some();
-            self.genre = !self.tempo && !self.key;
+            self.genre = !self.tempo && !self.key && reference.genre.is_some();
+            if !self.tempo && !self.key && !self.genre {
+                self.saved_only = true;
+            }
         }
         self.reference = reference;
     }
@@ -203,12 +252,11 @@ impl PreviewDeck {
             .related_reference(true)
             .or_else(|| self.related_reference(false))
         else {
-            self.library.message =
-                Some("Load or select a catalog track with BPM, key, or genre".into());
+            self.library.message = Some("Load or select a catalog track".into());
             cx.notify();
             return;
         };
-        let related = RelatedTracks::new(
+        let mut related = RelatedTracks::new(
             reference,
             self.library.source,
             self.selected_track().map(|track| track.id),
@@ -219,12 +267,18 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { load_collection_rows(&catalog) })
+                .spawn(async move {
+                    related.pairs = matching::pairs(&catalog)?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                        related,
+                        load_collection_rows(&catalog)?,
+                    ))
+                })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok(tracks) => {
+                    Ok((related, tracks)) => {
                         deck.library.open(TrackSource::Related);
                         deck.library.related = Some(related);
                         deck.replace_tracks("Related Tracks".into(), tracks, cx);
@@ -284,12 +338,58 @@ impl PreviewDeck {
 
     fn refresh_related_tracks(&mut self, cx: &mut Context<Self>) {
         if let Some(related) = self.library.related_tracks() {
-            self.browser
-                .filter_related(related.reference_id(), related.rules());
+            self.browser.filter_related(
+                related.reference_id(),
+                related.rules(),
+                related.saved_filter(),
+            );
             if let Some(row) = self.browser.selected_visible() {
                 self.scroll.scroll_to_item(row, ScrollStrategy::Top);
             }
         }
+        cx.notify();
+    }
+
+    fn save_related_pair(&mut self, pair: [i64; 2], save: bool, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        let catalog = self.library.path.clone();
+        self.library.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    matching::set_pair(&catalog, pair, save)?;
+                    matching::pairs(&catalog)
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(pairs) => {
+                        if let Some(related) = &mut deck.library.related {
+                            related.pairs = pairs;
+                        }
+                        deck.library.message = Some(
+                            if save {
+                                "Track match saved"
+                            } else {
+                                "Track match removed"
+                            }
+                            .into(),
+                        );
+                        deck.refresh_related_tracks(cx);
+                    }
+                    Err(error) => {
+                        deck.library.message =
+                            Some(format!("Could not update track match: {error}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -311,6 +411,10 @@ impl PreviewDeck {
             return panel;
         };
         let reference = &related.reference;
+        let selected_pair = match (reference.id, self.selected_track().map(|track| track.id)) {
+            (TrackId::Catalog(a), Some(TrackId::Catalog(b))) if a != b => Some([a, b]),
+            _ => None,
+        };
         let mut label = format!("Reference · {}", reference.title);
         if let Some(bpm) = reference.bpm {
             label.push_str(&format!(" · {bpm:.1} BPM"));
@@ -337,11 +441,9 @@ impl PreviewDeck {
                         ]
                         .into_iter()
                         .map(|(id, label, loaded)| {
-                            let enabled =
-                                self.related_reference_input(loaded)
-                                    .is_some_and(|(track, key)| {
-                                        Reference::candidate(track, key).is_some()
-                                    });
+                            let enabled = self
+                                .related_reference_input(loaded)
+                                .is_some_and(|(track, _)| Reference::candidate(track).is_some());
                             header_button(id, label)
                                 .h_6()
                                 .px_2()
@@ -366,6 +468,58 @@ impl PreviewDeck {
                     .flex_wrap()
                     .items_center()
                     .gap_1()
+                    .child(
+                        header_button("related-saved-only", "Saved matches")
+                            .h_6()
+                            .px_2()
+                            .when(related.saved_only, |button| button.bg(rgb(SELECTED)))
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if let Some(related) = &mut deck.library.related {
+                                    related.saved_only = !related.saved_only;
+                                }
+                                deck.refresh_related_tracks(cx);
+                            })),
+                    )
+                    .when_some(selected_pair, |row, pair| {
+                        let save = !related.pair_is_saved(pair);
+                        row.child(
+                            header_button(
+                                "related-save-pair",
+                                if save {
+                                    "Save selected match"
+                                } else {
+                                    "Remove selected match"
+                                },
+                            )
+                            .h_6()
+                            .px_2()
+                            .on_click(cx.listener(
+                                move |deck, _, _, cx| {
+                                    deck.save_related_pair(pair, save, cx);
+                                },
+                            )),
+                        )
+                    })
+                    .when_some(self.performance.visible_catalog_pair(), |row, pair| {
+                        let save = !related.pair_is_saved(pair);
+                        row.child(
+                            header_button(
+                                "related-save-decks",
+                                if save {
+                                    "Match loaded decks"
+                                } else {
+                                    "Unmatch loaded decks"
+                                },
+                            )
+                            .h_6()
+                            .px_2()
+                            .on_click(cx.listener(
+                                move |deck, _, _, cx| {
+                                    deck.save_related_pair(pair, save, cx);
+                                },
+                            )),
+                        )
+                    })
                     .children(
                         choices
                             .into_iter()
@@ -374,18 +528,20 @@ impl PreviewDeck {
                                 header_button(id, label)
                                     .h_6()
                                     .px_2()
-                                    .when(related.enabled(criterion), |button| {
-                                        button.bg(rgb(SELECTED))
-                                    })
+                                    .when(
+                                        related.enabled(criterion) && !related.saved_only,
+                                        |button| button.bg(rgb(SELECTED)),
+                                    )
                                     .on_click(cx.listener(move |deck, _, _, cx| {
                                         if let Some(related) = &mut deck.library.related {
+                                            related.saved_only = false;
                                             related.toggle(criterion);
                                         }
                                         deck.refresh_related_tracks(cx);
                                     }))
                             }),
                     )
-                    .when(related.tempo, |row| {
+                    .when(related.tempo && !related.saved_only, |row| {
                         row.children([3, 5, 10].into_iter().map(|tolerance| {
                             header_button(
                                 ("related-bpm-window", usize::from(tolerance)),

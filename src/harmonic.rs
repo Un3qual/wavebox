@@ -35,6 +35,36 @@ impl MusicalKey {
             .find(|key| key.camelot() == (number, minor))
     }
 
+    pub(crate) fn parse_name(value: &str) -> Option<Self> {
+        if let Some(key) = Self::parse_camelot(value) {
+            return Some(key);
+        }
+        let (note, mode) = value.trim().split_at_checked(1)?;
+        let root: i32 = match note.to_ascii_uppercase().as_str() {
+            "C" => 0,
+            "D" => 2,
+            "E" => 4,
+            "F" => 5,
+            "G" => 7,
+            "A" => 9,
+            "B" => 11,
+            _ => return None,
+        };
+        let (accidental, mode) = if let Some(rest) = mode.strip_prefix(['#', '♯']) {
+            (1, rest)
+        } else if let Some(rest) = mode.strip_prefix(['b', '♭']) {
+            (-1, rest)
+        } else {
+            (0, mode)
+        };
+        let octave = match mode.trim().to_ascii_lowercase().as_str() {
+            "" | "maj" | "major" => 0,
+            "m" | "min" | "minor" => 12,
+            _ => return None,
+        };
+        Self::from_code((root + accidental).rem_euclid(12) + octave)
+    }
+
     pub fn transposed(self, semitones: i8) -> Self {
         let root = (i16::from(self.0 % 12) + i16::from(semitones)).rem_euclid(12) as u8;
         Self(self.0 / 12 * 12 + root)

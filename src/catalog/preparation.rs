@@ -104,6 +104,35 @@ pub fn catalog_track_preparation(path: &Path, id: i64) -> Result<TrackPreparatio
     })
 }
 
+pub(super) fn read_fixed_anlz_grid(path: &Path) -> Result<Option<GridAnchor>> {
+    let mut analysis = rbox::anlz::Anlz::load(path)?;
+    let Some(grid) = analysis.get_beat_grid()? else {
+        return Ok(None);
+    };
+    let Some(first) = grid.beats.first() else {
+        return Ok(None);
+    };
+    if first.tempo == 0 || !(1..=4).contains(&first.beat_number) {
+        return Ok(None);
+    }
+    let interval_ms = 6_000_000.0 / f64::from(first.tempo);
+    if grid.beats.iter().enumerate().any(|(index, beat)| {
+        let measured = f64::from(beat.time) - f64::from(first.time);
+        let beat_number = (usize::from(first.beat_number) - 1 + index) % 4 + 1;
+        beat.tempo != first.tempo
+            || usize::from(beat.beat_number) != beat_number
+            || (measured - index as f64 * interval_ms).abs() > 2.0
+    }) {
+        return Ok(None);
+    }
+    Ok(Some(GridAnchor {
+        start_us: (i64::from(first.time) + i64::from(grid.grid_offset())) * 1_000,
+        bpm: f64::from(first.tempo) / 100.0,
+        meter: "4/4".into(),
+        beat: i64::from(first.beat_number),
+    }))
+}
+
 pub(super) fn read_preparation(
     connection: &mut SqliteConnection,
     id: i64,

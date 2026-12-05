@@ -7,6 +7,8 @@ mod duplicates;
 mod export_snapshot;
 mod harmonic;
 mod m3u;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod matching;
 mod metadata;
 mod migration;
 mod my_tags;
@@ -18,6 +20,7 @@ pub(crate) mod performance_pads;
 mod preparation;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod rehearsal;
+mod rekordbox_database;
 mod rekordbox_export;
 mod rekordbox_xml;
 #[cfg(any(feature = "desktop", test))]
@@ -56,6 +59,7 @@ struct ImportedTrack {
     comment: Option<String>,
     rating: Option<u8>,
     color: Option<TrackColor>,
+    key: Option<crate::MusicalKey>,
     location: String,
     local_path: Option<PathBuf>,
     position_marks: Vec<PositionMark>,
@@ -175,7 +179,7 @@ pub use duplicates::{
 
 pub use migration::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
-    import_rekordbox_collection, relink_missing_media,
+    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
 };
 pub use native::{
     LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,
@@ -185,8 +189,8 @@ pub use native::{
 };
 #[cfg(feature = "desktop")]
 pub(crate) use preparation::{AnalysisLocked, ensure_analysis_unlocked as check_analysis_lock};
-pub use rekordbox_export::{RekordboxExportReport, export_rekordbox_collection};
 pub use preparation::{PreparationEdit, catalog_track_preparation, save_track_preparation};
+pub use rekordbox_export::{RekordboxExportReport, export_rekordbox_collection};
 pub use sqlite::{
     CatalogPlaylist, CatalogTrack, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
 };

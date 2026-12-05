@@ -213,7 +213,7 @@ pub(super) fn prepare_catalog(path: &Path) -> std::io::Result<()> {
 }
 
 impl PreviewDeck {
-    pub(super) fn choose_xml(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_rekordbox(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
@@ -221,9 +221,9 @@ impl PreviewDeck {
         self.library.message = None;
         let chooser = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: false,
-            prompt: Some("Choose Rekordbox XML".into()),
+            prompt: Some("Choose Rekordbox XML, master.db, or an unpacked backup folder".into()),
         });
         cx.spawn(async move |view, cx| {
             let result = match chooser.await {
@@ -231,7 +231,10 @@ impl PreviewDeck {
                     Some(source) => cx
                         .background_executor()
                         .spawn(async move {
-                            rekordbox_playlist_paths(&source).map(|paths| (source, paths))
+                            if migration::is_rekordbox_database(&source) {
+                                return Ok((source, None));
+                            }
+                            rekordbox_playlist_paths(&source).map(|paths| (source, Some(paths)))
                         })
                         .await
                         .map(Some),
@@ -244,12 +247,14 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok(Some((source, paths))) => {
+                    Ok(Some((source, None))) => deck.import_collection(source, cx),
+                    Ok(Some((source, Some(paths)))) => {
                         deck.library.import = Some(ImportPicker { source, paths });
                     }
                     Ok(None) => {}
                     Err(error) => {
-                        deck.library.message = Some(format!("Could not open XML: {error}"))
+                        deck.library.message =
+                            Some(format!("Could not open Rekordbox source: {error}"))
                     }
                 }
                 cx.notify();
@@ -796,12 +801,12 @@ impl PreviewDeck {
                         cx.notify();
                     }))
                 } else {
-                    super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox XML")
+                    super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox…")
                         .w_full()
                         .px_1()
                         .h_7()
                         .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx)))
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_rekordbox(cx)))
                 },
             ))
             .when(show_search && !self.performance.active, |sidebar| {
@@ -816,9 +821,11 @@ impl PreviewDeck {
                         .px_1()
                         .h_7()
                         .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| {
-                            deck.choose_export_rekordbox_collection(cx)
-                        })),
+                        .on_click(
+                            cx.listener(|deck, _, _, cx| {
+                                deck.choose_export_rekordbox_collection(cx)
+                            }),
+                        ),
                     ),
                 )
             })

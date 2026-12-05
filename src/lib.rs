@@ -21,14 +21,14 @@ pub use catalog::{
     catalog_tracks, create_native_playlist, import_rekordbox_playlist, move_playlist_entry,
     rekordbox_playlist_paths, save_track_preparation,
 };
-pub use catalog::{RekordboxExportReport, export_rekordbox_collection};
 pub use catalog::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
-    import_rekordbox_collection, relink_missing_media,
+    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
 };
 pub use catalog::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
 };
+pub use catalog::{RekordboxExportReport, export_rekordbox_collection};
 pub use catalog::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};

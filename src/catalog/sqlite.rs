@@ -191,7 +191,10 @@ pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
     })
 }
 
-pub(super) fn catalog_tracks_in(connection: &mut SqliteConnection, version: i64) -> Result<Vec<CatalogTrack>> {
+pub(super) fn catalog_tracks_in(
+    connection: &mut SqliteConnection,
+    version: i64,
+) -> Result<Vec<CatalogTrack>> {
     let query = track_query(connection, version, "")?;
     let active = active_tracks_filter(connection)?;
     Ok(sql_query(format!("{query} WHERE 1 = 1 {active} ORDER BY t.id")).load(connection)?)
@@ -513,6 +516,9 @@ pub(super) fn refresh_track(
         track.rating,
     )?;
     super::track_color::refresh_track_color(connection, track_id, track.color)?;
+    if let Some(key) = track.key {
+        super::harmonic::import_key_in(connection, canonical.unwrap_or(track_id), key)?;
+    }
     sql_query("DELETE FROM position_marks WHERE track_id = ?")
         .bind::<BigInt, _>(track_id)
         .execute(connection)?;

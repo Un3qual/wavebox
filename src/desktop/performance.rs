@@ -434,6 +434,20 @@ impl Performance {
             .map(|loaded| &loaded.track)
     }
 
+    pub(super) fn visible_catalog_pair(&self) -> Option<[i64; 2]> {
+        if !self.active {
+            return None;
+        }
+        let [a, b] = self.shown_decks();
+        match (
+            self.channels[a as usize].loaded.as_ref()?.track.id,
+            self.channels[b as usize].loaded.as_ref()?.track.id,
+        ) {
+            (TrackId::Catalog(a), TrackId::Catalog(b)) if a != b => Some([a, b]),
+            _ => None,
+        }
+    }
+
     pub(super) fn refresh_key(&mut self, id: TrackId, key: MusicalKey) {
         for channel in &mut self.channels {
             if let Some(loaded) = channel

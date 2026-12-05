@@ -1,0 +1,576 @@
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Component, Path, PathBuf},
+};
+
+use diesel::{
+    Connection, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
+    sql_types::{BigInt, Integer, Nullable, Text},
+};
+use rbox::{
+    db::{ConnectionOptions, connection::OpenMode},
+    masterdb,
+};
+use url::Url;
+
+use super::{
+    CueColor, GridAnchor, HOT_CUE_COUNT, ImportWarning, ImportedTrack, MarkKind, PositionMark,
+    Result, TrackColor,
+    device::read_fingerprint,
+    invalid,
+    metadata::table_exists,
+    migration::{CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS},
+    preparation::read_fixed_anlz_grid,
+    rekordbox_xml::local_file_path,
+};
+
+#[derive(QueryableByName)]
+struct TrackRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Nullable<Text>)]
+    title: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    artist: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    album: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    genre: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    comment: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    key_name: Option<String>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    rating: Option<i32>,
+    #[diesel(sql_type = Nullable<Text>)]
+    color_id: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    location: Option<String>,
+    #[diesel(sql_type = Nullable<Text>)]
+    analysis_path: Option<String>,
+}
+
+#[derive(QueryableByName)]
+struct CueRow {
+    #[diesel(sql_type = Text)]
+    track_id: String,
+    #[diesel(sql_type = Nullable<Integer>)]
+    kind: Option<i32>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    in_msec: Option<i64>,
+    #[diesel(sql_type = Nullable<BigInt>)]
+    out_msec: Option<i64>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    color_index: Option<i32>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    color: Option<i32>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    active_loop: Option<i32>,
+    #[diesel(sql_type = Nullable<Text>)]
+    name: Option<String>,
+}
+
+#[derive(QueryableByName)]
+struct PlaylistRow {
+    #[diesel(sql_type = Text)]
+    id: String,
+    #[diesel(sql_type = Text)]
+    parent: String,
+    #[diesel(sql_type = Text)]
+    name: String,
+    #[diesel(sql_type = Integer)]
+    kind: i32,
+}
+
+#[derive(QueryableByName)]
+struct PlaylistEntry {
+    #[diesel(sql_type = Text)]
+    playlist_id: String,
+    #[diesel(sql_type = Text)]
+    track_id: String,
+}
+
+pub(super) fn read_database(path: &Path) -> Result<CollectionImport> {
+    let source = find_database(path)?;
+    check_sidecars(&source)?;
+    let fingerprint = read_fingerprint(&source)?;
+    let scratch = tempfile::tempdir()?;
+    let copy = scratch.path().join("master.db");
+    fs::copy(&source, &copy)?;
+    check_sidecars(&source)?;
+    if read_fingerprint(&copy)? != fingerprint {
+        return Err(invalid(
+            "The Rekordbox database changed during import. Close Rekordbox and try again.",
+        )
+        .into());
+    }
+    // SQLite can create sidecars even on a read-only connection. Only open the private copy.
+    let options = ConnectionOptions {
+        open_mode: OpenMode::ReadOnly,
+        ..Default::default()
+    };
+    let mut connection = masterdb::establish_connection(&copy, &options)?;
+    connection.transaction(|connection| read_snapshot(source, connection))
+}
+
+fn find_database(path: &Path) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if path.is_file() {
+        return Ok(path);
+    }
+    if !path.is_dir() {
+        return Err(
+            invalid("Choose a Rekordbox master.db file or an unpacked backup folder").into(),
+        );
+    }
+    let mut found = None;
+    for candidate in ["master.db", "rekordbox/master.db"] {
+        match path.join(candidate).canonicalize() {
+            Ok(candidate) if candidate.starts_with(&path) && candidate.is_file() => {
+                if found.replace(candidate).is_some() {
+                    return Err(invalid("This backup has multiple master.db files. Choose the database file to import.").into());
+                }
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    found.ok_or_else(|| invalid("No master.db was found in this unpacked backup folder").into())
+}
+
+fn check_sidecars(path: &Path) -> Result<()> {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let mut sidecar = path.as_os_str().to_os_string();
+        sidecar.push(suffix);
+        match fs::symlink_metadata(sidecar) {
+            Ok(_) => return Err(invalid("The Rekordbox database has a SQLite journal or WAL sidecar. Close Rekordbox or select an unpacked backup.").into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn read_snapshot(source: PathBuf, connection: &mut SqliteConnection) -> Result<CollectionImport> {
+    let database_dir = source
+        .parent()
+        .ok_or_else(|| invalid("Missing Rekordbox database directory"))?;
+    let analysis_root = database_dir
+        .join("share/PIONEER/USBANLZ")
+        .canonicalize()
+        .ok()
+        .filter(|directory| directory.starts_with(database_dir) && directory.is_dir());
+    let mut imported = CollectionImport {
+        source,
+        tracks: Vec::new(),
+        playlists: Vec::new(),
+        warnings: Vec::new(),
+        omitted_warnings: 0,
+    };
+    let mut marks = read_cues(connection, &mut imported)?;
+    let tracks = sql_query(
+        "SELECT CAST(c.ID AS TEXT) AS id, c.Title AS title, a.Name AS artist, b.Name AS album, g.Name AS genre,
+           c.Commnt AS comment, k.ScaleName AS key_name, c.Rating AS rating, CAST(c.ColorID AS TEXT) AS color_id,
+           c.FolderPath AS location, c.AnalysisDataPath AS analysis_path
+         FROM djmdContent c LEFT JOIN djmdArtist a ON a.ID = c.ArtistID
+         LEFT JOIN djmdAlbum b ON b.ID = c.AlbumID LEFT JOIN djmdGenre g ON g.ID = c.GenreID
+         LEFT JOIN djmdKey k ON k.ID = c.KeyID WHERE coalesce(c.rb_local_deleted, 0) = 0 ORDER BY c.rowid",
+    ).load::<TrackRow>(connection)?;
+    for row in tracks {
+        let id = row.id;
+        let (location, local_path) = media_path(row.location.unwrap_or_default());
+        let grid = row
+            .analysis_path
+            .as_deref()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| {
+                let relative = Path::new(path.trim_start_matches('/'))
+                    .strip_prefix("PIONEER/USBANLZ")
+                    .ok()?;
+                let root = analysis_root.as_deref()?;
+                if relative
+                    .components()
+                    .any(|component| !matches!(component, Component::Normal(_)))
+                {
+                    return None;
+                }
+                let resolved = root.join(relative).canonicalize().ok()?;
+                if !resolved.starts_with(root) || !resolved.is_file() {
+                    return None;
+                }
+                read_fixed_anlz_grid(&resolved).ok().flatten()
+            });
+        if grid.is_none() && row.analysis_path.is_some_and(|path| !path.is_empty()) {
+            warn(
+                &mut imported,
+                &id,
+                "beatgrid_unavailable",
+                "Nearby analysis is missing or has no supported fixed grid",
+            );
+        }
+        let key = row
+            .key_name
+            .as_deref()
+            .and_then(crate::MusicalKey::parse_name);
+        if key.is_none()
+            && row
+                .key_name
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty())
+        {
+            warn(
+                &mut imported,
+                &id,
+                "unsupported_musical_key",
+                "The stored key could not be represented",
+            );
+        }
+        imported.tracks.push((
+            id.clone(),
+            ImportedTrack {
+                title: row.title,
+                artist: row.artist,
+                album: row.album,
+                genre: row.genre,
+                comment: row.comment,
+                rating: row
+                    .rating
+                    .and_then(|rating| u8::try_from(rating).ok())
+                    .filter(|rating| *rating <= 5),
+                color: row
+                    .color_id
+                    .as_deref()
+                    .and_then(|color| color.parse::<u8>().ok())
+                    .and_then(TrackColor::from_device_id),
+                key,
+                location,
+                local_path,
+                position_marks: marks.remove(&id).unwrap_or_default(),
+                grid_anchors: grid.into_iter().collect::<Vec<GridAnchor>>(),
+            },
+        ));
+    }
+    read_playlists(connection, &mut imported)?;
+    read_history(connection, &mut imported)?;
+    Ok(imported)
+}
+
+fn media_path(location: String) -> (String, Option<PathBuf>) {
+    let native = Path::new(&location);
+    if native.is_absolute()
+        && !location.contains('\0')
+        && let Ok(url) = Url::from_file_path(native)
+        && url.host_str().is_none()
+    {
+        return (url.into(), Some(native.to_owned()));
+    }
+    if let Some(url) = windows_file_url(&location) {
+        return (url, None);
+    }
+    let local = local_file_path(&location);
+    (location, local)
+}
+
+fn windows_file_url(location: &str) -> Option<String> {
+    if !matches!(location.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+        || location.contains('\0')
+    {
+        return None;
+    }
+    let mut url = Url::parse("file:///").ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(location.split(['/', '\\']).filter(|part| !part.is_empty()));
+    Some(url.into())
+}
+
+fn read_cues(
+    connection: &mut SqliteConnection,
+    imported: &mut CollectionImport,
+) -> Result<HashMap<String, Vec<PositionMark>>> {
+    let rows = sql_query(
+        "SELECT CAST(ContentID AS TEXT) AS track_id, Kind AS kind, InMsec AS in_msec, OutMsec AS out_msec,
+            ColorTableIndex AS color_index, Color AS color, ActiveLoop AS active_loop, Comment AS name
+         FROM djmdCue WHERE coalesce(rb_local_deleted, 0) = 0 ORDER BY ContentID, InMsec, Kind, ID",
+    ).load::<CueRow>(connection)?;
+    let mut marks = HashMap::<String, Vec<PositionMark>>::new();
+    for cue in rows {
+        let id = cue.track_id.as_str();
+        let Some(kind) = cue
+            .kind
+            .filter(|kind| (0..=HOT_CUE_COUNT as i32).contains(kind))
+        else {
+            warn(
+                imported,
+                id,
+                "unsupported_position_mark",
+                "Cue slot is outside the supported range",
+            );
+            continue;
+        };
+        let Some(start_us) = cue
+            .in_msec
+            .filter(|value| *value >= 0)
+            .and_then(|value| value.checked_mul(1_000))
+        else {
+            warn(
+                imported,
+                id,
+                "unsupported_position_mark",
+                "Cue has an invalid start time",
+            );
+            continue;
+        };
+        let end_us = if let Some(out) = cue.out_msec.filter(|value| *value >= 0) {
+            let Some(end) = out.checked_mul(1_000).filter(|end| *end > start_us) else {
+                warn(
+                    imported,
+                    id,
+                    "unsupported_position_mark",
+                    "Loop has an invalid end time",
+                );
+                continue;
+            };
+            Some(end)
+        } else {
+            None
+        };
+        let slot = (kind != 0).then_some(i64::from(kind) - 1);
+        let entries = marks.entry(cue.track_id.clone()).or_default();
+        if slot.is_some() && entries.iter().any(|other| other.slot == slot) {
+            warn(
+                imported,
+                id,
+                "unsupported_position_mark",
+                "A second cue occupies the same hot-cue slot",
+            );
+            continue;
+        }
+        let color_index = cue
+            .color_index
+            .filter(|index| *index > 0)
+            .or(cue.color.filter(|color| *color > 0));
+        let color = if slot.is_none() {
+            color_index
+                .and_then(|index| u8::try_from(index).ok())
+                .and_then(CueColor::from_memory_index)
+        } else {
+            None
+        };
+        if color.is_none() && color_index.is_some() {
+            warn(
+                imported,
+                id,
+                "unsupported_cue_color",
+                "Cue timing was imported without its native color",
+            );
+        }
+        if cue.active_loop.is_some_and(|active| active != 0) {
+            warn(
+                imported,
+                id,
+                "unsupported_active_loop",
+                "Loop was imported without automatic activation",
+            );
+        }
+        entries.push(PositionMark {
+            name: cue.name.unwrap_or_default(),
+            kind: if end_us.is_some() {
+                MarkKind::Loop
+            } else {
+                MarkKind::Cue
+            },
+            slot,
+            start_us,
+            end_us,
+            color,
+        });
+    }
+    Ok(marks)
+}
+
+fn read_playlists(
+    connection: &mut SqliteConnection,
+    imported: &mut CollectionImport,
+) -> Result<()> {
+    let ids: HashSet<_> = imported.tracks.iter().map(|(id, _)| id.clone()).collect();
+    let mut memberships = HashMap::<String, Vec<String>>::new();
+    for entry in sql_query(
+        "SELECT CAST(PlaylistID AS TEXT) AS playlist_id, CAST(ContentID AS TEXT) AS track_id
+         FROM djmdSongPlaylist WHERE coalesce(rb_local_deleted, 0) = 0 ORDER BY PlaylistID, TrackNo, ID",
+    ).load::<PlaylistEntry>(connection)? {
+        if ids.contains(&entry.track_id) {
+            memberships.entry(entry.playlist_id).or_default().push(entry.track_id);
+        } else {
+            warn(imported, &entry.track_id, "unavailable_playlist_entry", format!("Playlist {} references an absent track", entry.playlist_id));
+        }
+    }
+    let mut children = HashMap::<String, Vec<PlaylistRow>>::new();
+    for row in sql_query(
+        "SELECT CAST(ID AS TEXT) AS id, CAST(ParentID AS TEXT) AS parent, Name AS name, Attribute AS kind
+         FROM djmdPlaylist WHERE coalesce(rb_local_deleted, 0) = 0 ORDER BY ParentID, Seq, ID",
+    ).load::<PlaylistRow>(connection)? {
+        children.entry(row.parent.clone()).or_default().push(row);
+    }
+    let mut visited_paths = HashSet::new();
+    let mut stack: Vec<_> = children
+        .remove("root")
+        .unwrap_or_default()
+        .into_iter()
+        .rev()
+        .map(|row| (Vec::<String>::new(), row))
+        .collect();
+    while let Some((mut path, row)) = stack.pop() {
+        if row.name.is_empty() {
+            return Err(invalid("A Rekordbox playlist or folder has an empty name").into());
+        }
+        path.push(row.name);
+        if !visited_paths.insert(path.clone()) {
+            return Err(invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into());
+        }
+        match row.kind {
+            1 => match children.remove(&row.id) {
+                Some(nested) => {
+                    stack.extend(nested.into_iter().rev().map(|child| (path.clone(), child)))
+                }
+                None => warn(imported, &row.id, "empty_playlist_folder", path.join(" › ")),
+            },
+            0 | 4 => {
+                if row.kind == 4 {
+                    warn(
+                        imported,
+                        &row.id,
+                        "unsupported_smart_playlist_rules",
+                        format!("{} uses saved entries only", path.join(" › ")),
+                    );
+                }
+                imported.playlists.push(CollectionPlaylist {
+                    path,
+                    entry_keys: memberships.remove(&row.id).unwrap_or_default(),
+                });
+            }
+            _ => warn(
+                imported,
+                &row.id,
+                "unsupported_playlist_kind",
+                path.join(" › "),
+            ),
+        }
+    }
+    for row in children.into_values().flatten() {
+        warn(imported, &row.id, "disconnected_playlist", row.name);
+    }
+    Ok(())
+}
+
+fn read_history(connection: &mut SqliteConnection, imported: &mut CollectionImport) -> Result<()> {
+    let has_lists = table_exists(connection, "djmdHistory")?;
+    let has_entries = table_exists(connection, "djmdSongHistory")?;
+    if !(has_lists && has_entries) {
+        if has_lists || has_entries {
+            warn(
+                imported,
+                "history",
+                "history_unavailable",
+                "The database history tables are incomplete",
+            );
+        }
+        return Ok(());
+    }
+    let histories = sql_query(
+        "SELECT CAST(ID AS TEXT) AS id, coalesce(CAST(ParentID AS TEXT), 'root') AS parent,
+            coalesce(Name, '') AS name, Attribute AS kind
+         FROM djmdHistory WHERE coalesce(rb_local_deleted, 0) = 0 ORDER BY Seq, ID",
+    )
+    .load::<PlaylistRow>(connection)?;
+    if histories.is_empty() {
+        return Ok(());
+    }
+    let mut entries = HashMap::<String, Vec<String>>::new();
+    for row in sql_query(
+        "SELECT CAST(HistoryID AS TEXT) AS playlist_id, CAST(ContentID AS TEXT) AS track_id
+         FROM djmdSongHistory WHERE coalesce(rb_local_deleted, 0) = 0 ORDER BY HistoryID, TrackNo, ID",
+    ).load::<PlaylistEntry>(connection)? {
+        entries.entry(row.playlist_id).or_default().push(row.track_id);
+    }
+    let used_folders: HashSet<_> = imported
+        .playlists
+        .iter()
+        .filter_map(|playlist| playlist.path.first().cloned())
+        .collect();
+    let mut titles = HashSet::new();
+    let folder = unused_history_name("Rekordbox History", &used_folders);
+    let track_ids: HashSet<_> = imported.tracks.iter().map(|(id, _)| id.clone()).collect();
+    for row in histories {
+        let mut plays = entries.remove(&row.id).unwrap_or_default();
+        if row.kind != 0 || row.parent != "root" {
+            warn(
+                imported,
+                &row.id,
+                "unsupported_history_shape",
+                format!("Skipped history folder or nested history: {}", row.name),
+            );
+            continue;
+        }
+        plays.retain(|id| {
+            if track_ids.contains(id) {
+                true
+            } else {
+                warn(
+                    imported,
+                    id,
+                    "unavailable_history_entry",
+                    format!("History {} references an absent track", row.name),
+                );
+                false
+            }
+        });
+        let label = if row.name.trim().is_empty() {
+            "History"
+        } else {
+            &row.name
+        };
+        let name = unused_history_name(label, &titles);
+        titles.insert(name.clone());
+        imported.playlists.push(CollectionPlaylist {
+            path: vec![folder.clone(), name],
+            entry_keys: plays,
+        });
+    }
+    let mut orphaned: Vec<_> = entries.into_keys().collect();
+    orphaned.sort_unstable();
+    for id in orphaned {
+        warn(
+            imported,
+            &id,
+            "unavailable_history_list",
+            "Skipped plays referencing an absent history list",
+        );
+    }
+    Ok(())
+}
+
+fn unused_history_name(name: &str, used: &HashSet<String>) -> String {
+    let mut candidate = name.to_owned();
+    let mut number = 2;
+    while used.contains(&candidate) {
+        candidate = format!("{name} ({number})");
+        number += 1;
+    }
+    candidate
+}
+
+fn warn(imported: &mut CollectionImport, id: &str, kind: &'static str, detail: impl Into<String>) {
+    if imported.warnings.len() < MAX_MIGRATION_WARNINGS {
+        imported.warnings.push(ImportWarning {
+            track_key: id.to_owned(),
+            kind,
+            detail: detail.into(),
+        });
+    } else {
+        imported.omitted_warnings += 1;
+    }
+}

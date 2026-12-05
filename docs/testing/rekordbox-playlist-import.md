@@ -6,7 +6,7 @@
 cargo run --locked --features desktop --bin wavebox
 ```
 
-Choose **Import Rekordbox XML**, open a collection XML, and choose a playlist by its folder and playlist names. The Wavebox catalog lives at `~/Library/Application Support/Wavebox/catalog.sqlite` on macOS. Use **Playlists** to reopen an imported playlist in the deck. Select a track to preview its waveform, then use **Play**, the space bar, or click the waveform to seek. Missing media stays in the track list with its original location available when selected.
+Choose **Import Rekordbox…**, open a collection XML, and choose a playlist by its folder and playlist names. The Wavebox catalog lives at `~/Library/Application Support/Wavebox/catalog.sqlite` on macOS. Use **Playlists** to reopen an imported playlist in the deck. Select a track to preview its waveform, then use **Play**, the space bar, or click the waveform to seek. Missing media stays in the track list with its original location available when selected.
 
 To verify with an isolated catalog, use the same catalog path for the CLI and the deck.
 
@@ -43,3 +43,24 @@ save publishes the file only after writing the complete XML.
 Automated checks parse the XML and import it back into Wavebox,
 including escaped Unicode paths, repeated tracks, and saved
 preparation. Import into the Rekordbox desktop app remains unverified.
+
+## Native database import
+
+Choose **Import Rekordbox…** and select a Rekordbox 6 or 7
+`master.db` file or an unpacked backup folder containing that file.
+Close Rekordbox before opening a current database. The reader rejects
+an outstanding database journal or WAL and opens a verified private
+copy. Reimport applies the same catalog refresh rules as XML.
+
+Supported fields include track titles, artists, albums, genre,
+comments, rating, color, key, cue and loop timing, cue colors, and
+nearby fixed analysis grids. Regular playlists preserve their nested
+paths and entry order. Flat play histories become ordered playlists
+under **Rekordbox History**, including repeated plays. Wavebox reports
+unsupported history folders, unavailable analysis, and playlist rules
+it cannot convert.
+
+The Rekordbox 6 demo fixture imported six tracks and a nested playlist.
+The Rekordbox 7 demo fixture imported 32 tracks and two playlists,
+including ten fixed grids and six marks. Both source databases remained
+byte-identical. Local media paths in those demos require relinking.

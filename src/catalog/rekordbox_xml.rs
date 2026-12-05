@@ -282,6 +282,7 @@ fn import_track(
         color: track
             .attribute("Colour")
             .and_then(super::TrackColor::from_xml),
+        key: None,
         location,
         local_path,
         position_marks: Vec::new(),

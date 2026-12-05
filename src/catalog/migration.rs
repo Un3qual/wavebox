@@ -65,7 +65,27 @@ pub fn import_rekordbox_collection(
     xml_path: &Path,
     catalog_path: &Path,
 ) -> Result<CollectionImportReport> {
-    let imported = read_collection(xml_path)?;
+    write_collection(read_collection(xml_path)?, catalog_path)
+}
+
+/// Import a Rekordbox 6 or 7 master database, or locate it in an unpacked backup folder.
+/// Flat history lists are included under a Rekordbox History folder.
+/// Source files are read-only. Native smart rules, cloud state, empty folders,
+/// and variable grids are outside Wavebox's native migration support.
+pub fn import_rekordbox_database(
+    source: &Path,
+    catalog_path: &Path,
+) -> Result<CollectionImportReport> {
+    write_collection(
+        super::rekordbox_database::read_database(source)?,
+        catalog_path,
+    )
+}
+
+fn write_collection(
+    imported: CollectionImport,
+    catalog_path: &Path,
+) -> Result<CollectionImportReport> {
     let path = checked_catalog_destination(
         catalog_path,
         &imported.source,
