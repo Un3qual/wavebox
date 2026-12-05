@@ -41,6 +41,7 @@ pub(super) enum Icon {
     Loop,
     ExitLoop,
     Load,
+    Copy,
     Import,
     Search,
     Playlist,
@@ -69,6 +70,7 @@ impl Icon {
             Self::Loop => "loop",
             Self::ExitLoop => "exit-loop",
             Self::Load => "load",
+            Self::Copy => "copy",
             Self::Import => "import",
             Self::Search => "search",
             Self::Playlist => "playlist",
@@ -111,6 +113,9 @@ impl AssetSource for Icons {
             }
             "exit-loop" => r#"<path d="M12 4H5v16h7m3-12 4 4-4 4m-6-4h10"/>"#,
             "load" => r#"<path d="M12 3v12m-4-4 4 4 4-4M5 16v4h14v-4"/>"#,
+            "copy" => {
+                r#"<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 5a1 1 0 0 0-1-1H6a2 2 0 0 0-2 2v9a1 1 0 0 0 1 1"/>"#
+            }
             "import" => r#"<path d="M3 7V5h6l2 2h10v13H3V7m9 3v7m-3-3 3 3 3-3"/>"#,
             "search" => r#"<circle cx="10.5" cy="10.5" r="5.5"/><path d="m15 15 4.5 4.5"/>"#,
             "playlist" => r#"<path d="M4 6h15M4 12h15M4 18h8"/>"#,

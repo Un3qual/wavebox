@@ -5,6 +5,7 @@ mod beats;
 mod crossfader;
 mod cue;
 mod decks;
+mod doubles;
 mod dual_player;
 mod filter;
 mod marks;
@@ -1353,6 +1354,7 @@ impl PreviewDeck {
                             channel.loaded.is_some() && channel.load.is_none(),
                             cx,
                         ))
+                        .child(self.instant_doubles_button(side, cx))
                         .child(div().min_w_0().truncate().text_xs().child(title.to_owned()))
                 }),
         )
@@ -1751,6 +1753,7 @@ impl PreviewDeck {
                             ),
                     )
                     .child(self.deck_cue_button(side, can_play, cx))
+                    .child(self.instant_doubles_button(side, cx))
                     .child(
                         icon_button("start-deck", Icon::Start, "Go to start")
                             .w_7()

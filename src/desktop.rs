@@ -16,6 +16,7 @@ mod smart_rules;
 mod style;
 mod text_field;
 mod track_analysis;
+mod wave_colors;
 mod wave_pointer;
 mod waveform;
 
@@ -40,6 +41,7 @@ use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
+use wave_colors::WaveColors;
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
 use waveform::{WaveRange, Waveform, paint_columns};
 
@@ -537,6 +539,7 @@ struct PreviewDeck {
     transport: Transport,
     wave_pointer: Option<WavePointer>,
     preview_wave: WaveRange,
+    wave_colors: WaveColors,
     output: AudioOutput,
     audio_settings: audio_settings::AudioSettings,
     performance: Performance,
@@ -594,6 +597,7 @@ impl PreviewDeck {
             transport: Transport::default(),
             wave_pointer: None,
             preview_wave: WaveRange::default(),
+            wave_colors: WaveColors::default(),
             output,
             audio_settings,
             performance,
@@ -923,6 +927,7 @@ impl PreviewDeck {
         track.artwork = self.request_track_artwork(track.id, cx);
         self.clear_wave(WaveDeck::Preview);
         self.preview_wave = WaveRange::default();
+        self.wave_colors.reset_track();
         self.transport.reset();
         if let Some(preparation) = &preparation {
             self.transport
@@ -939,6 +944,7 @@ impl PreviewDeck {
         });
         self.error = None;
         self.reset_editor(notice, cx);
+        self.prepare_wave_colors(cx);
     }
 
     fn waveform(
@@ -952,6 +958,7 @@ impl PreviewDeck {
         let waveform = loaded.audio.waveform.clone();
         let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
         let preparation = loaded.preparation.clone();
+        let appearance = self.wave_colors.appearance();
         div()
             .flex_1()
             .min_h(px(98.0))
@@ -969,7 +976,7 @@ impl PreviewDeck {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_waveform(bounds, &waveform, range, played, window);
+                        paint_waveform(bounds, &waveform, range, played, &appearance, window);
                         if let Some(preparation) = preparation.as_deref() {
                             paint_preparation(bounds, preparation, duration_us, range, window);
                         }
@@ -1099,6 +1106,7 @@ impl PreviewDeck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
                 )
             })
+            .child(self.wave_color_button(cx))
             .child(
                 icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
                     .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
@@ -2040,11 +2048,11 @@ fn paint_waveform(
     waveform: &Waveform,
     range: WaveRange,
     played: f64,
+    appearance: &wave_colors::Appearance,
     window: &mut Window,
 ) {
     let width = bounds.size.width;
     let height = bounds.size.height;
-    let mid = bounds.origin.y + height / 2.0;
     for index in 1..8 {
         let x = bounds.left() + width * (index as f32 / 8.0);
         window.paint_quad(fill(
@@ -2052,22 +2060,8 @@ fn paint_waveform(
             rgb(LINE),
         ));
     }
-    window.paint_quad(fill(
-        Bounds::new(point(bounds.origin.x, mid), size(width, px(1.0))),
-        rgb(LINE),
-    ));
-
     let played = range.screen_fraction(played).clamp(0.0, 1.0) as f32;
-    paint_columns(
-        window,
-        bounds,
-        waveform,
-        range,
-        range.span == 1.0,
-        |fraction| {
-            if fraction < played { ACCENT } else { 0x858589 }
-        },
-    );
+    appearance.paint(window, bounds, waveform, range, played);
 
     let playhead = bounds.left() + (width * played).min(width - px(1.0));
     window.paint_quad(fill(

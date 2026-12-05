@@ -180,7 +180,7 @@ impl Waveform {
             .fold(0.0, f32::max)
     }
 
-    fn peak(&self, left: f64, right: f64) -> f32 {
+    pub(super) fn peak(&self, left: f64, right: f64) -> f32 {
         if right <= 0.0 || left >= 1.0 || right <= left {
             return 0.0;
         }

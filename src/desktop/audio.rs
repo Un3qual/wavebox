@@ -25,7 +25,7 @@ use std::{
     num::NonZeroU32,
     path::Path,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -67,6 +67,7 @@ type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub(super) const MAX_KEY_SHIFT: i8 = 6;
 
+#[derive(Clone)]
 pub(super) struct PreviewAudio {
     samples: Arc<[f32]>,
     attacks: Arc<[usize]>,
@@ -119,6 +120,19 @@ impl PreviewAudio {
             sample_rate,
             waveform,
         }
+    }
+
+    #[cfg(test)]
+    pub fn shares_pcm(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.samples, &other.samples)
+    }
+
+    pub(super) fn waveform_input(&self) -> (Arc<[f32]>, usize, u32) {
+        (
+            self.samples.clone(),
+            usize::from(self.channels.get()),
+            self.sample_rate.get(),
+        )
     }
 
     pub fn auto_gain(&self) -> f32 {
@@ -184,6 +198,7 @@ impl PreviewAudio {
             beat_follower: BeatFollower::default(),
             key_lock: KeyLock::new(self.sample_rate.get(), self.attacks.clone()),
             key_read: None,
+            double_source: None,
         }
     }
 }
@@ -250,6 +265,7 @@ struct PlaybackControl {
     seek_epoch: AtomicUsize,
     speed: AtomicU32,
     follow_speed: AtomicU32,
+    corrected_speed: AtomicU32,
     key_lock: AtomicBool,
     pitch_ratio: AtomicU32,
     sync_inbox: SyncInbox,
@@ -271,6 +287,7 @@ impl PlaybackControl {
             seek_epoch: AtomicUsize::new(0),
             speed: AtomicU32::new(speed.to_bits()),
             follow_speed: AtomicU32::new(0),
+            corrected_speed: AtomicU32::new(0),
             key_lock: AtomicBool::new(false),
             pitch_ratio: AtomicU32::new(0),
             sync_inbox: SyncInbox::default(),
@@ -285,10 +302,14 @@ impl PlaybackControl {
     }
 
     fn frame(&self) -> usize {
+        self.position() as usize
+    }
+
+    fn position(&self) -> f64 {
         let command = self.command.load(Ordering::Relaxed);
         match command & COMMAND_MASK {
-            RESUME | PARK | SEEK => command >> 3,
-            _ => self.phase() as usize,
+            RESUME | PARK | SEEK => (command >> 3) as f64,
+            _ => self.phase(),
         }
     }
 
@@ -439,6 +460,7 @@ struct PlaybackSource {
     beat_follower: BeatFollower,
     key_lock: KeyLock,
     key_read: Option<StretchRead>,
+    double_source: Option<Weak<PlaybackControl>>,
 }
 
 struct Fade {
@@ -769,6 +791,20 @@ impl Iterator for PlaybackSource {
     fn next(&mut self) -> Option<Self::Item> {
         // Latch the command at the start of each interleaved frame.
         if self.channel == 0 {
+            // Match the source once, when this deck first enters the mixer.
+            if let Some(source) = self
+                .double_source
+                .take()
+                .and_then(|source| source.upgrade())
+            {
+                let command = source.command.load(Ordering::Acquire) & COMMAND_MASK;
+                let phase = source.position();
+                if !matches!(command, PARK | STOP)
+                    && (self.repeat.unwrap_or(0) as f64..self.end as f64).contains(&phase)
+                {
+                    self.phase = phase;
+                }
+            }
             let revision = self.control.loop_revision.load(Ordering::Acquire);
             let command = self.control.command.load(Ordering::Acquire);
             // A replacement publishes its range before resetting the exit.
@@ -1288,6 +1324,16 @@ struct WaveDrag {
     dirty: bool,
 }
 
+pub(super) struct DoublePlayback {
+    phase: f64,
+    leader: Option<Weak<PlaybackControl>>,
+    pub speed: f32,
+    key_lock: bool,
+    key_shift: Option<i8>,
+    reverse: bool,
+    loop_frames: Option<LoopFrames>,
+}
+
 pub(super) struct Transport {
     playback: Option<(Player, Arc<PlaybackControl>)>,
     anchor: usize,
@@ -1518,6 +1564,58 @@ impl Transport {
             .map_or(self.anchor, |(_, control)| control.frame())
     }
 
+    pub fn can_double(&self) -> bool {
+        self.wave.is_none()
+    }
+
+    pub fn double_snapshot(&self, frames: usize) -> DoublePlayback {
+        let phase = self
+            .playback
+            .as_ref()
+            .map_or(self.anchor as f64, |(_, control)| control.position());
+        let leader = self
+            .playback
+            .as_ref()
+            .filter(|_| self.is_playing() && (0.0..frames as f64).contains(&phase))
+            .map(|(_, control)| control);
+        let corrected_speed = leader
+            .filter(|_| self.is_synced())
+            .map(|control| f32::from_bits(control.corrected_speed.load(Ordering::Relaxed)))
+            .filter(|speed| *speed > 0.0);
+        DoublePlayback {
+            phase,
+            leader: leader.map(Arc::downgrade),
+            speed: corrected_speed.unwrap_or(self.speed),
+            key_lock: self.key_lock,
+            key_shift: self.key_shift,
+            reverse: self.reverse,
+            loop_frames: self.loop_frames(),
+        }
+    }
+
+    pub fn load_double(
+        &mut self,
+        playback: DoublePlayback,
+        audio: &PreviewAudio,
+        output: &mut AudioOutput,
+    ) -> AudioResult<()> {
+        self.stop_at(playback.phase as usize);
+        self.remember_loop(playback.loop_frames);
+        self.set_reverse(playback.reverse);
+        self.set_key_lock(playback.key_lock);
+        self.set_key_shift(playback.key_shift);
+        self.set_beat_sync(None, playback.speed);
+        if let Some(leader) = playback.leader {
+            let destination = output.transport_output(self.side, self.cue.as_ref())?;
+            let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
+            control
+                .phase
+                .store(playback.phase.to_bits(), Ordering::Relaxed);
+            self.start_player_with(destination, audio, control, Some(leader));
+        }
+        Ok(())
+    }
+
     pub fn can_slice(&self) -> bool {
         self.is_playing()
             && !self.reverse
@@ -1584,7 +1682,7 @@ impl Transport {
             self.stop_at(self.frame());
             let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
             control.move_to(motion, frame);
-            self.start_player_with(output, audio, control);
+            self.start_player_with(output, audio, control, None);
         }
         self.wave = Some(WaveDrag {
             frame,
@@ -1919,6 +2017,7 @@ impl Transport {
         }
         self.set_speed(speed);
         if let Some((_, control)) = &self.playback {
+            control.corrected_speed.store(0, Ordering::Relaxed);
             control.sync_inbox.send(link.clone());
         }
         self.beat_link = link;
@@ -2028,7 +2127,7 @@ impl Transport {
 
     fn start_player<'a>(&mut self, output: impl Into<TransportOutput<'a>>, audio: &PreviewAudio) {
         let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
-        self.start_player_with(output.into(), audio, control);
+        self.start_player_with(output.into(), audio, control, None);
     }
 
     fn start_player_with(
@@ -2036,6 +2135,7 @@ impl Transport {
         output: TransportOutput<'_>,
         audio: &PreviewAudio,
         control: Arc<PlaybackControl>,
+        double_source: Option<Weak<PlaybackControl>>,
     ) {
         let (player, source) = Player::new();
         control.set_key_lock(self.key_lock);
@@ -2048,6 +2148,10 @@ impl Transport {
             control.sync_inbox.send(Some(link.clone()));
         }
         let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
+        if double_source.is_some() {
+            playback.phase = control.position();
+            playback.double_source = double_source;
+        }
         playback.censor_regions = self.censor_regions.clone();
         playback.processor = self.tone.as_ref().map(|tone| {
             DeckProcessor::new(

@@ -272,6 +272,10 @@ impl BeatFollower {
             control
                 .follow_speed
                 .store((nominal as f32).to_bits(), Ordering::Relaxed);
+            control.corrected_speed.store(
+                (follower.speed.unwrap_or_default() as f32).to_bits(),
+                Ordering::Relaxed,
+            );
             if target.is_some() {
                 self.frames_until_update = 0;
             }
@@ -279,6 +283,9 @@ impl BeatFollower {
         } else {
             let nominal = f32::from_bits(control.follow_speed.load(Ordering::Relaxed)).abs();
             follower.speed = (nominal > 0.0).then_some(f64::from(nominal));
+            control
+                .corrected_speed
+                .store(nominal.to_bits(), Ordering::Relaxed);
             None
         }
     }
