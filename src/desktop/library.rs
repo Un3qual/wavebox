@@ -425,7 +425,52 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    fn sidebar_frame() -> gpui::Div {
+        div()
+            .w(px(184.0))
+            .flex_none()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .bg(gpui::rgba(0x131315c4))
+            .border_r_1()
+            .border_color(rgb(LINE))
+    }
+
     pub(super) fn library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.library.usb_options && !self.performance.active && self.library.import.is_none() {
+            return Self::sidebar_frame()
+                .child(
+                    div()
+                        .h(px(41.0))
+                        .flex_none()
+                        .px_3()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(super::icon(super::Icon::Disc, MUTED))
+                        .child(div().flex_1().child("Devices"))
+                        .child(
+                            super::header_button("close-devices", "Back")
+                                .h_7()
+                                .px_1()
+                                .on_click(
+                                    cx.listener(|deck, _, _, cx| deck.toggle_usb_options(cx)),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("usb-devices-workspace")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .child(self.usb_options(cx)),
+                )
+                .child(self.link_discovery_panel(cx));
+        }
         let playlist_query = self
             .library
             .playlist_search
@@ -621,15 +666,7 @@ impl PreviewDeck {
             "Playlists"
         };
 
-        div()
-            .w(px(184.0))
-            .flex_none()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .bg(gpui::rgba(0x131315c4))
-            .border_r_1()
-            .border_color(rgb(LINE))
+        Self::sidebar_frame()
             .child(
                 div()
                     .h(px(41.0))
@@ -715,32 +752,21 @@ impl PreviewDeck {
             .when(
                 !self.performance.active && self.library.import.is_none(),
                 |sidebar| {
-                    sidebar
-                        .child(
-                            div().px_2().child(
-                                super::icon_label("devices", super::Icon::Disc, "Devices")
-                                    .w_full()
-                                    .px_1()
-                                    .h_7()
-                                    .text_xs()
-                                    .when(self.library.usb_options, |button| {
-                                        button.bg(rgb(super::SELECTED))
-                                    })
-                                    .on_click(cx.listener(|deck, _, _, cx| {
-                                        if !deck.library.busy {
-                                            if !deck.library.usb_options {
-                                                deck.library.usb_sync_mode = true;
-                                            }
-                                            deck.toggle_usb_options(cx);
-                                        }
-                                    })),
-                            ),
-                        )
-                        .when(self.library.usb_options, |sidebar| {
-                            sidebar
-                                .child(self.usb_options(cx))
-                                .child(self.link_discovery_panel(cx))
-                        })
+                    sidebar.child(
+                        div().px_2().child(
+                            super::icon_label("devices", super::Icon::Disc, "Devices")
+                                .w_full()
+                                .px_1()
+                                .h_7()
+                                .text_xs()
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    if !deck.library.busy {
+                                        deck.library.usb_sync_mode = true;
+                                        deck.toggle_usb_options(cx);
+                                    }
+                                })),
+                        ),
+                    )
                 },
             )
             .when(show_search && !self.performance.active, |sidebar| {

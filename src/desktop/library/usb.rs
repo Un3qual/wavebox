@@ -224,18 +224,15 @@ impl PreviewDeck {
 
     fn usb_selection(&self) -> Vec<CatalogExportSelection> {
         self.library
-            .usb_selected
+            .playlists
             .iter()
-            .copied()
-            .map(CatalogExportSelection::Playlist)
+            .filter(|playlist| self.library.usb_selected.contains(&playlist.id))
+            .map(|playlist| CatalogExportSelection::Playlist(playlist.id))
             .collect()
     }
 
     pub(super) fn usb_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let panel = div()
-            .id("usb-devices-workspace")
-            .max_h(px(360.0))
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_1()
