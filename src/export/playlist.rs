@@ -29,8 +29,8 @@ use symphonia::{
 use crate::{CatalogTrack, MarkKind, TrackPreparation, catalog::export_snapshot};
 
 use super::{
-    CatalogExportSelection, LibraryPlaylist, LibraryTrack, track_analysis_path,
-    write_device_libraries, write_fresh_export,
+    CatalogExportSelection, LibraryPlaylist, LibraryTrack, UsbMySettingsProfile,
+    track_analysis_path, write_device_libraries, write_fresh_export,
 };
 
 mod sync;
@@ -76,7 +76,7 @@ pub fn export_catalog_playlist(
         &[CatalogExportSelection::Playlist(playlist_id)],
         false,
     )?;
-    export_tree(tree, output_parent, hfs_plus)
+    export_tree(tree, output_parent, hfs_plus, None)
 }
 
 /// Build a transfer-ready package for the selected playlist trees.
@@ -87,10 +87,27 @@ pub fn export_catalog_tree(
     hfs_plus: bool,
 ) -> Result<PathBuf> {
     let tree = ExportTree::load(catalog, selection, true)?;
-    export_tree(tree, output_parent, hfs_plus)
+    export_tree(tree, output_parent, hfs_plus, None)
 }
 
-fn export_tree(tree: ExportTree, output_parent: &Path, hfs_plus: bool) -> Result<PathBuf> {
+/// Include a validated My Settings profile alongside the two libraries in a fresh transfer package.
+pub fn export_catalog_tree_with_settings(
+    catalog: &Path,
+    selection: &[CatalogExportSelection],
+    output_parent: &Path,
+    hfs_plus: bool,
+    settings: &UsbMySettingsProfile,
+) -> Result<PathBuf> {
+    let tree = ExportTree::load(catalog, selection, true)?;
+    export_tree(tree, output_parent, hfs_plus, Some(settings))
+}
+
+fn export_tree(
+    tree: ExportTree,
+    output_parent: &Path,
+    hfs_plus: bool,
+    settings: Option<&UsbMySettingsProfile>,
+) -> Result<PathBuf> {
     let library_dir = if hfs_plus { ".PIONEER" } else { "PIONEER" };
     write_fresh_export(output_parent, |root| {
         let mut layout = Layout::default();
@@ -99,7 +116,11 @@ fn export_tree(tree: ExportTree, output_parent: &Path, hfs_plus: bool) -> Result
             let path = copy_audio(root, source, &mut layout, &mut audio_paths)?;
             let file = root.join(transfer_path(&path)?);
             Ok((path, file))
-        })
+        })?;
+        if let Some(settings) = settings {
+            settings.stage(&root.join(library_dir))?;
+        }
+        Ok(())
     })
     .map_err(|error| io::Error::other(error.to_string()).into())
 }
@@ -267,6 +288,7 @@ impl ExportTree {
                         && left.track.album == right.track.album
                         && left.track.genre == right.track.genre
                         && left.track.rating == right.track.rating
+                        && left.track.colour == right.track.colour
                         && left.track.comments == right.track.comments
                         && left.preparation == right.preparation
                 })
@@ -321,6 +343,7 @@ impl SourceTrack {
                     "{label}: unsupported audio extension {extension:?}"
                 ))
             })?;
+        let colour = row.color().map(crate::TrackColor::device_rgb);
         let track = Track {
             name: title
                 .unwrap_or_else(|| {
@@ -334,6 +357,7 @@ impl SourceTrack {
             genre: row.genre.unwrap_or_default(),
             comments: row.comment.unwrap_or_default(),
             rating: u32::try_from(row.rating.unwrap_or_default())?.min(5) * 51,
+            colour,
             location: path
                 .to_str()
                 .ok_or("Audio filename must be UTF-8")?
@@ -373,6 +397,11 @@ impl SourceTrack {
         row.title.clone_from(&self.track.name);
         row.comment.clone_from(&self.track.comments);
         row.rating = self.track.stars();
+        row.color_id = self
+            .track
+            .colour
+            .and_then(crate::TrackColor::from_device_rgb)
+            .map_or(0, crate::TrackColor::device_id);
         LibraryTrack {
             master_id: self.id,
             artist: (!self.track.artist.is_empty()).then(|| self.track.artist.clone()),

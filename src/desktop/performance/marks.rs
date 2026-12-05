@@ -113,6 +113,7 @@ impl PreviewDeck {
         if !self.performance.active || self.performance.channels[side as usize].load.is_some() {
             return;
         }
+        self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
@@ -166,6 +167,7 @@ impl PreviewDeck {
             }
             HotPad::Assigned(mark) => mark,
         };
+        self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         if let Some(loaded) = &channel.loaded {

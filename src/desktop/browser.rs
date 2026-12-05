@@ -175,6 +175,8 @@ impl Browser {
                     bpm: track.bpm,
                     key: track.key,
                     date_added: track.date_added.as_deref(),
+                    my_tags: &track.my_tags,
+                    color: track.color,
                 };
                 if smart
                     .as_ref()

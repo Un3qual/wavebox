@@ -1,3 +1,4 @@
+mod automix;
 mod beats;
 mod filter;
 mod marks;
@@ -171,6 +172,7 @@ pub(super) struct Performance {
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
     rehearsal: rehearsal::Rehearsal,
+    automix: automix::Automix,
     sampler: sampler::Sampler,
 }
 
@@ -189,6 +191,7 @@ impl Default for Performance {
             bending: None,
             output_error: None,
             rehearsal: rehearsal::Rehearsal::default(),
+            automix: automix::Automix::default(),
             sampler: sampler::Sampler::default(),
         };
         performance.update_volumes();
@@ -213,6 +216,7 @@ impl Performance {
     }
 
     pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
+        self.handoff_automix();
         self.cancel_rehearsal();
         let channel = &mut self.channels[side as usize];
         Some(WaveDeckAudio {
@@ -276,6 +280,7 @@ impl Performance {
     }
 
     pub fn park(&mut self) {
+        self.stop_automix();
         self.cancel_rehearsal();
         self.sampler.park();
         self.cancel_interaction();
@@ -466,7 +471,10 @@ impl Performance {
         let value = value.clamp(0.0, 1.0);
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
-            Fader::Crossfader => self.crossfader = value,
+            Fader::Crossfader => {
+                self.handoff_automix();
+                self.crossfader = value;
+            }
             Fader::Sampler => return self.sampler.set_level(value),
             Fader::EffectMix => {
                 for channel in &self.channels {
@@ -551,6 +559,7 @@ impl PreviewDeck {
         track: Option<TrackRow>,
         cx: &mut Context<Self>,
     ) {
+        self.performance.handoff_automix();
         self.load_performance_track_at(side, track, None, cx);
     }
 
@@ -674,6 +683,7 @@ impl PreviewDeck {
         point: CueBankPoint,
         cx: &mut Context<Self>,
     ) {
+        self.performance.handoff_automix();
         let side = self.performance.target;
         let channel = &mut self.performance.channels[side as usize];
         if channel.load.is_some() {
@@ -735,6 +745,7 @@ impl PreviewDeck {
         if !self.performance.active {
             return;
         }
+        self.performance.handoff_automix();
         self.performance.target = side;
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
@@ -784,6 +795,7 @@ impl PreviewDeck {
         if !self.performance.active {
             return;
         }
+        self.performance.handoff_automix();
         self.performance.target = side;
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
@@ -854,6 +866,9 @@ impl PreviewDeck {
                     ),
             )
             .child(self.cue_bank_toggle(cx))
+            .when(self.performance.active, |bar| {
+                bar.child(self.render_automix_button(cx))
+            })
             .child(drag_region(
                 div()
                     .flex_1()
@@ -892,6 +907,7 @@ impl PreviewDeck {
                     .child(self.render_mixer(cx))
                     .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
             )
+            .child(self.render_automix_status())
             .child(self.render_rehearsal(cx))
             .when(self.performance.sampler.open, |panel| {
                 panel.child(self.render_sampler(cx))

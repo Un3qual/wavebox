@@ -8,6 +8,7 @@ mod harmonic;
 mod m3u;
 mod metadata;
 mod migration;
+mod my_tags;
 mod native;
 mod preparation;
 #[cfg(any(feature = "desktop", test))]
@@ -17,6 +18,7 @@ mod rekordbox_xml;
 pub(crate) mod sampler;
 mod smart;
 mod sqlite;
+mod track_color;
 
 use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
@@ -47,6 +49,7 @@ struct ImportedTrack {
     genre: Option<String>,
     comment: Option<String>,
     rating: Option<u8>,
+    color: Option<TrackColor>,
     location: String,
     local_path: Option<PathBuf>,
     position_marks: Vec<PositionMark>,
@@ -71,11 +74,13 @@ impl MarkKind {
 
 pub(crate) const HOT_CUE_COUNT: usize = 8;
 
-pub use backup::copy_catalog;
+pub use backup::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 pub use cue_bank::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
 };
 pub use cue_color::CueColor;
+pub use my_tags::MyTagEdit;
+pub use track_color::TrackColor;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct PositionMark {

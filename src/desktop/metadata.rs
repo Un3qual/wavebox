@@ -1,8 +1,10 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{Context, Entity, IntoElement, ScrollStrategy, Window, div, prelude::*, px, rgb};
 
-use crate::{TrackMetadataEdit, catalog::catalog_metadata_rows, edit_catalog_metadata};
+use crate::{
+    MyTagEdit, TrackColor, TrackMetadataEdit, catalog::catalog_metadata_rows, edit_catalog_metadata,
+};
 
 use super::{
     LINE, MUTED, PreviewDeck, SELECTED, TextField, TrackId, TrackRow, WARNING, header_button,
@@ -26,10 +28,21 @@ const TOGGLE_IDS: [&str; 6] = [
     "edit-rating",
 ];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagAction {
+    Assign,
+    Remove,
+}
+
 pub(super) struct MetadataEditor {
     fields: [Entity<TextField>; 6],
     values: [Option<String>; 6],
     enabled: [bool; 6],
+    tag: Entity<TextField>,
+    tag_action: Option<TagAction>,
+    tags: BTreeMap<String, usize>,
+    common_color: Option<Option<TrackColor>>,
+    color: Option<Option<TrackColor>>,
     ids: Vec<i64>,
     saving: bool,
     error: Option<String>,
@@ -43,6 +56,11 @@ impl MetadataEditor {
             }),
             values: Default::default(),
             enabled: [false; 6],
+            tag: cx.new(|cx| TextField::new("metadata-my-tag", "TrackMetadata", "Tag name", cx)),
+            tag_action: None,
+            tags: BTreeMap::new(),
+            common_color: None,
+            color: None,
             ids: Vec::new(),
             saving: false,
             error: None,
@@ -60,7 +78,9 @@ impl MetadataEditor {
     }
 
     fn edit(&self, cx: &Context<PreviewDeck>) -> Result<TrackMetadataEdit, &'static str> {
-        if self.fields.iter().any(|field| field.read(cx).composing()) {
+        if self.fields.iter().any(|field| field.read(cx).composing())
+            || self.tag.read(cx).composing()
+        {
             return Err("Finish text composition before saving");
         }
         let text = |index: usize| {
@@ -78,6 +98,19 @@ impl MetadataEditor {
                     .ok_or("Enter a rating from 0 to 5 stars")
             })
             .transpose()?;
+        let my_tag = self
+            .tag_action
+            .map(|action| {
+                let name = self.tag.read(cx).text.trim();
+                if name.is_empty() {
+                    return Err("Enter a My Tag name");
+                }
+                Ok(match action {
+                    TagAction::Assign => MyTagEdit::Assign(name.to_owned()),
+                    TagAction::Remove => MyTagEdit::Remove(name.to_owned()),
+                })
+            })
+            .transpose()?;
         Ok(TrackMetadataEdit {
             title: text(0),
             artist: text(1),
@@ -85,6 +118,8 @@ impl MetadataEditor {
             genre: text(3),
             comment: text(4),
             rating,
+            color: self.color,
+            my_tag,
         })
     }
 }
@@ -110,6 +145,8 @@ impl TrackRow {
         self.genre.clone_from(&track.genre);
         self.comment.clone_from(&track.comment);
         self.rating = track.rating;
+        self.color = track.color;
+        self.my_tags.clone_from(&track.my_tags);
     }
 }
 
@@ -138,6 +175,8 @@ impl PreviewDeck {
         };
         let mut ids = BTreeSet::from([first]);
         let mut values = track.metadata_values().map(Some);
+        let mut common_color = Some(track.color);
+        let mut tags: BTreeMap<_, _> = track.my_tags.iter().cloned().map(|tag| (tag, 1)).collect();
         for (id, track) in tracks {
             if ids.insert(id) {
                 for (common, value) in values.iter_mut().zip(track.metadata_values()) {
@@ -145,11 +184,24 @@ impl PreviewDeck {
                         *common = None;
                     }
                 }
+                if common_color != Some(track.color) {
+                    common_color = None;
+                }
+                for tag in &track.my_tags {
+                    *tags.entry(tag.clone()).or_default() += 1;
+                }
             }
         }
         self.metadata.ids = ids.into_iter().collect();
         self.metadata.values = values;
         self.metadata.enabled = [false; 6];
+        self.metadata.tags = tags;
+        self.metadata.tag_action = None;
+        self.metadata
+            .tag
+            .update(cx, |input, cx| input.set_text(String::new(), cx));
+        self.metadata.common_color = common_color;
+        self.metadata.color = None;
         self.metadata.error = None;
         cx.notify();
     }
@@ -257,7 +309,10 @@ impl PreviewDeck {
         } else {
             "Save Metadata"
         };
-        let enabled = editor.enabled.iter().any(|enabled| *enabled) && !editor.saving;
+        let enabled = (editor.enabled.iter().any(|enabled| *enabled)
+            || editor.tag_action.is_some()
+            || editor.color.is_some())
+            && !editor.saving;
         div()
             .flex_none()
             .flex()
@@ -351,6 +406,7 @@ impl PreviewDeck {
                             })
                     }))
             }))
+            .child(self.classification_controls(cx))
             .when_some(editor.error.as_ref(), |panel, error| {
                 panel.child(
                     div()
@@ -359,5 +415,136 @@ impl PreviewDeck {
                         .child(error.clone()),
                 )
             })
+    }
+
+    fn classification_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let editor = &self.metadata;
+        let current_color = match editor.common_color {
+            Some(Some(color)) => color.name(),
+            Some(None) => "Uncolored",
+            None => "Mixed",
+        };
+        let color_ids = [
+            "track-pink",
+            "track-red",
+            "track-orange",
+            "track-yellow",
+            "track-green",
+            "track-aqua",
+            "track-blue",
+            "track-purple",
+        ];
+        let tags = editor
+            .tags
+            .iter()
+            .map(|(tag, count)| {
+                if *count == editor.ids.len() {
+                    tag.clone()
+                } else {
+                    format!("{tag} ({count})")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" · ");
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_1()
+                    .text_xs()
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child(format!("Color · {current_color}")),
+                    )
+                    .children(
+                        [
+                            ("track-color-keep", "Keep", None),
+                            ("track-color-clear", "Clear", Some(None)),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, choice)| {
+                            header_button(id, label)
+                                .h_6()
+                                .px_2()
+                                .when(editor.color == choice, |button| button.bg(rgb(SELECTED)))
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    if !deck.metadata.saving {
+                                        deck.metadata.color = choice;
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    )
+                    .children(
+                        TrackColor::PALETTE
+                            .into_iter()
+                            .zip(color_ids)
+                            .map(|(color, id)| {
+                                header_button(id, color.name())
+                                    .h_6()
+                                    .px_2()
+                                    .text_color(rgb(color.display_rgb()))
+                                    .when(editor.color == Some(Some(color)), |button| {
+                                        button.bg(rgb(SELECTED))
+                                    })
+                                    .on_click(cx.listener(move |deck, _, _, cx| {
+                                        if !deck.metadata.saving {
+                                            deck.metadata.color = Some(Some(color));
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_xs()
+                    .child(div().text_color(rgb(MUTED)).child("My Tag"))
+                    .child(div().w(px(128.0)).child(editor.tag.clone()))
+                    .children(
+                        [
+                            ("assign-my-tag", "Assign", TagAction::Assign),
+                            ("remove-my-tag", "Remove", TagAction::Remove),
+                        ]
+                        .into_iter()
+                        .map(|(id, label, action)| {
+                            header_button(id, label)
+                                .h_6()
+                                .px_2()
+                                .when(editor.tag_action == Some(action), |button| {
+                                    button.bg(rgb(SELECTED))
+                                })
+                                .on_click(cx.listener(move |deck, _, window, cx| {
+                                    if !deck.metadata.saving {
+                                        let active = deck.metadata.tag_action != Some(action);
+                                        deck.metadata.tag_action = active.then_some(action);
+                                        if active {
+                                            deck.metadata.tag.read(cx).focus.focus(window);
+                                        }
+                                        cx.notify();
+                                    }
+                                }))
+                        }),
+                    )
+                    .when(!tags.is_empty(), |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(rgb(MUTED))
+                                .child(tags),
+                        )
+                    }),
+            )
     }
 }

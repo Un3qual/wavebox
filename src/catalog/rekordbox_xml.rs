@@ -279,6 +279,9 @@ fn import_track(
             .and_then(|rating| rating.parse::<u8>().ok())
             .filter(|rating| rating % 51 == 0)
             .map(|rating| rating / 51),
+        color: track
+            .attribute("Colour")
+            .and_then(super::TrackColor::from_xml),
         location,
         local_path,
         position_marks: Vec::new(),

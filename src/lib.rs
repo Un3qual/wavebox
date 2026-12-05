@@ -5,7 +5,6 @@ mod export;
 mod fixture;
 mod harmonic;
 
-pub use catalog::copy_catalog;
 pub use catalog::{
     CatalogDuplicateReview, DuplicateGroup, DuplicateMergeReport, DuplicateTrack,
     catalog_duplicate_tracks, merge_catalog_duplicates,
@@ -24,6 +23,7 @@ pub use catalog::{
 pub use catalog::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
 };
+pub use catalog::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};
 pub use export::{
@@ -38,7 +38,7 @@ pub use catalog::{
     M3uExportReport, M3uImportReport, M3uIssue, M3uIssueKind, export_m3u_playlist,
     import_m3u_playlist,
 };
-pub use catalog::{TrackMetadataEdit, edit_catalog_metadata};
+pub use catalog::{MyTagEdit, TrackColor, TrackMetadataEdit, edit_catalog_metadata};
 pub use harmonic::{MusicalKey, detect_audio_key};
 
 pub use catalog::{
@@ -56,6 +56,7 @@ pub use catalog::{
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};
+pub use export::{UsbMySettingsProfile, export_catalog_tree_with_settings};
 
 pub use catalog::{
     SmartCondition, SmartField, SmartMatchMode, SmartOperator, SmartPlaylistRules,

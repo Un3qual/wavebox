@@ -6,12 +6,14 @@ use super::{
     ACCENT, LINE, MUTED, PreviewDeck, SELECTED, TextField, header_button, show_filter_error,
 };
 
-const FIELDS: [SmartField; 10] = [
+const FIELDS: [SmartField; 12] = [
     SmartField::Title,
     SmartField::Artist,
     SmartField::Album,
     SmartField::Genre,
     SmartField::Comment,
+    SmartField::MyTag,
+    SmartField::Color,
     SmartField::Bpm,
     SmartField::Rating,
     SmartField::Key,
@@ -406,6 +408,8 @@ fn field_label(field: SmartField) -> &'static str {
         SmartField::Album => "Album",
         SmartField::Genre => "Genre",
         SmartField::Comment => "Comments",
+        SmartField::MyTag => "My Tag",
+        SmartField::Color => "Color",
         SmartField::Bpm => "BPM",
         SmartField::Rating => "Rating",
         SmartField::Key => "Key",

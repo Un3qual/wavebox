@@ -11,6 +11,7 @@ use super::{
     ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
     duplicates::{active_tracks_filter, check_duplicate_source},
     invalid,
+    my_tags::MyTagNames,
     preparation::{analysis_lock_table_exists, save_source_cue_colors},
     smart::{parse_rules, read_rules, rules_table_exists},
 };
@@ -152,6 +153,10 @@ pub struct CatalogTrack {
     pub comment: Option<String>,
     #[diesel(sql_type = Nullable<Integer>)]
     pub rating: Option<i32>,
+    #[diesel(sql_type = Nullable<Integer>)]
+    color_id: Option<i32>,
+    #[diesel(sql_type = Text)]
+    my_tags: MyTagNames,
     #[diesel(sql_type = Text)]
     pub location: String,
     #[diesel(sql_type = Nullable<Text>)]
@@ -165,6 +170,16 @@ pub struct CatalogTrack {
     /// The UTC day this track first entered Wavebox, when known.
     #[diesel(sql_type = Nullable<Text>)]
     pub date_added: Option<String>,
+}
+
+impl CatalogTrack {
+    pub fn color(&self) -> Option<super::TrackColor> {
+        super::TrackColor::from_device_id(u8::try_from(self.color_id?).ok()?)
+    }
+
+    pub fn my_tags(&self) -> &[String] {
+        &self.my_tags.0
+    }
 }
 
 /// Read each track in an existing catalog once, including tracks outside of playlists.
@@ -497,6 +512,7 @@ pub(super) fn refresh_track(
         track.comment.as_deref(),
         track.rating,
     )?;
+    super::track_color::refresh_track_color(connection, track_id, track.color)?;
     sql_query("DELETE FROM position_marks WHERE track_id = ?")
         .bind::<BigInt, _>(track_id)
         .execute(connection)?;

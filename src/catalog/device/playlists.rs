@@ -822,6 +822,8 @@ impl UsbAudioCopy {
             && existing.genre == track.genre
             && existing.commnt == track.commnt
             && existing.rating == track.rating
+            && existing.color.and_then(crate::TrackColor::from_device_id)
+                == track.color.and_then(crate::TrackColor::from_device_id)
     }
 
     fn catalog_track(&self, path: &Path) -> Result<ImportedTrack> {
@@ -835,6 +837,7 @@ impl UsbAudioCopy {
             genre: track.genre.clone(),
             comment: track.commnt.clone(),
             rating: track.rating.filter(|rating| (1..=5).contains(rating)),
+            color: track.color.and_then(crate::TrackColor::from_device_id),
             location: location.into(),
             local_path: Some(path.to_owned()),
             position_marks: self.marks.clone(),

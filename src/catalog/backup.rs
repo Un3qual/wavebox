@@ -1,3 +1,6 @@
+mod portable;
+pub use portable::{backup_catalog_with_audio, restore_catalog_with_audio};
+
 use std::path::{Path, PathBuf};
 
 use diesel::{

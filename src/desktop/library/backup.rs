@@ -2,7 +2,7 @@ use std::path::Path;
 
 use gpui::{Context, PathPromptOptions, PromptLevel, Window};
 
-use crate::copy_catalog;
+use crate::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 
 use super::PreviewDeck;
 
@@ -15,8 +15,8 @@ impl PreviewDeck {
         let action = window.prompt(
             PromptLevel::Info,
             "Catalog backup",
-            Some("Back up your collection and preparation, or restore a backup to a new catalog file. Audio stays in its current folders."),
-            &["Back up…", "Restore…", "Cancel"],
+            Some("Save your collection and preparation with or without local audio, or restore a backup to a new catalog."),
+            &["Back up…", "Back up with audio…", "Restore…", "Cancel"],
             cx,
         );
         self.library.busy = true;
@@ -24,15 +24,18 @@ impl PreviewDeck {
         self.library.exported = None;
         cx.spawn(async move |view, cx| {
             let result: crate::catalog::Result<_> = async {
-                let (source, suggested, restoring) = match action.await? {
-                    0 => (catalog.clone(), "Wavebox Backup.sqlite", false),
-                    1 => {
+                let (source, restoring, with_audio) = match action.await? {
+                    0 => (catalog.clone(), false, false),
+                    1 => (catalog.clone(), false, true),
+                    2 => {
                         let chooser = cx.update(|cx| {
                             cx.prompt_for_paths(PathPromptOptions {
                                 files: true,
-                                directories: false,
+                                directories: true,
                                 multiple: false,
-                                prompt: Some("Choose a Wavebox catalog backup".into()),
+                                prompt: Some(
+                                    "Choose a Wavebox catalog file or backup folder".into(),
+                                ),
                             })
                         })?;
                         let Some(source) =
@@ -40,24 +43,49 @@ impl PreviewDeck {
                         else {
                             return Ok(None);
                         };
-                        (source, "Wavebox Restored.sqlite", true)
+                        let with_audio = source.is_dir();
+                        (source, true, with_audio)
                     }
                     _ => return Ok(None),
                 };
-                let folder = catalog
-                    .parent()
-                    .filter(|path| path.is_dir())
-                    .unwrap_or_else(|| Path::new("."));
-                let chooser = cx.update(|cx| cx.prompt_for_new_path(folder, Some(suggested)))?;
-                let Some(mut destination) = chooser.await?? else {
+                let destination = if with_audio {
+                    let chooser = cx.update(|cx| {
+                        cx.prompt_for_paths(PathPromptOptions {
+                            files: false,
+                            directories: true,
+                            multiple: false,
+                            prompt: Some("Choose a parent folder for the catalog and audio".into()),
+                        })
+                    })?;
+                    chooser.await??.and_then(|paths| paths.into_iter().next())
+                } else {
+                    let folder = catalog
+                        .parent()
+                        .filter(|path| path.is_dir())
+                        .unwrap_or_else(|| Path::new("."));
+                    let name = if restoring {
+                        "Wavebox Restored.sqlite"
+                    } else {
+                        "Wavebox Backup.sqlite"
+                    };
+                    let chooser = cx.update(|cx| cx.prompt_for_new_path(folder, Some(name)))?;
+                    chooser.await??.map(|mut path| {
+                        if path.extension().is_none() {
+                            path.set_extension("sqlite");
+                        }
+                        path
+                    })
+                };
+                let Some(destination) = destination else {
                     return Ok(None);
                 };
-                if destination.extension().is_none() {
-                    destination.set_extension("sqlite");
-                }
                 cx.background_executor()
                     .spawn(async move {
-                        let copied = copy_catalog(&source, &destination)?;
+                        let copied = match (restoring, with_audio) {
+                            (false, true) => backup_catalog_with_audio(&source, &destination)?,
+                            (true, true) => restore_catalog_with_audio(&source, &destination)?,
+                            (_, false) => copy_catalog(&source, &destination)?,
+                        };
                         Ok(Some((copied, restoring)))
                     })
                     .await

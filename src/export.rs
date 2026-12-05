@@ -14,13 +14,16 @@ mod analysis;
 pub(crate) use analysis::Preparation;
 use analysis::write_analysis;
 pub(crate) mod managed;
+mod my_settings;
 mod onelibrary;
 mod playlist;
 pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
+pub use my_settings::UsbMySettingsProfile;
 pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
     CatalogSyncChanges, CatalogSyncPlan, UsbMediaIssues, export_catalog_playlist,
-    export_catalog_tree, preview_catalog_sync, preview_catalog_tree_sync, sync_catalog_playlist,
+    export_catalog_tree, export_catalog_tree_with_settings, preview_catalog_sync,
+    preview_catalog_tree_sync, sync_catalog_playlist,
 };
 
 /// One catalog playlist or all playlists below a source-specific folder.
@@ -250,6 +253,7 @@ fn write_device_libraries(
         one_track.genre_id = genre_ids.map(|(_, id)| id);
         one_track.dj_comment = (!row.comment.is_empty()).then(|| row.comment.clone());
         one_track.rating = (row.rating > 0).then(|| i32::from(row.rating));
+        one_track.color_id = (row.color_id != 0).then(|| i64::from(row.color_id));
         one_track.master_db_id = Some(LIBRARY_ID);
         one_track.master_content_id = Some(master_id);
         one_track.file_name = Some(row.filename.clone());

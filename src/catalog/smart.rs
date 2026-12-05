@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::MusicalKey;
 
 use super::{
-    CatalogTrack, Result, invalid,
+    CatalogTrack, Result, TrackColor, invalid,
     native::create_local_playlist,
     sqlite::{Id, update_catalog, write_catalog},
 };
@@ -31,6 +31,10 @@ pub struct SmartPlaylistRules {
     pub min_rating: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color: Option<TrackColor>,
     /// Applies to playlists using editable conditions. Legacy filters always match all.
     #[serde(skip_serializing_if = "SmartMatchMode::is_all")]
     pub match_mode: SmartMatchMode,
@@ -82,6 +86,8 @@ pub enum SmartField {
     Album,
     Genre,
     Comment,
+    MyTag,
+    Color,
     Bpm,
     Rating,
     Key,
@@ -96,6 +102,8 @@ impl SmartField {
             Self::Title | Self::Artist | Self::Album | Self::Genre | Self::Comment => {
                 &[Contains, DoesNotContain, Is, IsNot, StartsWith, EndsWith]
             }
+            Self::MyTag => &[Contains, Is, DoesNotContain, IsNot],
+            Self::Color => &[Is, IsNot],
             Self::Bpm | Self::Rating => &[Is, IsNot, Greater, Less, AtLeast, AtMost, Between],
             Self::Key => &[Is, IsNot, CompatibleWith],
             Self::DateAdded => &[
@@ -156,7 +164,9 @@ impl SmartPlaylistRules {
             || self.key_code.is_some()
             || has_text(&self.genre)
             || self.min_rating.is_some()
-            || has_text(&self.comment);
+            || has_text(&self.comment)
+            || has_text(&self.my_tag)
+            || self.color.is_some();
         if !self.conditions.is_empty() {
             if has_legacy {
                 return Err(invalid("Use editable conditions or legacy filters").into());
@@ -226,13 +236,20 @@ impl SmartPlaylistRules {
         if let Some(key) = self.key_code.and_then(MusicalKey::from_code) {
             conditions.push(SmartCondition::new(Key, CompatibleWith, key.to_string()));
         }
-        for (field, value) in [(Genre, &self.genre), (Comment, &self.comment)] {
+        for (field, value) in [
+            (Genre, &self.genre),
+            (Comment, &self.comment),
+            (MyTag, &self.my_tag),
+        ] {
             if let Some(value) = value.as_deref().filter(|text| !text.trim().is_empty()) {
                 conditions.push(SmartCondition::new(field, Contains, value.trim()));
             }
         }
         if let Some(rating) = self.min_rating {
             conditions.push(SmartCondition::new(Rating, AtLeast, rating.to_string()));
+        }
+        if let Some(color) = self.color {
+            conditions.push(SmartCondition::new(Color, Is, color.name()));
         }
         conditions
     }
@@ -265,6 +282,13 @@ impl SmartPlaylistRules {
                 .unwrap_or_default()
                 .trim()
                 .to_lowercase(),
+            my_tag: self
+                .my_tag
+                .as_deref()
+                .unwrap_or_default()
+                .trim()
+                .to_lowercase(),
+            color: self.color,
         }
     }
 }
@@ -280,6 +304,7 @@ fn today_utc() -> NaiveDate {
 enum ConditionValue {
     Words(Vec<String>),
     Text(String),
+    Color(TrackColor),
     Number(f64, Option<f64>),
     Key(MusicalKey),
     Date(NaiveDate, Option<NaiveDate>),
@@ -310,7 +335,12 @@ impl SmartCondition {
                     .map(str::to_owned)
                     .collect(),
             ),
-            Title | Artist | Album | Genre | Comment => ConditionValue::Text(value.to_lowercase()),
+            Title | Artist | Album | Genre | Comment | MyTag => {
+                ConditionValue::Text(value.to_lowercase())
+            }
+            Color => ConditionValue::Color(
+                TrackColor::from_name(value).ok_or("Enter a palette color such as Blue")?,
+            ),
             Bpm | Rating => {
                 let parse = |text: &str| match self.field {
                     Bpm => text
@@ -396,6 +426,18 @@ impl CompiledCondition {
         use SmartOperator::*;
         match &self.value {
             ConditionValue::Words(words) => contains_words(track, words.iter().map(String::as_str)),
+            ConditionValue::Text(value) if self.field == MyTag => {
+                let contains = matches!(self.operator, Contains | DoesNotContain);
+                let found = track.my_tags.iter().any(|tag| {
+                    let tag = tag.to_lowercase();
+                    if contains {
+                        tag.contains(value)
+                    } else {
+                        tag == *value
+                    }
+                });
+                found != matches!(self.operator, DoesNotContain | IsNot)
+            }
             ConditionValue::Text(value) => {
                 let actual = match self.field {
                     Title => Some(track.title),
@@ -435,6 +477,9 @@ impl CompiledCondition {
                 .date_added
                 .and_then(parse_date)
                 .is_some_and(|date| self.matches_ordered(date, *start, *end)),
+            ConditionValue::Color(color) => {
+                (track.color == Some(*color)) != (self.operator == IsNot)
+            }
         }
     }
 
@@ -558,6 +603,8 @@ pub(crate) struct TrackMatcher {
     genre: String,
     min_rating: Option<i32>,
     comment: String,
+    my_tag: String,
+    color: Option<TrackColor>,
 }
 
 pub(crate) struct TrackFilterValues<'a> {
@@ -570,6 +617,8 @@ pub(crate) struct TrackFilterValues<'a> {
     pub bpm: Option<f64>,
     pub key: Option<MusicalKey>,
     pub date_added: Option<&'a str>,
+    pub my_tags: &'a [String],
+    pub color: Option<TrackColor>,
 }
 
 impl TrackMatcher {
@@ -584,6 +633,8 @@ impl TrackMatcher {
             bpm: track.bpm,
             key: track.key_code.and_then(MusicalKey::from_code),
             date_added: track.date_added.as_deref(),
+            my_tags: track.my_tags(),
+            color: track.color(),
         })
     }
 
@@ -617,6 +668,15 @@ impl TrackMatcher {
         if self
             .min_rating
             .is_some_and(|min| track.rating.is_none_or(|rating| rating < min))
+        {
+            return false;
+        }
+        if self.color.is_some_and(|color| track.color != Some(color))
+            || (!self.my_tag.is_empty()
+                && !track
+                    .my_tags
+                    .iter()
+                    .any(|tag| tag.to_lowercase().contains(&self.my_tag)))
         {
             return false;
         }
@@ -843,6 +903,8 @@ mod tests {
             bpm: None,
             key: None,
             date_added,
+            my_tags: &[],
+            color: None,
         };
         let in_last_month =
             SmartCondition::new(SmartField::DateAdded, SmartOperator::InLastMonths, "1")

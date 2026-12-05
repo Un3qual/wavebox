@@ -115,6 +115,7 @@ impl Performance {
         let [exit_frame, entry_frame] = self
             .rehearsal_frames(positions)
             .ok_or("A mix point is outside the loaded audio")?;
+        self.handoff_automix();
         let channel = &mut self.channels[0];
         let audio = &channel.loaded.as_ref().ok_or("Load Deck A")?.audio;
         let preroll = audio.sample_rate.get() as usize * PREROLL_SECONDS;

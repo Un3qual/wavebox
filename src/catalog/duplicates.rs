@@ -18,6 +18,7 @@ use super::{
     device::read_fingerprint,
     invalid,
     metadata::{load_metadata_edit, save_metadata_edit_in},
+    my_tags::carry_my_tags,
     preparation::{
         PreparationOverrideFlags, read_preparation_with_overrides,
         save_preparation_in_with_override,
@@ -238,6 +239,7 @@ pub fn merge_catalog_duplicates(
         if edits != canonical.edits {
             save_metadata_edit_in(connection, canonical_id, &edits)?;
         }
+        carry_my_tags(connection, canonical_id, &ids)?;
         if let Some(key) = key.filter(|key| Some(*key) != canonical.key_code) {
             sql_query("INSERT INTO track_keys (track_id, code) VALUES (?, ?)")
                 .bind::<BigInt, _>(canonical_id)
@@ -373,6 +375,7 @@ fn merge_preparation(
         }
         merge_value(&mut key, &track.key_code, "Detected key")?;
         merge_value(&mut metadata.rating, &track.edits.rating, "Rating")?;
+        merge_value(&mut metadata.color, &track.edits.color, "Track color")?;
         for (current, other, field) in [
             (&mut metadata.title, &track.edits.title, "Title"),
             (&mut metadata.artist, &track.edits.artist, "Artist"),

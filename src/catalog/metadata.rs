@@ -8,10 +8,12 @@ use diesel::{
 };
 
 use super::{
-    Result,
+    MyTagEdit, Result, TrackColor,
     duplicates::{alias_table_exists, ensure_active_track},
     invalid,
+    my_tags::{edit_my_tag_in, my_tag_projection},
     sqlite::{Id, update_catalog},
+    track_color::{load_track_color_edit, save_track_color, track_color_projection},
 };
 
 /// A batch edit. Absent fields keep their values. Empty text and zero stars
@@ -24,6 +26,9 @@ pub struct TrackMetadataEdit {
     pub genre: Option<String>,
     pub comment: Option<String>,
     pub rating: Option<u8>,
+    /// `Some(None)` clears the effective color, including an imported source color.
+    pub color: Option<Option<TrackColor>>,
+    pub my_tag: Option<MyTagEdit>,
 }
 
 impl TrackMetadataEdit {
@@ -59,11 +64,27 @@ pub fn edit_catalog_metadata(
     if edit.rating.is_some_and(|rating| rating > 5) {
         return Err(invalid("Rating must be between 0 and 5 stars").into());
     }
+    if let Some(tag) = &edit.my_tag {
+        tag.validate()?;
+    }
     update_catalog(path, |connection| {
         ensure_metadata_edits(connection)?;
         for track_id in &track_ids {
             ensure_active_track(connection, *track_id)?;
+            if sql_query("SELECT id FROM tracks WHERE id = ?")
+                .bind::<BigInt, _>(track_id)
+                .get_result::<Id>(connection)
+                .optional()?
+                .is_none()
+            {
+                return Err(
+                    invalid(format!("Track {track_id} is no longer in the catalog")).into(),
+                );
+            }
             save_metadata_edit_in(connection, *track_id, edit)?;
+        }
+        if let Some(tag) = &edit.my_tag {
+            edit_my_tag_in(connection, &track_ids, tag)?;
         }
         Ok(track_ids.len())
     })
@@ -85,6 +106,22 @@ pub(super) fn save_metadata_edit_in(
     id: i64,
     edit: &TrackMetadataEdit,
 ) -> Result<()> {
+    if let Some(color) = edit.color {
+        save_track_color(connection, id, color)?;
+    }
+    if edit.rating.is_none()
+        && [
+            &edit.title,
+            &edit.artist,
+            &edit.album,
+            &edit.genre,
+            &edit.comment,
+        ]
+        .into_iter()
+        .all(Option::is_none)
+    {
+        return Ok(());
+    }
     sql_query(
         "INSERT INTO track_metadata_edits (track_id, title, artist, album, genre, comment, rating)
          VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -111,6 +148,7 @@ pub(super) fn load_metadata_edit(
     connection: &mut SqliteConnection,
     id: i64,
 ) -> Result<TrackMetadataEdit> {
+    let color = load_track_color_edit(connection, id)?;
     #[derive(QueryableByName)]
     struct Row {
         #[diesel(sql_type = Nullable<Text>)]
@@ -137,9 +175,13 @@ pub(super) fn load_metadata_edit(
         return Ok(TrackMetadataEdit {
             title: row.title, artist: row.artist, album: row.album, genre: row.genre,
             comment: row.comment, rating: row.rating.map(u8::try_from).transpose()?,
+            color, my_tag: None,
         });
     }
-    Ok(TrackMetadataEdit::default())
+    Ok(TrackMetadataEdit {
+        color,
+        ..Default::default()
+    })
 }
 
 pub(super) fn ensure_source_metadata(connection: &mut SqliteConnection) -> Result<()> {
@@ -180,7 +222,7 @@ pub(super) fn refresh_source_metadata(
     Ok(())
 }
 
-fn table_exists(connection: &mut SqliteConnection, name: &str) -> Result<bool> {
+pub(super) fn table_exists(connection: &mut SqliteConnection, name: &str) -> Result<bool> {
     Ok(
         sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = ?) AS id")
             .bind::<Text, _>(name)
@@ -247,6 +289,10 @@ pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(
         };
         fields.push(format!("nullif({effective}, {empty}) AS {name}"));
     }
+    let (color, color_join) = track_color_projection(connection, aliases)?;
+    fields.push(color.to_owned());
+    fields.push(my_tag_projection(connection)?.to_owned());
+    joins.push_str(color_join);
     Ok((fields.join(", "), joins))
 }
 

@@ -27,7 +27,7 @@ use gpui::{
 };
 
 use crate::{
-    CatalogTrack, CueBankPoint, MusicalKey, SmartPlaylistRules, TrackPreparation,
+    CatalogTrack, CueBankPoint, MusicalKey, SmartPlaylistRules, TrackColor, TrackPreparation,
     catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
@@ -206,6 +206,8 @@ struct TrackRow {
     genre: Option<String>,
     comment: Option<String>,
     rating: Option<i32>,
+    color: Option<TrackColor>,
+    my_tags: Vec<String>,
     bpm: Option<f64>,
     key: Option<MusicalKey>,
     date_added: Option<String>,
@@ -231,6 +233,8 @@ enum Media {
 impl From<CatalogTrack> for TrackRow {
     fn from(track: CatalogTrack) -> Self {
         let title = track.display_title().to_owned();
+        let color = track.color();
+        let my_tags = track.my_tags().to_vec();
         let path = track.local_path.map(PathBuf::from);
         let media = match path {
             Some(path) if path.is_file() => Media::Local(path),
@@ -251,6 +255,8 @@ impl From<CatalogTrack> for TrackRow {
             genre: track.genre,
             comment: track.comment,
             rating: track.rating,
+            color,
+            my_tags,
             bpm: track.bpm,
             key: track.key_code.and_then(MusicalKey::from_code),
             date_added: track.date_added,
@@ -269,6 +275,8 @@ impl TrackRow {
             genre: None,
             comment: None,
             rating: None,
+            color: None,
+            my_tags: Vec::new(),
             bpm: Some(120.0),
             key: None,
             date_added: None,
@@ -290,6 +298,8 @@ struct FilterFields {
     genre: Entity<TextField>,
     min_rating: Entity<TextField>,
     comment: Entity<TextField>,
+    my_tag: Entity<TextField>,
+    color: Entity<TextField>,
 }
 
 impl FilterFields {
@@ -302,10 +312,13 @@ impl FilterFields {
             min_rating: cx.new(|cx| TextField::new("filter-min-rating", "TrackFilter", "1–5", cx)),
             comment: cx
                 .new(|cx| TextField::new("filter-comment", "TrackFilter", "Contains text", cx)),
+            my_tag: cx.new(|cx| TextField::new("filter-my-tag", "TrackFilter", "Tag name", cx)),
+            color: cx
+                .new(|cx| TextField::new("filter-track-color", "TrackFilter", "e.g. Blue", cx)),
         }
     }
 
-    fn fields(&self) -> [&Entity<TextField>; 6] {
+    fn fields(&self) -> [&Entity<TextField>; 8] {
         [
             &self.min_bpm,
             &self.max_bpm,
@@ -313,6 +326,8 @@ impl FilterFields {
             &self.genre,
             &self.min_rating,
             &self.comment,
+            &self.my_tag,
+            &self.color,
         ]
     }
 
@@ -333,6 +348,8 @@ impl FilterFields {
             rules.genre.clone(),
             rules.min_rating.map(|rating| rating.to_string()),
             rules.comment.clone(),
+            rules.my_tag.clone(),
+            rules.color.map(|color| color.name().to_owned()),
         ]) {
             field.update(cx, |input, cx| {
                 input.set_text(value.unwrap_or_default(), cx)
@@ -359,6 +376,8 @@ impl FilterFields {
                 .ok()
                 .filter(|rating| (1..=5).contains(rating)),
             comment: text(&self.comment),
+            my_tag: text(&self.my_tag),
+            color: TrackColor::from_name(&self.color.read(cx).text),
             ..Default::default()
         }
     }
@@ -387,6 +406,9 @@ impl FilterFields {
         }
         if !self.min_rating.read(cx).text.trim().is_empty() && rules.min_rating.is_none() {
             return Err("Enter a minimum rating between 1 and 5");
+        }
+        if !self.color.read(cx).text.trim().is_empty() && rules.color.is_none() {
+            return Err("Enter a palette color such as Blue");
         }
         rules.query = query.trim().to_owned();
         rules.key_code = rules.key_code.or(mix_reference.map(MusicalKey::code));
@@ -418,7 +440,11 @@ impl FilterFields {
             .child("Min stars")
             .child(div().w_12().child(self.min_rating.clone()))
             .child("Comments")
-            .child(div().w_40().min_w_0().child(self.comment.clone()))
+            .child(div().w_32().min_w_0().child(self.comment.clone()))
+            .child("My Tag")
+            .child(div().w_24().min_w_0().child(self.my_tag.clone()))
+            .child("Color")
+            .child(div().w_20().min_w_0().child(self.color.clone()))
     }
 }
 
@@ -561,7 +587,7 @@ impl PreviewDeck {
                     .update(cx, |deck, cx| {
                         #[cfg(target_os = "macos")]
                         deck.tick_midi(cx);
-                        let changed = deck.tick_audio();
+                        let changed = deck.tick_audio(cx);
                         if deck.tick_recording(cx) || changed {
                             cx.notify();
                         }
@@ -576,11 +602,11 @@ impl PreviewDeck {
         deck
     }
 
-    fn tick_audio(&mut self) -> bool {
+    fn tick_audio(&mut self, cx: &mut Context<Self>) -> bool {
         let master_peak = self.output.take_master_peak();
         let Some(error) = self.output.take_error() else {
             return if self.performance.active {
-                self.tick_performance(master_peak)
+                self.tick_automix(cx) | self.tick_performance(master_peak)
             } else {
                 self.loaded
                     .as_ref()
@@ -1514,7 +1540,7 @@ impl PreviewDeck {
                     .flex_none()
                     .truncate()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
                     .child(self.browser.row_number(index).to_string()),
             )
             .child(track_columns(

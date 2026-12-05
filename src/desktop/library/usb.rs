@@ -6,9 +6,9 @@ use std::{
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb};
 
 use crate::{
-    BackedUpUsbAdoption, CatalogExportSelection, UsbAdoptionPreview, UsbPlaylistInventory,
-    export_catalog_tree, preview_catalog_tree_sync, preview_usb_adoption, recover_managed_export,
-    sync_catalog_playlist,
+    BackedUpUsbAdoption, CatalogExportSelection, UsbAdoptionPreview, UsbMySettingsProfile,
+    UsbPlaylistInventory, export_catalog_tree, export_catalog_tree_with_settings,
+    preview_catalog_tree_sync, preview_usb_adoption, recover_managed_export, sync_catalog_playlist,
 };
 
 use super::PreviewDeck;
@@ -260,6 +260,40 @@ impl PreviewDeck {
                     .child(format!("{} selected", self.library.usb_selected.len())),
             )
             .child(self.usb_choices(cx))
+            .when(!self.library.usb_sync_mode, |panel| {
+                let profile = self.library.usb_settings.as_ref();
+                let label = profile.map_or_else(
+                    || "Add My Settings…".to_owned(),
+                    |profile| format!("My Settings ({})", profile.file_count()),
+                );
+                panel.child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            header_button("usb-my-settings", label)
+                                .h_7()
+                                .px_1()
+                                .on_click(
+                                    cx.listener(|deck, _, _, cx| deck.choose_usb_settings(cx)),
+                                ),
+                        )
+                        .when(profile.is_some(), |row| {
+                            row.child(
+                                header_button("clear-usb-my-settings", "Clear")
+                                    .h_7()
+                                    .px_1()
+                                    .on_click(cx.listener(|deck, _, _, cx| {
+                                        if !deck.library.busy {
+                                            deck.library.usb_settings = None;
+                                            deck.library.message = None;
+                                            cx.notify();
+                                        }
+                                    })),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .px_1()
@@ -307,6 +341,52 @@ impl PreviewDeck {
         } else {
             self.choose_usb_folder(hfs_plus, cx);
         }
+    }
+
+    fn choose_usb_settings(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = None;
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose a My Settings folder or source USB drive".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = match chooser.await {
+                Ok(Ok(Some(mut paths))) => match paths.pop() {
+                    Some(path) => cx
+                        .background_executor()
+                        .spawn(async move { UsbMySettingsProfile::load(&path).map(Some) })
+                        .await
+                        .map_err(|error| error.to_string()),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(error) => Err(error.to_string()),
+            };
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(Some(profile)) => {
+                        deck.library.usb_settings = Some(profile);
+                        deck.library.message =
+                            Some("My Settings will be included in USB packages".into());
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        deck.library.message = Some(format!("Could not load My Settings. {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     pub(in crate::desktop) fn sync_preview(
@@ -568,6 +648,8 @@ impl PreviewDeck {
         self.library.exported = None;
         self.library.message = None;
         let catalog = self.library.path.clone();
+        let settings = self.library.usb_settings.clone();
+        let include_settings = settings.is_some();
         let chooser = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -584,8 +666,15 @@ impl PreviewDeck {
                         });
                         cx.background_executor()
                             .spawn(async move {
-                                export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
-                                    .map(Some)
+                                match settings.as_ref() {
+                                    Some(profile) => export_catalog_tree_with_settings(
+                                        &catalog, &selection, &parent, hfs_plus, profile,
+                                    ),
+                                    None => {
+                                        export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
+                                    }
+                                }
+                                .map(Some)
                             })
                             .await
                     }
@@ -595,24 +684,30 @@ impl PreviewDeck {
                 Ok(Err(error)) => Err(error.to_string().into()),
                 Err(error) => Err(error.to_string().into()),
             };
-            let _ =
-                view.update(cx, |deck, cx| {
-                    deck.library.busy = false;
-                    deck.library.message =
-                        match result {
-                            Ok(Some(exported)) => {
-                                deck.library.exported = Some(exported);
-                                Some(if hfs_plus {
-                            "Copy Contents and the hidden .PIONEER folder to the USB root."
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                deck.library.message = match result {
+                    Ok(Some(exported)) => {
+                        deck.library.exported = Some(exported);
+                        let folder = if hfs_plus {
+                            "the hidden .PIONEER folder"
                         } else {
-                            "Copy Contents and PIONEER to the USB root."
-                        }.into())
-                            }
-                            Ok(None) => None,
-                            Err(error) => Some(format!("USB export failed: {error}")),
+                            "PIONEER"
                         };
-                    cx.notify();
-                });
+                        let prefix = if include_settings {
+                            "My Settings included. "
+                        } else {
+                            ""
+                        };
+                        Some(format!(
+                            "{prefix}Copy Contents and {folder} to the USB root."
+                        ))
+                    }
+                    Ok(None) => None,
+                    Err(error) => Some(format!("USB export failed: {error}")),
+                };
+                cx.notify();
+            });
         })
         .detach();
         cx.notify();

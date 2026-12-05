@@ -97,6 +97,10 @@ impl SetQueue {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn automix_queue(&self) -> Vec<i64> {
+        self.library.queue.track_ids()
+    }
+
     pub(in crate::desktop) fn queue_is_open(&self) -> bool {
         self.library.queue.open
     }
