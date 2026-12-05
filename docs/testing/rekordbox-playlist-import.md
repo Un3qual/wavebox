@@ -44,10 +44,24 @@ Automated checks parse the XML and import it back into Wavebox,
 including escaped Unicode paths, repeated tracks, and saved
 preparation. An independent XML reader also checked a local fixture with
 two playable WAVs, opposite playlist orders, fixed grids, hot cues, memory
-cues, and loops against the published element definitions. The desktop
-round trip still needs an isolated Rekordbox library to test changing the
-Imported Library preference and adding the test tracks.
+cues, and loops against the published element definitions.
 [AlphaTheta XML format](https://cdn.rekordbox.com/files/20200410160904/xml_format_list.pdf)
+
+The Wavebox reimport of a two-track fixture preserved both playlist orders,
+including a repeated entry, five labeled cues or loops with their slots and
+timings, and both fixed grid anchors. Re-export produced identical XML.
+Both Wavebox catalogs passed SQLite integrity and foreign-key checks.
+
+For the remaining native round trip, open Rekordbox with a disposable
+profile and catalog. Under **Preferences → Advanced → Database**, set
+**Imported Library** to the Wavebox XML and enable **Export BeatGrid
+information**. Open **rekordbox xml** in the browser tree and import both
+test playlists. Use **File → Export Collection in xml format** to save a
+new XML file. Import it into a separate Wavebox catalog and compare folder
+and playlist names, track order and repeats, cue and loop labels and
+timings, and grid anchors. Computer Use could not access the isolated
+Rekordbox 7.2.17 window. Native XML import and re-export are still pending.
+[Rekordbox XML import and export](https://cdn.rekordbox.com/files/20260409151936/rekordbox7.214_manual_EN.pdf)
 
 ## Native database import
 

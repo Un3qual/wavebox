@@ -27,7 +27,8 @@ export it to a fresh folder. Verify that the transfer contains
 Record the Windows version, Rust toolchain, audio hardware and any
 display scaling used for the run.
 
-This workflow has not yet run on a Windows host. The artifact is an unsigned
-portable preview. A native UI and audio smoke test is still required.
+The available test host was arm64 macOS. Its only registered VirtualBox
+guest was Debian Arm64, so the Windows build and manual checks remain
+pending. The workflow packages an unsigned portable preview.
 
 [Windows Rust requirements](https://doc.rust-lang.org/stable/rustc/platform-support/windows-msvc.html) · [GPUI build source](https://docs.rs/crate/gpui/0.2.2/source/build.rs) · [OpenSSL Windows notes](https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md)
