@@ -1,3 +1,4 @@
+mod apple_music;
 mod artwork;
 mod backup;
 mod cue_bank;
@@ -85,6 +86,7 @@ impl MarkKind {
 
 pub(crate) const HOT_CUE_COUNT: usize = 8;
 
+pub use apple_music::{AppleMusicImportReport, import_apple_music_xml};
 pub use artwork::{
     ArtworkEdit, ArtworkFormat, ArtworkImage, catalog_track_artwork, edit_track_artwork,
 };

@@ -53,7 +53,7 @@ pub struct CollectionImportReport {
 }
 
 impl CatalogPlaylist {
-    /// The all-tracks view generated when importing a Rekordbox collection.
+    /// The all-tracks view generated when importing an external collection.
     pub fn is_collection(&self) -> bool {
         self.path.is_empty()
     }
@@ -83,7 +83,7 @@ pub fn import_rekordbox_database(
     )
 }
 
-fn write_collection(
+pub(super) fn write_collection(
     imported: CollectionImport,
     catalog_path: &Path,
 ) -> Result<CollectionImportReport> {
@@ -175,7 +175,7 @@ fn migration_scope(connection: &mut SqliteConnection, playlist_id: i64) -> Resul
     .bind::<BigInt, _>(playlist_id)
     .get_result::<Id>(connection)
     .optional()?
-    .ok_or_else(|| invalid("Choose a Rekordbox playlist or collection"))?
+    .ok_or_else(|| invalid("Choose an imported playlist or collection"))?
     .id)
 }
 
@@ -208,7 +208,7 @@ pub struct RelinkReport {
     pub unmatched: usize,
 }
 
-/// Relink unavailable local Rekordbox files within a user-selected folder.
+/// Relink unavailable local files from an imported collection within a user-selected folder.
 /// When names collide, the longest unique original path suffix wins. Never
 /// guess between tied files or assign one file to distinct original paths.
 pub fn relink_missing_media(path: &Path, playlist_id: i64, folder: &Path) -> Result<RelinkReport> {
@@ -360,7 +360,7 @@ mod tests {
     use super::*;
     use crate::catalog::{
         PreparationEdit, catalog_playlist_tracks, catalog_playlists, catalog_track_preparation,
-        import_rekordbox_playlist, save_track_preparation,
+        import_apple_music_xml, import_rekordbox_playlist, save_track_preparation,
     };
 
     const XML: &str = include_str!("../../tests/fixtures/rekordbox-playlist.xml");
@@ -379,6 +379,194 @@ mod tests {
         .unwrap();
         wav.write_sample(1_i16).unwrap();
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn apple_xml_keeps_local_playlist_order_and_relinks_without_modifying_the_export() {
+        let sandbox = tempfile::tempdir().unwrap();
+        let folder = sandbox.path();
+        let xml = folder.join("Library.xml");
+        let db = folder.join("catalog.sqlite");
+        let local = folder.join("Élan & Beat.wav");
+        write_wav(&local);
+        let moved = folder.join("New/Artist/Album/missing.wav");
+        write_wav(&moved);
+
+        let source = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Library Persistent ID</key><string>1122334455667788</string>
+  <key>Tracks</key><dict>
+    <key>7</key><dict>
+      <key>Track ID</key><integer>7</integer>
+      <key>Persistent ID</key><string>1111000022220000</string>
+      <key>Track Type</key><string>File</string>
+      <key>Name</key><string>Élan &amp; Beat</string>
+      <key>Artist</key><string>Test Artist</string>
+      <key>BPM</key><integer>123</integer>
+      <key>Rating</key><integer>80</integer>
+      <key>Location</key><string>@LOCAL@</string>
+    </dict>
+    <key>9</key><dict>
+      <key>Track ID</key><integer>9</integer>
+      <key>Persistent ID</key><string>3333000044440000</string>
+      <key>Track Type</key><string>File</string>
+      <key>Name</key><string>Moved</string>
+      <key>Location</key><string>file://localhost/Old/Artist/Album/missing.wav</string>
+    </dict>
+    <key>10</key><dict>
+      <key>Track Type</key><string>Remote</string>
+      <key>Apple Music</key><true/>
+      <key>Location</key><string>@LOCAL@</string>
+    </dict>
+    <key>11</key><dict>
+      <key>Track Type</key><string>File</string>
+      <key>Has Video</key><true/>
+      <key>Location</key><string>@LOCAL@</string>
+    </dict>
+  </dict>
+  <key>Playlists</key><array>
+    <dict>
+      <key>Name</key><string>Library</string>
+      <key>Master</key><true/>
+    </dict>
+    <dict>
+      <key>Name</key><string>Warmup</string>
+      <key>Playlist Persistent ID</key><string>5555000066660000</string>
+      <key>Parent Persistent ID</key><string>7777000088880000</string>
+      <key>Playlist Items</key><array>
+        <dict><key>Track ID</key><integer>9</integer></dict>
+        <dict><key>Track ID</key><integer>10</integer></dict>
+        <dict><key>Track ID</key><integer>7</integer></dict>
+        <dict><key>Track ID</key><integer>11</integer></dict>
+        <dict><key>Track ID</key><integer>9</integer></dict>
+        <dict><key>Track ID</key><integer>999</integer></dict>
+      </array>
+    </dict>
+    <dict>
+      <key>Name</key><string>Club</string>
+      <key>Folder</key><true/>
+      <key>Playlist Persistent ID</key><string>7777000088880000</string>
+      <key>Parent Persistent ID</key><string>99990000AAAA0000</string>
+    </dict>
+    <dict>
+      <key>Name</key><string>Sets</string>
+      <key>Folder</key><true/>
+      <key>Playlist Persistent ID</key><string>99990000AAAA0000</string>
+    </dict>
+  </array>
+</dict></plist>"#
+            .replace(
+                "@LOCAL@",
+                &url::Url::from_file_path(&local)
+                    .unwrap()
+                    .as_str()
+                    .replace('&', "&amp;"),
+            );
+        fs::write(&xml, &source).unwrap();
+        assert!(import_apple_music_xml(&xml, &xml).is_err());
+        let report = import_apple_music_xml(&xml, &db).unwrap();
+        assert_eq!(
+            (
+                report.collection.playlists,
+                report.collection.tracks,
+                report.collection.missing
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(
+            (
+                report.nonlocal_tracks,
+                report.unsupported_tracks,
+                report.skipped_entries
+            ),
+            (1, 1, 3)
+        );
+        let playlists = catalog_playlists(&db).unwrap();
+        let playlist = &playlists[1];
+        assert_eq!(playlist.path, ["Sets", "Club", "Warmup"]);
+        let tracks = catalog_playlist_tracks(&db, playlist.id).unwrap();
+        assert_eq!(
+            tracks
+                .iter()
+                .map(|track| track.display_title())
+                .collect::<Vec<_>>(),
+            ["Moved", "Élan & Beat", "Moved"]
+        );
+        assert_eq!(tracks[0].id, tracks[2].id);
+        assert_eq!(tracks[1].source_bpm, Some(123.0));
+        assert_eq!(tracks[1].rating, Some(4));
+        assert_eq!(
+            tracks[1].local_path.as_deref().map(Path::new),
+            Some(local.as_path())
+        );
+
+        let mark = super::super::PositionMark::hot_cue(0, 0);
+        save_track_preparation(
+            &db,
+            tracks[1].id,
+            PreparationEdit::Marks {
+                before: &[],
+                after: std::slice::from_ref(&mark),
+            },
+        )
+        .unwrap();
+
+        let relink = relink_missing_media(&db, playlist.id, &folder.join("New")).unwrap();
+        assert_eq!(relink.relinked, 1);
+        assert!(catalog_missing_media(&db, playlist.id).unwrap().is_empty());
+        assert_eq!(fs::read_to_string(&xml).unwrap(), source);
+
+        let changed_ids = source
+            .replace("<key>7</key>", "<key>70</key>")
+            .replace("<integer>7</integer>", "<integer>70</integer>");
+        fs::write(&xml, &changed_ids).unwrap();
+        let reimport = import_apple_music_xml(&xml, &db).unwrap();
+        assert_eq!(
+            reimport.collection.collection_id,
+            report.collection.collection_id
+        );
+        assert_eq!(reimport.collection.missing, 0);
+        let refreshed = catalog_playlist_tracks(&db, playlist.id).unwrap();
+        assert_eq!(refreshed[1].id, tracks[1].id);
+        assert_eq!(
+            catalog_track_preparation(&db, tracks[1].id).unwrap().marks,
+            [mark],
+        );
+        assert_eq!(
+            refreshed[0].local_path.as_deref().map(Path::new),
+            Some(moved.canonicalize().unwrap().as_path())
+        );
+        assert_eq!(fs::read_to_string(&xml).unwrap(), changed_ids);
+
+        let single = folder.join("Warmup.xml");
+        let (header, _) = changed_ids.split_once("<key>Playlists</key>").unwrap();
+        let isolated_playlist = format!(
+            r#"{header}
+<key>Playlists</key><array><dict>
+  <key>Name</key><string>Warmup</string>
+  <key>All Items</key><true/>
+  <key>Playlist Items</key><array>
+    <dict><key>Track ID</key><integer>70</integer></dict>
+    <dict><key>Track ID</key><integer>70</integer></dict>
+  </array>
+</dict></array></dict></plist>"#
+        );
+        fs::write(&single, &isolated_playlist).unwrap();
+        let single_report = import_apple_music_xml(&single, &db).unwrap();
+        assert_ne!(
+            single_report.collection.collection_id,
+            report.collection.collection_id
+        );
+        let playlists = catalog_playlists(&db).unwrap();
+        let leaf = playlists
+            .iter()
+            .find(|playlist| playlist.path == ["Warmup"])
+            .unwrap();
+        let single_tracks = catalog_playlist_tracks(&db, leaf.id).unwrap();
+        assert_eq!(single_tracks.len(), 2);
+        assert_eq!(single_tracks[0].id, single_tracks[1].id);
+        assert_eq!(single_tracks[0].display_title(), "Élan & Beat");
     }
 
     #[test]

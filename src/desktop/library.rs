@@ -835,6 +835,22 @@ impl PreviewDeck {
             })
             .when(show_search && !self.performance.active, |sidebar| {
                 sidebar.child(
+                    div().px_2().child(
+                        super::icon_label(
+                            "import-apple-music-xml",
+                            super::Icon::Import,
+                            "Import Apple Music XML…",
+                        )
+                        .w_full()
+                        .px_1()
+                        .h_7()
+                        .text_xs()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_apple_music_xml(cx))),
+                    ),
+                )
+            })
+            .when(show_search && !self.performance.active, |sidebar| {
+                sidebar.child(
                     div().px_2().pb_2().child(
                         super::icon_label(
                             "import-m3u-playlist",

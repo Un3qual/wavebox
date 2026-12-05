@@ -4,7 +4,8 @@ use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     MissingMediaTrack, catalog_missing_media, catalog_playlists, export_rekordbox_collection,
-    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
+    import_apple_music_xml, import_rekordbox_collection, import_rekordbox_database,
+    relink_missing_media,
 };
 
 use super::{PreviewDeck, prepare_catalog};
@@ -18,9 +19,64 @@ pub(super) fn is_rekordbox_database(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("db") || ext.eq_ignore_ascii_case("zip"))
 }
 
+#[derive(Clone, Copy)]
+enum ImportKind {
+    Rekordbox,
+    AppleMusic,
+}
+
 impl PreviewDeck {
+    fn can_import_apple_music(&self) -> bool {
+        !self.performance.active && !self.editor.saving && !self.metadata.is_open()
+    }
+
+    pub(super) fn choose_apple_music_xml(&mut self, cx: &mut Context<Self>) {
+        if self.library.busy || !self.can_import_apple_music() {
+            return;
+        }
+        self.library.busy = true;
+        self.library.message = None;
+        let chooser = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose an exported Apple Music or iTunes XML file".into()),
+        });
+        cx.spawn(async move |view, cx| {
+            let result = chooser.await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok(Ok(Some(mut paths))) => {
+                        if let Some(path) = paths.pop() {
+                            deck.import_collection_as(path, ImportKind::AppleMusic, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    Ok(Err(error)) => {
+                        deck.library.message =
+                            Some(format!("Could not open Apple Music XML: {error}"));
+                    }
+                    Err(error) => {
+                        deck.library.message =
+                            Some(format!("Could not open Apple Music XML: {error}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     pub(super) fn import_collection(&mut self, source: PathBuf, cx: &mut Context<Self>) {
-        if self.library.busy {
+        self.import_collection_as(source, ImportKind::Rekordbox, cx);
+    }
+
+    fn import_collection_as(&mut self, source: PathBuf, kind: ImportKind, cx: &mut Context<Self>) {
+        if self.library.busy
+            || (matches!(kind, ImportKind::AppleMusic) && !self.can_import_apple_music())
+        {
             return;
         }
         self.library.busy = true;
@@ -31,23 +87,50 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     prepare_catalog(&catalog)?;
-                    let report = if is_rekordbox_database(&source) {
-                        import_rekordbox_database(&source, &catalog)?
-                    } else {
-                        import_rekordbox_collection(&source, &catalog)?
+                    let mut skips = String::new();
+                    let report = match kind {
+                        ImportKind::Rekordbox if is_rekordbox_database(&source) => {
+                            import_rekordbox_database(&source, &catalog)?
+                        }
+                        ImportKind::Rekordbox => import_rekordbox_collection(&source, &catalog)?,
+                        ImportKind::AppleMusic => {
+                            let report = import_apple_music_xml(&source, &catalog)?;
+                            for (count, label) in [
+                                (report.nonlocal_tracks, "nonlocal tracks skipped"),
+                                (report.unsupported_tracks, "unsupported tracks skipped"),
+                                (report.skipped_entries, "playlist entries skipped"),
+                            ] {
+                                if count != 0 {
+                                    skips.push_str(&format!(" · {count} {label}"));
+                                }
+                            }
+                            report.collection
+                        }
                     };
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                         report,
                         catalog_playlists(&catalog)?,
+                        skips,
                     ))
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
                 match result {
-                    Ok((report, playlists)) => {
+                    Ok((report, playlists, skips)) => {
+                        let mut selected = report.collection_id;
+                        if matches!(kind, ImportKind::AppleMusic)
+                            && report.playlists == 1
+                            && let Some(collection) =
+                                playlists.iter().find(|playlist| playlist.id == selected)
+                            && let Some(playlist) = playlists.iter().find(|playlist| {
+                                playlist.source == collection.source && !playlist.is_collection()
+                            })
+                        {
+                            selected = playlist.id;
+                        }
                         deck.library.playlists = playlists;
-                        deck.open_playlist(report.collection_id, cx);
+                        deck.open_playlist(selected, cx);
                         let warnings = report
                             .warnings
                             .iter()
@@ -65,6 +148,7 @@ impl PreviewDeck {
                                 report.omitted_warnings
                             ));
                         }
+                        message.push_str(&skips);
                         deck.library.message = Some(message);
                     }
                     Err(error) => {
