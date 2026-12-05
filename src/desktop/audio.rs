@@ -7,6 +7,7 @@ mod key_lock;
 mod meter;
 pub(super) mod recording;
 mod reverb;
+pub(super) mod sampler;
 
 use std::{
     error::Error,

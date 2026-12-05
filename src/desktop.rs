@@ -1,6 +1,7 @@
 mod audio;
 mod beatgrid;
 mod browser;
+mod cue_banks;
 mod library;
 mod loops;
 mod metadata;
@@ -26,8 +27,8 @@ use gpui::{
 };
 
 use crate::{
-    CatalogTrack, MusicalKey, SmartPlaylistRules, TrackPreparation, catalog_playlists,
-    catalog_track_preparation,
+    CatalogTrack, CueBankPoint, MusicalKey, SmartPlaylistRules, TrackPreparation,
+    catalog_playlists, catalog_track_preparation,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
@@ -54,6 +55,7 @@ actions!(
         FocusTracks,
         ApplyTempo,
         ApplyCueDetails,
+        CreateCueBank,
         CreatePlaylist,
         PreviousTrack,
         NextTrack,
@@ -97,7 +99,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "space",
                 TogglePlayback,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
             ),
             KeyBinding::new("enter", LoadTrack, Some("TrackTable || SetQueue")),
             KeyBinding::new("up", PreviousTrack, Some("TrackTable || SetQueue")),
@@ -108,12 +110,12 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new(
                 "alt-left",
                 DecreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
             ),
             KeyBinding::new(
                 "alt-right",
                 IncreaseTempo,
-                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !PlaylistName"),
+                Some("PreviewDeck && !TrackSearch && !TrackFilter && !TrackMetadata && !GridTempo && !CueLabel && !CueBankName && !PlaylistName"),
             ),
             KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
             KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
@@ -122,9 +124,11 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("enter", FocusTracks, Some("TrackFilter")),
             KeyBinding::new("enter", ApplyTempo, Some("GridTempo")),
             KeyBinding::new("enter", ApplyCueDetails, Some("CueLabel")),
+            KeyBinding::new("enter", CreateCueBank, Some("CueBankName")),
             KeyBinding::new("enter", CreatePlaylist, Some("PlaylistName")),
             KeyBinding::new("escape", FocusTracks, Some("GridTempo")),
             KeyBinding::new("escape", FocusTracks, Some("CueLabel")),
+            KeyBinding::new("escape", FocusTracks, Some("CueBankName")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         text_field::bind(cx);
@@ -460,6 +464,7 @@ impl TrackFilters {
 
 struct PreviewDeck {
     library: Library,
+    cue_banks: cue_banks::CueBanks,
     playlist: String,
     browser: Browser,
     harmonic_enabled: bool,
@@ -506,6 +511,7 @@ impl PreviewDeck {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
             library: Library::new(catalog, cx),
+            cue_banks: cue_banks::CueBanks::new(cx),
             playlist: "Fixture tracks".into(),
             browser,
             harmonic_enabled: false,
@@ -682,9 +688,19 @@ impl PreviewDeck {
     }
 
     fn load_preview_track(&mut self, track: TrackRow, cx: &mut Context<Self>) {
+        self.load_preview_track_at(track, None, cx);
+    }
+
+    fn load_preview_track_at(
+        &mut self,
+        track: TrackRow,
+        point: Option<CueBankPoint>,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.saving {
             return;
         }
+        let recall = point.map(|point| (point, self.cue_banks.playback_generation));
         self.load = None;
         match &track.media {
             Media::Fixture(tone) => {
@@ -717,6 +733,22 @@ impl PreviewDeck {
                         })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
+                        if let Some((_, generation)) = recall {
+                            if deck.performance.active
+                                || deck.cue_banks.playback_generation != generation
+                            {
+                                deck.load = None;
+                                cx.notify();
+                                return;
+                            }
+                            if deck.transport.is_playing() {
+                                deck.error =
+                                    Some("Pause the deck before loading another track".into());
+                                deck.load = None;
+                                cx.notify();
+                                return;
+                            }
+                        }
                         match result {
                             Ok((audio, preparation)) => {
                                 let notice = preparation
@@ -730,6 +762,9 @@ impl PreviewDeck {
                                     notice,
                                     cx,
                                 );
+                                if let Some((point, _)) = recall {
+                                    deck.launch_preview_bank_point(point);
+                                }
                             }
                             Err(error) => {
                                 deck.error =
@@ -1643,6 +1678,7 @@ impl Render for PreviewDeck {
                     || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.editor.cue_label.read(cx).focus.is_focused(window)
+                    || deck.cue_banks.name.read(cx).focus.is_focused(window)
                     || deck.library.name.read(cx).focus.is_focused(window)
                 {
                     cx.propagate();
@@ -1658,6 +1694,7 @@ impl Render for PreviewDeck {
                     || deck.filters.composing(cx)
                     || deck.editor.tempo.read(cx).composing()
                     || deck.editor.cue_label.read(cx).composing()
+                    || deck.cue_banks.name.read(cx).composing()
                 {
                     cx.propagate();
                 } else {
@@ -1676,7 +1713,14 @@ impl Render for PreviewDeck {
                 if deck.editor.cue_label.read(cx).composing() {
                     cx.propagate();
                 } else {
-                    deck.apply_cue_details(cx);
+                    deck.apply_mark_details(cx);
+                }
+            }))
+            .on_action(cx.listener(|deck, _: &CreateCueBank, _, cx| {
+                if deck.cue_banks.name.read(cx).composing() {
+                    cx.propagate();
+                } else {
+                    deck.add_cue_bank(cx);
                 }
             }))
             .on_action(cx.listener(|deck, _: &DecreaseTempo, _, cx| {
@@ -1691,6 +1735,7 @@ impl Render for PreviewDeck {
                     || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.editor.cue_label.read(cx).focus.is_focused(window)
+                    || deck.cue_banks.name.read(cx).focus.is_focused(window)
                     || deck.library.name.read(cx).focus.is_focused(window)
                 {
                     return;
@@ -1732,6 +1777,9 @@ impl Render for PreviewDeck {
                         .visible(self.library.playlist_id().is_some()),
                 |workspace| workspace.child(self.analysis_panel(cx)),
             )
+            .when(self.cue_banks.open, |view| {
+                view.child(self.render_cue_banks(cx))
+            })
             .when_some(
                 self.library
                     .sync_plan

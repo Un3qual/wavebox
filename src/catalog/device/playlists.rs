@@ -15,7 +15,7 @@ use rbox::{
     db::{ConnectionOptions, OpenMode},
     onelib::{
         models::{Cue, HistoryContent, PlaylistContent},
-        schema::cue,
+        schema::{cue, playlist_content},
     },
 };
 
@@ -42,12 +42,24 @@ use super::{
     track_title,
 };
 
+/// How an existing USB playlist compares with the other device library.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbPlaylistComparison {
+    SingleFormat,
+    Same,
+    OnlyHere,
+    Different,
+    DuplicatePath,
+    Unverifiable,
+}
+
 /// A playlist in one of the databases on the selected USB.
 #[derive(Debug)]
 pub struct UsbPlaylistChoice {
     pub format: UsbLibraryFormat,
     pub path: Vec<String>,
     pub id: i64,
+    pub comparison: UsbPlaylistComparison,
     source: usize,
 }
 
@@ -251,44 +263,95 @@ impl DatabaseSnapshot {
 /// List playlists on a Device Library, a OneLibrary, or a USB containing both.
 pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
     let root = root.canonicalize()?;
+    let mut sources = Vec::new();
+    for format in [
+        UsbLibraryFormat::DeviceLibrary,
+        UsbLibraryFormat::OneLibrary,
+    ] {
+        let filename = super::database_path(format);
+        if let Some((layout, path)) = find_usb_library_file(&root, filename)? {
+            sources.push((format, DatabaseSnapshot::read(&root, layout, path)?));
+        }
+    }
+    if sources.is_empty() {
+        return Err(invalid("No Device Library or OneLibrary found at this USB root").into());
+    }
+
+    let dual_format = sources.len() == 2;
     let mut databases = Vec::new();
     let mut choices = Vec::new();
-    for (format, filename) in [
-        (UsbLibraryFormat::DeviceLibrary, "rekordbox/export.pdb"),
-        (UsbLibraryFormat::OneLibrary, "rekordbox/exportLibrary.db"),
-    ] {
-        let Some((layout, path)) = find_usb_library_file(&root, filename)? else {
-            continue;
-        };
-        let snapshot = DatabaseSnapshot::read(&root, layout, path)?;
-        let paths = match format {
+    let mut contents = Vec::new();
+    for (format, snapshot) in sources {
+        let (nodes, tracks, entries) = match format {
             UsbLibraryFormat::DeviceLibrary => {
-                let mut library = DeviceLibrary::from_paths(&snapshot.path, None)?;
-                playlist_paths(library.get_playlists()?.into_iter().map(|node| {
-                    (
-                        node.id,
-                        Playlist {
-                            parent: node.parent_id,
-                            name: node.name,
-                            folder: node.attribute == PlaylistType::Folder,
-                        },
-                    )
-                }))?
+                let mut database = DeviceLibrary::from_paths(&snapshot.path, None)?;
+                let nodes = database
+                    .get_playlists()?
+                    .into_iter()
+                    .map(|node| {
+                        (
+                            node.id,
+                            Playlist {
+                                parent: node.parent_id,
+                                name: node.name,
+                                folder: node.attribute == PlaylistType::Folder,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let (tracks, entries) = if dual_format {
+                    let tracks = database.get_tracks()?;
+                    let mut entries = database.get_playlist_associations()?;
+                    entries.sort_by_key(|entry| (entry.playlist_id, entry.seq));
+                    let entries = entries
+                        .into_iter()
+                        .map(|entry| (entry.playlist_id, entry.content_id))
+                        .collect();
+                    (tracks, entries)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                (nodes, tracks, entries)
             }
             UsbLibraryFormat::OneLibrary => {
-                let database = ModernDatabase::open(&snapshot)?;
-                playlist_paths(database.library.get_playlists()?.into_iter().map(|node| {
-                    (
-                        node.id,
-                        Playlist {
-                            parent: node.parent_id,
-                            name: node.name,
-                            folder: node.attribute == PlaylistType::Folder,
-                        },
-                    )
-                }))?
+                let mut database = ModernDatabase::open(&snapshot)?;
+                let nodes = database
+                    .library
+                    .get_playlists()?
+                    .into_iter()
+                    .map(|node| {
+                        (
+                            node.id,
+                            Playlist {
+                                parent: node.parent_id,
+                                name: node.name,
+                                folder: node.attribute == PlaylistType::Folder,
+                            },
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let (tracks, entries) = if dual_format {
+                    let tracks = database.library.get_tracks()?;
+                    let entries = playlist_content::table
+                        .select((playlist_content::playlist_id, playlist_content::content_id))
+                        .order((
+                            playlist_content::playlist_id,
+                            playlist_content::seq,
+                            playlist_content::content_id,
+                        ))
+                        .load::<(i64, i64)>(&mut database.connection)?;
+                    (tracks, entries)
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                ModernDatabase::check_sidecars(&snapshot.path)?;
+                (nodes, tracks, entries)
             }
         };
+        let paths = playlist_paths(nodes)?;
+        if dual_format {
+            contents.push(playlist_contents(&root, snapshot.layout, tracks, entries));
+        }
         snapshot.verify(&root)?;
         let source = databases.len();
         databases.push(snapshot);
@@ -296,17 +359,74 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
             format,
             path,
             id,
+            comparison: UsbPlaylistComparison::SingleFormat,
             source,
         }));
     }
-    if databases.is_empty() {
-        return Err(invalid("No Device Library or OneLibrary found at this USB root").into());
+    if dual_format {
+        compare_playlists(&mut choices, &contents);
     }
     Ok(UsbPlaylists {
         root,
         databases,
         choices,
     })
+}
+
+type PlaylistContents = HashMap<i64, Vec<Option<PathBuf>>>;
+
+fn playlist_contents(
+    root: &Path,
+    layout: &str,
+    tracks: Vec<Track>,
+    entries: Vec<(i64, i64)>,
+) -> PlaylistContents {
+    let tracks: HashMap<_, _> = tracks
+        .into_iter()
+        .filter_map(|track| {
+            let id = track.id.as_deref()?.parse::<i64>().ok()?;
+            Some((id, rooted_file(root, &track.path, layout, true).ok()))
+        })
+        .collect();
+    let mut contents = PlaylistContents::new();
+    for (playlist, track) in entries {
+        contents
+            .entry(playlist)
+            .or_default()
+            .push(tracks.get(&track).cloned().flatten());
+    }
+    contents
+}
+
+fn compare_playlists(choices: &mut [UsbPlaylistChoice], contents: &[PlaylistContents]) {
+    let mut paths: BTreeMap<_, [Vec<usize>; 2]> = BTreeMap::new();
+    for (index, playlist) in choices.iter().enumerate() {
+        paths.entry(playlist.path.clone()).or_default()[playlist.source].push(index);
+    }
+    for [legacy, modern] in paths.into_values() {
+        let status = match (legacy.as_slice(), modern.as_slice()) {
+            ([left], [right]) => {
+                let left = contents[0]
+                    .get(&choices[*left].id)
+                    .map_or(&[][..], Vec::as_slice);
+                let right = contents[1]
+                    .get(&choices[*right].id)
+                    .map_or(&[][..], Vec::as_slice);
+                if left.iter().chain(right).any(Option::is_none) {
+                    UsbPlaylistComparison::Unverifiable
+                } else if left == right {
+                    UsbPlaylistComparison::Same
+                } else {
+                    UsbPlaylistComparison::Different
+                }
+            }
+            ([_], []) | ([], [_]) => UsbPlaylistComparison::OnlyHere,
+            _ => UsbPlaylistComparison::DuplicatePath,
+        };
+        for index in legacy.into_iter().chain(modern) {
+            choices[index].comparison = status;
+        }
+    }
 }
 
 /// Compare the selected playlist's exact audio and cue/loop edits without changing the USB or catalog.

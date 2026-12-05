@@ -30,9 +30,9 @@ use crate::UsbLibraryFormat;
 mod playlists;
 use playlists::{DatabaseSnapshot, read_one_library_player_edits, track_marks};
 pub use playlists::{
-    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio, preview_usb_folder,
-    preview_usb_playlist,
+    UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
+    UsbPlaylists, browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
+    preview_usb_folder, preview_usb_playlist,
 };
 
 #[derive(Debug)]
@@ -983,6 +983,67 @@ mod tests {
             crate::catalog_track_preparation(&catalog, local_tracks[0].id)?.marks[0].start_us,
             1_000_000
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dual_library_comparison_detects_reordered_and_duplicate_playlists() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let usb = export_fixture_for_hfs_plus(temporary.path())
+            .map_err(|error| invalid(error.to_string()))?;
+        let legacy = usb.join(".PIONEER/rekordbox/export.pdb");
+        let modern = usb.join(".PIONEER/rekordbox/exportLibrary.db");
+        let initial = browse_usb_playlists(&usb)?;
+        assert!(
+            initial
+                .playlists()
+                .iter()
+                .all(|playlist| { playlist.comparison == UsbPlaylistComparison::Same })
+        );
+        let name = initial.playlists()[0]
+            .path
+            .last()
+            .cloned()
+            .ok_or("Missing name")?;
+
+        let mut database =
+            rbox::onelib::establish_connection(&modern, &rbox::db::ConnectionOptions::default())?;
+        sql_query("UPDATE playlist_content SET sequenceNo = 100 - sequenceNo")
+            .execute(&mut database)?;
+        drop(database);
+        let changed = browse_usb_playlists(&usb)?;
+        assert!(
+            changed
+                .playlists()
+                .iter()
+                .all(|playlist| { playlist.comparison == UsbPlaylistComparison::Different })
+        );
+
+        let mut database = DeviceLibrary::from_paths(&legacy, None)?;
+        database.create_playlist(&name, None, None)?;
+        database.create_playlist("Legacy only", None, None)?;
+        database.save()?;
+        drop(database);
+        let before = (fs::read(&legacy)?, fs::read(&modern)?);
+        let duplicates = browse_usb_playlists(&usb)?;
+        assert_eq!(duplicates.playlists().len(), 4);
+        assert_eq!(
+            duplicates
+                .playlists()
+                .iter()
+                .filter(|playlist| { playlist.comparison == UsbPlaylistComparison::DuplicatePath })
+                .count(),
+            3
+        );
+        assert_eq!(
+            duplicates
+                .playlists()
+                .iter()
+                .filter(|playlist| { playlist.comparison == UsbPlaylistComparison::OnlyHere })
+                .count(),
+            1
+        );
+        assert_eq!((fs::read(&legacy)?, fs::read(&modern)?), before);
         Ok(())
     }
 

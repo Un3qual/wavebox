@@ -6794,6 +6794,7 @@ dependencies = [
  "block2",
  "chrono",
  "diesel",
+ "encoding_rs",
  "gpui",
  "hound",
  "objc2-core-foundation",

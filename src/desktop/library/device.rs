@@ -3,9 +3,9 @@ use std::{collections::HashSet, sync::Arc};
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbLibraryFormat, UsbPlaylistLink,
-    UsbPlaylistReview, UsbPlaylists, browse_usb_playlists, catalog_playlists, import_usb_device,
-    import_usb_playlist, import_usb_playlist_with_audio, inspect_usb_device,
+    DeviceCueReview, DeviceReview, MarkKind, PositionMark, UsbLibraryFormat, UsbPlaylistComparison,
+    UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists, browse_usb_playlists, catalog_playlists,
+    import_usb_device, import_usb_playlist, import_usb_playlist_with_audio, inspect_usb_device,
     inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
 };
 
@@ -182,11 +182,19 @@ impl DeviceView {
                         other.path == playlist.path && other.format == playlist.format
                     })
                 });
-            let mut line = Line::text(if duplicate {
+            let name = if duplicate {
                 format!("{name} · Playlist #{}", playlist.id)
             } else {
                 name.to_owned()
-            });
+            };
+            let status = match playlist.comparison {
+                UsbPlaylistComparison::Different => " · Different entries or order",
+                UsbPlaylistComparison::OnlyHere => " · Only in this format",
+                UsbPlaylistComparison::DuplicatePath => " · Duplicate playlist path",
+                UsbPlaylistComparison::Unverifiable => " · Comparison unavailable",
+                UsbPlaylistComparison::Same | UsbPlaylistComparison::SingleFormat => "",
+            };
+            let mut line = Line::text(format!("{name}{status}"));
             line.choice = Some(UsbSelection::Playlist(index));
             lines.push(line);
         }

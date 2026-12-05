@@ -61,15 +61,15 @@ pub(super) enum Destination {
     Move { playlist: i64, name: String },
 }
 
-struct Change {
+pub(super) struct Change {
     active: Option<i64>,
-    message: Option<String>,
+    pub(super) message: Option<String>,
     select: Vec<usize>,
     folder: Option<Vec<String>>,
 }
 
 impl Change {
-    fn open(id: i64) -> Self {
+    pub(super) fn open(id: i64) -> Self {
         Self {
             active: Some(id),
             message: None,
@@ -359,6 +359,14 @@ impl PreviewDeck {
                         .h_7()
                         .px_1()
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_track_copy(cx))),
+                )
+            })
+            .when(self.library.playlist_id().is_some(), |row| {
+                row.child(
+                    header_button("export-m3u-playlist", "Export M3U…")
+                        .h_7()
+                        .px_1()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_export_m3u(cx))),
                 )
             })
             .when(editing_tracks, |row| {
@@ -692,7 +700,7 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn change_playlist(
+    pub(super) fn change_playlist(
         &mut self,
         cx: &mut Context<Self>,
         edit: impl FnOnce(PathBuf) -> Result<Change> + Send + 'static,

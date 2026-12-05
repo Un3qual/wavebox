@@ -5,6 +5,7 @@ mod export;
 mod fixture;
 mod harmonic;
 
+pub use catalog::copy_catalog;
 pub use catalog::{
     CatalogDuplicateReview, DuplicateGroup, DuplicateMergeReport, DuplicateTrack,
     catalog_duplicate_tracks, merge_catalog_duplicates,
@@ -20,6 +21,9 @@ pub use catalog::{
     CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
     import_rekordbox_collection, relink_missing_media,
 };
+pub use catalog::{
+    CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
+};
 #[cfg(feature = "desktop")]
 pub use desktop::{run_catalog_deck, run_preview_deck};
 pub use export::{
@@ -30,6 +34,10 @@ pub use fixture::{
     FixtureRevision, export_fixture, export_fixture_for_hfs_plus, export_managed_fixture,
 };
 
+pub use catalog::{
+    M3uExportReport, M3uImportReport, M3uIssue, M3uIssueKind, export_m3u_playlist,
+    import_m3u_playlist,
+};
 pub use catalog::{TrackMetadataEdit, edit_catalog_metadata};
 pub use harmonic::{MusicalKey, detect_audio_key};
 
@@ -41,9 +49,10 @@ pub use catalog::{
 
 pub use catalog::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
-    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
-    inspect_usb_device, inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
+    UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
+    UsbPlaylists, browse_usb_playlists, import_usb_device, import_usb_playlist,
+    import_usb_playlist_with_audio, inspect_usb_device, inspect_usb_device_format,
+    preview_usb_folder, preview_usb_playlist,
 };
 
 pub use export::{CatalogExportSelection, export_catalog_tree, preview_catalog_tree_sync};

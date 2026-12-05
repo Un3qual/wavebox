@@ -5,6 +5,7 @@ mod meter;
 mod mixer;
 mod pitch;
 mod rehearsal;
+mod sampler;
 mod sync;
 
 use std::{sync::Arc, time::Instant};
@@ -14,14 +15,16 @@ use gpui::{
     Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
-use crate::{MusicalKey, TrackPreparation, catalog_track_preparation};
+use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_track_preparation};
 
 use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
     audio::{EqBand, PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
-    clock, glass, header_button, icon, icon_button, icon_label, play_button,
+    clock,
+    cue_banks::{capture_bank_entry, play_bank_point},
+    glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::paint_marks,
     style::ControlHint,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
@@ -71,6 +74,7 @@ enum Fader {
     Eq(Side, EqBand),
     EffectMix,
     Crossfader,
+    Sampler,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -167,6 +171,7 @@ pub(super) struct Performance {
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
     rehearsal: rehearsal::Rehearsal,
+    sampler: sampler::Sampler,
 }
 
 impl Default for Performance {
@@ -184,6 +189,7 @@ impl Default for Performance {
             bending: None,
             output_error: None,
             rehearsal: rehearsal::Rehearsal::default(),
+            sampler: sampler::Sampler::default(),
         };
         performance.update_volumes();
         performance
@@ -271,6 +277,7 @@ impl Performance {
 
     pub fn park(&mut self) {
         self.cancel_rehearsal();
+        self.sampler.park();
         self.cancel_interaction();
         self.release_all_sync();
         self.master = Level::default();
@@ -296,7 +303,7 @@ impl Performance {
                 changed |= channel.transport.tick(loaded.audio.frames);
             }
         }
-        changed | self.release_stopped_master()
+        changed | self.release_stopped_master() | self.sampler.tick()
     }
 
     pub(super) fn recording_tracks(&self) -> [Option<&TrackRow>; 2] {
@@ -460,6 +467,7 @@ impl Performance {
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
             Fader::Crossfader => self.crossfader = value,
+            Fader::Sampler => return self.sampler.set_level(value),
             Fader::EffectMix => {
                 for channel in &self.channels {
                     channel.transport.set_effect_mix(value);
@@ -516,6 +524,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         if self.performance.active != enabled {
+            self.cue_banks.playback_generation = self.cue_banks.playback_generation.wrapping_add(1);
             self.wave_pointer = None;
             if self.performance.active {
                 #[cfg(target_os = "macos")]
@@ -542,9 +551,20 @@ impl PreviewDeck {
         track: Option<TrackRow>,
         cx: &mut Context<Self>,
     ) {
+        self.load_performance_track_at(side, track, None, cx);
+    }
+
+    fn load_performance_track_at(
+        &mut self,
+        side: Side,
+        track: Option<TrackRow>,
+        point: Option<CueBankPoint>,
+        cx: &mut Context<Self>,
+    ) {
         if !self.performance.active {
             return;
         }
+        let recall = point.map(|point| (point, self.cue_banks.playback_generation));
         self.performance.target = side;
         let Some(track) = track else {
             cx.notify();
@@ -596,6 +616,12 @@ impl PreviewDeck {
                         let Some(pending) = channel.load.take() else {
                             return;
                         };
+                        if recall.is_some_and(|(_, generation)| {
+                            generation != deck.cue_banks.playback_generation
+                        }) {
+                            cx.notify();
+                            return;
+                        }
                         let mut track = track;
                         track.key = pending.key;
                         match result {
@@ -604,7 +630,11 @@ impl PreviewDeck {
                                 |current| Ok(Some(current)),
                             ) {
                                 Ok(prep) => {
-                                    deck.accept_performance(side, track, audio, prep);
+                                    if deck.accept_performance(side, track, audio, prep)
+                                        && let Some((point, _)) = recall
+                                    {
+                                        deck.launch_performance_bank_point(side, point);
+                                    }
                                 }
                                 Err(error) => {
                                     if deck.accept_performance(side, track, audio, None) {
@@ -630,6 +660,53 @@ impl PreviewDeck {
             }
         }
         cx.notify();
+    }
+
+    pub(super) fn performance_cue_bank_entry(&self) -> Option<CueBankEntry> {
+        let channel = &self.performance.channels[self.performance.target as usize];
+        let loaded = channel.loaded.as_ref().filter(|_| channel.load.is_none())?;
+        capture_bank_entry(loaded, &channel.transport)
+    }
+
+    pub(super) fn recall_performance_bank_point(
+        &mut self,
+        track: TrackRow,
+        point: CueBankPoint,
+        cx: &mut Context<Self>,
+    ) {
+        let side = self.performance.target;
+        let channel = &mut self.performance.channels[side as usize];
+        if channel.load.is_some() {
+            channel.error = Some("Wait for the deck to finish loading".into());
+        } else if channel
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.track.id == track.id)
+        {
+            self.launch_performance_bank_point(side, point);
+        } else {
+            self.load_performance_track_at(side, Some(track), Some(point), cx);
+        }
+        cx.notify();
+    }
+
+    fn launch_performance_bank_point(&mut self, side: Side, point: CueBankPoint) {
+        self.finish_wave_for(WaveDeck::Performance(side));
+        let channel = &mut self.performance.channels[side as usize];
+        if let Some(loaded) = channel.loaded.as_ref() {
+            let result = play_bank_point(
+                &mut channel.transport,
+                &loaded.audio,
+                &mut self.output,
+                point,
+            );
+            if result.is_ok() {
+                self.performance.output_error = None;
+            }
+            channel.error = result
+                .err()
+                .map(|error| format!("Could not play cue bank point: {error}"));
+        }
     }
 
     fn accept_performance(
@@ -776,6 +853,7 @@ impl PreviewDeck {
                             })),
                     ),
             )
+            .child(self.cue_bank_toggle(cx))
             .child(drag_region(
                 div()
                     .flex_1()
@@ -814,7 +892,10 @@ impl PreviewDeck {
                     .child(self.render_mixer(cx))
                     .child(self.render_channel(Side::B, waveform_height < px(30.0), cx)),
             )
-            .child(self.render_rehearsal(cx));
+            .child(self.render_rehearsal(cx))
+            .when(self.performance.sampler.open, |panel| {
+                panel.child(self.render_sampler(cx))
+            });
         #[cfg(target_os = "macos")]
         let panel = panel.child(self.render_midi(cx));
         panel.when_some(self.performance.output_error.clone(), |panel, error| {
@@ -1309,7 +1390,7 @@ impl PreviewDeck {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
         let eq = matches!(fader, Fader::Eq(_, _));
-        let compact = eq || fader == Fader::EffectMix;
+        let compact = eq || matches!(fader, Fader::EffectMix | Fader::Sampler);
         div()
             .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
             .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if compact { 19.0 } else { 26.0 })).w_full())

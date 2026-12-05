@@ -38,6 +38,7 @@ pub(super) enum CueTarget {
 pub(super) enum SelectAfterSave {
     Cue(CueTarget),
     Loop(Option<usize>),
+    Details,
     Grid(usize),
     AnalysisLock,
 }
@@ -62,7 +63,7 @@ impl Editor {
         Self {
             open: false,
             tempo: cx.new(|cx| TextField::new("grid-tempo", "GridTempo", "BPM", cx)),
-            cue_label: cx.new(|cx| TextField::new("cue-label", "CueLabel", "Cue label", cx)),
+            cue_label: cx.new(|cx| TextField::new("cue-label", "CueLabel", "Label", cx)),
             tab: Tab::Cues,
             cue: CueTarget::Hot(0),
             cue_color: None,
@@ -219,7 +220,8 @@ pub(super) fn paint_marks(
         let start = to_screen(mark.start_us as f64 / duration_us as f64);
         if let Some(end) = mark.end_us {
             let end = to_screen((end as f64 / duration_us as f64).min(1.0));
-            paint_loop_span(bounds, start, end, false, window);
+            let color = mark.color.map_or(0xaaaaaf, cue_rgb);
+            paint_loop_span(bounds, start, end, false, color, window);
         } else if (0.0..=1.0).contains(&start) {
             let color = mark
                 .color
@@ -234,7 +236,14 @@ pub(super) fn paint_marks(
         }
     }
     if let Some((start, end)) = active_loop {
-        paint_loop_span(bounds, to_screen(start), to_screen(end), true, window);
+        paint_loop_span(
+            bounds,
+            to_screen(start),
+            to_screen(end),
+            true,
+            0xffffff,
+            window,
+        );
     }
 }
 
@@ -243,6 +252,7 @@ fn paint_loop_span(
     start: f64,
     end: f64,
     active: bool,
+    color: u32,
     window: &mut Window,
 ) {
     if end <= start || end < 0.0 || start > 1.0 {
@@ -258,7 +268,7 @@ fn paint_loop_span(
     }
     window.paint_quad(fill(
         Bounds::new(point(x, bounds.bottom() - px(6.0)), size(width, px(4.0))),
-        rgb(if active { 0xffffff } else { 0xaaaaaf }),
+        rgb(color),
     ));
 }
 
@@ -271,8 +281,8 @@ impl PreviewDeck {
         self.editor.generation = self.editor.generation.wrapping_add(1);
         self.editor.cue = CueTarget::Hot(0);
         self.editor.notice = notice;
-        self.sync_cue_details(cx);
         self.reset_loops();
+        self.sync_mark_details(cx);
         self.reset_anchor(cx);
     }
 
@@ -322,7 +332,7 @@ impl PreviewDeck {
         if !self.editor.saving {
             self.editor.cue = target;
             self.editor.notice = None;
-            self.sync_cue_details(cx);
+            self.sync_mark_details(cx);
             let position = self.preparation().and_then(|prep| {
                 cue_index(&prep.marks, target).map(|index| prep.marks[index].start_us)
             });
@@ -333,11 +343,23 @@ impl PreviewDeck {
         }
     }
 
-    fn sync_cue_details(&mut self, cx: &mut Context<Self>) {
+    fn mark_details_index(&self, prep: &TrackPreparation) -> Option<usize> {
+        match self.editor.tab {
+            Tab::Cues => editable_cue(&prep.marks, self.editor.cue).ok().flatten(),
+            Tab::Loops => self.editor.loops.selected.filter(|&index| {
+                prep.marks
+                    .get(index)
+                    .is_some_and(|mark| mark.kind == MarkKind::Loop)
+            }),
+            Tab::Beatgrid => None,
+        }
+    }
+
+    pub(super) fn sync_mark_details(&mut self, cx: &mut Context<Self>) {
         let (name, color) = self
             .preparation()
             .and_then(|prep| {
-                cue_index(&prep.marks, self.editor.cue).map(|i| {
+                self.mark_details_index(prep).map(|i| {
                     let mark = &prep.marks[i];
                     (mark.name.clone(), mark.color)
                 })
@@ -349,20 +371,15 @@ impl PreviewDeck {
             .update(cx, |field, cx| field.set_text(name, cx));
     }
 
-    pub(super) fn apply_cue_details(&mut self, cx: &mut Context<Self>) {
-        if !self.editor.open
-            || self.editor.tab != Tab::Cues
-            || self.editor.saving
-            || self.load.is_some()
-            || self.performance.active
+    pub(super) fn apply_mark_details(&mut self, cx: &mut Context<Self>) {
+        if !self.editor.open || self.editor.saving || self.load.is_some() || self.performance.active
         {
             return;
         }
         let Some(preparation) = self.preparation() else {
             return;
         };
-        let target = self.editor.cue;
-        let Ok(Some(index)) = editable_cue(&preparation.marks, target) else {
+        let Some(index) = self.mark_details_index(preparation) else {
             return;
         };
         let field = self.editor.cue_label.read(cx);
@@ -371,16 +388,13 @@ impl PreviewDeck {
         }
         let label = &field.text;
         if label.contains('\0') || label.encode_utf16().count() > 512 {
-            self.preparation_notice(
-                "Cue label is too long or contains an unsupported character",
-                cx,
-            );
+            self.preparation_notice("Label is too long or contains an unsupported character", cx);
             return;
         }
         let mut edited = preparation.clone();
         edited.marks[index].name = label.to_owned();
         edited.marks[index].color = self.editor.cue_color;
-        self.save_preparation(edited, SelectAfterSave::Cue(target), cx);
+        self.save_preparation(edited, SelectAfterSave::Details, cx);
     }
 
     fn step_memory(&mut self, step: isize, cx: &mut Context<Self>) {
@@ -645,12 +659,12 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     let edit = match selection {
-                        SelectAfterSave::Cue(_) | SelectAfterSave::Loop(_) => {
-                            PreparationEdit::Marks {
-                                before: &before.marks,
-                                after: &edited.marks,
-                            }
-                        }
+                        SelectAfterSave::Cue(_)
+                        | SelectAfterSave::Loop(_)
+                        | SelectAfterSave::Details => PreparationEdit::Marks {
+                            before: &before.marks,
+                            after: &edited.marks,
+                        },
                         SelectAfterSave::Grid(_) => PreparationEdit::Grid {
                             before: &before.grid,
                             after: &edited.grid,
@@ -688,18 +702,27 @@ impl PreviewDeck {
                             match selection {
                                 SelectAfterSave::Cue(target) => {
                                     deck.editor.cue = target;
-                                    deck.sync_cue_details(cx);
                                     if marks_changed {
                                         deck.reset_loops();
                                     }
+                                    deck.sync_mark_details(cx);
                                     if grid_changed {
                                         deck.reset_anchor(cx);
                                     }
                                 }
                                 SelectAfterSave::Loop(index) => {
                                     deck.editor.cue = CueTarget::Hot(0);
-                                    deck.sync_cue_details(cx);
+                                    let same = deck.editor.loops.selected == index;
                                     deck.select_saved_loop(index);
+                                    if !same || deck.editor.tab != Tab::Loops {
+                                        deck.sync_mark_details(cx);
+                                    }
+                                    if grid_changed {
+                                        deck.reset_anchor(cx);
+                                    }
+                                }
+                                SelectAfterSave::Details => {
+                                    deck.sync_mark_details(cx);
                                     if grid_changed {
                                         deck.reset_anchor(cx);
                                     }
@@ -707,8 +730,8 @@ impl PreviewDeck {
                                 SelectAfterSave::Grid(index) => {
                                     if marks_changed {
                                         deck.editor.cue = CueTarget::Hot(0);
-                                        deck.sync_cue_details(cx);
                                         deck.reset_loops();
+                                        deck.sync_mark_details(cx);
                                     }
                                     deck.editor.anchor = index;
                                     deck.sync_tempo(cx);
@@ -826,8 +849,10 @@ impl PreviewDeck {
                     .when(self.editor.tab == Tab::Cues, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
-                    .on_click(cx.listener(|deck, _, _, cx| {
+                    .on_click(cx.listener(|deck, _, window, cx| {
                         deck.editor.tab = Tab::Cues;
+                        deck.table_focus.focus(window);
+                        deck.sync_mark_details(cx);
                         cx.notify();
                     })),
             )
@@ -837,8 +862,10 @@ impl PreviewDeck {
                     .when(self.editor.tab == Tab::Loops, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
-                    .on_click(cx.listener(|deck, _, _, cx| {
+                    .on_click(cx.listener(|deck, _, window, cx| {
                         deck.editor.tab = Tab::Loops;
+                        deck.table_focus.focus(window);
+                        deck.sync_mark_details(cx);
                         cx.notify();
                     })),
             )
@@ -848,8 +875,9 @@ impl PreviewDeck {
                     .when(self.editor.tab == Tab::Beatgrid, |tab| {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
-                    .on_click(cx.listener(|deck, _, _, cx| {
+                    .on_click(cx.listener(|deck, _, window, cx| {
                         deck.editor.tab = Tab::Beatgrid;
+                        deck.table_focus.focus(window);
                         cx.notify();
                     })),
             )
@@ -992,11 +1020,11 @@ impl PreviewDeck {
                     }),
             )
             .when(editable && selected.is_some(), |panel| {
-                panel.child(self.render_cue_details(cx))
+                panel.child(self.render_mark_details(cx))
             })
     }
 
-    fn render_cue_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_mark_details(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = [
             ("cue-color-pink", "Pink"),
             ("cue-color-red", "Red"),
@@ -1015,7 +1043,7 @@ impl PreviewDeck {
             .child(div().w(px(144.0)).child(self.editor.cue_label.clone()))
             .child(
                 header_button("save-cue-details", "Save details")
-                    .on_click(self.edit_click(cx, |deck, cx| deck.apply_cue_details(cx))),
+                    .on_click(self.edit_click(cx, |deck, cx| deck.apply_mark_details(cx))),
             )
             .child(
                 div()

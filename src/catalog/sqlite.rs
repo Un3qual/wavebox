@@ -302,7 +302,7 @@ pub(crate) fn catalog_track_by_id(path: &Path, id: i64) -> Result<Option<Catalog
     })
 }
 
-fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
+pub(super) fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
     let path = std::path::absolute(path)?;
     let file_name = path
         .file_name()

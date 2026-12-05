@@ -23,6 +23,7 @@ baken-export = "=4.3.0"
 beat-grid = { path = "crates/beat-grid" }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
+encoding_rs = "0.8.44"
 gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
 hound = "3.5"
 rbox = { version = "=0.3.2", default-features = false, features = ["device-library", "one-library", "anlz", "bundled-vendored-openssl"] }

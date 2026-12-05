@@ -271,6 +271,7 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
+            .child(self.render_sampler_toggle(cx))
             .child(
                 header_button("rehearsal-toggle", "Rehearsal")
                     .h_6()

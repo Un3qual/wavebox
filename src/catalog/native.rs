@@ -180,6 +180,27 @@ pub(super) fn create_local_playlist(
     folder: &[String],
     track_ids: &[i64],
 ) -> Result<i64> {
+    let source = ensure_native_source(connection)?;
+    create_playlist_for_source(connection, name, folder, source, track_ids)
+}
+
+fn ensure_native_source(connection: &mut SqliteConnection) -> Result<i64> {
+    Ok(sql_query(
+        "INSERT INTO sources (xml_path) VALUES (?)
+         ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
+    )
+    .bind::<Text, _>(LOCAL_SOURCE)
+    .get_result::<Id>(connection)?
+    .id)
+}
+
+fn create_playlist_for_source(
+    connection: &mut SqliteConnection,
+    name: &str,
+    folder: &[String],
+    source: i64,
+    track_ids: &[i64],
+) -> Result<i64> {
     let track_ids = track_ids
         .iter()
         .map(|&id| resolve_duplicate_id(connection, id))
@@ -187,17 +208,11 @@ pub(super) fn create_local_playlist(
     let label = serde_json::to_string(&child_path(folder, name)?)?;
     ensure_folder(connection, folder)?;
     ensure_name_is_not_folder(connection, &label)?;
-    let source = sql_query(
-        "INSERT INTO sources (xml_path) VALUES (?)
-         ON CONFLICT (xml_path) DO UPDATE SET xml_path = excluded.xml_path RETURNING id",
-    )
-    .bind::<Text, _>(LOCAL_SOURCE)
-    .get_result::<Id>(connection)?;
     let playlist = sql_query(
         "INSERT INTO playlists (source_id, path_json) VALUES (?, ?)
          ON CONFLICT (source_id, path_json) DO NOTHING RETURNING id",
     )
-    .bind::<BigInt, _>(source.id)
+    .bind::<BigInt, _>(source)
     .bind::<Text, _>(&label)
     .get_result::<Id>(connection)
     .optional()?;
@@ -205,7 +220,7 @@ pub(super) fn create_local_playlist(
         if !track_ids.is_empty() {
             let existing =
                 sql_query("SELECT id FROM playlists WHERE source_id = ? AND path_json = ?")
-                    .bind::<BigInt, _>(source.id)
+                    .bind::<BigInt, _>(source)
                     .bind::<Text, _>(&label)
                     .get_result::<Id>(connection)?;
             let entries = sql_query(
@@ -318,14 +333,14 @@ impl TrackTags {
     }
 }
 
-struct LocalTrack {
+pub(super) struct LocalTrack {
     path: PathBuf,
     location: url::Url,
     tags: TrackTags,
 }
 
 impl LocalTrack {
-    fn probe(path: PathBuf) -> Option<Self> {
+    pub(super) fn probe(path: PathBuf) -> Option<Self> {
         let extension = path.extension()?.to_str()?.to_ascii_lowercase();
         if !matches!(
             extension.as_str(),
@@ -441,6 +456,36 @@ impl LocalTrack {
     }
 }
 
+fn ensure_local_media_tables(connection: &mut SqliteConnection) -> Result<()> {
+    sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
+        .execute(connection)?;
+    super::metadata::ensure_source_metadata(connection)
+}
+
+pub(super) fn create_local_playlist_from_audio(
+    catalog: &Path,
+    name: &str,
+    folder: &[String],
+    tracks: &[LocalTrack],
+    order: &[usize],
+) -> Result<i64> {
+    write_catalog(catalog, |connection| {
+        let source = ensure_native_source(connection)?;
+        if !tracks.is_empty() {
+            ensure_local_media_tables(connection)?;
+        }
+        let ids = tracks
+            .iter()
+            .map(|track| track.lookup_or_insert(connection, source))
+            .collect::<Result<Vec<_>>>()?;
+        let entries = order
+            .iter()
+            .map(|&position| ids[position])
+            .collect::<Vec<_>>();
+        create_playlist_for_source(connection, name, folder, source, &entries)
+    })
+}
+
 pub(super) fn can_decode_audio(path: &Path) -> bool {
     LocalTrack::probe(path.to_owned()).is_some()
 }
@@ -504,9 +549,7 @@ pub fn add_local_audio(
         if tracks.is_empty() {
             return Ok(LocalImportReport { added: 0, skipped });
         }
-        sql_query("CREATE INDEX IF NOT EXISTS tracks_by_local_path ON tracks(local_path)")
-            .execute(connection)?;
-        super::metadata::ensure_source_metadata(connection)?;
+        ensure_local_media_tables(connection)?;
         let end = next_playlist_position(connection, playlist_id)?;
         for (offset, track) in tracks.iter().enumerate() {
             let id = track.lookup_or_insert(connection, source)?;

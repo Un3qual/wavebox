@@ -1,8 +1,11 @@
+mod backup;
+mod cue_bank;
 mod cue_color;
 mod device;
 mod duplicates;
 mod export_snapshot;
 mod harmonic;
+mod m3u;
 mod metadata;
 mod migration;
 mod native;
@@ -10,6 +13,8 @@ mod preparation;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod rehearsal;
 mod rekordbox_xml;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod sampler;
 mod smart;
 mod sqlite;
 
@@ -66,6 +71,10 @@ impl MarkKind {
 
 pub(crate) const HOT_CUE_COUNT: usize = 8;
 
+pub use backup::copy_catalog;
+pub use cue_bank::{
+    CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
+};
 pub use cue_color::CueColor;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -172,15 +181,20 @@ pub(crate) use export_snapshot::export_snapshot;
 pub(crate) use native::save_setlist_playlist;
 
 pub use harmonic::save_detected_key;
+pub use m3u::{
+    M3uExportReport, M3uImportReport, M3uIssue, M3uIssueKind, export_m3u_playlist,
+    import_m3u_playlist,
+};
 pub use metadata::{TrackMetadataEdit, edit_catalog_metadata};
 #[cfg(feature = "desktop")]
 pub(crate) use sqlite::{catalog_metadata_rows, catalog_track_by_id};
 
 pub use device::{
     DeviceCueReview, DeviceHistoryReview, DeviceImportReport, DevicePlay, DeviceReview,
-    UsbPlaylistChoice, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview, UsbPlaylists,
-    browse_usb_playlists, import_usb_device, import_usb_playlist, import_usb_playlist_with_audio,
-    inspect_usb_device, inspect_usb_device_format, preview_usb_folder, preview_usb_playlist,
+    UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
+    UsbPlaylists, browse_usb_playlists, import_usb_device, import_usb_playlist,
+    import_usb_playlist_with_audio, inspect_usb_device, inspect_usb_device_format,
+    preview_usb_folder, preview_usb_playlist,
 };
 
 #[cfg(feature = "desktop")]

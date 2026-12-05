@@ -1,7 +1,9 @@
 mod analysis;
+mod backup;
 mod device;
 mod duplicates;
 mod local;
+mod m3u;
 mod migration;
 mod queue;
 mod usb;
@@ -36,6 +38,7 @@ pub(super) struct Library {
     pub busy: bool,
     source: TrackSource,
     import: Option<ImportPicker>,
+    m3u_issues: Vec<crate::M3uIssue>,
     playlist_search: Entity<TextField>,
     pub(super) name: Entity<TextField>,
     pub(super) organizer: local::Organizer,
@@ -73,6 +76,7 @@ impl Library {
             busy: false,
             source: TrackSource::Fixture,
             import: None,
+            m3u_issues: Vec::new(),
             playlist_search,
             name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
             organizer: local::Organizer::default(),
@@ -109,6 +113,7 @@ impl Library {
     fn open(&mut self, source: TrackSource) {
         self.source = source;
         self.import = None;
+        self.m3u_issues.clear();
         self.organizer.cancel_edit();
         self.missing = None;
         self.device_review = None;
@@ -159,7 +164,7 @@ fn playlist_label(path: &[String]) -> String {
     }
 }
 
-fn prepare_catalog(path: &Path) -> std::io::Result<()> {
+pub(super) fn prepare_catalog(path: &Path) -> std::io::Result<()> {
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -377,8 +382,10 @@ impl PreviewDeck {
             .text
             .trim()
             .to_lowercase();
-        let show_search =
-            self.library.import.is_none() && self.library.organizer.destination.is_none();
+        let showing_m3u_issues = !self.library.m3u_issues.is_empty();
+        let show_search = self.library.import.is_none()
+            && self.library.organizer.destination.is_none()
+            && !showing_m3u_issues;
         let mut content = div()
             .id("library-options")
             .overflow_y_scroll()
@@ -410,8 +417,11 @@ impl PreviewDeck {
                 local::Destination::Move { .. } => "Move playlist to",
                 local::Destination::Copy { .. } => "Copy tracks to",
             }
+        } else if showing_m3u_issues {
+            content = content.children(self.m3u_issue_rows());
+            "Playlist file issues"
         } else if !playlist_query.is_empty() {
-            let mut matches = self
+            let matches = self
                 .library
                 .playlists
                 .iter()
@@ -423,8 +433,8 @@ impl PreviewDeck {
                         .all(|word| searchable.contains(word))
                         .then_some((playlist, title))
                 })
-                .peekable();
-            if matches.peek().is_none() {
+                .collect::<Vec<_>>();
+            if matches.is_empty() {
                 content = content.child(
                     div()
                         .p_2()
@@ -433,31 +443,21 @@ impl PreviewDeck {
                         .child("No matching playlists"),
                 );
             }
-            content = content.children(matches.map(|(playlist, title)| {
+            let mut path_counts = HashMap::new();
+            for (playlist, _) in &matches {
+                *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
+            }
+            content = content.children(matches.into_iter().map(|(playlist, mut title)| {
                 let id = playlist.id;
-                let source = if playlist.is_native() {
-                    "Wavebox".to_owned()
-                } else {
-                    Path::new(&playlist.source)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                };
+                if path_counts[playlist.path.as_slice()] > 1 {
+                    title.push_str(" · ");
+                    if playlist.is_native() {
+                        title.push_str("Wavebox");
+                    } else if let Some(source) = Path::new(&playlist.source).file_name() {
+                        title.push_str(&source.to_string_lossy());
+                    }
+                }
                 library_row(("playlist-search-result", id as usize), title.into())
-                    .h_10()
-                    .flex_col()
-                    .items_start()
-                    .justify_center()
-                    .gap_0()
-                    .child(
-                        div()
-                            .w_full()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(source),
-                    )
                     .when(self.library.playlist_id() == Some(id), |row| {
                         row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
@@ -716,6 +716,20 @@ impl PreviewDeck {
                     )
                 },
             )
+            .when(show_search && !self.performance.active, |sidebar| {
+                sidebar.child(
+                    div().px_2().child(
+                        super::icon_label("catalog-backup", super::Icon::Disc, "Catalog backup…")
+                            .w_full()
+                            .px_1()
+                            .h_7()
+                            .text_xs()
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.choose_catalog_backup(window, cx)
+                            })),
+                    ),
+                )
+            })
             .child(div().p_2().border_t_1().border_color(rgb(LINE)).child(
                 if self.library.organizer.destination.is_some() {
                     super::icon_label("cancel-playlist-destination", super::Icon::Close, "Cancel")
@@ -735,6 +749,17 @@ impl PreviewDeck {
                                 cx.notify();
                             }
                         }))
+                } else if showing_m3u_issues {
+                    super::icon_label(
+                        "dismiss-m3u-issues",
+                        super::Icon::Close,
+                        "Back to playlists",
+                    )
+                    .w_full()
+                    .on_click(cx.listener(|deck, _, _, cx| {
+                        deck.library.m3u_issues.clear();
+                        cx.notify();
+                    }))
                 } else {
                     super::icon_label("import-xml", super::Icon::Import, "Import Rekordbox XML")
                         .w_full()
@@ -744,6 +769,22 @@ impl PreviewDeck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_xml(cx)))
                 },
             ))
+            .when(show_search && !self.performance.active, |sidebar| {
+                sidebar.child(
+                    div().px_2().pb_2().child(
+                        super::icon_label(
+                            "import-m3u-playlist",
+                            super::Icon::Import,
+                            "Import M3U…",
+                        )
+                        .w_full()
+                        .px_1()
+                        .h_7()
+                        .text_xs()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_import_m3u(cx))),
+                    ),
+                )
+            })
     }
 }
 

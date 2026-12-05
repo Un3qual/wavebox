@@ -11,7 +11,7 @@ use super::{
 
 #[derive(Default)]
 pub(super) struct LoopEditor {
-    selected: Option<usize>,
+    pub(super) selected: Option<usize>,
     start: Option<i64>,
     end: Option<i64>,
 }
@@ -99,6 +99,7 @@ impl PreviewDeck {
                 index.saturating_add_signed(step).min(last)
             });
             self.select_saved_loop(Some(saved[position]));
+            self.sync_mark_details(cx);
             cx.notify();
         }
     }
@@ -233,6 +234,7 @@ impl PreviewDeck {
                                 cx,
                                 |deck, cx| {
                                     deck.select_saved_loop(None);
+                                    deck.sync_mark_details(cx);
                                     cx.notify();
                                 },
                             )),
@@ -261,6 +263,9 @@ impl PreviewDeck {
                             .child(endpoint(draft.end)),
                     ),
             )
+            .when(selection.is_some(), |panel| {
+                panel.child(self.render_mark_details(cx))
+            })
             .child(
                 div()
                     .flex()
