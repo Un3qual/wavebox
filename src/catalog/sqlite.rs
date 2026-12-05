@@ -221,17 +221,39 @@ pub(super) fn playlist_tracks_in(
     id: i64,
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
+    let (mut tracks, rules) = playlist_candidates_in(connection, id, version)?;
+    if let Some(rules) = rules {
+        let matcher = rules.matcher();
+        tracks.retain(|track| matcher.matches_catalog_track(track));
+    }
+    Ok(tracks)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn catalog_playlist_candidates(
+    path: &Path,
+    id: i64,
+) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
+    let mut connection = open_read_only(path)?;
+    connection.transaction(|connection| {
+        let version = check_catalog(connection)?;
+        playlist_candidates_in(connection, id, version)
+    })
+}
+
+fn playlist_candidates_in(
+    connection: &mut SqliteConnection,
+    id: i64,
+    version: i64,
+) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
     let rules = read_rules(connection, id)?;
-    let entries_id = if let Some(rules) = &rules {
-        let Some(scope) = super::smart::imported_rules_scope(connection, id)? else {
-            let mut tracks = catalog_tracks_in(connection, version)?;
-            let matcher = rules.matcher();
-            tracks.retain(|track| matcher.matches_catalog_track(track));
-            return Ok(tracks);
-        };
-        scope
+    let entries_id = if rules.is_some() {
+        super::smart::imported_rules_scope(connection, id)?
     } else {
-        id
+        Some(id)
+    };
+    let Some(entries_id) = entries_id else {
+        return Ok((catalog_tracks_in(connection, version)?, rules));
     };
     let query = track_query(
         connection,
@@ -239,16 +261,12 @@ pub(super) fn playlist_tracks_in(
         "JOIN playlist_entries e ON e.track_id = t.id",
     )?;
     let active = active_tracks_filter(connection)?;
-    let mut tracks = sql_query(format!(
+    let tracks = sql_query(format!(
         "{query} WHERE e.playlist_id = ? {active} ORDER BY e.position"
     ))
     .bind::<BigInt, _>(entries_id)
     .load(connection)?;
-    if let Some(rules) = rules {
-        let matcher = rules.matcher();
-        tracks.retain(|track| matcher.matches_catalog_track(track));
-    }
-    Ok(tracks)
+    Ok((tracks, rules))
 }
 
 fn track_query(

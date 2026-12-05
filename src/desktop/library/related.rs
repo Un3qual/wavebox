@@ -5,11 +5,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     MusicalKey, SmartCondition, SmartField, SmartOperator, SmartPlaylistRules, catalog::matching,
+    catalog_playlist_tracks,
 };
 
 use super::{
-    PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows, load_playlist_rows,
-    playlist_label,
+    PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows, playlist_label,
 };
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, header_button, preferences};
 
@@ -397,7 +397,7 @@ impl PreviewDeck {
                         }
                         deck.library.open(TrackSource::Related);
                         deck.library.related = Some(related);
-                        deck.replace_tracks("Related Tracks".into(), tracks, cx);
+                        deck.replace_tracks("Related Tracks".into(), tracks.into(), cx);
                     }
                     Err(error) => {
                         deck.library.message =
@@ -434,7 +434,7 @@ impl PreviewDeck {
                 self.library.open(TrackSource::Fixture);
                 self.replace_tracks(
                     "Fixture tracks".into(),
-                    crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture).into(),
+                    Vec::from(crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture)).into(),
                     cx,
                 );
             }
@@ -487,8 +487,12 @@ impl PreviewDeck {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    load_playlist_rows(&catalog, id, true)
-                        .map(|tracks| tracks.into_iter().map(|track| track.id).collect())
+                    catalog_playlist_tracks(&catalog, id).map(|tracks| {
+                        tracks
+                            .into_iter()
+                            .map(|track| TrackId::Catalog(track.id))
+                            .collect()
+                    })
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {

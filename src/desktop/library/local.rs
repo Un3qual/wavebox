@@ -832,10 +832,10 @@ impl PreviewDeck {
                     } else {
                         match source {
                             TrackSource::Playlist(id) if Some(id) == playlist || smart => {
-                                load_playlist_rows(&catalog, id, smart).map(Some)
+                                load_playlist_rows(&catalog, id).map(Some)
                             }
                             TrackSource::Playlist(_) => Ok(None),
-                            _ => load_collection_rows(&catalog).map(Some),
+                            _ => load_collection_rows(&catalog).map(|rows| Some(rows.into())),
                         }
                     };
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ids, skipped, rows))
@@ -866,7 +866,11 @@ impl PreviewDeck {
                                     deck.library.open(TrackSource::AllTracks);
                                     deck.replace_tracks("All Tracks".into(), rows, cx);
                                 } else {
-                                    deck.browser.replace_rows(rows);
+                                    if matches!(source, TrackSource::Playlist(_)) {
+                                        deck.browser.refresh_playlist_rows(rows);
+                                    } else {
+                                        deck.browser.replace_rows(rows.rows);
+                                    }
                                     deck.refresh_collection_categories();
                                 }
                             }
@@ -913,12 +917,7 @@ impl PreviewDeck {
                     let playlists = catalog_playlists(&catalog)?;
                     let rows = change
                         .active
-                        .map(|id| {
-                            let smart = playlists.iter().any(|playlist| {
-                                playlist.id == id && playlist.smart_rules.is_some()
-                            });
-                            load_playlist_rows(&catalog, id, smart)
-                        })
+                        .map(|id| load_playlist_rows(&catalog, id))
                         .transpose()?;
                     let folders = catalog_native_folders(&catalog)?;
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((

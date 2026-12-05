@@ -6,7 +6,7 @@ use gpui::{
 };
 
 use super::{
-    PreviewDeck, TextField, TrackRow, library_row, load_collection_rows, load_playlist_rows,
+    BrowseRows, PreviewDeck, TextField, library_row, load_collection_rows, load_playlist_rows,
     playlist_label,
     track_actions::{DragPane, TrackDrag},
 };
@@ -120,18 +120,13 @@ impl SplitBrowser {
         }
     }
 
-    fn replace(
-        &mut self,
-        rows: Vec<TrackRow>,
-        smart: Option<crate::SmartPlaylistRules>,
-        query: &str,
-    ) {
-        if let Some(rules) = smart {
+    fn replace(&mut self, BrowseRows { rows, rules }: BrowseRows, query: &str) {
+        if let Some(rules) = rules {
             self.browser.replace_smart(rows, rules);
-            self.browser.filter(query);
         } else {
             self.browser.replace(rows);
         }
+        self.browser.filter(query);
         self.reveal_selection(ScrollStrategy::Top);
     }
 }
@@ -189,21 +184,15 @@ impl PreviewDeck {
     }
 
     fn read_split_source(&mut self, source: Source, refresh: bool, cx: &mut Context<Self>) {
-        let smart = match source {
-            Source::AllTracks => None,
-            Source::Playlist(id) => {
-                let Some(playlist) = self
-                    .library
-                    .playlists
-                    .iter()
-                    .find(|playlist| playlist.id == id)
-                else {
-                    return;
-                };
-                playlist.smart_rules.clone()
-            }
-        };
-        let use_smart = smart.is_some();
+        if let Source::Playlist(id) = source
+            && !self
+                .library
+                .playlists
+                .iter()
+                .any(|playlist| playlist.id == id)
+        {
+            return;
+        }
         let split = &mut self.library.split;
         if split.source != source {
             // Old rows cannot be acted on under the new playlist name.
@@ -218,8 +207,8 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     match source {
-                        Source::AllTracks => load_collection_rows(&catalog),
-                        Source::Playlist(id) => load_playlist_rows(&catalog, id, use_smart),
+                        Source::AllTracks => load_collection_rows(&catalog).map(BrowseRows::from),
+                        Source::Playlist(id) => load_playlist_rows(&catalog, id),
                     }
                 })
                 .await;
@@ -239,7 +228,7 @@ impl PreviewDeck {
                         };
                         let previous_primary = browser.selected;
                         let query = split.search.read(cx).text.clone();
-                        split.replace(rows, smart, &query);
+                        split.replace(rows, &query);
                         let browser = &mut split.browser;
                         let mut restored = std::collections::BTreeSet::new();
                         let mut primary = None;

@@ -46,7 +46,7 @@ use crate::{
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
 use browser::{Browser, SelectGesture, SortColumn, TableColumns, TableDensity, parse_bpm_bound};
-use library::Library;
+use library::{BrowseRows, Library};
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
@@ -752,33 +752,30 @@ impl PreviewDeck {
         }
     }
 
-    fn replace_tracks(&mut self, playlist: String, tracks: Vec<TrackRow>, cx: &mut Context<Self>) {
+    fn replace_tracks(&mut self, playlist: String, tracks: BrowseRows, cx: &mut Context<Self>) {
+        let BrowseRows { rows, rules } = tracks;
         self.metadata.close();
         self.use_split_track_inspector(false);
         self.playlist = playlist;
         self.filters.editor = None;
         if let Some(related) = self.library.related_tracks() {
             self.browser.replace_related(
-                tracks,
+                rows,
                 related.reference_id(),
                 related.rules(),
                 related.saved_filter(),
                 related.scope_filter(),
                 related.ranking(),
             );
-        } else if let Some(rules) = self
-            .library
-            .active_playlist()
-            .and_then(|entry| entry.smart_rules.clone())
-        {
+        } else if let Some(rules) = rules {
             self.harmonic_enabled = false;
             self.search
                 .update(cx, |input, cx| input.set_text(String::new(), cx));
             self.filters.fields.set(&SmartPlaylistRules::default(), cx);
             self.filters.open = true;
-            self.browser.replace_smart(tracks, rules);
+            self.browser.replace_smart(rows, rules);
         } else {
-            self.browser.replace(tracks);
+            self.browser.replace(rows);
         }
         self.refresh_collection_categories();
         if let Some(id) = self.library.take_related_selection()

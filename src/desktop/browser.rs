@@ -97,6 +97,11 @@ pub(super) struct Browser {
 }
 
 impl Browser {
+    pub(super) fn refresh_playlist_rows(&mut self, rows: super::BrowseRows) {
+        self.smart_rules = rows.rules;
+        self.replace_rows(rows.rows);
+    }
+
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
         self.category = None;
         self.smart_rules = None;

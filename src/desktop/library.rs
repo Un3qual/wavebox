@@ -29,8 +29,8 @@ use gpui::{
 };
 
 use crate::{
-    CatalogPlaylist, catalog_playlist_tracks, catalog_playlists, catalog_tracks,
-    import_rekordbox_playlist, rekordbox_playlist_paths,
+    CatalogPlaylist, SmartPlaylistRules, catalog::catalog_playlist_candidates, catalog_playlists,
+    catalog_tracks, import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
 use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow};
@@ -225,18 +225,24 @@ pub(super) fn default_catalog_path() -> PathBuf {
         .join("Wavebox/catalog.sqlite")
 }
 
-fn load_playlist_rows(
-    catalog: &Path,
-    id: i64,
-    smart: bool,
-) -> crate::catalog::Result<Vec<TrackRow>> {
-    let tracks = if smart {
-        // Keep the base library available for live edits to metadata and preparation.
-        catalog_tracks(catalog)?
-    } else {
-        catalog_playlist_tracks(catalog, id)?
-    };
-    Ok(tracks.into_iter().map(TrackRow::from).collect())
+pub(super) struct BrowseRows {
+    pub rows: Vec<TrackRow>,
+    pub rules: Option<SmartPlaylistRules>,
+}
+
+impl From<Vec<TrackRow>> for BrowseRows {
+    fn from(rows: Vec<TrackRow>) -> Self {
+        Self { rows, rules: None }
+    }
+}
+
+fn load_playlist_rows(catalog: &Path, id: i64) -> crate::catalog::Result<BrowseRows> {
+    let (tracks, rules) = catalog_playlist_candidates(catalog, id)?;
+    // Keep all candidates available so metadata and preparation edits can change membership.
+    Ok(BrowseRows {
+        rows: tracks.into_iter().map(TrackRow::from).collect(),
+        rules,
+    })
 }
 
 fn load_collection_rows(catalog: &Path) -> crate::catalog::Result<Vec<TrackRow>> {
@@ -332,11 +338,8 @@ impl PreviewDeck {
             let result = cx.background_executor().spawn(async move {
                 prepare_catalog(&catalog)?;
                 let report = import_rekordbox_playlist(&source, &catalog, &path)?;
-                let reopened = catalog_playlist_tracks(&catalog, report.playlist_id)
-                    .and_then(|tracks| {
-                        let rows = tracks.into_iter().map(TrackRow::from).collect();
-                        catalog_playlists(&catalog).map(|playlists| (rows, playlists))
-                    });
+                let reopened = load_playlist_rows(&catalog, report.playlist_id)
+                    .and_then(|rows| catalog_playlists(&catalog).map(|playlists| (rows, playlists)));
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((report, reopened))
             }).await;
             let _ = view.update(cx, |deck, cx| {
@@ -399,7 +402,7 @@ impl PreviewDeck {
                 match result {
                     Ok(tracks) => {
                         deck.library.open(TrackSource::AllTracks);
-                        deck.replace_tracks("All Tracks".into(), tracks, cx);
+                        deck.replace_tracks("All Tracks".into(), tracks.into(), cx);
                     }
                     Err(error) => {
                         deck.library.message = Some(format!("Could not read tracks: {error}"));
@@ -439,7 +442,7 @@ impl PreviewDeck {
             cx.spawn(async move |view, cx| {
                 let tracks = cx
                     .background_executor()
-                    .spawn(async move { load_playlist_rows(&catalog, id, true) })
+                    .spawn(async move { load_playlist_rows(&catalog, id) })
                     .await;
                 let _ = view.update(cx, |deck, cx| {
                     deck.library.busy = false;
@@ -448,7 +451,7 @@ impl PreviewDeck {
             })
             .detach();
         } else {
-            let tracks = load_playlist_rows(&self.library.path, id, false);
+            let tracks = load_playlist_rows(&self.library.path, id);
             self.show_playlist(id, label, native_parent, tracks, cx);
         }
         cx.notify();
@@ -459,7 +462,7 @@ impl PreviewDeck {
         id: i64,
         label: String,
         native_parent: Option<Vec<String>>,
-        tracks: crate::catalog::Result<Vec<TrackRow>>,
+        tracks: crate::catalog::Result<BrowseRows>,
         cx: &mut Context<Self>,
     ) {
         match tracks {
@@ -957,4 +960,77 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .cursor_pointer()
         .hover(|row| row.bg(rgb(SURFACE)))
         .child(div().w_full().min_w_0().truncate().child(title))
+}
+
+#[cfg(test)]
+mod tests {
+    use diesel::{Connection, SqliteConnection, connection::SimpleConnection};
+
+    use super::*;
+    use crate::{catalog_playlist_tracks, create_smart_playlist, import_rekordbox_collection};
+
+    #[test]
+    fn imported_smart_playlist_browses_only_its_source_collection() -> crate::catalog::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let source = directory.path().join("source.xml");
+        std::fs::write(
+            &source,
+            r#"<DJ_PLAYLISTS><COLLECTION Entries="2">
+                <TRACK TrackID="1" Name="House One" Location="file:///tmp/house-one.wav"/>
+                <TRACK TrackID="2" Name="Techno" Location="file:///tmp/techno.wav"/>
+            </COLLECTION></DJ_PLAYLISTS>"#,
+        )?;
+        let original = import_rekordbox_collection(&source, &catalog)?;
+        let other = directory.path().join("other.xml");
+        std::fs::write(
+            &other,
+            r#"<DJ_PLAYLISTS><COLLECTION Entries="1">
+                <TRACK TrackID="1" Name="House Two" Location="file:///tmp/house-two.wav"/>
+            </COLLECTION></DJ_PLAYLISTS>"#,
+        )?;
+        import_rekordbox_collection(&other, &catalog)?;
+        let rules = SmartPlaylistRules {
+            query: "House".into(),
+            ..Default::default()
+        };
+        let id = create_smart_playlist(&catalog, "House", &[], &rules)?;
+        {
+            let mut db = SqliteConnection::establish(catalog.to_str().unwrap())?;
+            // Construct the source marker written when Rekordbox smart rules are imported.
+            db.batch_execute(&format!(
+                "CREATE TABLE IF NOT EXISTS rekordbox_smart_rules (
+                     playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id), rules_json TEXT
+                 );
+                 UPDATE playlists SET source_id = (SELECT source_id FROM playlists WHERE id = {})
+                    WHERE id = {id};
+                 INSERT INTO rekordbox_smart_rules SELECT playlist_id, rules_json
+                    FROM smart_playlist_rules WHERE playlist_id = {id};",
+                original.collection_id
+            ))?;
+        }
+        let candidates = load_playlist_rows(&catalog, id)?;
+        assert_eq!(
+            candidates
+                .rows
+                .iter()
+                .map(|row| row.title.as_str())
+                .collect::<Vec<_>>(),
+            ["House One", "Techno"]
+        );
+        let mut browser = crate::desktop::Browser::default();
+        assert_eq!(candidates.rules.as_ref(), Some(&rules));
+        browser.replace_smart(candidates.rows, candidates.rules.unwrap());
+        let displayed: Vec<_> = browser
+            .matches
+            .iter()
+            .map(|&index| browser.tracks[index].id)
+            .collect();
+        let exported: Vec<_> = catalog_playlist_tracks(&catalog, id)?
+            .into_iter()
+            .map(|track| crate::desktop::TrackId::Catalog(track.id))
+            .collect();
+        assert!(displayed == exported);
+        Ok(())
+    }
 }

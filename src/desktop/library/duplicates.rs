@@ -95,10 +95,6 @@ impl PreviewDeck {
             .collect::<Vec<_>>();
         let catalog = self.library.path.clone();
         let source = self.library.source;
-        let smart = self
-            .library
-            .active_playlist()
-            .is_some_and(|playlist| playlist.smart_rules.is_some());
         self.library.busy = true;
         self.library.message = Some("Rechecking audio and merging catalog tracks…".into());
         cx.spawn(async move |view, cx| {
@@ -109,10 +105,16 @@ impl PreviewDeck {
                     let rows = match source {
                         TrackSource::Fixture => Ok(None),
                         TrackSource::AllTracks | TrackSource::Related => catalog_tracks(&catalog)
-                            .map(|tracks| Some(tracks.into_iter().map(TrackRow::from).collect())),
-                        TrackSource::Playlist(id) => {
-                            load_playlist_rows(&catalog, id, smart).map(Some)
-                        }
+                            .map(|tracks| {
+                                Some(
+                                    tracks
+                                        .into_iter()
+                                        .map(TrackRow::from)
+                                        .collect::<Vec<_>>()
+                                        .into(),
+                                )
+                            }),
+                        TrackSource::Playlist(id) => load_playlist_rows(&catalog, id).map(Some),
                     };
                     let current = catalog_metadata_rows(&catalog, &[keep]).and_then(|tracks| {
                         let row = tracks
