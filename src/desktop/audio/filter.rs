@@ -1,5 +1,12 @@
 use std::f64::consts::{PI, SQRT_2};
 
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(in crate::desktop) enum ColorKind {
+    #[default]
+    Filter,
+    Crush,
+}
+
 pub(super) struct DeckFilter {
     rate: f64,
     position: f64,
@@ -90,5 +97,77 @@ impl DeckFilter {
             input - SQRT_2 * band - low
         };
         input + (filtered - input) * self.mix
+    }
+}
+
+pub(super) struct Crush {
+    position: f64,
+    target: f64,
+    ramp: u32,
+    ramp_frames: u32,
+    held: Vec<f64>,
+    remaining: u32,
+    refresh: bool,
+    levels: f64,
+}
+
+impl Crush {
+    pub fn new(rate: u32, channels: usize, position: f32) -> Self {
+        Self {
+            position: f64::from(position),
+            target: f64::from(position),
+            ramp: 0,
+            ramp_frames: (rate / 50).max(1),
+            held: vec![0.0; channels],
+            remaining: 0,
+            refresh: true,
+            levels: 1.0,
+        }
+    }
+
+    pub fn set_position(&mut self, position: f32) {
+        let position = f64::from(position);
+        if position != self.target {
+            self.target = position;
+            self.ramp = self.ramp_frames;
+        }
+    }
+
+    pub fn begin_frame(&mut self) {
+        if self.ramp > 0 {
+            self.position += (self.target - self.position) / f64::from(self.ramp);
+            self.ramp -= 1;
+        }
+
+        if self.position < 0.0 {
+            let hold = (31.0 * self.position * self.position).round() as u32;
+            self.refresh = self.remaining == 0 || hold == 0;
+            self.remaining = if self.refresh {
+                hold
+            } else {
+                self.remaining.saturating_sub(1).min(hold)
+            };
+        } else {
+            self.remaining = 0;
+            if self.position > 0.0 {
+                let bits = (11.0 - 8.0 * self.position).round() as u32;
+                self.levels = f64::from(1 << bits);
+            }
+        }
+    }
+
+    pub fn sample(&mut self, channel: usize, dry: f64) -> f64 {
+        if self.position == 0.0 {
+            return dry;
+        }
+        let crushed = if self.position < 0.0 {
+            if self.refresh {
+                self.held[channel] = dry;
+            }
+            self.held[channel]
+        } else {
+            (dry * self.levels).round() / self.levels
+        };
+        dry + (crushed - dry) * self.position.abs()
     }
 }

@@ -18,6 +18,7 @@ use gpui::{
     Pixels, Task, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
 };
 
+use crate::catalog::performance_pads::{DEFAULT_ORDER, PadOrders};
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation, catalog_track_preparation};
 
 use super::{
@@ -197,6 +198,8 @@ pub(super) struct Performance {
     rehearsal: rehearsal::Rehearsal,
     automix: automix::Automix,
     sampler: sampler::Sampler,
+    pad_orders: PadOrders,
+    pad_edit: Option<(Side, Option<usize>)>,
 }
 
 impl Default for Performance {
@@ -217,6 +220,8 @@ impl Default for Performance {
             rehearsal: rehearsal::Rehearsal::default(),
             automix: automix::Automix::default(),
             sampler: sampler::Sampler::default(),
+            pad_orders: [DEFAULT_ORDER; 2],
+            pad_edit: None,
         };
         performance.update_volumes();
         performance
@@ -600,6 +605,7 @@ impl PreviewDeck {
                 }
                 self.stop_recording();
                 self.performance.park();
+                self.performance.pad_edit = None;
             } else {
                 self.transport.park();
             }

@@ -2,13 +2,13 @@ use std::{
     f64::consts::TAU,
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicU8, AtomicU32, Ordering},
     },
 };
 
 use super::{
     echo::{Echo, EffectControl, EffectKind},
-    filter::DeckFilter,
+    filter::{ColorKind, Crush, DeckFilter},
     meter::{Peak, PeakCapture},
     reverb::Reverb,
 };
@@ -43,6 +43,7 @@ impl EqBand {
 pub(super) struct DeckTone {
     db: [AtomicU32; 3],
     filter: AtomicU32,
+    color_kind: AtomicU8,
     auto_gain: AtomicU32,
     pub(super) effects: EffectControl,
 }
@@ -52,6 +53,7 @@ impl Default for DeckTone {
         Self {
             db: Default::default(),
             filter: AtomicU32::new(0),
+            color_kind: AtomicU8::new(ColorKind::default() as u8),
             auto_gain: AtomicU32::new(1.0_f32.to_bits()),
             effects: EffectControl::default(),
         }
@@ -76,6 +78,26 @@ impl DeckTone {
 
     pub fn filter(&self) -> f32 {
         f32::from_bits(self.filter.load(Ordering::Relaxed))
+    }
+
+    pub fn set_color_kind(&self, kind: ColorKind) {
+        self.color_kind.store(kind as u8, Ordering::Relaxed);
+    }
+
+    pub fn color_kind(&self) -> ColorKind {
+        if self.color_kind.load(Ordering::Relaxed) == ColorKind::Crush as u8 {
+            ColorKind::Crush
+        } else {
+            ColorKind::Filter
+        }
+    }
+
+    fn color_positions(&self) -> [f32; 2] {
+        let position = self.filter();
+        match self.color_kind() {
+            ColorKind::Filter => [position, 0.0],
+            ColorKind::Crush => [0.0, position],
+        }
     }
 
     pub fn set_auto_gain(&self, gain: f32) {
@@ -152,6 +174,7 @@ pub(super) struct DeckProcessor {
     auto_gain_ramp: u32,
     active: bool,
     filter: DeckFilter,
+    crush: Crush,
     echo: Echo,
     reverb: Reverb,
 }
@@ -161,10 +184,12 @@ impl DeckProcessor {
         let db = EqBand::ALL.map(|band| control.get(band));
         let current = std::array::from_fn(|i| biquad(EqBand::ALL[i], db[i], rate));
         let auto_gain = control.auto_gain();
+        let [filter, crush] = control.color_positions();
         Self {
             echo: Echo::new(rate, channels),
             reverb: Reverb::new(rate, channels),
-            filter: DeckFilter::new(rate, channels, control.filter()),
+            filter: DeckFilter::new(rate, channels, filter),
+            crush: Crush::new(rate, channels, crush),
             capture: PeakCapture::new(peak, rate, channels),
             control,
             rate,
@@ -185,7 +210,9 @@ impl DeckProcessor {
         self.until_update -= 1;
         if self.until_update == 0 {
             self.until_update = UPDATE_FRAMES;
-            self.filter.set_position(self.control.filter());
+            let [filter, crush] = self.control.color_positions();
+            self.filter.set_position(filter);
+            self.crush.set_position(crush);
             let gain = self.control.auto_gain();
             if gain != self.auto_gain_target {
                 self.auto_gain_target = gain;
@@ -207,6 +234,7 @@ impl DeckProcessor {
             }
         }
         self.filter.begin_frame();
+        self.crush.begin_frame();
         if self.ramp > 0 {
             let frames = f64::from(self.ramp);
             for (current, target) in self.current.iter_mut().zip(self.target) {
@@ -255,7 +283,8 @@ impl DeckProcessor {
                 sample = filtered;
             }
         }
-        let sample = self.filter.sample(channel, sample) as f32;
+        let sample = self.filter.sample(channel, sample);
+        let sample = self.crush.sample(channel, sample) as f32;
         let sample = self.reverb.sample(channel, sample);
         let sample = self.echo.sample(channel, sample);
         self.capture.push(sample);

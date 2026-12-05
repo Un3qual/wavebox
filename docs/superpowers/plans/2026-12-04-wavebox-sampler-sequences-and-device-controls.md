@@ -37,6 +37,25 @@ its supported USB-B connection. The Ethernet packet format comes from
 the [DJ Link Ecosystem Analysis](https://djl-analysis.deepsymmetry.org/djl-analysis/startup.html).
 The listed RX3 connection comes from the [official connection table](https://rekordbox.com/en/support/faq/connecting-to-dj-units/).
 
+### Link Export acceptance
+
+Capture one Rekordbox browse and load of a synthetic fixture over the
+RX3 USB-B connection to identify which transport and messages that
+model uses. Document its firmware, the host OS, how the host interface
+appears, and the messages for listing a playlist, loading a track, and
+disconnecting. Compare with a supported Ethernet player on a separate
+fixture when available.
+
+Use fixture-only protocol transcripts for automated playback of the
+requests. The host should serve an explicitly selected catalog snapshot,
+with stable track IDs and file access limited to its published media.
+Verify that the player lists the three fixture tracks, loads a track with
+its waveform and marks, and stops seeing the library when the session
+ends. Published DeviceSQL and NFS captures describe a route used by
+some players. The OpenProLink simulator can exercise its CDJ-style
+client independently of the first physical RX3 run.
+[DeviceSQL and NFS captures](https://github.com/Deep-Symmetry/dysentery/issues/5) · [OpenProLink simulator](https://github.com/Cd1s/OpenProLink#simulator)
+
 ## Verification
 
 - The macOS desktop filtered the full catalog around a pinned 120 BPM

@@ -20,6 +20,20 @@ a 1, 2, 4, 8, 16, or 32 beat loop, returns to the last loop, or exits
 the current loop. Keys 1–8 follow the selected deck's mode. Learned
 MIDI Hot Cue actions continue to trigger their assigned cues.
 
+In either beat mode, choose **Swap pads**, then choose two pads. The
+catalog saves the new order for all decks using that mode.
+
+## Mixer effects
+
+Cycle the beat effect selector through Echo, Reverb, and Ping-Pong.
+Ping-Pong uses the selected deck, beat division, and wet/dry level. Its
+repeats alternate between left and right on stereo tracks.
+
+Click the channel's Filter label to change it to Crush. Turn the knob
+left for sample-rate reduction or right for bit-depth reduction.
+Double-click to return to the center bypass. Each channel has its own
+selection and knob.
+
 ## USB and SD
 
 Review a playlist folder in one USB format. The review counts identical
@@ -44,5 +58,11 @@ playlists to both formats.
   playlists. Reordering one copy blocked folder import and both
   individual reviews remained available. The playlist import left the
   source database byte-identical.
-- The locked workspace passed 114 headless and 235 desktop tests on
-  macOS. Formatting and strict desktop Clippy passed.
+- The macOS desktop swapped Beat Jump pads A and F. Key 1 then jumped
+  forward two beats and the catalog retained the order after quitting.
+  The mixer enabled Ping-Pong on deck A and returned Crush to center
+  bypass after a drag. PCM tests verified the alternating stereo repeats,
+  centered mono repeat, and both Crush directions.
+- The locked workspace passed 115 headless and 240 desktop tests on
+  macOS. The opt-in UDP loopback and virtual CoreMIDI tests also passed.
+  Formatting and strict desktop Clippy passed.

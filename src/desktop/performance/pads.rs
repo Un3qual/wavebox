@@ -1,5 +1,6 @@
 use gpui::{Context, Div, IntoElement, div, prelude::*, px, rgb};
 
+use crate::catalog::performance_pads::{self, Layout, PadOrders};
 use crate::desktop::{
     ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, header_button, preparation::HOT_SLOTS,
     style::ControlHint,
@@ -44,6 +45,19 @@ impl Assignment {
 }
 
 impl PadMode {
+    fn layout(self) -> Option<Layout> {
+        match self {
+            Self::HotCues => None,
+            Self::BeatJump => Some(Layout::Jump),
+            Self::BeatLoop => Some(Layout::Loop),
+        }
+    }
+
+    fn configured_assignment(self, orders: &PadOrders, slot: usize) -> Option<Assignment> {
+        let order = &orders[self.layout()? as usize];
+        self.assignment(usize::from(*order.get(slot)?))
+    }
+
     fn assignment(self, slot: usize) -> Option<Assignment> {
         let (action, label, hint) = match self {
             Self::HotCues => return None,
@@ -87,6 +101,39 @@ impl PadMode {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn restore_performance_pad_orders(&mut self) {
+        match performance_pads::read(&self.library.path) {
+            Ok(orders) => self.performance.pad_orders = orders,
+            Err(error) => self.error = Some(format!("Could not read pad order: {error}")),
+        }
+    }
+
+    fn click_performance_pad(&mut self, side: Side, slot: usize, cx: &mut Context<Self>) {
+        let Some((_, first)) = self.performance.pad_edit.filter(|(deck, _)| *deck == side) else {
+            self.trigger_performance_pad(side, slot, cx);
+            return;
+        };
+        self.performance.pad_edit = Some((side, None));
+        match first {
+            None => self.performance.pad_edit = Some((side, Some(slot))),
+            Some(first) if first != slot => {
+                let mode = self.performance.channels[side as usize].pad_mode;
+                if let Some(layout) = mode.layout() {
+                    match performance_pads::swap(&self.library.path, layout, first, slot) {
+                        Ok(orders) => {
+                            self.performance.pad_orders = orders;
+                            self.performance.pad_edit = None;
+                            self.error = None;
+                        }
+                        Err(error) => self.error = Some(format!("Could not reorder pads: {error}")),
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        cx.notify();
+    }
+
     pub(in crate::desktop) fn trigger_performance_pad(
         &mut self,
         side: Side,
@@ -101,12 +148,19 @@ impl PreviewDeck {
             self.trigger_performance_hot_pad(side, slot, true, cx);
             return;
         }
+        if self
+            .performance
+            .pad_edit
+            .is_some_and(|(deck, _)| deck == side)
+        {
+            return;
+        }
         let Some(loaded) = channel.loaded.as_ref() else {
             return;
         };
         let Some(pad) = channel
             .pad_mode
-            .assignment(slot)
+            .configured_assignment(&self.performance.pad_orders, slot)
             .filter(|pad| pad.enabled(channel, loaded))
         else {
             return;
@@ -120,26 +174,58 @@ impl PreviewDeck {
 
     pub(super) fn render_pad_modes(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.performance.channels[side as usize].pad_mode;
-        div().flex().items_center().gap_1().children(
-            [
-                ("pad-mode-hot-cues", "Hot cues", PadMode::HotCues),
-                ("pad-mode-beat-jump", "Beat jump", PadMode::BeatJump),
-                ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
-            ]
-            .map(|(id, label, choice)| {
-                header_button(id, label)
-                    .h_6()
-                    .px_2()
-                    .text_xs()
-                    .when(mode == choice, |button| button.bg(rgb(SELECTED)))
-                    .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.performance.select_deck(side);
-                        deck.performance.channels[side as usize].pad_mode = choice;
-                        deck.table_focus.focus(window);
-                        cx.notify();
-                    }))
-            }),
-        )
+        let edit = self.performance.pad_edit.filter(|(deck, _)| *deck == side);
+        let edit_label = match edit {
+            None => "Swap pads",
+            Some((_, None)) => "Pick first pad",
+            Some((_, Some(_))) => "Pick second pad",
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(
+                [
+                    ("pad-mode-hot-cues", "Hot cues", PadMode::HotCues),
+                    ("pad-mode-beat-jump", "Beat jump", PadMode::BeatJump),
+                    ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
+                ]
+                .map(|(id, label, choice)| {
+                    header_button(id, label)
+                        .h_6()
+                        .px_2()
+                        .text_xs()
+                        .when(mode == choice, |button| button.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.performance.select_deck(side);
+                            deck.performance.channels[side as usize].pad_mode = choice;
+                            deck.performance.pad_edit = None;
+                            deck.table_focus.focus(window);
+                            cx.notify();
+                        }))
+                }),
+            )
+            .when(mode.layout().is_some(), |row| {
+                row.child(
+                    header_button("swap-beat-pads", edit_label)
+                        .h_6()
+                        .px_2()
+                        .text_xs()
+                        .when(edit.is_some(), |button| button.bg(rgb(SELECTED)))
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                ControlHint("Choose two pads to swap. Click again to cancel.")
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |deck, _, window, cx| {
+                            deck.performance.select_deck(side);
+                            deck.performance.pad_edit = edit.is_none().then_some((side, None));
+                            deck.table_focus.focus(window);
+                            cx.notify();
+                        })),
+                )
+            })
     }
 
     pub(super) fn render_beat_pads(
@@ -151,15 +237,21 @@ impl PreviewDeck {
         let channel = &self.performance.channels[side as usize];
         let track_id = loaded.track.id;
         let no_grid = grid(loaded).is_empty();
+        let edit = self.performance.pad_edit.filter(|(deck, _)| *deck == side);
         div()
             .flex()
             .gap_1()
             .children(HOT_SLOTS.into_iter().enumerate().filter_map(|(slot, key)| {
-                let pad = channel.pad_mode.assignment(slot)?;
-                let enabled = pad.enabled(channel, loaded);
+                let pad = channel
+                    .pad_mode
+                    .configured_assignment(&self.performance.pad_orders, slot)?;
+                let enabled = edit.is_some() || pad.enabled(channel, loaded);
                 let queued_exit =
                     pad.action == PadAction::Exit && channel.transport.loop_exit_pending();
-                let hint = if no_grid && matches!(pad.action, PadAction::Beat(_)) {
+                let selected = edit.is_some_and(|(_, first)| first == Some(slot));
+                let hint = if edit.is_some() {
+                    "Choose this pad to swap its action"
+                } else if no_grid && matches!(pad.action, PadAction::Beat(_)) {
                     "Add a beat grid to use this pad"
                 } else if queued_exit {
                     "Cancel the queued loop exit"
@@ -180,7 +272,7 @@ impl PreviewDeck {
                         .rounded_sm()
                         .border_1()
                         .border_color(rgb(LINE))
-                        .when(queued_exit, |pad| pad.bg(rgb(SELECTED)))
+                        .when(queued_exit || selected, |pad| pad.bg(rgb(SELECTED)))
                         .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(key))
                         .child(
                             div()
@@ -199,7 +291,7 @@ impl PreviewDeck {
                                         .is_some_and(|loaded| loaded.track.id == track_id)
                                     {
                                         deck.table_focus.focus(window);
-                                        deck.trigger_performance_pad(side, slot, cx);
+                                        deck.click_performance_pad(side, slot, cx);
                                     }
                                 }))
                         }),
@@ -232,5 +324,16 @@ mod tests {
         assert_eq!(PadMode::BeatLoop.action(6), Some(PadAction::Reloop));
         assert_eq!(PadMode::BeatLoop.action(7), Some(PadAction::Exit));
         assert_eq!(PadMode::BeatLoop.action(8), None);
+    }
+
+    #[test]
+    fn reordered_pads_use_the_same_labels_and_actions() {
+        let mut orders = [performance_pads::DEFAULT_ORDER; 2];
+        orders[Layout::Jump as usize].swap(0, 5);
+        let jump = PadMode::BeatJump.configured_assignment(&orders, 0).unwrap();
+        assert_eq!(jump.label, "+2");
+        assert_eq!(jump.action, PadAction::Beat(BeatAction::Jump(2)));
+        let looping = PadMode::BeatLoop.configured_assignment(&orders, 0).unwrap();
+        assert_eq!(looping.action, PadAction::Beat(BeatAction::Loop(1)));
     }
 }

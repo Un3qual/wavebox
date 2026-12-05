@@ -54,6 +54,13 @@ pub(in crate::desktop) enum EffectKind {
     #[default]
     Echo,
     Reverb,
+    PingPong,
+}
+
+impl EffectKind {
+    pub fn needs_tempo(self) -> bool {
+        self != Self::Reverb
+    }
 }
 
 pub(super) struct EffectControl {
@@ -80,10 +87,10 @@ impl Default for EffectControl {
 
 impl EffectControl {
     pub fn kind(&self) -> EffectKind {
-        if self.kind.load(Ordering::Relaxed) == EffectKind::Reverb as u8 {
-            EffectKind::Reverb
-        } else {
-            EffectKind::Echo
+        match self.kind.load(Ordering::Relaxed) {
+            kind if kind == EffectKind::Reverb as u8 => EffectKind::Reverb,
+            kind if kind == EffectKind::PingPong as u8 => EffectKind::PingPong,
+            _ => EffectKind::Echo,
         }
     }
 
@@ -157,6 +164,8 @@ pub(super) struct Echo {
     tempo_revision: usize,
     mix: f32,
     target_mix: f32,
+    ping_pong: f32,
+    target_ping_pong: f32,
     out: Option<EchoOut>,
     dry_gain: f32,
     out_fade_frames: usize,
@@ -183,6 +192,8 @@ impl Echo {
             tempo_revision: 0,
             mix: 0.0,
             target_mix: 0.0,
+            ping_pong: 0.0,
+            target_ping_pong: 0.0,
             out: None,
             dry_gain: 1.0,
             out_fade_frames: (rate as usize / 20).max(1),
@@ -200,7 +211,13 @@ impl Echo {
             self.out = None;
         }
         let mix = control.mix();
-        if !echo_out && (!control.enabled() || control.kind() != EffectKind::Echo || mix == 0.0) {
+        let kind = control.kind();
+        self.target_ping_pong = if !echo_out && self.channels == 2 && kind == EffectKind::PingPong {
+            1.0
+        } else {
+            0.0
+        };
+        if !echo_out && (!control.enabled() || !kind.needs_tempo() || mix == 0.0) {
             self.target_mix = 0.0;
             return;
         }
@@ -258,8 +275,11 @@ impl Echo {
         self.until_update -= 1;
         if self.initialized {
             self.mix += (self.target_mix - self.mix).clamp(-self.ramp_step, self.ramp_step);
+            self.ping_pong +=
+                (self.target_ping_pong - self.ping_pong).clamp(-self.ramp_step, self.ramp_step);
         } else {
             self.mix = self.target_mix;
+            self.ping_pong = self.target_ping_pong;
         }
         let dry_gain = if let Some(out) = &mut self.out {
             let fade = self.out_fade_frames.min(out.tap);
@@ -303,21 +323,41 @@ impl Echo {
         self.buffer[frame * self.channels + channel]
     }
 
+    fn delayed(&self, channel: usize) -> f32 {
+        let current = self.read(channel, self.tap);
+        if self.transition < 1.0 {
+            let previous = self.read(channel, self.previous_tap);
+            previous + (current - previous) * self.transition
+        } else {
+            current
+        }
+    }
+
     pub fn sample(&mut self, channel: usize, dry: f32) -> f32 {
         if self.mix == 0.0 {
             return dry * self.dry_gain;
         }
-        let mut delayed = self.read(channel, self.tap);
-        if self.transition < 1.0 {
-            let previous = self.read(channel, self.previous_tap);
-            delayed = previous + (delayed - previous) * self.transition;
-        }
-        let input = if self.out.is_some() {
+        let mut delayed = self.delayed(channel);
+        let mut input = if self.out.is_some() {
             dry * self.dry_gain
         } else {
             dry
         };
-        self.buffer[self.write * self.channels + channel] = input + delayed * FEEDBACK;
+        let index = self.write * self.channels + channel;
+        if self.ping_pong != 0.0 {
+            let opposite = self.delayed(1 - channel);
+            delayed += (opposite - delayed) * self.ping_pong;
+            // Feed the stereo fold-down into the left delay line. Crossed
+            // feedback moves each repeat to the other speaker, even for
+            // centered stereo input. Tap reads precede the current frame.
+            if channel == 0 {
+                input *= 1.0 - self.ping_pong * 0.5;
+            } else {
+                self.buffer[index - 1] += input * self.ping_pong * 0.5;
+                input *= 1.0 - self.ping_pong;
+            }
+        }
+        self.buffer[index] = input + delayed * FEEDBACK;
         if channel + 1 == self.channels {
             self.write = (self.write + 1) % self.capacity;
             self.valid = (self.valid + 1).min(self.capacity - 1);

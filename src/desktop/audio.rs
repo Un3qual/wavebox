@@ -42,6 +42,7 @@ pub(super) use beat_sync::{MAX_SYNC_SPEED, MIN_SYNC_SPEED};
 pub(super) use echo::{EchoDivision, EffectKind};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
+pub(super) use filter::ColorKind;
 use key_lock::{KeyLock, StretchInput, StretchRead};
 use meter::{Peak, metered_mixer};
 
@@ -989,6 +990,18 @@ impl Transport {
 
     pub fn filter(&self) -> f32 {
         self.tone.as_ref().map_or(0.0, |tone| tone.filter())
+    }
+
+    pub fn set_color_kind(&self, kind: ColorKind) {
+        if let Some(tone) = &self.tone {
+            tone.set_color_kind(kind);
+        }
+    }
+
+    pub fn color_kind(&self) -> ColorKind {
+        self.tone
+            .as_ref()
+            .map_or(ColorKind::default(), |tone| tone.color_kind())
     }
 
     pub fn effect_kind(&self) -> EffectKind {
@@ -2624,6 +2637,91 @@ mod tests {
         let silent = PreviewAudio::new(vec![0.0; 16_000], nz!(2), rate);
         deck.start_player(&mixer, &silent);
         assert!(mix.by_ref().take(6_402).all(|sample| sample == 0.0));
+    }
+
+    #[test]
+    fn ping_pong_routes_centered_stereo_repeats_across_speakers_at_the_deck_tempo() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let mut input = vec![0.0; 12_000];
+        input[..2].fill(0.8);
+        let audio = PreviewAudio::new(input, nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_echo_preparation(None, Some(120.0));
+        deck.set_echo_division(EchoDivision::Half);
+        deck.set_effect_kind(EffectKind::PingPong);
+        deck.set_effect_mix(0.5);
+        deck.set_effect_enabled(true);
+        deck.set_speed(1.25);
+        deck.start_player(&mixer, &audio);
+
+        let output: Vec<_> = mix.by_ref().take(9_602).collect();
+        let stereo = |frame: usize| &output[frame * 2..frame * 2 + 2];
+        assert_eq!(stereo(0), [0.4, 0.4]);
+        assert_eq!(stereo(1_599), [0.0, 0.0]);
+        assert_eq!(stereo(1_600), [0.0, 0.4]);
+        assert_eq!(stereo(1_601), [0.0, 0.0]);
+        assert!((stereo(3_200)[0] - 0.14).abs() < 1e-6);
+        assert_eq!(stereo(3_200)[1], 0.0);
+        assert_eq!(stereo(4_800)[0], 0.0);
+        assert!((stereo(4_800)[1] - 0.049).abs() < 1e-6);
+    }
+
+    #[test]
+    fn ping_pong_keeps_a_centered_repeat_on_a_mono_deck() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
+        let mut input = vec![0.0; 6_000];
+        input[0] = 0.8;
+        let audio = PreviewAudio::new(input, nz!(1), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_echo_preparation(None, Some(120.0));
+        deck.set_echo_division(EchoDivision::Half);
+        deck.set_effect_kind(EffectKind::PingPong);
+        deck.set_effect_mix(0.5);
+        deck.set_effect_enabled(true);
+        deck.start_player(&mixer, &audio);
+
+        let output: Vec<_> = mix.by_ref().take(2_001).collect();
+        assert_eq!(output[0], 0.4);
+        assert_eq!(output[1_999], 0.0);
+        assert_eq!(output[2_000], 0.4);
+    }
+
+    #[test]
+    fn crush_holds_stereo_frames_reduces_resolution_and_bypasses_at_center() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = rodio::mixer::mixer(nz!(2), rate);
+        let input = (0..800)
+            .flat_map(|frame| {
+                let left = match frame {
+                    0 => 0.3,
+                    32 => 0.6,
+                    _ => 0.47,
+                };
+                [left, -left * 0.5]
+            })
+            .collect();
+        let audio = PreviewAudio::new(input, nz!(2), rate);
+        let mut deck = Transport::for_performance();
+        deck.set_color_kind(ColorKind::Crush);
+        deck.set_filter(-1.0);
+        deck.start_player(&mixer, &audio);
+
+        let held: Vec<_> = mix.by_ref().take(66).collect();
+        assert!(held[..64].chunks_exact(2).all(|pair| pair == [0.3, -0.15]));
+        assert_eq!(&held[64..], &[0.6, -0.3]);
+
+        deck.set_filter(1.0);
+        assert_eq!(
+            mix.by_ref().skip(480).take(2).collect::<Vec<_>>(),
+            [0.5, -0.25]
+        );
+        deck.set_filter(0.0);
+        assert_eq!(
+            mix.by_ref().skip(480).take(2).collect::<Vec<_>>(),
+            [0.47, -0.235]
+        );
     }
 
     #[test]

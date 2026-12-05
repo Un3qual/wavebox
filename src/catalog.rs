@@ -13,6 +13,8 @@ mod my_tags;
 mod native;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod palette;
+#[cfg(any(feature = "desktop", test))]
+pub(crate) mod performance_pads;
 mod preparation;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod rehearsal;

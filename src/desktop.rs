@@ -562,6 +562,7 @@ impl PreviewDeck {
             error: None,
         };
         if deck.library.path.exists() {
+            deck.restore_performance_pad_orders();
             match crate::catalog::catalog_native_folders(&deck.library.path) {
                 Ok(folders) => deck.library.organizer.folders = folders,
                 Err(error) => {

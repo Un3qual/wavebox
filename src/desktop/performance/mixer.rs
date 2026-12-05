@@ -94,7 +94,8 @@ impl PreviewDeck {
         let mix = settings.effect_mix();
         let (label, next_kind) = match kind {
             EffectKind::Echo => ("Echo", EffectKind::Reverb),
-            EffectKind::Reverb => ("Reverb", EffectKind::Echo),
+            EffectKind::Reverb => ("Reverb", EffectKind::PingPong),
+            EffectKind::PingPong => ("Ping-Pong", EffectKind::Echo),
         };
         div()
             .flex()
@@ -108,12 +109,12 @@ impl PreviewDeck {
             .child(
                 header_button("effect-kind", label)
                     .h_5()
-                    .w(px(48.0))
+                    .w(px(58.0))
                     .px_0()
                     .text_size(px(11.0))
                     .bg(rgb(WELL))
                     .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Switch between Echo and Reverb"))
+                        cx.new(|_| ControlHint("Switch between Echo, Reverb, and Ping-Pong"))
                             .into()
                     })
                     .on_click(cx.listener(move |deck, _, _, cx| {
@@ -127,17 +128,19 @@ impl PreviewDeck {
                 let channel = &self.performance.channels[side as usize];
                 let enabled = channel.transport.effect_enabled();
                 let available = channel.loaded.as_ref().is_some_and(|deck| {
-                    kind == EffectKind::Reverb
+                    !kind.needs_tempo()
                         || deck
                             .track
                             .bpm
                             .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0)
                 });
                 let id = ["effect-a", "effect-b", "effect-c", "effect-d"][side as usize];
-                let hint = match (available, kind) {
-                    (true, _) => "Toggle FX on this deck",
-                    (false, EffectKind::Echo) => "Echo needs a deck tempo",
-                    (false, EffectKind::Reverb) => "Load a track to apply Reverb",
+                let hint = if available {
+                    "Toggle FX on this deck"
+                } else if kind.needs_tempo() {
+                    "Load a track with a tempo to use beat FX"
+                } else {
+                    "Load a track to apply Reverb"
                 };
                 header_button(id, side.label())
                     .h_5()
@@ -158,7 +161,7 @@ impl PreviewDeck {
                         }))
                     })
             }))
-            .when(kind == EffectKind::Echo, |row| {
+            .when(kind.needs_tempo(), |row| {
                 row.child(
                     header_button("echo-length", division.label())
                         .h_5()
@@ -167,7 +170,7 @@ impl PreviewDeck {
                         .text_size(px(11.0))
                         .bg(rgb(WELL))
                         .tooltip(|_, cx| {
-                            cx.new(|_| ControlHint("Click to cycle echo length in beats"))
+                            cx.new(|_| ControlHint("Click to cycle the delay length in beats"))
                                 .into()
                         })
                         .on_click(cx.listener(move |deck, _, _, cx| {

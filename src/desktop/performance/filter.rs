@@ -4,7 +4,10 @@ use gpui::{
 };
 
 use super::{MixerDrag, Side};
-use crate::desktop::{FOREGROUND, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, style::ControlHint};
+use crate::desktop::{
+    FOREGROUND, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, audio::ColorKind, header_button,
+    style::ControlHint,
+};
 
 fn dragged_position(position: f32, distance: Pixels) -> f32 {
     let position = (position + distance / px(96.0)).clamp(-1.0, 1.0);
@@ -42,6 +45,25 @@ impl PreviewDeck {
         position: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let color = self.performance.channels[side as usize]
+            .transport
+            .color_kind();
+        let (label, left, right, next, hint) = match color {
+            ColorKind::Filter => (
+                "Filter",
+                "LP",
+                "HP",
+                ColorKind::Crush,
+                "Drag left for low-pass, right for high-pass. Double-click to bypass.",
+            ),
+            ColorKind::Crush => (
+                "Crush",
+                "Rate",
+                "Bits",
+                ColorKind::Filter,
+                "Drag left to lower the sample rate, right to reduce bit depth. Double-click to bypass.",
+            ),
+        };
         let entity = cx.weak_entity();
         let knob = div()
             .id("channel-filter")
@@ -52,14 +74,7 @@ impl PreviewDeck {
             .border_1()
             .border_color(rgb(if position == 0.0 { LINE } else { MUTED }))
             .cursor_ew_resize()
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    ControlHint(
-                        "Drag left for low-pass, right for high-pass. Double-click to bypass.",
-                    )
-                })
-                .into()
-            })
+            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
             .child(
                 canvas(
                     |_, _, _| (),
@@ -132,7 +147,22 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .items_center()
-            .child(div().text_xs().text_color(rgb(MUTED)).child("Filter"))
+            .child(
+                header_button("channel-color-kind", label)
+                    .h(px(16.0))
+                    .px_2()
+                    .text_xs()
+                    .tooltip(|_, cx| {
+                        cx.new(|_| ControlHint("Switch between Filter and Crush"))
+                            .into()
+                    })
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        deck.performance.channels[side as usize]
+                            .transport
+                            .set_color_kind(next);
+                        cx.notify();
+                    })),
+            )
             .child(
                 div()
                     .flex()
@@ -142,14 +172,14 @@ impl PreviewDeck {
                         div()
                             .text_xs()
                             .text_color(rgb(if position < 0.0 { FOREGROUND } else { MUTED }))
-                            .child("LP"),
+                            .child(left),
                     )
                     .child(knob)
                     .child(
                         div()
                             .text_xs()
                             .text_color(rgb(if position > 0.0 { FOREGROUND } else { MUTED }))
-                            .child("HP"),
+                            .child(right),
                     ),
             )
     }
