@@ -51,7 +51,7 @@ pub(super) use device::{
     OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,
     pair_label,
 };
-pub(super) use echo::{EchoDivision, EffectKind};
+pub(super) use echo::{EchoDivision, EffectKind, FxPreset};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
@@ -1450,6 +1450,18 @@ impl Transport {
         }
     }
 
+    pub fn set_pad_fx(&self, presets: impl IntoIterator<Item = FxPreset>) {
+        if let Some(tone) = &self.tone {
+            tone.effects.set_pads(presets);
+        }
+    }
+
+    pub fn release_fx(&self, enabled: bool) {
+        if let Some((_, control)) = &self.playback {
+            control.echo_out.store(enabled, Ordering::Relaxed);
+        }
+    }
+
     pub fn effect_enabled(&self) -> bool {
         self.tone
             .as_ref()
@@ -1828,6 +1840,7 @@ impl Transport {
 
     pub fn reset(&mut self) {
         self.stop_at(0);
+        self.set_pad_fx([]);
         self.censor_regions = Arc::default();
         self.loop_frames = None;
         self.last_loop = None;

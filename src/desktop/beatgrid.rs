@@ -1,10 +1,10 @@
-use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, rgba, size};
+use gpui::{Window, fill, px, rgb, rgba};
 
 use crate::GridAnchor;
 
 use super::{
     LINE, MUTED,
-    waveform::{WaveRange, Waveform, paint_columns},
+    waveform::{WaveArea, WaveRange, Waveform, paint_columns},
 };
 
 const DISPLAY_US: f64 = 8_000_000.0;
@@ -188,22 +188,19 @@ fn beats_in(grid: &[GridAnchor], start: f64, end: f64, minimum_step: f64) -> Vec
 
 pub(super) fn paint_timeline(
     window: &mut Window,
-    bounds: Bounds<Pixels>,
+    area: WaveArea,
     timeline: Timeline,
     waveform: &Waveform,
     grid: &[GridAnchor],
     color: u32,
 ) {
-    let width = bounds.size.width;
-    let height = bounds.size.height;
-    let mid = bounds.top() + height / 2.0;
+    let width = area.time_extent();
+    let height = area.cross_extent();
+    let mid = height / 2.0;
     if width <= px(0.0) {
         return;
     }
-    window.paint_quad(fill(
-        Bounds::new(point(bounds.left(), mid), size(width, px(1.0))),
-        rgb(LINE),
-    ));
+    window.paint_quad(fill(area.region(px(0.0), mid, width, px(1.0)), rgb(LINE)));
     let ticks = beats_in(
         grid,
         timeline.start.max(0.0),
@@ -211,9 +208,9 @@ pub(super) fn paint_timeline(
         timeline.span / f64::from(f32::from(width)) * 4.0,
     );
     for tick in ticks {
-        let x = bounds.left() + width * timeline.fraction(tick.time).clamp(0.0, 1.0);
+        let x = width * timeline.fraction(tick.time).clamp(0.0, 1.0);
         window.paint_quad(fill(
-            Bounds::new(point(x, bounds.top()), size(px(1.0), height)),
+            area.region(x, px(0.0), px(1.0), height),
             if tick.downbeat {
                 rgba(0xf0f0f195)
             } else {
@@ -223,17 +220,14 @@ pub(super) fn paint_timeline(
     }
     paint_columns(
         window,
-        bounds,
+        area,
         waveform,
         timeline.track_range(),
         false,
         |_| color,
     );
     window.paint_quad(fill(
-        Bounds::new(
-            point(bounds.left() + width / 2.0, bounds.top()),
-            size(px(1.0), height),
-        ),
+        area.region(width / 2.0, px(0.0), px(1.0), height),
         rgb(MUTED),
     ));
 }

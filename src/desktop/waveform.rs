@@ -1,4 +1,77 @@
-use gpui::{Bounds, Pixels, Window, fill, point, px, rgb, size};
+use gpui::{Bounds, Pixels, Point, Window, fill, point, px, rgb, size};
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum WaveAxis {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct WaveArea {
+    bounds: Bounds<Pixels>,
+    axis: WaveAxis,
+}
+
+impl From<Bounds<Pixels>> for WaveArea {
+    fn from(bounds: Bounds<Pixels>) -> Self {
+        Self::new(bounds, WaveAxis::Horizontal)
+    }
+}
+
+impl WaveArea {
+    pub fn new(bounds: Bounds<Pixels>, axis: WaveAxis) -> Self {
+        Self { bounds, axis }
+    }
+
+    pub fn contains(self, cursor: Point<Pixels>) -> bool {
+        self.bounds.contains(&cursor)
+    }
+
+    pub fn position(self, cursor: Point<Pixels>) -> Pixels {
+        match self.axis {
+            WaveAxis::Horizontal => cursor.x,
+            WaveAxis::Vertical => cursor.y,
+        }
+    }
+
+    pub fn time_extent(self) -> Pixels {
+        match self.axis {
+            WaveAxis::Horizontal => self.bounds.size.width,
+            WaveAxis::Vertical => self.bounds.size.height,
+        }
+    }
+
+    pub fn cross_extent(self) -> Pixels {
+        match self.axis {
+            WaveAxis::Horizontal => self.bounds.size.height,
+            WaveAxis::Vertical => self.bounds.size.width,
+        }
+    }
+
+    pub fn mark(self, fraction: f64) -> Pixels {
+        let extent = self.time_extent();
+        (extent * fraction.clamp(0.0, 1.0) as f32).min((extent - px(2.0)).max(px(0.0)))
+    }
+
+    pub fn region(
+        self,
+        time: Pixels,
+        cross: Pixels,
+        span: Pixels,
+        depth: Pixels,
+    ) -> Bounds<Pixels> {
+        let origin = self.bounds.origin;
+        match self.axis {
+            WaveAxis::Horizontal => {
+                Bounds::new(point(origin.x + time, origin.y + cross), size(span, depth))
+            }
+            WaveAxis::Vertical => {
+                Bounds::new(point(origin.x + cross, origin.y + time), size(depth, span))
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct WaveRange {
@@ -141,13 +214,15 @@ impl Waveform {
 
 pub(super) fn paint_columns(
     window: &mut Window,
-    bounds: Bounds<Pixels>,
+    bounds: impl Into<WaveArea>,
     waveform: &Waveform,
     range: WaveRange,
     overview: bool,
     color: impl Fn(f32) -> u32,
 ) {
-    let columns = (f32::from(bounds.size.width) / 3.0).ceil() as usize;
+    let area = bounds.into();
+    let width = area.time_extent();
+    let columns = (f32::from(width) / 3.0).ceil() as usize;
     let columns = if overview {
         columns.min(waveform.overview.len())
     } else {
@@ -156,20 +231,19 @@ pub(super) fn paint_columns(
     if columns == 0 {
         return;
     }
-    let width = bounds.size.width;
     let step = width / columns as f32;
     let bar_width = (step * 0.7).max(px(1.0));
-    let mid = bounds.top() + bounds.size.height / 2.0;
+    let mid = area.cross_extent() / 2.0;
     let origin = if overview {
-        bounds.left() - width * range.start as f32
+        -width * range.start as f32
     } else {
-        bounds.left()
+        px(0.0)
     };
     let bin = range.span / columns as f64;
     for column in 0..columns {
         let x = origin + step * column as f32;
-        let left = x.max(bounds.left());
-        let right = (x + bar_width).min(bounds.right());
+        let left = x.max(px(0.0));
+        let right = (x + bar_width).min(width);
         if right <= left {
             continue;
         }
@@ -179,11 +253,11 @@ pub(super) fn paint_columns(
             let start = range.start + bin * column as f64;
             waveform.peak(start, start + bin)
         };
-        let height = bounds.size.height * (amplitude * 0.84);
+        let height = area.cross_extent() * (amplitude * 0.84);
         if height >= px(1.0) {
             window.paint_quad(fill(
-                Bounds::new(point(left, mid - height / 2.0), size(right - left, height)),
-                rgb(color((x - bounds.left()) / width)),
+                area.region(left, mid - height / 2.0, right - left, height),
+                rgb(color(x / width)),
             ));
         }
     }
@@ -192,6 +266,22 @@ pub(super) fn paint_columns(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vertical_waveforms_use_y_for_time_and_x_for_amplitude() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(200.0)));
+        let vertical = WaveArea::new(bounds, WaveAxis::Vertical);
+        let horizontal = WaveArea::from(bounds);
+        let cursor = point(px(35.0), px(70.0));
+        assert_eq!(vertical.position(cursor), px(70.0));
+        assert_eq!(horizontal.position(cursor), px(35.0));
+        assert_eq!(vertical.time_extent(), px(200.0));
+        assert_eq!(vertical.cross_extent(), px(100.0));
+        assert_eq!(
+            vertical.region(px(50.0), px(25.0), px(1.0), px(75.0)),
+            Bounds::new(cursor, size(px(75.0), px(1.0))),
+        );
+    }
 
     #[test]
     fn zoom_keeps_the_playhead_in_place_and_out_restores_the_overview() {

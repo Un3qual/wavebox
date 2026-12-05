@@ -9,6 +9,7 @@ mod filter;
 mod marks;
 mod meter;
 mod mixer;
+mod pad_fx;
 mod pads;
 mod pitch;
 mod rehearsal;
@@ -35,7 +36,7 @@ use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
-    audio::{EqBand, HeadphoneMix, PreviewAudio, Transport, WaveMotion},
+    audio::{EqBand, HeadphoneMix, OutputRoute, PreviewAudio, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
@@ -43,6 +44,7 @@ use super::{
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
+    waveform::{WaveArea, WaveAxis},
 };
 
 const TEMPO_RANGE: f32 = 0.08;
@@ -124,6 +126,7 @@ struct Channel {
     level: Level,
     recorded_peak: f32,
     cue: cue::Cue,
+    fx: pad_fx::FxDeck,
     gain: f32,
     tempo: f32,
     tempo_range: f32,
@@ -162,6 +165,7 @@ impl Channel {
             level: Level::default(),
             recorded_peak: 0.0,
             cue: cue::Cue::default(),
+            fx: pad_fx::FxDeck::default(),
             gain: 1.0,
             tempo: 0.0,
             tempo_range: TEMPO_RANGE,
@@ -202,9 +206,14 @@ pub(super) struct Performance {
     pub target: Side,
     channels: [Channel; Side::ALL.len()],
     layout: DeckLayout,
+    wave_axis: WaveAxis,
+    browse_view: bool,
+    all_deck_controls: bool,
     crossfader: f32,
     crossfader_preferences: CrossfaderPreferences,
     crossfader_error: Option<String>,
+    fx_banks: pad_fx::FxBanks,
+    fx_error: Option<String>,
     auto_gain: bool,
     master: Level,
     headphones: Arc<HeadphoneMix>,
@@ -229,9 +238,14 @@ impl Default for Performance {
             target: Side::A,
             channels: Side::ALL.map(Channel::new),
             layout: DeckLayout::default(),
+            wave_axis: WaveAxis::default(),
+            browse_view: false,
+            all_deck_controls: false,
             crossfader: 0.5,
             crossfader_preferences: CrossfaderPreferences::default(),
             crossfader_error: None,
+            fx_banks: pad_fx::FxBanks::default(),
+            fx_error: None,
             auto_gain: false,
             master: Level::default(),
             headphones: Arc::default(),
@@ -446,6 +460,7 @@ impl Performance {
         let channel = &mut self.channels[side as usize];
         channel.transport.reset();
         channel.cue = cue::Cue::default();
+        channel.fx = pad_fx::FxDeck::default();
         channel.vinyl |= matches!(track.id, TrackId::Sample(_));
         channel.slice_hold = None;
         channel.level = Level::default();
@@ -1116,13 +1131,139 @@ impl PreviewDeck {
             ))
     }
 
+    fn render_performance_views(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let performance = &self.performance;
+        let wave_axis = performance.wave_axis;
+        let (button_text, next_axis) = match wave_axis {
+            WaveAxis::Horizontal => ("Horizontal waves", WaveAxis::Vertical),
+            WaveAxis::Vertical => ("Vertical waves", WaveAxis::Horizontal),
+        };
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_2()
+            .px_3()
+            .py_1()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(WELL))
+            .child(
+                header_button(
+                    "performance-browser-view",
+                    if performance.browse_view {
+                        "Show decks"
+                    } else {
+                        "Browse"
+                    },
+                )
+                .h_6()
+                .text_xs()
+                .when(performance.browse_view, |button| button.bg(rgb(SELECTED)))
+                .on_click(cx.listener(|deck, _, _, cx| {
+                    deck.finish_wave();
+                    deck.performance.cancel_interaction();
+                    deck.performance.browse_view = !deck.performance.browse_view;
+                    cx.notify();
+                })),
+            )
+            .when(!performance.browse_view, |row| {
+                row.child(
+                    header_button("performance-waveform-axis", button_text)
+                        .h_6()
+                        .text_xs()
+                        .tooltip(|_, cx| {
+                            cx.new(|_| {
+                                ControlHint("Switch between horizontal and vertical waveforms")
+                            })
+                            .into()
+                        })
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.finish_wave();
+                            deck.performance.wave_axis = next_axis;
+                            cx.notify();
+                        })),
+                )
+            })
+            .when(self.output.route() != OutputRoute::ExternalTwo, |row| {
+                row.child(self.render_deck_layout_controls(cx))
+            })
+            .when(
+                performance.layout.four() && !performance.browse_view,
+                |row| {
+                    row.child(
+                        header_button("performance-all-decks", "All deck controls")
+                            .h_6()
+                            .text_xs()
+                            .when(performance.all_deck_controls, |button| {
+                                button.bg(rgb(SELECTED))
+                            })
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                deck.performance.cancel_interaction();
+                                deck.performance.all_deck_controls =
+                                    !deck.performance.all_deck_controls;
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+    }
+
+    fn render_browse_decks(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div().flex().gap_2().px_3().py_1().children(
+            self.performance
+                .available_decks()
+                .iter()
+                .copied()
+                .map(|side| {
+                    let channel = &self.performance.channels[side as usize];
+                    let playing = channel.transport.is_playing();
+                    let title = channel
+                        .loaded
+                        .as_ref()
+                        .map_or("Empty", |loaded| &loaded.track.title);
+                    div()
+                        .id(("browse-deck", side as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .child(
+                            header_button("target", side.label())
+                                .size(px(24.0))
+                                .px_0()
+                                .text_xs()
+                                .when(self.performance.target == side, |button| {
+                                    button.bg(rgb(SELECTED))
+                                })
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.performance.select_deck(side);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(play_button("play", playing).on_click(
+                            cx.listener(move |deck, _, _, cx| deck.toggle_performance(side, cx)),
+                        ))
+                        .child(self.deck_cue_button(
+                            side,
+                            channel.loaded.is_some() && channel.load.is_none(),
+                            cx,
+                        ))
+                        .child(div().min_w_0().truncate().text_xs().child(title.to_owned()))
+                }),
+        )
+    }
+
     pub(super) fn render_performance(
         &self,
         waveform_height: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let [left, right] = self.performance.shown_decks();
-        let lane_height = if self.performance.layout.four() {
+        let performance = &self.performance;
+        let [left, right] = performance.shown_decks();
+        let all_controls = performance.layout.four() && performance.all_deck_controls;
+        let lane_height = if performance.layout.four() {
             waveform_height.min(px(24.0))
         } else {
             waveform_height
@@ -1133,31 +1274,63 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .bg(glass())
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .px_3()
-                    .py_1p5()
-                    .gap_1()
-                    .bg(rgb(WELL))
-                    .child(self.render_wave_lane(Side::A, lane_height, cx))
-                    .child(self.render_wave_lane(Side::B, lane_height, cx))
-                    .when(self.performance.layout.four(), |lanes| {
-                        lanes
-                            .child(self.render_wave_lane(Side::C, lane_height, cx))
-                            .child(self.render_wave_lane(Side::D, lane_height, cx))
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(self.render_channel(left, compact, cx))
-                    .child(self.render_mixer([left, right], cx))
-                    .child(self.render_channel(right, compact, cx)),
-            )
+            .child(self.render_performance_views(cx));
+        if performance.browse_view {
+            return panel
+                .child(self.render_browse_decks(cx))
+                .when(!self.output.route().is_external(), |panel| {
+                    panel.child(self.render_automix_status())
+                });
+        }
+        let axis = performance.wave_axis;
+        let lanes = div()
+            .flex()
+            .px_3()
+            .py_1p5()
+            .gap_1()
+            .bg(rgb(WELL))
+            .when(axis == WaveAxis::Horizontal, |lanes| lanes.flex_col())
+            .when(axis == WaveAxis::Vertical, |lanes| {
+                lanes.h(if compact { px(94.0) } else { px(132.0) })
+            })
+            .children(
+                performance
+                    .available_decks()
+                    .iter()
+                    .copied()
+                    .map(|side| self.render_wave_lane(side, lane_height, axis, cx)),
+            );
+        let controls = div().flex().border_t_1().border_color(rgb(LINE));
+        let controls = if all_controls {
+            controls
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_channel(Side::A, true, cx))
+                        .child(self.render_channel(Side::C, true, cx)),
+                )
+                .child(self.render_mixer([left, right], cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(self.render_channel(Side::B, true, cx))
+                        .child(self.render_channel(Side::D, true, cx)),
+                )
+        } else {
+            controls
+                .child(self.render_channel(left, compact, cx))
+                .child(self.render_mixer([left, right], cx))
+                .child(self.render_channel(right, compact, cx))
+        };
+        let panel = panel
+            .child(lanes)
+            .child(controls)
             .when(!self.output.route().is_external(), |panel| {
                 panel.child(self.render_automix_status())
             })
@@ -1186,26 +1359,37 @@ impl PreviewDeck {
         &self,
         side: Side,
         height: Pixels,
+        axis: WaveAxis,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
         let channel = &self.performance.channels[side as usize];
-        let mut lane = div().flex().items_center().h(height).gap_2().child(
-            div()
-                .w_4()
-                .text_xs()
-                .text_center()
-                .font_family("Menlo")
-                .text_color(rgb(if self.performance.target == side {
-                    ACCENT
-                } else {
-                    MUTED
-                }))
-                .child(side.label()),
-        );
+        let mut lane = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(axis == WaveAxis::Horizontal, |lane| lane.h(height).gap_2())
+            .when(axis == WaveAxis::Vertical, |lane| {
+                lane.flex_1().min_w_0().flex_col().h_full()
+            })
+            .child(
+                div()
+                    .w_4()
+                    .text_xs()
+                    .text_center()
+                    .font_family("Menlo")
+                    .text_color(rgb(if self.performance.target == side {
+                        ACCENT
+                    } else {
+                        MUTED
+                    }))
+                    .child(side.label()),
+            );
         let surface = div()
-            .h_full()
             .flex_1()
             .min_w_0()
+            .min_h_0()
+            .when(axis == WaveAxis::Horizontal, |surface| surface.h_full())
+            .when(axis == WaveAxis::Vertical, |surface| surface.w_full())
             .rounded_sm()
             .overflow_hidden()
             .bg(rgb(0x17171a));
@@ -1226,6 +1410,7 @@ impl PreviewDeck {
             };
             let peaks = audio.waveform.clone();
             let preparation = loaded.preparation.clone();
+            let cue_point = channel.cue.point as f64 / audio.frames as f64;
             let active_loop = channel.transport.loop_frames().map(|range| {
                 (
                     range.start as f64 / audio.frames as f64,
@@ -1255,10 +1440,11 @@ impl PreviewDeck {
                                     preparation.as_ref().map_or((&[][..], &[][..]), |prep| {
                                         (prep.grid.as_slice(), prep.marks.as_slice())
                                     });
-                                paint_timeline(window, bounds, timeline, &peaks, grid, color);
+                                let area = WaveArea::new(bounds, axis);
+                                paint_timeline(window, area, timeline, &peaks, grid, color);
                                 if let Some(preparation) = &preparation {
                                     paint_censor_regions(
-                                        bounds,
+                                        area,
                                         &preparation.censor_regions,
                                         duration.as_micros(),
                                         timeline.track_range(),
@@ -1266,17 +1452,30 @@ impl PreviewDeck {
                                     );
                                 }
                                 paint_marks(
-                                    bounds,
+                                    area,
                                     marks,
                                     duration.as_micros(),
                                     timeline.track_range(),
                                     active_loop,
                                     window,
                                 );
+                                let cue = timeline.track_range().screen_fraction(cue_point);
+                                if (0.0..=1.0).contains(&cue) {
+                                    let depth = area.cross_extent().min(px(7.0));
+                                    window.paint_quad(fill(
+                                        area.region(
+                                            area.mark(cue),
+                                            area.cross_extent() - depth,
+                                            px(2.0),
+                                            depth,
+                                        ),
+                                        rgb(ACCENT),
+                                    ));
+                                }
                                 bind_wave_pointer(
                                     window,
                                     entity,
-                                    bounds,
+                                    area,
                                     WaveDeck::Performance(side),
                                     timeline.track_range(),
                                     motion,
@@ -1320,7 +1519,7 @@ impl PreviewDeck {
                     .when(target, |button| button.bg(rgb(SELECTED)))
                     .tooltip(move |_, cx| cx.new(|_| ControlHint(side.deck())).into())
                     .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.performance.target = side;
+                        deck.performance.select_deck(side);
                         deck.table_focus.focus(window);
                         cx.notify();
                     })),

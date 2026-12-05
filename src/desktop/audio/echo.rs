@@ -1,11 +1,14 @@
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
+
+use serde::{Deserialize, Serialize};
 
 use crate::{TrackPreparation, desktop::beatgrid::bpm_at};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum EchoDivision {
     Quarter,
     Half,
@@ -66,7 +69,8 @@ impl EffectTempo {
     }
 }
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum EffectKind {
     #[default]
     Echo,
@@ -107,11 +111,78 @@ impl EffectKind {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub(in crate::desktop) struct FxPreset {
+    pub kind: EffectKind,
+    pub division: EchoDivision,
+    pub depth: u8,
+}
+
+impl FxPreset {
+    pub const fn new(kind: EffectKind, division: EchoDivision, depth: u8) -> Self {
+        Self {
+            kind,
+            division,
+            depth,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ActiveFx {
+    pub kind: EffectKind,
+    pub division: EchoDivision,
+    mix: f32,
+}
+
+impl ActiveFx {
+    pub fn mix(self) -> f32 {
+        self.mix
+    }
+}
+
+const PAD_DEPTH_MASK: u64 = 0x7f;
+const PAD_BITS: usize = 9;
+const PAD_MASK: u64 = (1 << PAD_BITS) - 1;
+const _: () = assert!(EffectKind::ALL.len() * PAD_BITS <= 64);
+
+#[derive(Clone, Copy)]
+pub(super) struct FxFrame {
+    manual: Option<ActiveFx>,
+    pads: u64,
+}
+
+impl FxFrame {
+    fn pad(self, kind: EffectKind) -> Option<ActiveFx> {
+        let value = (self.pads >> (kind as usize * PAD_BITS)) & PAD_MASK;
+        let depth = (value & PAD_DEPTH_MASK) as u8;
+        (depth > 0).then_some(ActiveFx {
+            kind,
+            division: EchoDivision::ALL[(value >> 7) as usize],
+            mix: f32::from(depth) * 0.01,
+        })
+    }
+
+    pub fn effect(self, kind: EffectKind) -> Option<ActiveFx> {
+        self.pad(kind)
+            .or(self.manual.filter(|effect| effect.kind == kind))
+    }
+
+    pub fn delay(self) -> Option<ActiveFx> {
+        self.pad(EffectKind::Echo)
+            .or_else(|| self.pad(EffectKind::PingPong))
+            .or(self
+                .manual
+                .filter(|effect| matches!(effect.kind, EffectKind::Echo | EffectKind::PingPong)))
+    }
+}
+
 pub(super) struct EffectControl {
     kind: AtomicU8,
     enabled: AtomicBool,
     division: AtomicU8,
     mix: AtomicU32,
+    pads: AtomicU64,
     tempo: Mutex<EffectTempo>,
     tempo_revision: AtomicUsize,
 }
@@ -123,6 +194,7 @@ impl Default for EffectControl {
             enabled: AtomicBool::new(false),
             division: AtomicU8::new(EchoDivision::One as u8),
             mix: AtomicU32::new(0.35_f32.to_bits()),
+            pads: AtomicU64::new(0),
             tempo: Mutex::default(),
             tempo_revision: AtomicUsize::new(0),
         }
@@ -163,6 +235,34 @@ impl EffectControl {
             self.mix
                 .store(mix.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
         }
+    }
+
+    pub fn frame(&self) -> FxFrame {
+        let mix = self.mix();
+        FxFrame {
+            manual: (self.enabled() && mix > 0.0).then(|| ActiveFx {
+                kind: self.kind(),
+                division: self.division(),
+                mix,
+            }),
+            pads: self.pads.load(Ordering::Relaxed),
+        }
+    }
+
+    pub fn set_pads(&self, presets: impl IntoIterator<Item = FxPreset>) {
+        let mut pads = 0u64;
+        for preset in presets {
+            let clear = match preset.kind {
+                EffectKind::Echo | EffectKind::PingPong => {
+                    (PAD_MASK << (EffectKind::Echo as usize * PAD_BITS))
+                        | (PAD_MASK << (EffectKind::PingPong as usize * PAD_BITS))
+                }
+                kind => PAD_MASK << (kind as usize * PAD_BITS),
+            };
+            let value = (u64::from(preset.division as u8) << 7) | u64::from(preset.depth.min(100));
+            pads = (pads & !clear) | (value << (preset.kind as usize * PAD_BITS));
+        }
+        self.pads.store(pads, Ordering::Relaxed);
     }
 
     pub fn set_preparation(&self, preparation: Option<Arc<TrackPreparation>>, bpm: Option<f64>) {
@@ -256,22 +356,26 @@ impl Echo {
         }
     }
 
-    fn update(&mut self, control: &EffectControl, phase: f64, speed: f64, echo_out: bool) {
+    fn update(
+        &mut self,
+        control: &EffectControl,
+        active: Option<ActiveFx>,
+        phase: f64,
+        speed: f64,
+        echo_out: bool,
+    ) {
         if !echo_out {
             self.out = None;
         }
-        let mix = control.mix();
-        let kind = control.kind();
-        self.target_ping_pong = if !echo_out && self.channels == 2 && kind == EffectKind::PingPong {
+        self.target_ping_pong = if !echo_out
+            && self.channels == 2
+            && active.is_some_and(|effect| effect.kind == EffectKind::PingPong)
+        {
             1.0
         } else {
             0.0
         };
-        if !echo_out
-            && (!control.enabled()
-                || !matches!(kind, EffectKind::Echo | EffectKind::PingPong)
-                || mix == 0.0)
-        {
+        if !echo_out && active.is_none() {
             self.target_mix = 0.0;
             return;
         }
@@ -301,23 +405,34 @@ impl Echo {
             return;
         }
 
+        let Some(active) = active else {
+            self.target_mix = 0.0;
+            return;
+        };
         let delay = bpm.and_then(|bpm| {
-            let frames = (60.0 * rate * control.division().beats() / (bpm * speed)).round();
+            let frames = (60.0 * rate * active.division.beats() / (bpm * speed)).round();
             (1.0..self.capacity as f64)
                 .contains(&frames)
                 .then_some(frames as usize)
         });
         if let Some(delay) = delay {
             self.target_tap = delay;
-            self.target_mix = mix;
+            self.target_mix = active.mix();
         } else {
             self.target_mix = 0.0;
         }
     }
 
-    pub fn begin_frame(&mut self, control: &EffectControl, phase: f64, speed: f64, echo_out: bool) {
+    pub fn begin_frame(
+        &mut self,
+        control: &EffectControl,
+        active: Option<ActiveFx>,
+        phase: f64,
+        speed: f64,
+        echo_out: bool,
+    ) {
         if self.until_update == 0 || echo_out != self.out.is_some() {
-            self.update(control, phase, speed, echo_out);
+            self.update(control, active, phase, speed, echo_out);
             self.until_update = 64;
         }
         self.until_update -= 1;
@@ -411,5 +526,33 @@ impl Echo {
             self.valid = (self.valid + 1).min(self.capacity - 1);
         }
         dry * self.dry_gain + delayed * self.mix
+    }
+}
+
+#[cfg(test)]
+mod pad_tests {
+    use super::*;
+
+    #[test]
+    fn held_pad_effects_compose_with_the_mixer_and_restore_it_on_release() {
+        let control = EffectControl::default();
+        control.set_kind(EffectKind::PingPong);
+        control.set_enabled(true);
+        control.set_mix(0.4);
+        let echo = FxPreset::new(EffectKind::Echo, EchoDivision::Half, 75);
+        let gate = FxPreset::new(EffectKind::Trans, EchoDivision::Quarter, 100);
+        control.set_pads([echo, gate]);
+        let frame = control.frame();
+        assert_eq!(frame.delay().unwrap().kind, EffectKind::Echo);
+        assert_eq!(frame.effect(EffectKind::Trans).unwrap().mix(), 1.0);
+        assert_eq!(control.kind(), EffectKind::PingPong);
+        assert!((control.mix() - 0.4).abs() < f32::EPSILON);
+
+        control.set_pads([gate]);
+        let frame = control.frame();
+        assert_eq!(frame.delay().unwrap().kind, EffectKind::PingPong);
+        assert!(frame.effect(EffectKind::Trans).is_some());
+        control.set_pads([]);
+        assert!(control.frame().effect(EffectKind::Trans).is_none());
     }
 }

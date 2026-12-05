@@ -260,14 +260,16 @@ impl DeckProcessor {
 
     pub fn effects_frame(&mut self, phase: f64, speed: f64, echo_out: bool) {
         let control = &self.control.effects;
-        let reverb_mix = if !echo_out && control.enabled() && control.kind() == EffectKind::Reverb {
-            control.mix()
-        } else {
-            0.0
-        };
-        self.reverb.begin_frame(reverb_mix);
-        self.beat_effects.begin_frame(control, phase, echo_out);
-        self.echo.begin_frame(control, phase, speed, echo_out);
+        let frame = control.frame();
+        let reverb = (!echo_out)
+            .then(|| frame.effect(EffectKind::Reverb))
+            .flatten();
+        self.reverb
+            .begin_frame(reverb.map_or(0.0, |effect| effect.mix()));
+        self.beat_effects
+            .begin_frame(control, frame, phase, echo_out);
+        self.echo
+            .begin_frame(control, frame.delay(), phase, speed, echo_out);
     }
 
     pub fn echo_out_finished(&self) -> bool {

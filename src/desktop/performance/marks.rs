@@ -429,6 +429,9 @@ impl PreviewDeck {
                     }),
                 ))
             })
+            .when(channel.pad_mode == PadMode::PadFx, |panel| {
+                panel.child(self.render_fx_pads(side, loaded, cx))
+            })
             .when(channel.pad_mode == PadMode::Slicer, |panel| {
                 panel.child(self.render_slicer_pads(side, loaded, cx))
             })

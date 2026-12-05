@@ -1,9 +1,11 @@
-use gpui::{Bounds, Context, Pixels, Window, div, fill, point, prelude::*, px, rgb, rgba, size};
+use gpui::{Context, Window, div, fill, prelude::*, px, rgb, rgba};
 
 use crate::{CensorEffect, CensorRegion, TrackPreparation};
 
-use super::super::{MUTED, PreviewDeck, SELECTED, WARNING, WaveRange, header_button};
-use super::{SelectAfterSave, mark_x, position_label};
+use super::super::{
+    MUTED, PreviewDeck, SELECTED, WARNING, WaveRange, header_button, waveform::WaveArea,
+};
+use super::{SelectAfterSave, position_label};
 
 pub(super) struct CensorEditor {
     selected: Option<usize>,
@@ -43,13 +45,14 @@ impl CensorEditor {
 }
 
 pub(in crate::desktop) fn paint_censor_regions(
-    bounds: Bounds<Pixels>,
+    bounds: impl Into<WaveArea>,
     regions: &[CensorRegion],
     duration_us: u128,
     range: WaveRange,
     window: &mut Window,
 ) {
-    if duration_us == 0 || bounds.size.width <= px(2.0) {
+    let area = bounds.into();
+    if duration_us == 0 || area.time_extent() <= px(2.0) {
         return;
     }
     for region in regions {
@@ -59,20 +62,17 @@ pub(in crate::desktop) fn paint_censor_regions(
         if start >= 1.0 || end <= 0.0 || end <= start {
             continue;
         }
-        let left = mark_x(bounds, start);
-        let width = (mark_x(bounds, end) - left).max(px(1.0));
+        let left = area.mark(start);
+        let width = (area.mark(end) - left).max(px(1.0));
         let color = match region.effect {
             CensorEffect::Mute => WARNING,
             CensorEffect::SlipReverse => 0x9c9bf4,
         };
         window.paint_quad(fill(
-            Bounds::new(point(left, bounds.top()), size(width, bounds.size.height)),
+            area.region(left, px(0.0), width, area.cross_extent()),
             rgba((color << 8) | 0x35),
         ));
-        window.paint_quad(fill(
-            Bounds::new(point(left, bounds.top()), size(width, px(2.0))),
-            rgb(color),
-        ));
+        window.paint_quad(fill(area.region(left, px(0.0), width, px(2.0)), rgb(color)));
     }
 }
 

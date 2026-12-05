@@ -1,12 +1,12 @@
 use gpui::{
-    Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, ScrollWheelEvent, WeakEntity, Window, px,
+    Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    ScrollWheelEvent, WeakEntity, Window, px,
 };
 
 use super::{
     LoadedTrack, PreviewDeck, Side,
     audio::{AudioOutput, PreviewAudio, Transport, WaveMotion},
-    waveform::WaveRange,
+    waveform::{WaveArea, WaveRange},
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -24,10 +24,10 @@ pub(super) struct WaveDeckAudio<'a> {
 #[derive(Clone, Copy)]
 pub(super) struct WavePointer {
     deck: WaveDeck,
-    bounds: Bounds<Pixels>,
+    area: WaveArea,
     range: WaveRange,
     pressed_at: Pixels,
-    last_x: Pixels,
+    last_position: Pixels,
     frame: f64,
     anchor: usize,
     frames: usize,
@@ -42,8 +42,8 @@ impl WavePointer {
             return None;
         }
         self.dragging = true;
-        let dx = f64::from((x - self.last_x) / self.bounds.size.width);
-        self.last_x = x;
+        let dx = f64::from((x - self.last_position) / self.area.time_extent());
+        self.last_position = x;
         self.frame =
             (self.frame - dx * self.range.span * self.frames as f64).clamp(0.0, self.frames as f64);
         Some(self.frame.round() as usize)
@@ -53,22 +53,23 @@ impl WavePointer {
 pub(super) fn bind_wave_pointer(
     window: &mut Window,
     entity: WeakEntity<PreviewDeck>,
-    bounds: Bounds<Pixels>,
+    bounds: impl Into<WaveArea>,
     deck: WaveDeck,
     range: WaveRange,
     motion: WaveMotion,
 ) {
+    let area = bounds.into();
     let press = entity.clone();
     let movement = entity.clone();
     let wheel = entity.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
         if phase == DispatchPhase::Bubble
             && event.button == MouseButton::Left
-            && bounds.contains(&event.position)
-            && bounds.size.width > px(0.0)
+            && area.contains(event.position)
+            && area.time_extent() > px(0.0)
         {
             let _ = press.update(cx, |view, cx| {
-                view.press_wave(deck, bounds, range, event.position.x, motion, cx);
+                view.press_wave(deck, area, range, area.position(event.position), motion, cx);
             });
         }
     });
@@ -77,7 +78,7 @@ pub(super) fn bind_wave_pointer(
             let _ = movement.update(cx, |view, cx| {
                 if view.waveform_grabbed(deck) {
                     if event.dragging() {
-                        view.drag_wave(event.position.x, cx);
+                        view.drag_wave(area.position(event.position), cx);
                     } else if view.finish_wave() {
                         cx.notify();
                     }
@@ -87,7 +88,7 @@ pub(super) fn bind_wave_pointer(
     });
     window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
         let delta = f64::from(f32::from(event.delta.pixel_delta(px(24.0)).y));
-        if phase == DispatchPhase::Bubble && delta != 0.0 && bounds.contains(&event.position) {
+        if phase == DispatchPhase::Bubble && delta != 0.0 && area.contains(event.position) {
             let factor = (-delta / 120.0).clamp(-1.0, 1.0).exp2();
             let _ = wheel.update(cx, |view, cx| {
                 view.zoom_wave(deck, factor, cx);
@@ -99,7 +100,7 @@ pub(super) fn bind_wave_pointer(
         if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
             let _ = entity.update(cx, |view, cx| {
                 if view.waveform_grabbed(deck) {
-                    view.drag_wave(event.position.x, cx);
+                    view.drag_wave(area.position(event.position), cx);
                     if view.finish_wave() {
                         cx.notify();
                     }
@@ -160,7 +161,7 @@ impl PreviewDeck {
     fn press_wave(
         &mut self,
         deck: WaveDeck,
-        bounds: Bounds<Pixels>,
+        area: WaveArea,
         range: WaveRange,
         x: Pixels,
         motion: WaveMotion,
@@ -181,10 +182,10 @@ impl PreviewDeck {
             }
             self.wave_pointer = Some(WavePointer {
                 deck,
-                bounds,
+                area,
                 range,
                 pressed_at: x,
-                last_x: x,
+                last_position: x,
                 frame: frame as f64,
                 anchor: frame,
                 frames: state.audio.frames,
@@ -265,7 +266,7 @@ impl PreviewDeck {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{point, size};
+    use gpui::{Bounds, point, size};
 
     use super::*;
 
@@ -274,12 +275,12 @@ mod tests {
         for motion in [WaveMotion::Scrub, WaveMotion::Scratch] {
             let mut pointer = WavePointer {
                 deck: WaveDeck::Performance(Side::A),
-                bounds: Bounds::new(point(px(40.0), px(0.0)), size(px(800.0), px(48.0))),
+                area: Bounds::new(point(px(40.0), px(0.0)), size(px(800.0), px(48.0))).into(),
                 range: WaveRange {
                     start: 0.4,
                     span: 0.2,
                 },
-                last_x: px(240.0),
+                last_position: px(240.0),
                 frame: 5_030.0,
                 anchor: 5_030,
                 pressed_at: px(240.0),

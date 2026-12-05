@@ -9,8 +9,8 @@ use std::{
 };
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, point,
-    prelude::*, px, rgb, rgba, size,
+    App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, prelude::*,
+    px, rgb, rgba,
 };
 
 use crate::{
@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     ACCENT, LINE, LoadedTrack, MUTED, Media, PreviewDeck, TextField, TrackId, WARNING, clock,
-    header_button, loops::LoopEditor,
+    header_button, loops::LoopEditor, waveform::WaveArea,
 };
 
 pub(super) const HOT_SLOTS: [&str; crate::catalog::HOT_CUE_COUNT] =
@@ -183,7 +183,8 @@ pub(super) fn paint_preparation(
     range: super::WaveRange,
     window: &mut Window,
 ) {
-    if duration_us == 0 || bounds.size.width <= px(2.0) {
+    let area = WaveArea::from(bounds);
+    if duration_us == 0 || area.time_extent() <= px(2.0) {
         return;
     }
     for anchor in &preparation.grid {
@@ -195,10 +196,7 @@ pub(super) fn paint_preparation(
             continue;
         }
         window.paint_quad(fill(
-            Bounds::new(
-                point(mark_x(bounds, fraction), bounds.top()),
-                size(px(1.0), bounds.size.height),
-            ),
+            area.region(area.mark(fraction), px(0.0), px(1.0), area.cross_extent()),
             rgba(0xededf16e),
         ));
     }
@@ -212,20 +210,16 @@ pub(super) fn paint_preparation(
     paint_marks(bounds, &preparation.marks, duration_us, range, None, window);
 }
 
-fn mark_x(bounds: Bounds<Pixels>, fraction: f64) -> Pixels {
-    bounds.left()
-        + (bounds.size.width * fraction.clamp(0.0, 1.0) as f32).min(bounds.size.width - px(2.0))
-}
-
 pub(super) fn paint_marks(
-    bounds: Bounds<Pixels>,
+    bounds: impl Into<WaveArea>,
     marks: &[PositionMark],
     duration_us: u128,
     range: super::WaveRange,
     active_loop: Option<(f64, f64)>,
     window: &mut Window,
 ) {
-    if duration_us == 0 || bounds.size.width <= px(2.0) {
+    let area = bounds.into();
+    if duration_us == 0 || area.time_extent() <= px(2.0) {
         return;
     }
     let to_screen = |fraction| range.screen_fraction(fraction);
@@ -237,23 +231,20 @@ pub(super) fn paint_marks(
         if let Some(end) = mark.end_us {
             let end = to_screen((end as f64 / duration_us as f64).min(1.0));
             let color = mark.color.map_or(0xaaaaaf, cue_rgb);
-            paint_loop_span(bounds, start, end, false, color, window);
+            paint_loop_span(area, start, end, false, color, window);
         } else if (0.0..=1.0).contains(&start) {
             let color = mark
                 .color
                 .map_or(if mark.slot.is_some() { ACCENT } else { MUTED }, cue_rgb);
             window.paint_quad(fill(
-                Bounds::new(
-                    point(mark_x(bounds, start), bounds.top()),
-                    size(px(2.0), px(16.0)),
-                ),
+                area.region(area.mark(start), px(0.0), px(2.0), px(16.0)),
                 rgb(color),
             ));
         }
     }
     if let Some((start, end)) = active_loop {
         paint_loop_span(
-            bounds,
+            area,
             to_screen(start),
             to_screen(end),
             true,
@@ -264,7 +255,7 @@ pub(super) fn paint_marks(
 }
 
 fn paint_loop_span(
-    bounds: Bounds<Pixels>,
+    area: WaveArea,
     start: f64,
     end: f64,
     active: bool,
@@ -274,16 +265,16 @@ fn paint_loop_span(
     if end <= start || end < 0.0 || start > 1.0 {
         return;
     }
-    let x = mark_x(bounds, start);
-    let width = (mark_x(bounds, end) - x).max(px(1.0));
+    let x = area.mark(start);
+    let width = (area.mark(end) - x).max(px(1.0));
     if active {
         window.paint_quad(fill(
-            Bounds::new(point(x, bounds.top()), size(width, bounds.size.height)),
+            area.region(x, px(0.0), width, area.cross_extent()),
             rgba(0xdedee743),
         ));
     }
     window.paint_quad(fill(
-        Bounds::new(point(x, bounds.bottom() - px(6.0)), size(width, px(4.0))),
+        area.region(x, area.cross_extent() - px(6.0), width, px(4.0)),
         rgb(color),
     ));
 }

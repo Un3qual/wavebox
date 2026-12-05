@@ -23,6 +23,7 @@ pub(in crate::desktop) enum PadMode {
     BeatLoop,
     Slicer,
     KeyShift,
+    PadFx,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -34,7 +35,7 @@ pub(super) enum SlicerHold {
 }
 
 impl SlicerHold {
-    fn slot(self) -> usize {
+    pub(super) fn slot(self) -> usize {
         match self {
             Self::Pointer(slot) | Self::Key(slot) => slot,
             #[cfg(target_os = "macos")]
@@ -59,7 +60,8 @@ impl Performance {
         let channel = &mut self.channels[side as usize];
         if channel.pad_mode != mode {
             channel.release_slice();
-            channel.pad_mode = mode;
+            self.clear_fx_editor(side);
+            self.channels[side as usize].pad_mode = mode;
         }
         self.pad_edit = None;
         true
@@ -86,6 +88,7 @@ impl Performance {
     fn release_slices(&mut self, matches: impl Fn(SlicerHold) -> bool) -> bool {
         let mut changed = false;
         for channel in &mut self.channels {
+            changed |= channel.release_fx_pads(&matches);
             if channel.slice_hold.is_some_and(&matches) {
                 changed |= channel.release_slice();
             }
@@ -150,7 +153,7 @@ impl Assignment {
 impl PadMode {
     fn layout(self) -> Option<Layout> {
         match self {
-            Self::HotCues | Self::Slicer | Self::KeyShift => None,
+            Self::HotCues | Self::Slicer | Self::KeyShift | Self::PadFx => None,
             Self::BeatJump => Some(Layout::Jump),
             Self::BeatLoop => Some(Layout::Loop),
         }
@@ -166,7 +169,7 @@ impl PadMode {
 
     fn assignment(self, slot: usize) -> Option<Assignment> {
         let (action, label, hint) = match self {
-            Self::HotCues | Self::Slicer => return None,
+            Self::HotCues | Self::Slicer | Self::PadFx => return None,
             Self::BeatJump => {
                 let (count, label, hint) = *[
                     (-8, "−8", "Jump back 8 beats"),
@@ -273,11 +276,16 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         let side = self.performance.target;
-        if self.performance.channels[side as usize].pad_mode == PadMode::Slicer {
-            self.table_focus.focus(window);
-            self.start_slicer(side, SlicerHold::Key(slot), cx);
-        } else {
-            self.trigger_performance_pad(side, slot, cx);
+        match self.performance.channels[side as usize].pad_mode {
+            PadMode::Slicer => {
+                self.table_focus.focus(window);
+                self.start_slicer(side, SlicerHold::Key(slot), cx);
+            }
+            PadMode::PadFx => {
+                self.table_focus.focus(window);
+                self.trigger_fx_pad(side, SlicerHold::Key(slot), cx);
+            }
+            _ => self.trigger_performance_pad(side, slot, cx),
         }
     }
 
@@ -290,12 +298,12 @@ impl PreviewDeck {
         window_active: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.performance.channels[side as usize].pad_mode == PadMode::Slicer {
-            if window_active {
-                self.start_slicer(side, SlicerHold::Midi(usize::from(slot), control), cx);
-            }
-        } else {
-            self.apply_performance_midi(MidiAction::ActivePad(side, slot), 1.0, cx);
+        let hold = SlicerHold::Midi(usize::from(slot), control);
+        match self.performance.channels[side as usize].pad_mode {
+            PadMode::Slicer if window_active => self.start_slicer(side, hold, cx),
+            PadMode::PadFx if window_active => self.trigger_fx_pad(side, hold, cx),
+            PadMode::Slicer | PadMode::PadFx => {}
+            _ => self.apply_performance_midi(MidiAction::ActivePad(side, slot), 1.0, cx),
         }
     }
 
@@ -396,6 +404,7 @@ impl PreviewDeck {
                     ("pad-mode-beat-loop", "Beat loop", PadMode::BeatLoop),
                     ("pad-mode-slicer", "Slicer", PadMode::Slicer),
                     ("pad-mode-key-shift", "Key Shift", PadMode::KeyShift),
+                    ("pad-mode-fx", "Pad FX", PadMode::PadFx),
                 ]
                 .map(|(id, label, choice)| {
                     header_button(id, label)

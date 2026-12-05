@@ -1,4 +1,4 @@
-use super::echo::{EffectControl, EffectKind, EffectTempo};
+use super::echo::{EffectControl, EffectKind, EffectTempo, FxFrame};
 
 pub(super) struct BeatEffects {
     tempo: EffectTempo,
@@ -42,35 +42,39 @@ impl BeatEffects {
         }
     }
 
-    pub fn begin_frame(&mut self, control: &EffectControl, source_frame: f64, echo_out: bool) {
+    pub fn begin_frame(
+        &mut self,
+        control: &EffectControl,
+        frame: FxFrame,
+        source_frame: f64,
+        echo_out: bool,
+    ) {
         let (mut trans_gain, mut flanger_mix, mut phaser_mix) = (1.0, 0.0, 0.0);
-        let kind = control.kind();
-        if !echo_out
-            && control.enabled()
-            && matches!(
-                kind,
-                EffectKind::Trans | EffectKind::Flanger | EffectKind::Phaser
-            )
-        {
+        let trans = frame.effect(EffectKind::Trans);
+        let flanger = frame.effect(EffectKind::Flanger);
+        let phaser = frame.effect(EffectKind::Phaser);
+        if !echo_out && (trans.is_some() || flanger.is_some() || phaser.is_some()) {
             control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
             let source_us = source_frame * 1_000_000.0 / self.rate;
             if let Some(beats) = self.tempo.beat_position(source_us) {
-                let cycle = (beats / control.division().beats()).rem_euclid(1.0);
-                match kind {
-                    EffectKind::Trans if cycle >= 0.5 => trans_gain = 1.0 - control.mix(),
-                    EffectKind::Flanger => {
-                        let sweep = 1.0 - (2.0 * cycle - 1.0).abs();
-                        self.delay = (self.rate * (0.001 + sweep * 0.007)).max(1.0);
-                        flanger_mix = control.mix() * 0.5;
-                    }
-                    EffectKind::Phaser => {
-                        let sweep = 1.0 - (2.0 * cycle - 1.0).abs();
-                        let tuned = (0.025 + sweep * 0.55) * (48_000.0 / self.rate);
-                        let g = tuned.min(4.0) as f32;
-                        self.phaser_coefficient = (g - 1.0) / (g + 1.0);
-                        phaser_mix = control.mix() * 0.5;
-                    }
-                    _ => {}
+                let cycle = |division: super::echo::EchoDivision| {
+                    (beats / division.beats()).rem_euclid(1.0)
+                };
+                let sweep = |division| 1.0 - (2.0 * cycle(division) - 1.0).abs();
+                if let Some(effect) = trans
+                    && cycle(effect.division) >= 0.5
+                {
+                    trans_gain = 1.0 - effect.mix();
+                }
+                if let Some(effect) = flanger {
+                    self.delay = (self.rate * (0.001 + sweep(effect.division) * 0.007)).max(1.0);
+                    flanger_mix = effect.mix() * 0.5;
+                }
+                if let Some(effect) = phaser {
+                    let tuned = (0.025 + sweep(effect.division) * 0.55) * (48_000.0 / self.rate);
+                    let g = tuned.min(4.0) as f32;
+                    self.phaser_coefficient = (g - 1.0) / (g + 1.0);
+                    phaser_mix = effect.mix() * 0.5;
                 }
             }
         }
@@ -150,7 +154,7 @@ mod tests {
             let mut effects = BeatEffects::new(rate, 2);
             let mut output = Vec::new();
             for frame in 0..64 {
-                effects.begin_frame(&control, source_frame, false);
+                effects.begin_frame(&control, control.frame(), source_frame, false);
                 output.push(effects.sample(0, if frame == 0 { 0.5 } else { 0.0 }));
                 assert_eq!(effects.sample(1, 0.0), 0.0);
             }
