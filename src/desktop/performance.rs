@@ -454,7 +454,9 @@ impl Performance {
                 changed |= channel.transport.tick(loaded.audio.frames);
             }
         }
-        changed | self.release_stopped_master() | self.sampler.tick()
+        let released = self.release_stopped_master();
+        let tempo = self.live_sampler_bpm();
+        changed | released | self.sampler.tick(tempo)
     }
 
     pub(super) fn recording_tracks(&self, pre_fader: bool) -> [Option<&TrackRow>; Side::ALL.len()] {

@@ -23,7 +23,7 @@ use super::{
         ACCENT, LINE, MUTED, Media, SELECTED, WARNING, WELL,
         audio::{
             AudioOutput,
-            sampler::{decode_with_censor, play, play_synced_loop, scratch_audio},
+            sampler::{LoopTempo, decode_with_censor, play, play_synced_loop, scratch_audio},
         },
         beatgrid::{BeatGrid, bpm_at},
         style::ControlHint,
@@ -114,6 +114,7 @@ struct Pad {
     voice: Option<Player>,
     busy: bool,
     loading_track: Option<i64>,
+    clock: Option<(f64, LoopTempo)>,
 }
 
 impl Pad {
@@ -138,6 +139,7 @@ impl Pad {
     }
 
     fn stop(&mut self) -> bool {
+        self.clock = None;
         if let Some(voice) = self.voice.take() {
             voice.stop();
             true
@@ -167,7 +169,7 @@ impl Pad {
             return Ok(false);
         }
         let level = level * self.gain();
-        let voice = if *mode == PlaybackMode::Loop && mix.sync {
+        let (voice, clock) = if *mode == PlaybackMode::Loop && mix.sync {
             let bpm = bpm
                 .filter(|bpm| bpm.is_finite() && (20.0..=400.0).contains(bpm))
                 .ok_or("Analyze or set the sample's BPM before syncing it")?;
@@ -175,12 +177,14 @@ impl Pad {
             if !(0.25..=4.0).contains(&speed) {
                 return Err("The sample tempo is out of range for Loop Sync".into());
             }
-            play_synced_loop(clip, output, level, speed, clock.delay)?
+            let (voice, tempo) = play_synced_loop(clip, output, level, speed, clock.delay)?;
+            (voice, Some((bpm, tempo)))
         } else {
-            play(clip, output, level, *mode)?
+            (play(clip, output, level, *mode)?, None)
         };
         self.stop();
         self.voice = Some(voice);
+        self.clock = clock;
         Ok(true)
     }
 }
@@ -330,12 +334,22 @@ impl Sampler {
         released
     }
 
-    pub(super) fn tick(&mut self) -> bool {
+    pub(super) fn follows_tempo(&self) -> bool {
+        self.pads.iter().any(|pad| pad.clock.is_some())
+    }
+
+    pub(super) fn tick(&mut self, tempo: Option<f64>) -> bool {
         let mut changed = self.sequence.tick(Instant::now());
         for pad in &mut self.pads {
             if pad.voice.as_ref().is_some_and(Player::empty) {
                 pad.voice = None;
+                pad.clock = None;
                 changed = true;
+            }
+            if let Some(tempo) = tempo
+                && let Some((bpm, clock)) = &pad.clock
+            {
+                clock.set_speed((tempo / bpm) as f32);
             }
         }
         changed
@@ -375,6 +389,15 @@ impl TrackRow {
 }
 
 impl Performance {
+    pub(super) fn live_sampler_bpm(&self) -> Option<f64> {
+        (self.sampler.follows_tempo()
+            && self
+                .channels
+                .iter()
+                .any(|channel| channel.transport.is_playing()))
+        .then(|| self.sampler_clock().bpm)
+    }
+
     fn sampler_clock(&self) -> SampleClock {
         let side = self
             .sync_master
@@ -865,7 +888,7 @@ impl PreviewDeck {
                 )
             });
         let pads = (0..PAD_COUNT / 4).map(|row| {
-            div().flex().gap_2().children(
+            div().flex_none().flex().gap_2().children(
                 (row * 4..row * 4 + 4)
                     .map(|pad| self.render_sampler_pad(pad, has_selection, has_loop, cx)),
             )

@@ -1,6 +1,14 @@
 pub(in crate::desktop) mod sequence;
 
-use std::{fs::File, path::Path, time::Duration};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::Duration,
+};
 
 use rodio::{
     ChannelCount, Decoder, Player, SampleRate, Source, buffer::SamplesBuffer,
@@ -214,12 +222,97 @@ pub(in crate::desktop) fn play_synced_loop(
     level: f32,
     speed: f32,
     delay: Duration,
-) -> AudioResult<Player> {
+) -> AudioResult<(Player, LoopTempo)> {
     let source = LoopSource {
         start: clip.clone(),
         current: clip.clone(),
     };
-    play_source(source.speed(speed).delay(delay), output, level)
+    let tempo = LoopTempo(Arc::new(AtomicU32::new(speed.to_bits())));
+    let source = SyncedLoop::new(source, tempo.clone(), speed).delay(delay);
+    let voice = play_source(source, output, level)?;
+    Ok((voice, tempo))
+}
+
+#[derive(Clone)]
+pub(in crate::desktop) struct LoopTempo(Arc<AtomicU32>);
+
+impl LoopTempo {
+    pub fn set_speed(&self, speed: f32) {
+        if (0.25..=4.0).contains(&speed) {
+            self.0.store(speed.to_bits(), Ordering::Relaxed);
+        }
+    }
+}
+
+struct SyncedLoop {
+    source: LoopSource,
+    tempo: LoopTempo,
+    speed: f32,
+    ramp_step: f32,
+    frames: [Box<[f32]>; 2],
+    channel: usize,
+    phase: f32,
+}
+
+impl SyncedLoop {
+    fn new(mut source: LoopSource, tempo: LoopTempo, speed: f32) -> Self {
+        let channels = usize::from(source.channels().get());
+        let frames = std::array::from_fn(|_| source.by_ref().take(channels).collect());
+        Self {
+            ramp_step: (source.sample_rate().get() as f32 * 0.01).max(1.0).recip(),
+            source,
+            tempo,
+            speed,
+            frames,
+            channel: 0,
+            phase: 0.0,
+        }
+    }
+}
+
+impl Iterator for SyncedLoop {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.channel == 0 {
+            let speed = f32::from_bits(self.tempo.0.load(Ordering::Relaxed));
+            self.speed += (speed - self.speed).clamp(-self.ramp_step, self.ramp_step);
+            while self.phase >= 1.0 {
+                self.phase -= 1.0;
+                self.frames.swap(0, 1);
+                for sample in &mut self.frames[1] {
+                    *sample = self.source.next()?;
+                }
+            }
+        }
+        let first = self.frames[0][self.channel];
+        let next = self.frames[1][self.channel];
+        let sample = first + (next - first) * self.phase;
+        self.channel += 1;
+        if self.channel == self.frames[0].len() {
+            self.channel = 0;
+            self.phase += self.speed;
+        }
+        Some(sample)
+    }
+}
+
+impl Source for SyncedLoop {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.source.channels()
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.source.sample_rate()
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
 }
 
 // SamplesBuffer clones share the decoded samples, including at the loop boundary.
@@ -314,6 +407,31 @@ mod tests {
 
     use super::*;
     use crate::desktop::audio::{metered_mixer, recording};
+
+    #[test]
+    fn a_playing_synced_loop_changes_rate_in_place() {
+        let rate = nz!(8_000);
+        let count = 8_000;
+        let clip = SamplesBuffer::new(
+            nz!(2),
+            rate,
+            (0..count)
+                .flat_map(|frame| {
+                    let value = frame as f32 / 8_000.0;
+                    [value, -value]
+                })
+                .collect::<Vec<_>>(),
+        );
+        let (mut output, mix) = AudioOutput::with_test_recording(nz!(2), rate);
+        let (_voice, tempo) =
+            play_synced_loop(&clip, &mut output, 1.0, 1.0, Duration::ZERO).unwrap();
+        let mut left = mix.step_by(2);
+        let old = left.by_ref().nth(799).unwrap();
+        tempo.set_speed(2.0);
+        let new = left.by_ref().nth(799).unwrap();
+        assert!((old - 0.1).abs() < 0.01);
+        assert!((new - 0.3).abs() < 0.02);
+    }
 
     fn stereo_wav(path: &Path, samples: impl IntoIterator<Item = f32>) {
         let mut wav = hound::WavWriter::create(
