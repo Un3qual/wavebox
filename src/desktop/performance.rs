@@ -3,6 +3,7 @@ mod ableton;
 mod automix;
 mod beats;
 mod crossfader;
+mod cue;
 mod decks;
 mod filter;
 mod marks;
@@ -122,6 +123,7 @@ struct Channel {
     transport: Transport,
     level: Level,
     recorded_peak: f32,
+    cue: cue::Cue,
     gain: f32,
     tempo: f32,
     tempo_range: f32,
@@ -159,6 +161,7 @@ impl Channel {
             transport: Transport::for_performance(side),
             level: Level::default(),
             recorded_peak: 0.0,
+            cue: cue::Cue::default(),
             gain: 1.0,
             tempo: 0.0,
             tempo_range: TEMPO_RANGE,
@@ -281,6 +284,7 @@ impl Performance {
         self.handoff_automix();
         self.cancel_rehearsal();
         let channel = &mut self.channels[side as usize];
+        channel.cancel_cue_preview();
         Some(WaveDeckAudio {
             audio: &channel.loaded.as_ref()?.audio,
             transport: &mut channel.transport,
@@ -324,6 +328,7 @@ impl Performance {
             | self.release_bend()
             | self.sampler.release_gates()
             | self.release_all_slices()
+            | self.cancel_cue_previews()
     }
 
     fn channel_gain(&self, side: Side) -> f32 {
@@ -440,6 +445,7 @@ impl Performance {
         }
         let channel = &mut self.channels[side as usize];
         channel.transport.reset();
+        channel.cue = cue::Cue::default();
         channel.vinyl |= matches!(track.id, TrackId::Sample(_));
         channel.slice_hold = None;
         channel.level = Level::default();
@@ -920,6 +926,10 @@ impl PreviewDeck {
             cx.notify();
             return;
         }
+        if channel.continue_cue_playback() {
+            cx.notify();
+            return;
+        }
         if let Some(loaded) = &channel.loaded {
             let result = channel.transport.toggle(&loaded.audio, &mut self.output);
             if result.is_ok() {
@@ -1021,6 +1031,7 @@ impl PreviewDeck {
         self.performance.select_deck(side);
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
+        channel.cancel_cue_preview();
         if let Some(loaded) = &channel.loaded {
             let target = frame(&channel.transport, &loaded.audio);
             channel.error = channel
@@ -1437,6 +1448,7 @@ impl PreviewDeck {
                                 }),
                             ),
                     )
+                    .child(self.deck_cue_button(side, can_play, cx))
                     .child(
                         icon_button("start-deck", Icon::Start, "Go to start")
                             .w_7()

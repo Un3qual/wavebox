@@ -1809,6 +1809,12 @@ impl Transport {
         })
     }
 
+    pub fn park_at_cue(&mut self, frame: usize) {
+        self.cancel_echo_out();
+        self.stop_at(frame);
+        self.loop_frames = None;
+    }
+
     pub fn park(&mut self) {
         let slip = self
             .playback

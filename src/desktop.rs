@@ -1743,7 +1743,9 @@ impl Render for PreviewDeck {
             .key_context("PreviewDeck")
             .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
                 if event.button == MouseButton::Left
-                    && (deck.performance.release_bend() | deck.performance.release_pointer_slices())
+                    && (deck.performance.release_bend()
+                        | deck.performance.release_pointer_slices()
+                        | deck.performance.release_pointer_cues())
                 {
                     cx.notify();
                 }
