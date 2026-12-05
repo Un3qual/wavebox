@@ -314,6 +314,12 @@ impl TrackRow {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PreviewStart {
+    CueBank(CueBankPoint, u64),
+    Inline(f32, u64),
+}
+
 struct LoadedTrack {
     track: TrackRow,
     audio: PreviewAudio,
@@ -784,15 +790,33 @@ impl PreviewDeck {
         point: Option<CueBankPoint>,
         cx: &mut Context<Self>,
     ) {
+        let start =
+            point.map(|point| PreviewStart::CueBank(point, self.cue_banks.playback_generation));
+        self.load_preview(track, start, cx);
+    }
+
+    fn load_inline_preview(&mut self, track: TrackRow, fraction: f32, cx: &mut Context<Self>) {
+        let start = PreviewStart::Inline(fraction, self.cue_banks.playback_generation);
+        self.load_preview(track, Some(start), cx);
+    }
+
+    fn load_preview(
+        &mut self,
+        track: TrackRow,
+        start: Option<PreviewStart>,
+        cx: &mut Context<Self>,
+    ) {
         if self.editor.saving {
             return;
         }
-        let recall = point.map(|point| (point, self.cue_banks.playback_generation));
         self.load = None;
         match &track.media {
             Media::Fixture(tone) => {
                 let audio = PreviewAudio::fixture(*tone);
                 self.accept_loaded(track, audio, None, None, cx);
+                if let Some(PreviewStart::Inline(fraction, _)) = start {
+                    self.launch_inline_preview(fraction, cx);
+                }
             }
             Media::Sample => self.error = Some("Load samples from the sampler".into()),
             Media::Unavailable { reason, location } => {
@@ -821,27 +845,40 @@ impl PreviewDeck {
                         })
                         .await;
                     let _ = view.update(cx, |deck, cx| {
-                        if let Some((_, generation)) = recall {
-                            if deck.performance.active
+                        let generation = match start {
+                            Some(
+                                PreviewStart::CueBank(_, generation)
+                                | PreviewStart::Inline(_, generation),
+                            ) => Some(generation),
+                            None => None,
+                        };
+                        if generation.is_some_and(|generation| {
+                            deck.performance.active
                                 || deck.cue_banks.playback_generation != generation
-                            {
-                                deck.load = None;
-                                cx.notify();
-                                return;
-                            }
-                            if deck.transport.is_playing() {
-                                deck.error =
-                                    Some("Pause the deck before loading another track".into());
-                                deck.load = None;
-                                cx.notify();
-                                return;
-                            }
+                        }) {
+                            deck.load = None;
+                            cx.notify();
+                            return;
+                        }
+                        if matches!(start, Some(PreviewStart::CueBank(..)))
+                            && deck.transport.is_playing()
+                        {
+                            deck.error = Some("Pause the deck before loading another track".into());
+                            deck.load = None;
+                            cx.notify();
+                            return;
                         }
                         match result {
                             Ok((audio, Ok(preparation))) => {
                                 deck.accept_loaded(track, audio, preparation, None, cx);
-                                if let Some((point, _)) = recall {
-                                    deck.launch_preview_bank_point(point);
+                                match start {
+                                    Some(PreviewStart::CueBank(point, _)) => {
+                                        deck.launch_preview_bank_point(point)
+                                    }
+                                    Some(PreviewStart::Inline(fraction, _)) => {
+                                        deck.launch_inline_preview(fraction, cx)
+                                    }
+                                    None => {}
                                 }
                             }
                             Ok((_, Err(error))) => {
@@ -859,6 +896,20 @@ impl PreviewDeck {
             }
         }
         cx.notify();
+    }
+
+    fn launch_inline_preview(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        self.finish_wave_for(WaveDeck::Preview);
+        if let Some(loaded) = &self.loaded {
+            let frames = loaded.audio.frames;
+            let frame = audio::frame_at(fraction, frames).min(frames.saturating_sub(1));
+            self.error = self
+                .transport
+                .launch(frame, &loaded.audio, &mut self.output)
+                .err()
+                .map(|error| format!("Preview failed: {error}"));
+            cx.notify();
+        }
     }
 
     fn accept_loaded(
@@ -1478,6 +1529,14 @@ impl PreviewDeck {
                                     .flex_none()
                             }),
                     )
+                    .when(self.inline_preview_visible(), |row| {
+                        row.child(
+                            div()
+                                .w(px(library::STRIP_WIDTH))
+                                .flex_none()
+                                .child("Preview"),
+                        )
+                    })
                     .child(div().w(px(78.0)).child("Status"))
                     .child(div().w_6().flex_none()),
             );
@@ -1528,6 +1587,7 @@ impl PreviewDeck {
                     "tracks",
                     matches,
                     cx.processor(|deck, range: std::ops::Range<usize>, _, cx| {
+                        deck.request_inline_previews(range.clone(), cx);
                         range
                             .filter_map(|visible| deck.browser.matches.get(visible).copied())
                             .map(|index| deck.render_track_row(index, cx))
@@ -1636,6 +1696,9 @@ impl PreviewDeck {
                             .child(column.text(track))
                     }),
             )
+            .when(self.inline_preview_visible(), |row| {
+                row.child(self.render_inline_preview(index, cx))
+            })
             .child(
                 div()
                     .w(px(78.0))

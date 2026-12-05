@@ -114,6 +114,9 @@ impl PreviewDeck {
                             }))
                     }),
             )
+            .when(!self.performance.active, |controls| {
+                controls.child(self.inline_preview_toggle(cx))
+            })
             .child(
                 header_button("reset-track-columns", "Reset")
                     .h_6()

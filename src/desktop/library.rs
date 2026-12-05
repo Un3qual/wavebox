@@ -10,6 +10,7 @@ mod palette;
 mod queue;
 mod related;
 mod split;
+mod strips;
 mod track_actions;
 mod usb;
 
@@ -28,6 +29,7 @@ use crate::{
 };
 
 use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, TrackId, TrackRow};
+pub(super) use strips::STRIP_WIDTH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSource {
@@ -68,6 +70,7 @@ pub(super) struct Library {
     pub(in crate::desktop) duplicates: Option<duplicates::DuplicateReview>,
     pub analysis: analysis::BatchAnalysis,
     pub(super) split: split::SplitBrowser,
+    pub(super) strips: strips::PreviewStrips,
     pub(super) track_menu: Option<track_actions::TrackMenu>,
     collapsed_folders: HashSet<(String, Vec<String>)>,
 }
@@ -114,6 +117,7 @@ impl Library {
             duplicates: None,
             analysis: analysis::BatchAnalysis::default(),
             split: split::SplitBrowser::new(cx),
+            strips: strips::PreviewStrips::default(),
             track_menu: None,
             collapsed_folders: HashSet::new(),
         }
