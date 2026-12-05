@@ -7,7 +7,7 @@ use crate::desktop::{
     header_button,
 };
 
-use super::{Channel, Performance, Side, TEMPO_RANGE};
+use super::{Channel, Performance, Side};
 
 pub(super) fn grid_bpm(channel: &Channel) -> Option<f64> {
     let loaded = channel.loaded.as_ref()?;
@@ -26,7 +26,8 @@ impl Performance {
         }
         let master = self.sync_master.filter(|&master| master != side)?;
         let lead = grid_bpm(&self.channels[master as usize])?;
-        Some((lead / follow) as f32 * self.manual_speed(master))
+        let speed = self.manual_speed(master);
+        (speed > 0.0).then_some((lead / follow) as f32 * speed)
     }
 
     pub(super) fn following(&self, side: Side) -> bool {
@@ -56,7 +57,6 @@ impl Performance {
         let speed = self.speed(side);
         let channel = &mut self.channels[side as usize];
         channel.tempo = speed - 1.0;
-        channel.tempo_range = channel.tempo_range.max(channel.tempo.abs());
         channel.transport.set_beat_sync(None, speed);
         true
     }
@@ -178,7 +178,6 @@ impl Performance {
 
     pub(super) fn reset_tempo(&mut self, side: Side) {
         if !self.following(side) {
-            self.channels[side as usize].tempo_range = TEMPO_RANGE;
             self.set_fader(super::Fader::Tempo(side), 0.5);
         }
     }

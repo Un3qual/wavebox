@@ -18,6 +18,7 @@ mod pitch;
 mod rehearsal;
 mod sampler;
 mod sync;
+mod tempo;
 mod workspace_settings;
 
 #[cfg(any(target_os = "macos", test))]
@@ -52,7 +53,6 @@ use super::{
     waveform::{WaveArea, WaveAxis},
 };
 
-const TEMPO_RANGE: f32 = 0.08;
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
 use dual_player::Workspace;
@@ -137,7 +137,6 @@ struct Channel {
     gain: f32,
     trim_db: f32,
     tempo: f32,
-    tempo_range: f32,
     sync_rate: SyncRate,
     vinyl: bool,
     wave_scale: f64,
@@ -180,7 +179,6 @@ impl Channel {
             gain: 1.0,
             trim_db: 0.0,
             tempo: 0.0,
-            tempo_range: TEMPO_RANGE,
             sync_rate: SyncRate::default(),
             vinyl: false,
             wave_scale: 1.0,
@@ -424,6 +422,7 @@ impl Performance {
         self.release_all_sync();
         self.master = Level::default();
         for channel in &mut self.channels {
+            channel.transport.set_metronome(0, &[]);
             channel.transport.park();
             channel.transport.reset_peak();
             channel.level = Level::default();
@@ -672,6 +671,10 @@ impl Performance {
                     channel
                         .transport
                         .set_echo_preparation(Some(current.clone()), track.track.bpm);
+                    let click = channel.transport.metronome_level();
+                    if click != 0 {
+                        channel.transport.set_metronome(click, &current.grid);
+                    }
                 }
                 if track
                     .preparation
@@ -734,8 +737,8 @@ impl Performance {
                     self.target = side;
                 }
                 if !self.following(side) {
-                    let channel = &mut self.channels[side as usize];
-                    channel.tempo = (value * 2.0 - 1.0) * channel.tempo_range;
+                    self.channels[side as usize].tempo =
+                        (value * 2.0 - 1.0) * self.tempo_limit(side);
                     self.update_speed(side);
                 }
                 return;
@@ -746,6 +749,38 @@ impl Performance {
 }
 
 impl PreviewDeck {
+    pub(super) fn grid_deck(&self, target: WaveDeck) -> Option<(&LoadedTrack, &Transport)> {
+        match target {
+            WaveDeck::Preview if !self.performance.active && self.load.is_none() => {
+                Some((self.loaded.as_ref()?, &self.transport))
+            }
+            WaveDeck::Performance(side)
+                if self.performance.active && self.performance.layout.enables(side) =>
+            {
+                let channel = &self.performance.channels[side as usize];
+                if channel.load.is_some() {
+                    return None;
+                }
+                Some((channel.loaded.as_ref()?, &channel.transport))
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn set_grid_metronome(&mut self, target: WaveDeck, level: u8) {
+        let (loaded, transport) = match target {
+            WaveDeck::Preview => (self.loaded.as_ref(), &mut self.transport),
+            WaveDeck::Performance(side) => {
+                let channel = &mut self.performance.channels[side as usize];
+                (channel.loaded.as_ref(), &mut channel.transport)
+            }
+        };
+        let grid = loaded
+            .and_then(|loaded| loaded.preparation.as_ref())
+            .map_or(&[][..], |prep| prep.grid.as_slice());
+        transport.set_metronome(level, grid);
+    }
+
     pub(super) fn adjust_performance_tempo(&mut self, delta: f32, cx: &mut Context<Self>) {
         if !self.performance.active {
             cx.propagate();
@@ -755,10 +790,10 @@ impl PreviewDeck {
         if self.performance.following(side) {
             return;
         }
+        let range = self.performance.tempo_limit(side);
         let channel = &mut self.performance.channels[side as usize];
         if channel.loaded.is_some() {
-            channel.tempo =
-                (channel.tempo + delta).clamp(-channel.tempo_range, channel.tempo_range);
+            channel.tempo = (channel.tempo + delta).clamp(-range, range);
             self.performance.update_speed(side);
             cx.notify();
         }
@@ -772,6 +807,8 @@ impl PreviewDeck {
     ) {
         if self.performance.active != enabled {
             self.stop_library_audition();
+            self.close_deck_grid();
+            self.set_grid_metronome(WaveDeck::Preview, 0);
             self.cue_banks.playback_generation = self.cue_banks.playback_generation.wrapping_add(1);
             self.wave_pointer = None;
             if self.performance.active {
@@ -1358,6 +1395,9 @@ impl PreviewDeck {
                     deck.finish_wave();
                     deck.performance.cancel_interaction();
                     deck.performance.browse_view = !deck.performance.browse_view;
+                    if deck.performance.browse_view {
+                        deck.close_deck_grid();
+                    }
                     deck.save_performance_workspace();
                     cx.notify();
                 })),
@@ -1408,6 +1448,17 @@ impl PreviewDeck {
                 row.children(self.workspace_panel_buttons(cx))
                     .child(self.fx_units_toggle(cx))
             })
+            .when(
+                performance.layout.four() && !performance.browse_view,
+                |row| {
+                    let side = self
+                        .editor
+                        .grid_tools
+                        .live_side
+                        .unwrap_or(performance.target);
+                    row.child(self.deck_grid_button(side, format!("Grid {}", side.label()), cx))
+                },
+            )
             .child(self.wave_color_controls(cx))
             .when_some(performance.workspace_error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
@@ -1515,6 +1566,7 @@ impl PreviewDeck {
                         .sounding_key(side)
                         .map(|key| key.to_string()),
                 )
+                .children(self.performance.hot_cue_countdown(side))
                 .when(channel.transport.loop_frames().is_some(), |status| {
                     status.child(div().text_color(rgb(ACCENT)).child("LOOP"))
                 })
@@ -1591,6 +1643,14 @@ impl PreviewDeck {
             controls
                 .flex_col()
                 .child(self.render_browse_decks(cx))
+                .when_some(self.editor.grid_tools.live_side, |panel, side| {
+                    panel.child(
+                        div()
+                            .px_3()
+                            .py_1()
+                            .child(self.render_grid_tools(WaveDeck::Performance(side), cx)),
+                    )
+                })
                 .when(performance.workspace.mixer, |panel| {
                     panel.child(self.render_mixer_strips(performance.mixer_decks(), cx))
                 })
@@ -1905,6 +1965,8 @@ impl PreviewDeck {
         };
         let playing = channel.transport.is_playing();
         let following = self.performance.following(side);
+        let editing_grid =
+            !self.performance.layout.four() && self.editor.grid_tools.live_side == Some(side);
         let key_locked = channel.transport.key_locked();
         let reverse = channel.transport.reversing();
         let speed = self.performance.speed(side);
@@ -1988,11 +2050,16 @@ impl PreviewDeck {
                             .text_right()
                             .text_xs()
                             .font_family("Menlo")
-                            .child(format!(
+                            .child(div().truncate().child(format!(
                                 "{} / {}",
                                 clock(position, true),
                                 clock(audio.duration_at(audio.frames), false)
-                            )),
+                            )))
+                            .children(
+                                self.performance.hot_cue_countdown(side).map(|count| {
+                                    div().truncate().text_color(rgb(MUTED)).child(count)
+                                }),
+                            ),
                     ),
             )
             .child(
@@ -2007,16 +2074,20 @@ impl PreviewDeck {
                             .when(following, |label| label.opacity(0.6))
                             .child(format!("Tempo {:+.2}%", tempo * 100.0)),
                     )
+                    .child(self.tempo_range_button(side, cx))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .when(following, |slider| slider.opacity(0.6))
-                            .child(self.mixer_slider(
-                                Fader::Tempo(side),
-                                ((tempo / channel.tempo_range + 1.0) / 2.0).clamp(0.0, 1.0),
-                                cx,
-                            )),
+                            .child(
+                                self.mixer_slider(
+                                    Fader::Tempo(side),
+                                    ((tempo / self.performance.tempo_limit(side) + 1.0) / 2.0)
+                                        .clamp(0.0, 1.0),
+                                    cx,
+                                ),
+                            ),
                     )
                     .child(
                         icon_button("reset-tempo", Icon::Reset, "Reset tempo")
@@ -2064,8 +2135,12 @@ impl PreviewDeck {
                             }),
                     )
                     .child(div().flex_1())
+                    .child(div().text_xs().text_color(rgb(MUTED)).child("Bend"))
                     .child(self.bend_button(side, Bend::Slower, cx))
-                    .child(self.bend_button(side, Bend::Faster, cx)),
+                    .child(self.bend_button(side, Bend::Faster, cx))
+                    .when(!self.performance.layout.four(), |row| {
+                        row.child(self.deck_grid_button(side, "Grid", cx))
+                    }),
             )
             .child(self.render_key_controls(side, cx))
             .child(
@@ -2076,7 +2151,12 @@ impl PreviewDeck {
                     .pt_1()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(self.render_beat_controls(side, loaded, cx))
+                    .when(editing_grid, |panel| {
+                        panel.child(self.render_grid_tools(WaveDeck::Performance(side), cx))
+                    })
+                    .when(!editing_grid, |panel| {
+                        panel.child(self.render_beat_controls(side, loaded, cx))
+                    })
                     .child(self.render_performance_marks(side, loaded, cx)),
             )
             .when_some(
@@ -2156,6 +2236,31 @@ impl PreviewDeck {
                         }))
                     }),
             )
+    }
+
+    fn deck_grid_button(
+        &self,
+        side: Side,
+        label: impl Into<gpui::SharedString>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let editing = self.editor.grid_tools.live_side == Some(side);
+        let loaded = self
+            .grid_deck(WaveDeck::Performance(side))
+            .is_some_and(|(loaded, _)| matches!(loaded.track.id, TrackId::Catalog(_)));
+        header_button("show-deck-grid", label)
+            .h_6()
+            .px_1()
+            .text_xs()
+            .when(editing, |button| button.bg(rgb(SELECTED)))
+            .when(!editing && !loaded, |button| {
+                button.opacity(0.45).cursor_default()
+            })
+            .on_click(cx.listener(move |deck, _, _, cx| {
+                if editing || loaded {
+                    deck.toggle_deck_grid(side, cx);
+                }
+            }))
     }
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {

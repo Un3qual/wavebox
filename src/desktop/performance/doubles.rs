@@ -44,7 +44,6 @@ impl Performance {
         let channel = &mut self.channels[side as usize];
         channel.cue.point = cue;
         channel.tempo = speed - 1.0;
-        channel.tempo_range = channel.tempo_range.max(channel.tempo.abs());
         if let Some(loaded) = &channel.loaded {
             let result = channel
                 .transport
@@ -153,7 +152,7 @@ mod tests {
             performance.sounding_key(Side::B)
         );
         assert!((performance.speed(Side::B) - 1.175).abs() < f32::EPSILON);
-        assert!(b.tempo_range >= 0.175 - f32::EPSILON);
+        assert!(performance.tempo_limit(Side::B) >= 0.175 - f32::EPSILON);
         let a_loaded = a.loaded.as_ref().unwrap();
         let b_loaded = b.loaded.as_ref().unwrap();
         assert!(b_loaded.track.id == a_loaded.track.id);

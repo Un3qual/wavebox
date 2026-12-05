@@ -1137,6 +1137,9 @@ impl PreviewDeck {
                     .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
                     .on_click(cx.listener(|deck, _, _, cx| {
                         deck.editor.open = !deck.editor.open;
+                        if !deck.editor.open {
+                            deck.set_grid_metronome(WaveDeck::Preview, 0);
+                        }
                         cx.notify();
                     })),
             );

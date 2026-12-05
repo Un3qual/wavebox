@@ -5,7 +5,7 @@ use crate::desktop::{
     PreviewDeck, SELECTED, header_button, preferences, wave_colors::Mode, waveform::WaveAxis,
 };
 
-use super::{DeckLayout, Performance};
+use super::{DeckLayout, Performance, Side, tempo::TempoRange};
 
 const FILE: &str = "workspace.json";
 
@@ -17,6 +17,7 @@ pub(super) struct WorkspaceSettings {
     browse: bool,
     details: bool,
     color: Mode,
+    pub(super) tempo_ranges: [TempoRange; Side::ALL.len()],
     pub(super) mixer: bool,
     pub(super) waveforms: bool,
     pub(in crate::desktop) recording: bool,
@@ -31,6 +32,7 @@ impl Default for WorkspaceSettings {
             browse: false,
             details: false,
             color: Mode::default(),
+            tempo_ranges: [TempoRange::default(); Side::ALL.len()],
             mixer: true,
             waveforms: true,
             recording: true,

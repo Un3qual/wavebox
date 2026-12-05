@@ -14,6 +14,7 @@ mod key_lock;
 #[cfg(target_os = "macos")]
 mod link_clock;
 mod meter;
+mod metronome;
 pub(super) mod recording;
 mod reverb;
 pub(super) mod sampler;
@@ -39,7 +40,7 @@ use rodio::{Decoder, Player, Source, cpal::BufferSize, mixer::Mixer, nz};
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 
 use crate::{
-    CensorEffect, CensorRegion, TrackPreparation,
+    CensorEffect, CensorRegion, GridAnchor, TrackPreparation,
     fixture::{SAMPLE_RATE, fixture_samples},
 };
 
@@ -47,7 +48,7 @@ use super::{performance::Side, waveform::Waveform};
 
 use beat_sync::{BeatFollower, SyncInbox};
 pub(super) use beat_sync::{BeatLink, SyncRate};
-use censor::{CensorFrames, CensorInbox};
+use censor::{CensorFrames, PlaybackInbox};
 pub(super) use device::{
     OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,
     pair_label,
@@ -66,6 +67,7 @@ use key_lock::{KeyLock, StretchInput, StretchRead};
 #[cfg(target_os = "macos")]
 pub(super) use link_clock::LinkStatus;
 use meter::{Peak, metered_mixer};
+use metronome::Metronome;
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -203,6 +205,7 @@ impl PreviewAudio {
             fade: None,
             processor: None,
             censor_regions: Arc::default(),
+            metronome: Metronome::default(),
             baked_reverse: self.baked_reverse.clone(),
             censor_muted: false,
             fade_step: (self.sample_rate.get() as f32 * 0.004).max(1.0).recip(),
@@ -282,7 +285,9 @@ struct PlaybackControl {
     key_lock: AtomicBool,
     pitch_ratio: AtomicU32,
     sync_inbox: SyncInbox,
-    censor_inbox: CensorInbox,
+    censor_inbox: PlaybackInbox<[CensorFrames]>,
+    metronome_grid: PlaybackInbox<[GridAnchor]>,
+    metronome_level: AtomicU8,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
     slice_bounds: AtomicU64,
@@ -304,7 +309,9 @@ impl PlaybackControl {
             key_lock: AtomicBool::new(false),
             pitch_ratio: AtomicU32::new(0),
             sync_inbox: SyncInbox::default(),
-            censor_inbox: CensorInbox::default(),
+            censor_inbox: PlaybackInbox::default(),
+            metronome_grid: PlaybackInbox::default(),
+            metronome_level: AtomicU8::new(0),
             command: AtomicUsize::new(0),
             loop_bounds: AtomicU64::new(INITIAL_LOOP),
             slice_bounds: AtomicU64::new(0),
@@ -465,6 +472,7 @@ struct PlaybackSource {
     fade: Option<Fade>,
     processor: Option<DeckProcessor>,
     censor_regions: Arc<[CensorFrames]>,
+    metronome: Metronome,
     baked_reverse: Arc<[CensorFrames]>,
     censor_muted: bool,
     fade_step: f32,
@@ -563,6 +571,7 @@ impl PlaybackSource {
 
     fn relocate(&mut self, phase: f64) {
         self.phase = phase;
+        self.metronome.reset();
         self.control.seek_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -616,7 +625,8 @@ impl PlaybackSource {
     fn normal_motion(&mut self) {
         let speed = self.control.speed();
         self.step = if self.reverse { -speed } else { speed };
-        self.gain = (self.gain + self.fade_step).min(1.0);
+        let target = if speed == 0.0 { 0.0 } else { 1.0 };
+        self.gain += (target - self.gain).clamp(-self.fade_step, self.fade_step);
     }
 
     fn begin_frame(&mut self, command: usize, resume_slip: Option<f64>) -> bool {
@@ -869,8 +879,9 @@ impl Iterator for PlaybackSource {
             ));
             // Zero ratio leaves pitch to Key Lock or varispeed. A zero-semitone
             // match uses ratio one to hold the original pitch as tempo changes.
-            let pitch_control =
-                shift != 0.0 || (!self.reverse && self.control.key_lock.load(Ordering::Relaxed));
+            let pitch_control = self.step != 0.0
+                && (shift != 0.0
+                    || (!self.reverse && self.control.key_lock.load(Ordering::Relaxed)));
             let pitch = if shift == 0.0 { 1.0 } else { shift };
             self.key_read = self.key_lock.advance(
                 self.linear && pitch_control,
@@ -900,6 +911,23 @@ impl Iterator for PlaybackSource {
         if let Some(processor) = &mut self.processor {
             sample = processor.sample(self.channel, sample, self.censor_muted);
         }
+        if self.channel == 0 {
+            if self
+                .control
+                .metronome_grid
+                .receive(&mut self.metronome.grid)
+            {
+                self.metronome.reset();
+            }
+            let level = self.control.metronome_level.load(Ordering::Acquire);
+            self.metronome.advance(
+                self.phase,
+                self.step,
+                self.rate.get(),
+                if self.linear { level } else { 0 },
+            );
+        }
+        sample += self.metronome.sample;
         self.channel += 1;
         if self.channel == usize::from(self.channels.get()) {
             self.channel = 0;
@@ -1405,6 +1433,8 @@ pub(super) struct Transport {
     player_uses_fader: bool,
     side: Side,
     censor_regions: Arc<[CensorFrames]>,
+    metronome_grid: Arc<[GridAnchor]>,
+    metronome_level: u8,
     peak: Arc<Peak>,
 }
 
@@ -1429,6 +1459,8 @@ impl Default for Transport {
             player_uses_fader: true,
             side: Side::A,
             censor_regions: Arc::default(),
+            metronome_grid: Arc::default(),
+            metronome_level: 0,
             peak: Arc::default(),
         }
     }
@@ -1543,6 +1575,23 @@ impl Transport {
         self.censor_regions = audio.censor_frames(regions);
         if let Some((_, control)) = &self.playback {
             control.censor_inbox.send(self.censor_regions.clone());
+        }
+    }
+
+    pub fn metronome_level(&self) -> u8 {
+        self.metronome_level
+    }
+
+    pub fn set_metronome(&mut self, level: u8, grid: &[GridAnchor]) {
+        self.metronome_level = level;
+        self.metronome_grid = if level == 0 {
+            Arc::default()
+        } else {
+            Arc::from(grid)
+        };
+        if let Some((_, control)) = &self.playback {
+            control.metronome_grid.send(self.metronome_grid.clone());
+            control.metronome_level.store(level, Ordering::Release);
         }
     }
 
@@ -2005,6 +2054,7 @@ impl Transport {
     pub fn reset(&mut self) {
         self.stop_at(0);
         self.set_pad_fx([]);
+        self.set_metronome(0, &[]);
         self.censor_regions = Arc::default();
         self.loop_frames = None;
         self.last_loop = None;
@@ -2219,6 +2269,10 @@ impl Transport {
             playback.double_source = double_source;
         }
         playback.censor_regions = self.censor_regions.clone();
+        playback.metronome.grid = self.metronome_grid.clone();
+        control
+            .metronome_level
+            .store(self.metronome_level, Ordering::Release);
         playback.processor = self.tone.as_ref().map(|tone| {
             DeckProcessor::new(
                 tone.clone(),
@@ -2251,6 +2305,55 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_tempo_silences_the_source_without_advancing_until_tempo_returns() {
+        let audio = PreviewAudio::new(vec![0.5; 8_000], nz!(1), nz!(8_000));
+        let control = Arc::new(PlaybackControl::new(0, 1.0));
+        let mut playback = audio.source(0, None, control.clone());
+        assert_eq!(playback.by_ref().take(256).count(), 256);
+        let before = control.frame();
+        control.set_speed(0.0);
+        assert!(
+            playback
+                .by_ref()
+                .skip(64)
+                .take(64)
+                .all(|sample| sample == 0.0)
+        );
+        assert_eq!(control.frame(), before);
+        control.set_speed(1.0);
+        assert!(playback.by_ref().take(64).any(|sample| sample > 0.4));
+        assert!(control.frame() > before);
+    }
+
+    #[test]
+    fn metronome_uses_the_live_grid_and_is_present_in_the_master_recording() {
+        let rate = nz!(8_000);
+        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
+        let (capture, progress, blocks) = recording::capture();
+        assert!(mix.recording_port().try_send(capture).is_ok());
+        let mut deck = Transport::for_performance(Side::A);
+        let audio = PreviewAudio::new(vec![0.0; 4_000], nz!(2), rate);
+        deck.start_player(&mixer, &audio);
+        let mut heard = mix.by_ref().take(200).collect::<Vec<_>>();
+        deck.set_metronome(
+            2,
+            &[GridAnchor {
+                start_us: 20_000,
+                bpm: 120.0,
+                meter: "4/4".into(),
+                beat: 1,
+            }],
+        );
+        heard.extend(mix.by_ref().take(400));
+        assert!(heard[..320].iter().all(|&sample| sample == 0.0));
+        assert!(heard[320..500].iter().any(|sample| sample.abs() > 0.04));
+        assert!(heard.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+        progress.stop();
+        let _ = mix.next();
+        assert_eq!(blocks.try_recv().unwrap().samples(), heard);
+    }
 
     fn tone_level(samples: impl Iterator<Item = f32>, rate: u32, hz: f64) -> f64 {
         let (cos, sin, count) =

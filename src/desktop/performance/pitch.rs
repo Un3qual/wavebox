@@ -15,7 +15,7 @@ impl Performance {
         let channel = &self.channels[side as usize];
         let key = channel.loaded.as_ref()?.track.key?;
         let shift = channel.transport.key_shift().unwrap_or_else(|| {
-            if channel.transport.key_locked() {
+            if channel.transport.key_locked() || self.speed(side) == 0.0 {
                 0
             } else {
                 (12.0 * self.speed(side).log2()).round() as i8

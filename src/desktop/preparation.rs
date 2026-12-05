@@ -1,4 +1,5 @@
 mod censor;
+mod grid_tools;
 mod structure;
 
 use censor::CensorEditor;
@@ -48,7 +49,6 @@ pub(super) enum SelectAfterSave {
     Cue(CueTarget),
     Loop(Option<usize>),
     Details,
-    Grid(usize),
     AnalysisLock,
     Censor(Option<CensorRegion>),
 }
@@ -62,6 +62,7 @@ pub(super) struct Editor {
     cue_color: Option<CueColor>,
     anchor: usize,
     pub(super) saving: bool,
+    pub(super) grid_tools: grid_tools::GridTools,
     analyzing: bool,
     censor: CensorEditor,
     structure: StructureEditor,
@@ -81,6 +82,7 @@ impl Editor {
             cue_color: None,
             anchor: 0,
             saving: false,
+            grid_tools: grid_tools::GridTools::default(),
             analyzing: false,
             censor: CensorEditor::default(),
             structure: StructureEditor::default(),
@@ -538,7 +540,7 @@ impl PreviewDeck {
             120.0
         };
         match place_anchor(&mut edited.grid, selected, position, bpm) {
-            Ok(index) => self.save_preparation(edited, SelectAfterSave::Grid(index), cx),
+            Ok(index) => self.record_preview_grid(edited.grid, index, cx),
             Err(error) => self.preparation_notice(error, cx),
         }
     }
@@ -584,7 +586,7 @@ impl PreviewDeck {
             return;
         }
         anchor.bpm = bpm;
-        self.save_preparation(edited, SelectAfterSave::Grid(self.editor.anchor), cx);
+        self.record_preview_grid(edited.grid, self.editor.anchor, cx);
     }
 
     fn analyze_grid(&mut self, cx: &mut Context<Self>) {
@@ -689,10 +691,6 @@ impl PreviewDeck {
                             before: &before.marks,
                             after: &edited.marks,
                         },
-                        SelectAfterSave::Grid(_) => PreparationEdit::Grid {
-                            before: &before.grid,
-                            after: &edited.grid,
-                        },
                         SelectAfterSave::Censor(_) => PreparationEdit::Censor {
                             before: &before.censor_regions,
                             after: &edited.censor_regions,
@@ -757,15 +755,6 @@ impl PreviewDeck {
                                     if grid_changed {
                                         deck.reset_anchor(cx);
                                     }
-                                }
-                                SelectAfterSave::Grid(index) => {
-                                    if marks_changed {
-                                        deck.editor.cue = CueTarget::Hot(0);
-                                        deck.reset_loops();
-                                        deck.sync_mark_details(cx);
-                                    }
-                                    deck.editor.anchor = index;
-                                    deck.sync_tempo(cx);
                                 }
                                 SelectAfterSave::Censor(region) => {
                                     let index = region.and_then(|region| {
@@ -845,6 +834,15 @@ impl PreviewDeck {
             .as_mut()
             .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
         {
+            let click = self.transport.metronome_level();
+            if click != 0
+                && loaded
+                    .preparation
+                    .as_ref()
+                    .is_none_or(|prep| prep.grid != saved.grid)
+            {
+                self.transport.set_metronome(click, &saved.grid);
+            }
             if loaded
                 .preparation
                 .as_ref()
@@ -920,7 +918,7 @@ impl PreviewDeck {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.editor.tab = Tab::Cues;
+                        deck.set_preparation_tab(Tab::Cues);
                         deck.table_focus.focus(window);
                         deck.sync_mark_details(cx);
                         cx.notify();
@@ -933,7 +931,7 @@ impl PreviewDeck {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.editor.tab = Tab::Loops;
+                        deck.set_preparation_tab(Tab::Loops);
                         deck.table_focus.focus(window);
                         deck.sync_mark_details(cx);
                         cx.notify();
@@ -946,7 +944,7 @@ impl PreviewDeck {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.editor.tab = Tab::Beatgrid;
+                        deck.set_preparation_tab(Tab::Beatgrid);
                         deck.table_focus.focus(window);
                         cx.notify();
                     })),
@@ -958,7 +956,7 @@ impl PreviewDeck {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.editor.tab = Tab::Phrases;
+                        deck.set_preparation_tab(Tab::Phrases);
                         deck.table_focus.focus(window);
                         deck.load_structure(cx);
                         cx.notify();
@@ -971,7 +969,7 @@ impl PreviewDeck {
                         tab.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.editor.tab = Tab::Censor;
+                        deck.set_preparation_tab(Tab::Censor);
                         deck.table_focus.focus(window);
                         cx.notify();
                     })),
@@ -1001,7 +999,9 @@ impl PreviewDeck {
         match self.editor.tab {
             Tab::Cues => panel.child(self.render_cues(prep, cx)),
             Tab::Loops => panel.child(self.render_loops(prep, cx)),
-            Tab::Beatgrid => panel.child(self.render_grid(prep, cx)),
+            Tab::Beatgrid => panel
+                .child(self.render_grid(prep, cx))
+                .child(self.render_grid_tools(super::wave_pointer::WaveDeck::Preview, cx)),
             Tab::Phrases => panel.child(self.render_structure(prep, cx)),
             Tab::Censor => panel.child(self.render_censor(prep, cx)),
         }

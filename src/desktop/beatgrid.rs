@@ -18,7 +18,7 @@ pub(super) struct Timeline {
 
 impl Timeline {
     pub fn new(playhead_us: f64, track_us: f64, speed: f32, scale: f64) -> Self {
-        let span = DISPLAY_US * f64::from(speed) * scale;
+        let span = DISPLAY_US * f64::from(speed.max(0.1)) * scale;
         Self {
             start: playhead_us - span / 2.0,
             span,

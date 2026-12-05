@@ -40,28 +40,39 @@ impl CensorFrames {
 }
 
 // Edits are coalesced and latched once per interleaved frame. Playback never waits for the GUI.
-#[derive(Default)]
-pub(super) struct CensorInbox {
+pub(super) struct PlaybackInbox<T: ?Sized> {
     ready: AtomicBool,
-    pending: Mutex<Arc<[CensorFrames]>>,
+    pending: Mutex<Option<Arc<T>>>,
 }
 
-impl CensorInbox {
-    pub fn send(&self, regions: Arc<[CensorFrames]>) {
+impl<T: ?Sized> Default for PlaybackInbox<T> {
+    fn default() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            pending: Mutex::new(None),
+        }
+    }
+}
+
+impl<T: ?Sized> PlaybackInbox<T> {
+    pub fn send(&self, value: Arc<T>) {
         let mut pending = self
             .pending
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        *pending = regions;
+        *pending = Some(value);
         self.ready.store(true, Ordering::Release);
     }
 
-    pub fn receive(&self, cached: &mut Arc<[CensorFrames]>) {
+    pub fn receive(&self, cached: &mut Arc<T>) -> bool {
         if self.ready.load(Ordering::Acquire)
             && let Ok(mut pending) = self.pending.try_lock()
+            && let Some(value) = pending.as_mut()
         {
-            std::mem::swap(cached, &mut pending);
+            std::mem::swap(cached, value);
             self.ready.store(false, Ordering::Relaxed);
+            return true;
         }
+        false
     }
 }

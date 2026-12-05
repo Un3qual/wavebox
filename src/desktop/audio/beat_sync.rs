@@ -134,7 +134,11 @@ impl Leader {
             } => {
                 let control = control.upgrade()?;
                 let phase = control.phase();
-                if control.command.load(Ordering::Acquire) != 0 || phase >= *frames as f64 {
+                let speed = control.speed();
+                if control.command.load(Ordering::Acquire) != 0
+                    || phase >= *frames as f64
+                    || speed == 0.0
+                {
                     return None;
                 }
                 let grid = BeatGrid(&grid.grid);
@@ -147,7 +151,7 @@ impl Leader {
                 Some(ReferenceBeat {
                     progress: rate.phase(beat.progress, ordinal),
                     span_us: beat.span,
-                    speed: control.speed(),
+                    speed,
                     epoch: control.seek_epoch.load(Ordering::Relaxed),
                 })
             }
