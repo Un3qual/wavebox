@@ -5,7 +5,7 @@ use crate::desktop::{
     audio::EqBand, header_button, icon_button, style::ControlHint,
 };
 
-use super::{CrossfaderPreferences, Fader, Side};
+use super::{CrossfaderPreferences, Fader, Knob, Side};
 
 impl PreviewDeck {
     pub(in crate::desktop) fn restore_crossfader_settings(&mut self) {
@@ -491,62 +491,15 @@ impl PreviewDeck {
                     ),
             )
             .when(internal, |strip| {
-                strip.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child("Trim")
-                        .child(div().flex_1().min_w_0().child(self.mixer_slider(
-                            Fader::Trim(side),
-                            0.5 + channel.trim_db / 24.0,
-                            cx,
-                        )))
-                        .child(
-                            div()
-                                .w(px(23.0))
-                                .text_right()
-                                .child(format!("{:+.0}", channel.trim_db)),
-                        ),
-                )
+                strip.child(self.render_mixer_knob(Knob::Trim(side), "Trim", channel.trim_db, cx))
             })
             .children(EqBand::ALL.into_iter().map(|band| {
-                let db = channel.transport.eq(band);
-                let value = 0.5 + if db < 0.0 { db / 48.0 } else { db / 12.0 };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_0p5()
-                    .text_size(px(11.0))
-                    .child(
-                        div()
-                            .w(px(26.0))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .text_color(rgb(MUTED))
-                            .child(band.label()),
-                    )
-                    .child(div().flex_1().min_w_0().child(self.mixer_slider(
-                        Fader::Eq(side, band),
-                        value,
-                        cx,
-                    )))
-                    .child(
-                        div()
-                            .w(px(23.0))
-                            .flex_none()
-                            .whitespace_nowrap()
-                            .font_family("Menlo")
-                            .text_right()
-                            .text_color(rgb(if db == 0.0 { MUTED } else { FOREGROUND }))
-                            .child(if db == 0.0 {
-                                "0".to_owned()
-                            } else {
-                                format!("{db:+.0}")
-                            }),
-                    )
+                self.render_mixer_knob(
+                    Knob::Eq(side, band),
+                    band.label(),
+                    channel.transport.eq(band),
+                    cx,
+                )
             }))
             .child(
                 div()

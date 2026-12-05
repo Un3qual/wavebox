@@ -6,8 +6,8 @@ mod crossfader;
 mod cue;
 mod decks;
 mod doubles;
-mod filter;
 mod fx_units;
+mod knobs;
 mod marks;
 mod meter;
 mod mixer;
@@ -40,7 +40,7 @@ use super::{
     ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, TrackId,
     TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
-    audio::{EqBand, HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
+    audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
@@ -54,7 +54,7 @@ use super::{
 
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
-use filter::FilterDrag;
+use knobs::{Knob, KnobDrag};
 use meter::Level;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -102,9 +102,7 @@ impl Side {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Fader {
     Gain(Side),
-    Trim(Side),
     Tempo(Side),
-    Eq(Side, EqBand),
     EffectMix,
     Crossfader,
     Sampler,
@@ -115,7 +113,7 @@ enum Fader {
 #[derive(Clone, Copy, PartialEq)]
 enum MixerDrag {
     Slider(Fader),
-    Filter(FilterDrag),
+    Knob(KnobDrag),
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -236,7 +234,7 @@ pub(super) struct Performance {
     #[cfg(target_os = "macos")]
     link: Option<super::audio::LinkStatus>,
     drag: Option<MixerDrag>,
-    filter_click: Option<Side>,
+    knob_click: Option<Knob>,
     bending: Option<(Side, Bend)>,
     output_error: Option<String>,
     rehearsal: rehearsal::Rehearsal,
@@ -271,7 +269,7 @@ impl Default for Performance {
             #[cfg(target_os = "macos")]
             link: None,
             drag: None,
-            filter_click: None,
+            knob_click: None,
             bending: None,
             output_error: None,
             rehearsal: rehearsal::Rehearsal::default(),
@@ -365,7 +363,7 @@ impl Performance {
     }
 
     pub fn cancel_interaction(&mut self) -> bool {
-        self.filter_click = None;
+        self.knob_click = None;
         self.drag.take().is_some()
             | self.release_bend()
             | self.sampler.release_gates()
@@ -697,12 +695,6 @@ impl Performance {
         let value = value.clamp(0.0, 1.0);
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
-            Fader::Trim(side) => {
-                let channel = &mut self.channels[side as usize];
-                channel.trim_db = (value - 0.5) * 24.0;
-                channel.apply_auto_gain(self.auto_gain);
-                return;
-            }
             Fader::Crossfader => {
                 self.handoff_automix();
                 self.crossfader = value;
@@ -714,16 +706,6 @@ impl Performance {
                 for channel in &self.channels {
                     channel.transport.set_effect_mix(value);
                 }
-                return;
-            }
-            Fader::Eq(side, band) => {
-                self.target = side;
-                let db = if value < 0.5 {
-                    (value - 0.5) * 48.0
-                } else {
-                    (value - 0.5) * 12.0
-                };
-                self.channels[side as usize].transport.set_eq(band, db);
                 return;
             }
             Fader::Tempo(side) => {
@@ -2265,12 +2247,10 @@ impl PreviewDeck {
     fn mixer_slider(&self, fader: Fader, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
-        let eq = matches!(fader, Fader::Eq(_, _) | Fader::Trim(_));
-        let compact = eq
-            || matches!(
-                fader,
-                Fader::EffectMix | Fader::Sampler | Fader::HeadphoneMix | Fader::HeadphoneLevel
-            );
+        let compact = matches!(
+            fader,
+            Fader::EffectMix | Fader::Sampler | Fader::HeadphoneMix | Fader::HeadphoneLevel
+        );
         div()
             .when(vertical, |slider| slider.cursor_ns_resize().h_full().w(px(24.0)))
             .when(!vertical, |slider| slider.cursor_ew_resize().h(px(if compact { 19.0 } else { 26.0 })).w_full())
@@ -2304,12 +2284,6 @@ impl PreviewDeck {
                         )
                     };
                     window.paint_quad(fill(track, rgb(0x66666a)));
-                    if eq {
-                        window.paint_quad(fill(
-                            Bounds::new(point(left + width / 2.0, center.y - px(3.0)), size(px(1.0), px(6.0))),
-                            rgb(MUTED),
-                        ));
-                    }
                     window.paint_quad(fill(thumb, rgb(FOREGROUND)).corner_radii(px(1.0)));
                     let on_press = entity.clone();
                     let on_move = entity.clone();
