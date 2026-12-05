@@ -1,36 +1,34 @@
 use std::{
     cell::RefCell,
     collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
-    fs::{self, File},
+    fs::File,
     io,
     ops::Range,
     path::{Path, PathBuf},
 };
 
-use diesel::{Connection, SqliteConnection, prelude::*};
+use diesel::{Connection, prelude::*};
 use rbox::{
-    DeviceLibrary, OneLibrary, Track,
+    Track,
     core::enums::HistoryType,
-    db::{ConnectionOptions, OpenMode},
+    db::Model,
     onelib::{
-        models::{Cue, HistoryContent, PlaylistContent},
-        schema::{cue, playlist_content},
+        models::{Cue, History, HistoryContent},
+        schema::cue,
     },
 };
 
+use super::reader::{
+    LibraryReader, ONE_LIBRARY_DATABASE, OneLibraryReader, check_one_library_sidecars,
+    database_path, playlist_paths, with_library,
+};
 use crate::{
     catalog::{
         GridAnchor, ImportedTrack,
         metadata::ensure_source_metadata,
         sqlite::{refresh_track, write_catalog},
     },
-    export::{
-        UsbLibraryFormat,
-        managed::{
-            adoption::{PlaylistNode, playlist_paths},
-            history_generation,
-        },
-    },
+    export::{UsbLibraryFormat, managed::history_generation},
 };
 
 use super::{
@@ -178,8 +176,8 @@ impl UsbPlaylistReview {
 
     fn verify_reconciliation_sources(&self) -> Result<()> {
         for source in &self.reconciliation_sources {
-            if source.path.ends_with("exportLibrary.db") {
-                ModernDatabase::check_sidecars(&source.path)?;
+            if source.path.ends_with(ONE_LIBRARY_DATABASE) {
+                check_one_library_sidecars(&source.path)?;
             }
             source.verify(&self.root)?;
         }
@@ -232,54 +230,6 @@ impl UsbPlaylistReview {
     }
 }
 
-struct ModernDatabase {
-    library: OneLibrary,
-    connection: SqliteConnection,
-    _scratch: tempfile::TempDir,
-}
-
-impl ModernDatabase {
-    fn open(source: &DatabaseSnapshot) -> Result<Self> {
-        Self::check_sidecars(&source.path)?;
-        // Opening a local copy prevents SQLCipher from writing metadata to the USB.
-        let scratch = tempfile::tempdir()?;
-        let path = scratch.path().join("exportLibrary.db");
-        fs::copy(&source.path, &path)?;
-        Self::check_sidecars(&source.path)?;
-        if read_fingerprint(&path)? != source.fingerprint {
-            return Err(invalid("OneLibrary changed while copying. Browse the USB again.").into());
-        }
-        let options = ConnectionOptions {
-            open_mode: OpenMode::ReadOnly,
-            ..ConnectionOptions::default()
-        };
-        let connection = rbox::onelib::establish_connection(&path, &options)?;
-        let library = OneLibrary::from_path_with_open_options(&path, &options)?;
-        Ok(Self {
-            connection,
-            library,
-            _scratch: scratch,
-        })
-    }
-
-    fn check_sidecars(path: &Path) -> Result<()> {
-        for suffix in ["-journal", "-wal", "-shm"] {
-            let sibling = path.with_file_name(format!("exportLibrary.db{suffix}"));
-            match sibling.symlink_metadata() {
-                Ok(_) => {
-                    return Err(invalid(
-                        "Safely eject the USB from Rekordbox before reading OneLibrary",
-                    )
-                    .into());
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(())
-    }
-}
-
 impl DatabaseSnapshot {
     pub(super) fn read(root: &Path, layout: &'static str, path: PathBuf) -> Result<Self> {
         Ok(Self {
@@ -298,6 +248,14 @@ impl DatabaseSnapshot {
         }
         Ok(())
     }
+
+    pub(super) fn read_library<T>(
+        &self,
+        format: UsbLibraryFormat,
+        read: impl FnOnce(LibraryReader<'_>) -> Result<T>,
+    ) -> Result<T> {
+        with_library(&self.path, format, &self.fingerprint, read)
+    }
 }
 
 /// List playlists on a Device Library, a OneLibrary, or a USB containing both.
@@ -308,7 +266,7 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
         UsbLibraryFormat::DeviceLibrary,
         UsbLibraryFormat::OneLibrary,
     ] {
-        let filename = super::database_path(format);
+        let filename = database_path(format);
         if let Some((layout, path)) = find_usb_library_file(&root, filename)? {
             sources.push((format, DatabaseSnapshot::read(&root, layout, path)?));
         }
@@ -323,64 +281,19 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
     let mut contents = Vec::new();
     let mut titles = HashMap::new();
     for (format, snapshot) in sources {
-        let (nodes, tracks, entries) = match format {
-            UsbLibraryFormat::DeviceLibrary => {
-                let mut database = DeviceLibrary::from_paths(&snapshot.path, None)?;
-                let nodes = database
-                    .get_playlists()?
-                    .into_iter()
-                    .map(PlaylistNode::from)
-                    .collect::<Vec<_>>();
-                let (tracks, entries) = if dual_format {
-                    let tracks = database.get_tracks()?;
-                    let mut entries = database.get_playlist_associations()?;
-                    entries.sort_by_key(|entry| (entry.playlist_id, entry.seq));
-                    let entries = entries
-                        .into_iter()
-                        .map(|entry| (entry.playlist_id, entry.content_id))
-                        .collect();
-                    (tracks, entries)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                (nodes, tracks, entries)
+        let paths = snapshot.read_library(format, |mut database| {
+            let nodes = database.playlists()?;
+            if dual_format {
+                contents.push(playlist_contents(
+                    &root,
+                    snapshot.layout,
+                    database.tracks(None)?,
+                    database.entries(None)?,
+                    &mut titles,
+                ));
             }
-            UsbLibraryFormat::OneLibrary => {
-                let mut database = ModernDatabase::open(&snapshot)?;
-                let nodes = database
-                    .library
-                    .get_playlists()?
-                    .into_iter()
-                    .map(PlaylistNode::from)
-                    .collect::<Vec<_>>();
-                let (tracks, entries) = if dual_format {
-                    let tracks = database.library.get_tracks()?;
-                    let entries = playlist_content::table
-                        .select((playlist_content::playlist_id, playlist_content::content_id))
-                        .order((
-                            playlist_content::playlist_id,
-                            playlist_content::seq,
-                            playlist_content::content_id,
-                        ))
-                        .load::<(i64, i64)>(&mut database.connection)?;
-                    (tracks, entries)
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                ModernDatabase::check_sidecars(&snapshot.path)?;
-                (nodes, tracks, entries)
-            }
-        };
-        let paths = playlist_paths(nodes)?;
-        if dual_format {
-            contents.push(playlist_contents(
-                &root,
-                snapshot.layout,
-                tracks,
-                entries,
-                &mut titles,
-            ));
-        }
+            playlist_paths(nodes)
+        })?;
         snapshot.verify(&root)?;
         let source = databases.len();
         databases.push(snapshot);
@@ -507,45 +420,32 @@ fn preview_usb_playlists(
     let snapshot = &browse.databases[first.source];
     snapshot.verify(&browse.root)?;
     let catalog = catalog_outside_usb(&browse.root, catalog)?;
-    let (playlists, tracks, modern_cues) = match first.format {
-        UsbLibraryFormat::DeviceLibrary => {
-            let mut database = DeviceLibrary::from_paths(&snapshot.path, None)?;
+    let (playlists, tracks, modern_cues) =
+        snapshot.read_library(first.format, |mut database| {
             let mut playlists = Vec::with_capacity(choices.len());
             for choice in choices {
-                let entries = database
-                    .get_playlist_entries(choice.id)?
-                    .into_iter()
-                    .map(|entry| entry.content_id)
-                    .collect();
-                playlists.push(entries);
-            }
-            let tracks = database.get_tracks_by_ids(&unique_ids(&playlists))?;
-            (playlists, tracks, Vec::new())
-        }
-        UsbLibraryFormat::OneLibrary => {
-            let mut database = ModernDatabase::open(snapshot)?;
-            let mut playlists = Vec::with_capacity(choices.len());
-            for choice in choices {
-                let entries = PlaylistContent::by_playlist_id(&mut database.connection, choice.id)?
-                    .into_iter()
-                    .map(|entry| entry.content_id)
-                    .collect();
-                playlists.push(entries);
-            }
-            let ids = unique_ids(&playlists);
-            let tracks = database.library.get_tracks_by_ids(&ids)?;
-            let mut cues = Vec::new();
-            for ids in ids.chunks(500) {
-                cues.extend(
-                    Cue::query()
-                        .filter(cue::content_id.eq_any(ids))
-                        .load::<Cue>(&mut database.connection)?,
+                playlists.push(
+                    database
+                        .entries(Some(choice.id))?
+                        .into_iter()
+                        .map(|(_, content)| content)
+                        .collect(),
                 );
             }
-            ModernDatabase::check_sidecars(&snapshot.path)?;
-            (playlists, tracks, cues)
-        }
-    };
+            let ids = unique_ids(&playlists);
+            let tracks = database.tracks(Some(&ids))?;
+            let mut cues = Vec::new();
+            if let LibraryReader::OneLibrary(database) = database {
+                for ids in ids.chunks(500) {
+                    cues.extend(
+                        Cue::query()
+                            .filter(cue::content_id.eq_any(ids))
+                            .load::<Cue>(&mut database.connection)?,
+                    );
+                }
+            }
+            Ok((playlists, tracks, cues))
+        })?;
     snapshot.verify(&browse.root)?;
     let mut seen_paths = HashMap::<&[String], &[i64]>::new();
     let mut distinct = Vec::with_capacity(playlists.len());
@@ -740,10 +640,11 @@ fn unique_ids(playlists: &[Vec<i64>]) -> Vec<i64> {
     ids
 }
 
-pub(super) fn read_one_library_player_edits(snapshot: &DatabaseSnapshot) -> Result<PlayerEdits> {
-    let mut database = ModernDatabase::open(snapshot)?;
+pub(super) fn read_one_library_player_edits(
+    database: &mut OneLibraryReader,
+) -> Result<PlayerEdits> {
     let mut histories = Vec::new();
-    for history in database.library.get_histories()? {
+    for history in History::all(&mut database.connection)? {
         if history.attribute == HistoryType::Folder {
             continue;
         }
@@ -757,8 +658,7 @@ pub(super) fn read_one_library_player_edits(snapshot: &DatabaseSnapshot) -> Resu
         ));
     }
     let marks = Cue::query().load::<Cue>(&mut database.connection)?;
-    let tracks = database.library.get_tracks()?;
-    ModernDatabase::check_sidecars(&snapshot.path)?;
+    let tracks = database.tracks(None)?;
     Ok(PlayerEdits {
         tracks,
         marks: group_modern_cues(marks),

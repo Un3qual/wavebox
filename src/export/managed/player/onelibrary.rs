@@ -1,9 +1,4 @@
-use std::{
-    error::Error,
-    fs::{self, File},
-    io,
-    path::Path,
-};
+use std::{error::Error, path::Path};
 
 use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection,
@@ -15,9 +10,9 @@ use rbox::db::{ConnectionOptions, OpenMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+use crate::catalog::{Result, usb_reader::with_one_library};
 
-pub(in crate::export::managed) const DATABASE: &str = "rekordbox/exportLibrary.db";
+pub(in crate::export::managed) use crate::catalog::usb_reader::ONE_LIBRARY_DATABASE as DATABASE;
 const PLAYER_TABLES: [&str; 3] = ["cue", "history", "history_content"];
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,21 +27,22 @@ impl Baseline {
         root: &Path,
         expected: &[u8; 32],
         keep_player_edits: bool,
-    ) -> Result<Self> {
-        with_verified_copy(root, expected, |copy| {
-            let mut connection = open(copy)?;
+    ) -> std::result::Result<Self, Box<dyn Error>> {
+        with_one_library(&root.join(DATABASE), expected, |library| {
+            let connection = &mut library.connection;
             if keep_player_edits {
-                validate_player_rows(&mut connection)?;
-            } else if has_player_rows(&mut connection)? {
+                validate_player_rows(connection)?;
+            } else if has_player_rows(connection)? {
                 return Err(
                     "Generated OneLibrary unexpectedly contains database cues or histories".into(),
                 );
             }
             Ok(Self {
-                schema: schema_digest(&mut connection)?,
-                protected: protected_digest(&mut connection, &[])?,
+                schema: schema_digest(connection)?,
+                protected: protected_digest(connection, &[])?,
             })
         })
+        .map_err(|error| error as Box<dyn Error>)
     }
 
     pub(in crate::export::managed) fn check(
@@ -54,22 +50,26 @@ impl Baseline {
         root: &Path,
         expected: &[u8; 32],
         removed: &[i64],
-    ) -> Result<bool> {
-        with_verified_copy(root, expected, |copy| {
-            let mut connection = open(copy)?;
-            if schema_digest(&mut connection)? != self.schema {
+    ) -> std::result::Result<bool, Box<dyn Error>> {
+        with_one_library(&root.join(DATABASE), expected, |library| {
+            let connection = &mut library.connection;
+            if schema_digest(connection)? != self.schema {
                 return Err("OneLibrary schema changed".into());
             }
-            if protected_digest(&mut connection, removed)? != self.protected {
+            if protected_digest(connection, removed)? != self.protected {
                 return Err("OneLibrary tracks, playlists, or other protected data changed".into());
             }
-            validate_player_rows(&mut connection)?;
-            has_player_rows(&mut connection)
+            validate_player_rows(connection)?;
+            has_player_rows(connection)
         })
+        .map_err(|error| error as Box<dyn Error>)
     }
 }
 
-pub(in crate::export::managed) fn remove_playlists(path: &Path, removed: &[i64]) -> Result<()> {
+pub(in crate::export::managed) fn remove_playlists(
+    path: &Path,
+    removed: &[i64],
+) -> std::result::Result<(), Box<dyn Error>> {
     let options = ConnectionOptions {
         open_mode: OpenMode::ReadWrite,
         ..ConnectionOptions::default()
@@ -86,31 +86,6 @@ pub(in crate::export::managed) fn remove_playlists(path: &Path, removed: &[i64])
         }
         Ok(())
     })
-}
-
-// SQLCipher only opens a private copy tied to the exact bytes in the managed inventory.
-pub(in crate::export::managed) fn with_verified_copy<T>(
-    root: &Path,
-    expected: &[u8; 32],
-    operation: impl FnOnce(&Path) -> Result<T>,
-) -> Result<T> {
-    let scratch = tempfile::tempdir()?;
-    let path = scratch.path().join("exportLibrary.db");
-    fs::copy(root.join(DATABASE), &path)?;
-    let mut hash = Sha256::new();
-    io::copy(&mut File::open(&path)?, &mut hash)?;
-    if <[u8; 32]>::from(hash.finalize()) != *expected {
-        return Err("OneLibrary changed while copying".into());
-    }
-    operation(&path)
-}
-
-fn open(path: &Path) -> Result<SqliteConnection> {
-    let options = ConnectionOptions {
-        open_mode: OpenMode::ReadOnly,
-        ..ConnectionOptions::default()
-    };
-    Ok(rbox::onelib::establish_connection(path, &options)?)
 }
 
 #[derive(QueryableByName)]

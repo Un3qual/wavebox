@@ -4,9 +4,11 @@ use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
-use rbox::{
-    DeviceLibrary, OneLibrary, Track, core::enums::PlaylistType, devlib::models::DevPlaylist,
-    onelib::models::Playlist as OneLibraryPlaylist,
+use rbox::{DeviceLibrary, Track};
+
+use crate::catalog::usb_reader::{
+    DEVICE_DATABASE as LEGACY, EXTENDED_DATABASE, LibraryReader, ONE_LIBRARY_DATABASE as MODERN,
+    database_path, playlist_paths, with_library,
 };
 
 use super::{
@@ -19,9 +21,6 @@ mod restore;
 pub use restore::restore_usb_backup;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
-
-const LEGACY: &str = "rekordbox/export.pdb";
-const MODERN: &str = "rekordbox/exportLibrary.db";
 
 /// A playlist in an existing USB export.
 #[derive(Debug, PartialEq, Eq)]
@@ -347,42 +346,13 @@ pub(super) fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
     Ok(())
 }
 
-pub(crate) struct PlaylistNode {
-    id: i64,
-    parent: i64,
-    name: String,
-    folder: bool,
-}
-
-impl From<DevPlaylist> for PlaylistNode {
-    fn from(node: DevPlaylist) -> Self {
-        Self {
-            id: node.id,
-            parent: node.parent_id,
-            name: node.name,
-            folder: node.attribute == PlaylistType::Folder,
-        }
-    }
-}
-
-impl From<OneLibraryPlaylist> for PlaylistNode {
-    fn from(node: OneLibraryPlaylist) -> Self {
-        Self {
-            id: node.id,
-            parent: node.parent_id,
-            name: node.name,
-            folder: node.attribute == PlaylistType::Folder,
-        }
-    }
-}
-
 fn read_libraries(
     root: &Path,
     library: &Tree,
     contents: &Path,
 ) -> Result<Vec<UsbLibraryInventory>> {
     for path in library.keys().filter_map(|path| path.to_str()) {
-        if [LEGACY, MODERN, "rekordbox/exportExt.pdb"]
+        if [LEGACY, MODERN, EXTENDED_DATABASE]
             .into_iter()
             .any(|name| path.eq_ignore_ascii_case(name) && path != name)
         {
@@ -400,27 +370,38 @@ fn read_libraries(
         }
     }
     let mut libraries = Vec::new();
-    if let Some(digest) = library.get(Path::new(LEGACY)) {
-        if digest.is_none() {
-            return Err(
-                conflict(root.join(LEGACY), "Expected a Device Library database file").into(),
-            );
-        }
-        libraries.push(legacy_inventory(root, contents).map_err(|error| {
+    for format in [
+        UsbLibraryFormat::DeviceLibrary,
+        UsbLibraryFormat::OneLibrary,
+    ] {
+        let filename = database_path(format);
+        let Some(digest) = library.get(Path::new(filename)) else {
+            continue;
+        };
+        let source = root.join(filename);
+        let digest = digest.as_ref().ok_or_else(|| {
             conflict(
-                root.join(LEGACY),
-                format!("Cannot inspect Device Library: {error}"),
+                &source,
+                format!("Expected a {} database file", format.label()),
             )
-        })?);
-    }
-    if let Some(digest) = library.get(Path::new(MODERN)) {
-        if digest.is_none() {
-            return Err(conflict(root.join(MODERN), "Expected a OneLibrary database file").into());
-        }
-        libraries.push(modern_inventory(root, contents).map_err(|error| {
+        })?;
+        let inventory = match format {
+            UsbLibraryFormat::DeviceLibrary => {
+                // Adoption also validates any accompanying Extended database header.
+                DeviceLibrary::new(root.join("rekordbox"))
+                    .map_err(Into::into)
+                    .and_then(|mut library| {
+                        read_inventory(LibraryReader::Device(&mut library), format, contents)
+                    })
+            }
+            UsbLibraryFormat::OneLibrary => with_library(&source, format, digest, |library| {
+                read_inventory(library, format, contents)
+            }),
+        };
+        libraries.push(inventory.map_err(|error| {
             conflict(
-                root.join(MODERN),
-                format!("Cannot inspect OneLibrary: {error}"),
+                &source,
+                format!("Cannot inspect {}: {error}", format.label()),
             )
         })?);
     }
@@ -430,42 +411,44 @@ fn read_libraries(
     Ok(libraries)
 }
 
-fn legacy_inventory(root: &Path, contents: &Path) -> Result<UsbLibraryInventory> {
-    let mut library = DeviceLibrary::new(root.join("rekordbox"))?;
-    let tracks = library.get_tracks()?;
+fn read_inventory(
+    mut library: LibraryReader<'_>,
+    format: UsbLibraryFormat,
+    contents: &Path,
+) -> Result<UsbLibraryInventory> {
+    let tracks = library.tracks(None)?;
     check_track_files(&tracks, contents)?;
+    let playlists = playlist_paths(library.playlists()?)?;
+    let playlist_ids: BTreeSet<_> = playlists.iter().map(|(id, _)| *id).collect();
+    // OneLibrary inventories count associations with an existing track and leaf playlist.
+    let modern_tracks: Option<BTreeSet<i64>> =
+        (format == UsbLibraryFormat::OneLibrary).then(|| {
+            tracks
+                .iter()
+                .filter_map(|track| track.id.as_deref()?.parse().ok())
+                .collect()
+        });
     let mut counts = BTreeMap::new();
-    for entry in library.get_playlist_associations()? {
-        *counts.entry(entry.playlist_id).or_insert(0) += 1;
-    }
-    let playlists = library.get_playlists()?.into_iter().map(PlaylistNode::from);
-    Ok(UsbLibraryInventory {
-        format: UsbLibraryFormat::DeviceLibrary,
-        track_count: tracks.len(),
-        playlists: playlist_inventory(playlists, counts)?,
-    })
-}
-
-fn modern_inventory(root: &Path, contents: &Path) -> Result<UsbLibraryInventory> {
-    // Inspect a scratch copy so SQLCipher can never create metadata on the USB.
-    let scratch = tempfile::tempdir()?;
-    let database = scratch.path().join("exportLibrary.db");
-    fs::copy(root.join(MODERN), &database)?;
-    let library = OneLibrary::from_path(&database)?;
-    let tracks = library.get_tracks()?;
-    check_track_files(&tracks, contents)?;
-    let mut nodes = Vec::new();
-    let mut counts = BTreeMap::new();
-    for node in library.get_playlists()?.into_iter().map(PlaylistNode::from) {
-        if !node.folder {
-            counts.insert(node.id, library.get_playlist_contents(node.id)?.len());
+    for (playlist, track) in library.entries(None)? {
+        if let Some(ids) = &modern_tracks {
+            if !playlist_ids.contains(&playlist) || !ids.contains(&track) {
+                continue;
+            }
+        } else if !playlist_ids.contains(&playlist) {
+            return Err("USB playlist entries have an invalid playlist".into());
         }
-        nodes.push(node);
+        *counts.entry(playlist).or_insert(0) += 1;
     }
     Ok(UsbLibraryInventory {
-        format: UsbLibraryFormat::OneLibrary,
+        format,
         track_count: tracks.len(),
-        playlists: playlist_inventory(nodes, counts)?,
+        playlists: playlists
+            .into_iter()
+            .map(|(id, path)| UsbPlaylistInventory {
+                path,
+                track_count: counts.get(&id).copied().unwrap_or_default(),
+            })
+            .collect(),
     })
 }
 
@@ -498,58 +481,6 @@ fn check_track_files(tracks: &[Track], contents: &Path) -> Result<()> {
     Ok(())
 }
 
-fn playlist_inventory(
-    nodes: impl IntoIterator<Item = PlaylistNode>,
-    counts: BTreeMap<i64, usize>,
-) -> Result<Vec<UsbPlaylistInventory>> {
-    let playlists = playlist_paths(nodes)?;
-    let ids: BTreeSet<_> = playlists.iter().map(|(id, _)| *id).collect();
-    if counts.keys().any(|id| !ids.contains(id)) {
-        return Err("USB playlist entries have an invalid playlist".into());
-    }
-    Ok(playlists
-        .into_iter()
-        .map(|(id, path)| UsbPlaylistInventory {
-            path,
-            track_count: counts.get(&id).copied().unwrap_or_default(),
-        })
-        .collect())
-}
-
-pub(crate) fn playlist_paths(
-    nodes: impl IntoIterator<Item = PlaylistNode>,
-) -> Result<Vec<(i64, Vec<String>)>> {
-    let mut by_id = BTreeMap::new();
-    for node in nodes {
-        if node.id == 0 || by_id.insert(node.id, node).is_some() {
-            return Err("Invalid or duplicate USB playlist ID".into());
-        }
-    }
-    let mut playlists = Vec::new();
-    for (&id, node) in &by_id {
-        let mut seen = BTreeSet::from([id]);
-        let mut path = vec![node.name.clone()];
-        let mut parent = node.parent;
-        while parent != 0 {
-            let node = by_id
-                .get(&parent)
-                .filter(|node| node.folder)
-                .ok_or("USB playlist has an invalid parent folder")?;
-            if !seen.insert(parent) {
-                return Err("USB playlist folders contain a cycle".into());
-            }
-            path.push(node.name.clone());
-            parent = node.parent;
-        }
-        if !node.folder {
-            path.reverse();
-            playlists.push((id, path));
-        }
-    }
-    playlists.sort_by(|a, b| a.1.cmp(&b.1));
-    Ok(playlists)
-}
-
 #[cfg(test)]
 pub(in crate::export) mod tests {
     use super::*;
@@ -564,6 +495,23 @@ pub(in crate::export) mod tests {
     use crate::export::managed::{
         LIBRARY_SIDECAR_BACKUP, add_file, digest_bytes, recover_managed_export,
     };
+
+    #[test]
+    fn adoption_reads_the_inventoried_one_library_snapshot() -> Result<()> {
+        let parent = tempfile::tempdir()?;
+        let root = crate::export_fixture(parent.path()).map_err(|error| error.to_string())?;
+        let library = root.join("PIONEER");
+        let mut tree = read_tree(&library, false)?.expect("fixture library");
+        tree.insert(MODERN.into(), Some([0; 32]));
+
+        let error = read_libraries(&library, &tree, &root.join(CONTENTS)).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("OneLibrary changed while copying")
+        );
+        Ok(())
+    }
 
     #[test]
     fn adoption_backup_keeps_the_verified_inventory_after_the_session() -> Result<()> {

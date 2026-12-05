@@ -10,7 +10,7 @@ use diesel::{
     sql_types::{BigInt, Nullable, Text},
 };
 use rbox::{
-    DeviceLibrary, Track,
+    Track,
     anlz::{Anlz, CueType},
 };
 use sha2::{Digest, Sha256};
@@ -28,6 +28,7 @@ use super::{
 use crate::UsbLibraryFormat;
 
 mod playlists;
+pub(crate) mod reader;
 use playlists::{DatabaseSnapshot, read_one_library_player_edits, track_marks};
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
@@ -35,6 +36,7 @@ pub use playlists::{
     preview_reconciled_usb_adoption, preview_usb_folder, preview_usb_playlist,
     preview_usb_reconciliation,
 };
+use reader::{LibraryReader, database_path};
 
 #[derive(Debug)]
 pub struct DeviceHistoryReview {
@@ -315,13 +317,6 @@ struct PlayerEdits {
     histories: Vec<(i64, String, Vec<i64>)>,
 }
 
-fn database_path(format: UsbLibraryFormat) -> &'static str {
-    match format {
-        UsbLibraryFormat::DeviceLibrary => "rekordbox/export.pdb",
-        UsbLibraryFormat::OneLibrary => "rekordbox/exportLibrary.db",
-    }
-}
-
 /// Read USB history and cues. A dual-format USB opens Device Library first.
 pub fn inspect_usb_device(root: &Path, catalog: &Path) -> Result<DeviceReview> {
     let root = root.canonicalize()?;
@@ -369,9 +364,8 @@ pub fn inspect_usb_device_format(
         tracks,
         mut marks,
         histories,
-    } = match format {
-        UsbLibraryFormat::DeviceLibrary => {
-            let mut database = DeviceLibrary::from_paths(&snapshot.path, None)?;
+    } = snapshot.read_library(format, |database| match database {
+        LibraryReader::Device(database) => {
             let mut histories = Vec::new();
             for history in database.get_histories()? {
                 histories.push((
@@ -384,14 +378,14 @@ pub fn inspect_usb_device_format(
                         .collect(),
                 ));
             }
-            PlayerEdits {
+            Ok(PlayerEdits {
                 tracks: database.get_tracks()?,
                 marks: HashMap::new(),
                 histories,
-            }
+            })
         }
-        UsbLibraryFormat::OneLibrary => read_one_library_player_edits(&snapshot)?,
-    };
+        LibraryReader::OneLibrary(database) => read_one_library_player_edits(database),
+    })?;
     let mut review = DeviceReview {
         root,
         format,
@@ -837,6 +831,7 @@ mod tests {
         create_native_playlist, export_catalog_playlist, export_fixture_for_hfs_plus,
         save_track_preparation,
     };
+    use rbox::DeviceLibrary;
 
     #[test]
     fn usb_playlist_reuses_exact_audio_and_keeps_repeated_entries() -> Result<()> {

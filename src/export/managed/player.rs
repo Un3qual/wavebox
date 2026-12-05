@@ -6,18 +6,19 @@ use std::{
 };
 
 use baken_export::settings::{OPTIONAL, REQUIRED, validate};
-use rbox::{
-    DeviceLibrary, OneLibrary, Track,
-    anlz::{Anlz, CueType},
-};
+use rbox::anlz::{Anlz, CueType};
 use sha2::{Digest, Sha256};
+
+use crate::{
+    UsbLibraryFormat,
+    catalog::usb_reader::{
+        DEVICE_DATABASE as STANDARD, EXTENDED_DATABASE as EXTENDED, database_path, with_library,
+    },
+};
 
 use super::{Tree, conflict, file_type};
 
 pub(super) mod onelibrary;
-
-const STANDARD: &str = "rekordbox/export.pdb";
-const EXTENDED: &str = "rekordbox/exportExt.pdb";
 
 #[derive(Default)]
 pub(super) struct Changes {
@@ -125,11 +126,7 @@ pub(super) fn changed(
         return Err(conflict(root.join(path), "managed library files differ"));
     }
     if changes.legacy {
-        let modern = live
-            .get(Path::new(onelibrary::DATABASE))
-            .and_then(Option::as_ref)
-            .ok_or_else(|| conflict(root, "OneLibrary is missing"))?;
-        verify_tracks(root, modern).map_err(|error| conflict(root, error))?;
+        verify_tracks(root, live).map_err(|error| conflict(root, error))?;
     }
     Ok(changes)
 }
@@ -170,18 +167,22 @@ fn validate_analysis(path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn verify_tracks(root: &Path, modern_digest: &[u8; 32]) -> Result<(), Box<dyn std::error::Error>> {
-    let mut library = DeviceLibrary::from_paths(root.join(STANDARD), None)?;
-    let modern_tracks = onelibrary::with_verified_copy(root, modern_digest, |path| {
-        Ok(OneLibrary::from_path(path)?.get_tracks()?)
-    })?;
-    let files = |tracks: Vec<Track>| {
-        tracks
+fn verify_tracks(root: &Path, live: &Tree) -> crate::catalog::Result<()> {
+    let files = |format: UsbLibraryFormat| -> crate::catalog::Result<_> {
+        let filename = database_path(format);
+        let digest = live
+            .get(Path::new(filename))
+            .and_then(Option::as_ref)
+            .ok_or_else(|| format!("{} is missing", format.label()))?;
+        let tracks = with_library(&root.join(filename), format, digest, |mut library| {
+            library.tracks(None)
+        })?;
+        Ok(tracks
             .into_iter()
             .map(|track| (track.path, track.analysis_data_path))
-            .collect::<BTreeSet<_>>()
+            .collect::<BTreeSet<_>>())
     };
-    if files(library.get_tracks()?) != files(modern_tracks) {
+    if files(UsbLibraryFormat::DeviceLibrary)? != files(UsbLibraryFormat::OneLibrary)? {
         return Err("legacy library audio and analysis references changed".into());
     }
     Ok(())

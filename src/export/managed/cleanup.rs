@@ -5,19 +5,21 @@ use std::{
 };
 
 use rbox::{
-    DeviceLibrary, OneLibrary,
+    DeviceLibrary,
     devlib::binary::{DatabaseKind, PageType, TableKind},
 };
 use sha2::{Digest, Sha256};
 
-use crate::{UsbLibraryFormat, UsbPlaylists, browse_usb_playlists};
+use crate::{
+    UsbLibraryFormat, UsbPlaylists, browse_usb_playlists,
+    catalog::usb_reader::{DEVICE_DATABASE as LEGACY, database_path, with_library},
+};
 
 use super::{
     Publication, SyncTarget, adoption::copy_tree, player::onelibrary, read_tree, verify_tree,
 };
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
-const LEGACY: &str = "rekordbox/export.pdb";
 
 /// Copies of one playlist path whose ordered memberships were verified.
 #[derive(Debug)]
@@ -149,7 +151,7 @@ pub fn preview_usb_duplicate_cleanup(root: &Path) -> Result<UsbDuplicateCleanup>
     }) {
         return Err("USB playlists changed during duplicate review".into());
     }
-    verify_pairs(&library_root, &groups, &browse)?;
+    verify_pairs(&groups, &browse)?;
     target.verify_player_snapshot()?;
     Ok(UsbDuplicateCleanup {
         target,
@@ -214,84 +216,51 @@ fn removal_ids(groups: &[UsbDuplicatePlaylist], format: UsbLibraryFormat) -> Vec
         .collect()
 }
 
-fn verify_pairs(root: &Path, groups: &[UsbDuplicatePlaylist], browse: &UsbPlaylists) -> Result<()> {
+fn verify_pairs(groups: &[UsbDuplicatePlaylist], browse: &UsbPlaylists) -> Result<()> {
     if groups.is_empty() {
         return Ok(());
     }
-    let mut legacy = DeviceLibrary::from_paths(root.join(LEGACY), None)?;
-    let legacy_nodes: BTreeMap<_, _> = legacy
-        .get_playlists()?
-        .into_iter()
-        .map(|node| (node.id, node))
-        .collect();
-    let native = browse
-        .fingerprints()
-        .find(|(path, _)| path.ends_with(onelibrary::DATABASE))
-        .map(|(_, digest)| digest)
-        .ok_or("Missing OneLibrary fingerprint")?;
-    onelibrary::with_verified_copy(root, native, |path| {
-        let modern = OneLibrary::from_path(path)?;
-        let modern_nodes: BTreeMap<_, _> = modern
-            .get_playlists()?
-            .into_iter()
-            .map(|node| (node.id, node))
-            .collect();
-        for plan in groups.iter().flat_map(|group| &group.formats) {
-            match plan.format {
-                UsbLibraryFormat::DeviceLibrary => {
-                    let keep = legacy_nodes
-                        .get(&plan.keep)
-                        .ok_or("Missing Device Library playlist")?;
-                    let keep_entries = legacy
-                        .get_playlist_entries(keep.id)?
-                        .into_iter()
-                        .map(|entry| entry.content_id)
-                        .collect::<Vec<_>>();
-                    for id in &plan.remove {
-                        let other = legacy_nodes.get(id).ok_or("Missing Device Library copy")?;
-                        if keep.parent_id != other.parent_id
-                            || keep.attribute != other.attribute
-                            || keep.name != other.name
-                            || !legacy
-                                .get_playlist_entries(other.id)?
-                                .into_iter()
-                                .map(|entry| entry.content_id)
-                                .eq(keep_entries.iter().copied())
-                        {
-                            return Err("Device Library copies have different playlist data".into());
-                        }
-                    }
-                }
-                UsbLibraryFormat::OneLibrary => {
-                    let keep = modern_nodes
-                        .get(&plan.keep)
-                        .ok_or("Missing OneLibrary playlist")?;
-                    let keep_entries = modern
-                        .get_playlist_contents(keep.id)?
-                        .into_iter()
-                        .map(|track| track.id)
-                        .collect::<Vec<_>>();
-                    for id in &plan.remove {
-                        let other = modern_nodes.get(id).ok_or("Missing OneLibrary copy")?;
-                        if keep.parent_id != other.parent_id
-                            || keep.attribute != other.attribute
-                            || keep.name != other.name
-                            || keep.image_id != other.image_id
-                            || !modern
-                                .get_playlist_contents(other.id)?
-                                .into_iter()
-                                .map(|track| track.id)
-                                .eq(keep_entries.iter().copied())
-                        {
-                            return Err("OneLibrary copies have different playlist data".into());
-                        }
+    for format in [
+        UsbLibraryFormat::DeviceLibrary,
+        UsbLibraryFormat::OneLibrary,
+    ] {
+        let (path, digest) = browse
+            .fingerprints()
+            .find(|(path, _)| path.ends_with(database_path(format)))
+            .ok_or("Missing USB playlist fingerprint")?;
+        with_library(path, format, digest, |mut library| {
+            let nodes: BTreeMap<_, _> = library
+                .playlists()?
+                .into_iter()
+                .map(|node| (node.id, node))
+                .collect();
+            for plan in groups
+                .iter()
+                .flat_map(|group| &group.formats)
+                .filter(|plan| plan.format == format)
+            {
+                let keep = nodes.get(&plan.keep).ok_or("Missing USB playlist")?;
+                let keep_entries = library.entries(Some(keep.id))?;
+                for id in &plan.remove {
+                    let other = nodes.get(id).ok_or("Missing USB playlist copy")?;
+                    if !keep.same_metadata(other)
+                        || !library
+                            .entries(Some(*id))?
+                            .into_iter()
+                            .map(|(_, track)| track)
+                            .eq(keep_entries.iter().map(|&(_, track)| track))
+                    {
+                        return Err(format!(
+                            "{} copies have different playlist data",
+                            format.label()
+                        )
+                        .into());
                     }
                 }
             }
-        }
-        Ok(())
-    })
-    .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 
