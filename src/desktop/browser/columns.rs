@@ -33,6 +33,7 @@ struct Layout {
     hidden: BTreeSet<SortColumn>,
     order: Vec<SortColumn>,
     widths: BTreeMap<SortColumn, f32>,
+    inspector: bool,
 }
 
 impl Default for Layout {
@@ -41,6 +42,7 @@ impl Default for Layout {
             hidden: BTreeSet::from([SortColumn::DateAdded, SortColumn::Comment]),
             order: COLUMN_ORDER.to_vec(),
             widths: BTreeMap::new(),
+            inspector: false,
         }
     }
 }
@@ -140,6 +142,10 @@ impl TableColumns {
             self.layout.hidden.insert(column);
         }
     }
+    pub(in crate::desktop) fn inspector_open(&self) -> bool {
+        self.layout.inspector
+    }
+
     pub(in crate::desktop) fn ordered_visible(&self) -> impl Iterator<Item = SortColumn> + '_ {
         self.layout
             .order
@@ -215,6 +221,11 @@ impl PreviewDeck {
             .save(&self.library.path)
             .err()
             .map(|error| format!("Could not save columns: {error}"));
+    }
+
+    pub(in crate::desktop) fn set_track_inspector(&mut self, open: bool) {
+        self.columns.layout.inspector = open;
+        self.save_columns();
     }
 
     pub(in crate::desktop) fn resizable_track_heading(
@@ -329,10 +340,12 @@ impl PreviewDeck {
                     .h_6()
                     .text_xs()
                     .on_click(cx.listener(|deck, _, _, cx| {
-                        deck.columns = TableColumns {
-                            open: true,
-                            ..TableColumns::default()
+                        let inspector = deck.columns.layout.inspector;
+                        deck.columns.layout = Layout {
+                            inspector,
+                            ..Layout::default()
                         };
+                        deck.columns.resize_dirty = false;
                         deck.save_columns();
                         cx.notify();
                     })),

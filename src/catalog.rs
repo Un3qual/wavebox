@@ -220,7 +220,7 @@ pub use sqlite::{
 
 pub(crate) use export_snapshot::export_snapshot;
 #[cfg(feature = "desktop")]
-pub(crate) use native::has_audio_extension;
+pub(crate) use native::{has_audio_extension, reload_file_tags};
 #[cfg(feature = "desktop")]
 pub(crate) use native::{reorder_playlist_entries, save_setlist_playlist};
 

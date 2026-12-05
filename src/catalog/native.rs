@@ -500,6 +500,47 @@ pub(super) fn probe_container(path: &Path, metadata: &MetadataOptions) -> Result
     Ok(get_probe().format(&hint, source, &FormatOptions::default(), metadata)?)
 }
 
+#[cfg(feature = "desktop")]
+pub(crate) fn reload_file_tags(catalog: &Path, id: i64) -> Result<()> {
+    let path = super::sqlite::catalog_track_by_id(catalog, id)?
+        .filter(|track| track.id == id)
+        .and_then(|track| track.local_path)
+        .ok_or_else(|| invalid("Track has no current local file"))?;
+    let audio = LocalTrack::probe(PathBuf::from(&path))
+        .ok_or_else(|| invalid("Could not read tags from the track's audio file"))?;
+    update_catalog(catalog, |connection| {
+        super::duplicates::ensure_active_track(connection, id)?;
+        let changed = sql_query(
+            "UPDATE tracks SET title = ?, artist = ?, album = ? WHERE id = ? AND local_path = ?",
+        )
+        .bind::<Nullable<Text>, _>(audio.tags.title.as_deref())
+        .bind::<Nullable<Text>, _>(audio.tags.artist.as_deref())
+        .bind::<Nullable<Text>, _>(audio.tags.album.as_deref())
+        .bind::<BigInt, _>(id)
+        .bind::<Text, _>(&path)
+        .execute(connection)?;
+        if changed != 1 {
+            return Err(invalid("Track location changed before tags were reloaded").into());
+        }
+        ensure_local_media_tables(connection)?;
+        sql_query("INSERT INTO track_source_metadata (track_id, genre, comment) VALUES (?, ?, ?)
+                   ON CONFLICT (track_id) DO UPDATE SET genre = excluded.genre, comment = excluded.comment")
+            .bind::<BigInt, _>(id)
+            .bind::<Nullable<Text>, _>(audio.tags.genre.as_deref())
+            .bind::<Nullable<Text>, _>(audio.tags.comment.as_deref())
+            .execute(connection)?;
+        if super::metadata::table_exists(connection, "track_metadata_edits")? {
+            sql_query(
+                "UPDATE track_metadata_edits SET title = NULL, artist = NULL, album = NULL,
+                       genre = NULL, comment = NULL WHERE track_id = ?",
+            )
+            .bind::<BigInt, _>(id)
+            .execute(connection)?;
+        }
+        Ok(())
+    })
+}
+
 fn collect_tracks(paths: &[PathBuf], skipped: &mut usize) -> Vec<LocalTrack> {
     // Follow explicitly selected paths. Ignore links found during the folder walk.
     let mut pending = paths
@@ -793,6 +834,38 @@ mod tests {
             wav.write_sample(1_i16)?;
         }
         wav.finalize()?;
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn reload_tags_replaces_file_fields_and_preserves_catalog_only_metadata() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let path = directory.path().join("File title.wav");
+        write_wav(&path)?;
+        let audio = fs::read(&path)?;
+        let playlist = create_native_playlist(&catalog, "Set")?;
+        add_local_audio(&catalog, playlist, &[path.clone()])?;
+        let id = catalog_playlist_tracks(&catalog, playlist)?[0].id;
+        crate::edit_catalog_metadata(
+            &catalog,
+            &[id],
+            &crate::TrackMetadataEdit {
+                title: Some("Edited title".into()),
+                artist: Some("Edited artist".into()),
+                rating: Some(4),
+                my_tag: Some(crate::MyTagEdit::Assign("Peak Time".into())),
+                ..Default::default()
+            },
+        )?;
+        reload_file_tags(&catalog, id)?;
+        let tracks = catalog_playlist_tracks(&catalog, playlist)?;
+        assert_eq!(tracks[0].display_title(), "File title");
+        assert!(tracks[0].artist.is_none());
+        assert_eq!(tracks[0].rating, Some(4));
+        assert_eq!(tracks[0].my_tags(), ["Peak Time"]);
+        assert_eq!(fs::read(path)?, audio);
         Ok(())
     }
 

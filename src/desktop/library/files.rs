@@ -322,8 +322,13 @@ impl PreviewDeck {
                             .when_some(target, |button, target| {
                                 button.on_click(cx.listener(move |deck, _, _, cx| {
                                     if deck.manual_playlist() == Some(target) {
-                                        let paths =
-                                            deck.library.files.selection.iter().cloned().collect();
+                                        let files = &deck.library.files;
+                                        let paths = files
+                                            .rows
+                                            .iter()
+                                            .filter(|entry| files.selection.contains(&entry.path))
+                                            .map(|entry| entry.path.clone())
+                                            .collect();
                                         deck.import_local_audio(target, paths, cx);
                                     }
                                 }))

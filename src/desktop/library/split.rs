@@ -65,6 +65,12 @@ impl SplitBrowser {
         self.open
     }
 
+    pub(super) fn close(&mut self) {
+        self.open = false;
+        self.picker = false;
+        self.load = None;
+    }
+
     pub(super) fn playlist_id(&self) -> Option<i64> {
         match self.source {
             Source::Playlist(id) => Some(id),
@@ -107,6 +113,10 @@ impl SplitBrowser {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn split_browser_tracks(&self) -> &Browser {
+        &self.library.split.browser
+    }
+
     pub(in crate::desktop) fn split_browser_toggle(
         &self,
         cx: &mut Context<Self>,
@@ -121,6 +131,7 @@ impl PreviewDeck {
                 split.open = !split.open;
                 split.picker = false;
                 if split.open {
+                    deck.library.files.open = false;
                     deck.refresh_split_browser(cx);
                 } else {
                     split.load = None;
@@ -262,6 +273,7 @@ impl PreviewDeck {
     }
 
     fn move_split_selection(&mut self, direction: isize, extend: bool, cx: &mut Context<Self>) {
+        self.use_split_track_inspector(true);
         let split = &mut self.library.split;
         if extend {
             split.browser.extend_selection(direction);
@@ -691,6 +703,7 @@ impl PreviewDeck {
                         return;
                     };
                     split.focus.focus(window);
+                    deck.use_split_track_inspector(true);
                     if load {
                         deck.load_split_track(cx);
                     }

@@ -1,3 +1,5 @@
+mod inspector;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use gpui::{Context, Entity, IntoElement, ScrollStrategy, Window, div, prelude::*, px, rgb};
@@ -35,6 +37,7 @@ enum TagAction {
 }
 
 pub(super) struct MetadataEditor {
+    inspector: inspector::Inspector,
     fields: [Entity<TextField>; 6],
     values: [Option<String>; 6],
     enabled: [bool; 6],
@@ -52,6 +55,7 @@ pub(super) struct MetadataEditor {
 impl MetadataEditor {
     pub fn new(cx: &mut Context<PreviewDeck>) -> Self {
         Self {
+            inspector: Default::default(),
             fields: std::array::from_fn(|index| {
                 cx.new(|cx| TextField::new(FIELD_IDS[index], "TrackMetadata", LABELS[index], cx))
             }),

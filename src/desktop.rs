@@ -682,6 +682,7 @@ impl PreviewDeck {
 
     fn replace_tracks(&mut self, playlist: String, tracks: Vec<TrackRow>, cx: &mut Context<Self>) {
         self.metadata.close();
+        self.use_split_track_inspector(false);
         self.playlist = playlist;
         self.filters.editor = None;
         if let Some(related) = self.library.related_tracks() {
@@ -722,6 +723,7 @@ impl PreviewDeck {
     }
 
     fn move_selection(&mut self, direction: isize, extend: bool, cx: &mut Context<Self>) {
+        self.use_split_track_inspector(false);
         let row = if extend {
             self.browser.extend_selection(direction)
         } else {
@@ -1308,7 +1310,9 @@ impl PreviewDeck {
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.track_count();
-        let split = self.library.split.open() || self.local_files_visible();
+        let split = self.library.split.open()
+            || self.local_files_visible()
+            || self.track_inspector_visible();
         let smart = self
             .library
             .active_playlist()
@@ -1364,6 +1368,9 @@ impl PreviewDeck {
                     })
                     .child(self.queue_toggle(cx))
                     .child(self.split_browser_toggle(cx))
+                    .when(!self.performance.active, |toolbar| {
+                        toolbar.child(self.track_inspector_toggle(cx))
+                    })
                     .child(
                         header_button("track-columns", "Columns")
                             .px_2()
@@ -1727,6 +1734,7 @@ impl PreviewDeck {
                         return;
                     };
                     deck.table_focus.focus(window);
+                    deck.use_split_track_inspector(false);
                     if load {
                         deck.load_selected(cx);
                     } else {
@@ -1983,9 +1991,12 @@ impl Render for PreviewDeck {
                             .when(self.library.split.open(), |browser| {
                                 browser.child(self.render_split_browser(cx))
                             })
-                                .when(self.local_files_visible(), |browser| {
-                                    browser.child(self.render_local_files(cx))
-                                })
+                            .when(self.local_files_visible(), |browser| {
+                                browser.child(self.render_local_files(cx))
+                            })
+                            .when(self.track_inspector_visible(), |browser| {
+                                browser.child(self.render_track_inspector(cx))
+                            })
                     },
                 ),
         )
