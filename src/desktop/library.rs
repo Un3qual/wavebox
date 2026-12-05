@@ -3,6 +3,7 @@ mod backup;
 mod device;
 mod duplicates;
 mod files;
+mod folder_columns;
 mod link;
 mod local;
 mod m3u;
@@ -13,6 +14,7 @@ mod queue;
 mod related;
 mod split;
 mod strips;
+mod tags;
 mod track_actions;
 mod usb;
 mod volumes;
@@ -52,6 +54,8 @@ pub(super) struct Library {
     pub(super) rekordbox_report: Option<crate::RekordboxMigrationReport>,
     source: TrackSource,
     files: files::FileBrowser,
+    folder_columns: folder_columns::FolderColumns,
+    tags: tags::Tags,
     pub(super) related: Option<related::RelatedTracks>,
     restore_related_selection: Option<(TrackSource, TrackId)>,
     import: Option<ImportPicker>,
@@ -105,6 +109,8 @@ impl Library {
             rekordbox_report: None,
             source: TrackSource::Fixture,
             files: files::FileBrowser::default(),
+            folder_columns: folder_columns::FolderColumns::default(),
+            tags: tags::Tags::new(cx),
             related: None,
             restore_related_selection: None,
             import: None,
@@ -443,6 +449,9 @@ impl PreviewDeck {
                 if let Some(parent) = native_parent {
                     self.library.organizer.selected_folder = parent;
                 }
+                if let Some(playlist) = self.library.playlists.iter().find(|entry| entry.id == id) {
+                    self.library.folder_columns.reveal(playlist);
+                }
                 self.replace_tracks(label, tracks, cx);
             }
             Err(error) => self.library.message = Some(format!("Could not read playlist: {error}")),
@@ -578,34 +587,45 @@ impl PreviewDeck {
                         title.push_str(&source.to_string_lossy());
                     }
                 }
-                library_row(("playlist-search-result", id as usize), title.into())
+                let row = library_row(("playlist-search-result", id as usize), title.into())
                     .when(self.library.playlist_id() == Some(id), |row| {
                         row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
                     })
                     .on_click(cx.listener(move |deck, _, window, cx| {
                         deck.open_playlist(id, cx);
                         deck.table_focus.focus(window);
-                    }))
+                    }));
+                if playlist.is_native() && playlist.smart_rules.is_none() {
+                    self.playlist_track_drop_target(row, id, cx)
+                } else {
+                    row
+                }
             }));
             "Playlists"
         } else {
             content = content
                 .child(
-                    library_row(("all-tracks", 0), "All Tracks".into())
-                        .when(self.library.source == TrackSource::AllTracks, |row| {
-                            row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                        })
-                        .on_click(cx.listener(|deck, _, window, cx| {
-                            deck.clear_collection_focus();
-                            deck.open_all_tracks(cx);
-                            deck.table_focus.focus(window);
-                        })),
+                    self.external_audio_drop_target(
+                        library_row(("all-tracks", 0), "All Tracks".into())
+                            .when(self.library.source == TrackSource::AllTracks, |row| {
+                                row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
+                            })
+                            .on_click(cx.listener(|deck, _, window, cx| {
+                                deck.clear_collection_focus();
+                                deck.open_all_tracks(cx);
+                                deck.table_focus.focus(window);
+                            })),
+                        None,
+                        cx,
+                    ),
                 )
                 .child(self.pinned_rows(cx))
                 .child(self.category_panel(cx))
                 .child(self.related_tracks_row(cx))
                 .when(!self.performance.active, |sidebar| {
-                    sidebar.child(self.local_files_row(cx))
+                    sidebar
+                        .child(self.local_files_row(cx))
+                        .child(self.folder_columns_toggle(cx))
                 });
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {

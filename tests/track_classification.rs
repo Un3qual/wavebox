@@ -154,3 +154,61 @@ fn batch_tags_and_track_colors_survive_reopen_and_supported_usb_conversion() -> 
     }
     Ok(())
 }
+
+#[test]
+fn organizing_legacy_my_tags_preserves_track_assignments_after_reopen() -> Result {
+    use wavebox::{MyTagLibraryEdit, catalog_my_tags, edit_catalog_my_tags};
+
+    let dir = tempfile::tempdir()?;
+    let catalog = dir.path().join("catalog.sqlite");
+    let playlist = wavebox::create_native_playlist_in(&catalog, "Set", &[])?;
+    let file = dir.path().join("Track.wav");
+    audio(&file, 1_000)?;
+    wavebox::add_local_audio(&catalog, playlist, &[file])?;
+    let id = catalog_playlist_tracks(&catalog, playlist)?[0].id;
+    edit_catalog_metadata(
+        &catalog,
+        &[id],
+        &TrackMetadataEdit {
+            my_tag: Some(MyTagEdit::Assign("Énergie".into())),
+            ..Default::default()
+        },
+    )?;
+    let old = catalog_my_tags(&catalog)?;
+    assert!(old.categories.is_empty());
+    let tag = &old.tags[0];
+    assert_eq!((&*tag.name, tag.category), ("Énergie", None));
+
+    let grouped = edit_catalog_my_tags(&catalog, &MyTagLibraryEdit::CreateCategory("Mood".into()))?;
+    let category = grouped.categories[0].id;
+    assert!(
+        edit_catalog_my_tags(&catalog, &MyTagLibraryEdit::CreateCategory("mOoD".into())).is_err()
+    );
+    edit_catalog_my_tags(
+        &catalog,
+        &MyTagLibraryEdit::GroupTag {
+            tag: tag.id,
+            category: Some(category),
+        },
+    )?;
+    edit_catalog_my_tags(
+        &catalog,
+        &MyTagLibraryEdit::RenameCategory {
+            category,
+            name: "Energy".into(),
+        },
+    )?;
+    let reopened = catalog_my_tags(&catalog)?;
+    assert_eq!(
+        (&*reopened.categories[0].name, reopened.tags[0].category),
+        ("Energy", Some(category))
+    );
+
+    edit_catalog_my_tags(&catalog, &MyTagLibraryEdit::RemoveCategory(category))?;
+    assert_eq!(catalog_my_tags(&catalog)?.tags[0], *tag);
+    assert_eq!(
+        catalog_playlist_tracks(&catalog, playlist)?[0].my_tags(),
+        ["Énergie"]
+    );
+    Ok(())
+}

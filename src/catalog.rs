@@ -101,7 +101,10 @@ pub use cue_bank::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,
 };
 pub use cue_color::CueColor;
-pub use my_tags::MyTagEdit;
+pub use my_tags::{
+    MyTag, MyTagCategory, MyTagEdit, MyTagLibrary, MyTagLibraryEdit, catalog_my_tags,
+    edit_catalog_my_tags,
+};
 pub use track_color::TrackColor;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -5,7 +5,9 @@ use std::{cmp::Reverse, collections::BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use super::{TrackId, TrackRow, library::Category};
-use crate::{MusicalKey, SmartField, SmartPlaylistRules, catalog::TrackFilterValues};
+use crate::{
+    MusicalKey, SmartField, SmartMatchMode, SmartPlaylistRules, catalog::TrackFilterValues,
+};
 pub(super) use columns::TableColumns;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
@@ -74,6 +76,8 @@ pub(super) enum SelectGesture {
 #[derive(Default)]
 pub(super) struct Browser {
     filters: SmartPlaylistRules,
+    my_tags: BTreeSet<String>,
+    my_tag_mode: SmartMatchMode,
     sort: Option<(SortColumn, bool)>,
     smart_rules: Option<SmartPlaylistRules>,
     related_reference: Option<TrackId>,
@@ -167,7 +171,7 @@ impl Browser {
         }
     }
 
-    fn replace_rows(&mut self, tracks: Vec<TrackRow>) {
+    pub(super) fn replace_rows(&mut self, tracks: Vec<TrackRow>) {
         self.tracks = tracks;
         self.selected = None;
         self.selection.clear();
@@ -182,6 +186,24 @@ impl Browser {
         self.filters.query = query.to_owned();
         self.refresh();
         true
+    }
+
+    pub fn filter_my_tags(&mut self, tags: BTreeSet<String>, mode: SmartMatchMode) {
+        if self.my_tags != tags || self.my_tag_mode != mode {
+            self.my_tags = tags;
+            self.my_tag_mode = mode;
+            self.refresh();
+        }
+    }
+
+    fn matches_my_tags(&self, track: &TrackRow) -> bool {
+        if self.my_tags.is_empty() {
+            return true;
+        }
+        match self.my_tag_mode {
+            SmartMatchMode::All => self.my_tags.iter().all(|tag| track.my_tags.contains(tag)),
+            SmartMatchMode::Any => track.my_tags.iter().any(|tag| self.my_tags.contains(tag)),
+        }
     }
 
     pub fn filter_harmonic(&mut self, key: Option<MusicalKey>) -> bool {
@@ -319,7 +341,7 @@ impl Browser {
                     return None;
                 }
                 track_count += 1;
-                quick.matches(&values).then_some(index)
+                (quick.matches(&values) && self.matches_my_tags(track)).then_some(index)
             })
             .collect();
         self.track_count = track_count;
@@ -549,6 +571,35 @@ mod tests {
         assert_eq!(browser.matches, [2]);
         browser.replace(rows);
         assert_eq!(browser.matches, [1, 2]);
+    }
+
+    #[test]
+    fn my_tag_and_or_filters_intersect_scope_and_keep_playlist_order() {
+        let [mut first, mut second, mut third] =
+            crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        first.title = "Early set".into();
+        first.artist = Some("One".into());
+        first.my_tags = vec!["Énergie".into(), "Raw".into()];
+        second.title = "Later set".into();
+        second.artist = Some("One".into());
+        second.my_tags = vec!["Énergie".into()];
+        third.title = "Later remix".into();
+        third.artist = Some("Two".into());
+        third.my_tags = vec!["Raw".into()];
+        let mut browser = Browser::default();
+        browser.replace(vec![first, second, third]);
+        browser.browse_category(Some((Category::Artist, "one".into())));
+
+        let tags = BTreeSet::from(["Énergie".into(), "Raw".into()]);
+        browser.filter_my_tags(tags.clone(), crate::SmartMatchMode::All);
+        assert_eq!(browser.matches, [0]);
+        browser.filter_my_tags(tags, crate::SmartMatchMode::Any);
+        assert_eq!(browser.matches, [0, 1]);
+        browser.filter("later");
+        assert_eq!(browser.matches, [1]);
+        browser.filter_my_tags(BTreeSet::new(), crate::SmartMatchMode::Any);
+        assert_eq!(browser.matches, [1]);
+        assert_eq!(browser.track_count(), 2);
     }
 
     #[test]

@@ -321,33 +321,32 @@ impl PreviewDeck {
     }
 
     fn pinned_row(&self, index: usize, pin: &Pin, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
-        let title = match pin {
-            Pin::Playlist(id) => self
-                .library
-                .playlists
-                .iter()
-                .find(|item| item.id == *id)?
-                .path
-                .last()?
-                .clone(),
-            Pin::Folder { path, .. } => format!("▸ {}", path.last()?),
+        let (title, drop_target) = match pin {
+            Pin::Playlist(id) => {
+                let playlist = self.library.playlists.iter().find(|item| item.id == *id)?;
+                let target =
+                    (playlist.is_native() && playlist.smart_rules.is_none()).then_some(*id);
+                (playlist.path.last()?.clone(), target)
+            }
+            Pin::Folder { path, .. } => (format!("▸ {}", path.last()?), None),
         };
         let target = pin.clone();
-        Some(
-            library_row(("pinned-item", index), title.into())
-                .h_6()
-                .child(self.pin_button(pin.clone(), cx))
-                .on_click(cx.listener(move |deck, _, window, cx| {
-                    match &target {
-                        Pin::Playlist(id) => {
-                            deck.open_playlist(*id, cx);
-                            deck.table_focus.focus(window);
-                        }
-                        Pin::Folder { .. } => deck.library.navigation.folder = Some(target.clone()),
+        let row = library_row(("pinned-item", index), title.into())
+            .h_6()
+            .child(self.pin_button(pin.clone(), cx))
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                match &target {
+                    Pin::Playlist(id) => {
+                        deck.open_playlist(*id, cx);
+                        deck.table_focus.focus(window);
                     }
-                    cx.notify();
-                })),
-        )
+                    Pin::Folder { .. } => deck.library.navigation.folder = Some(target.clone()),
+                }
+                cx.notify();
+            }));
+        Some(row.when_some(drop_target, |row, id| {
+            self.playlist_track_drop_target(row, id, cx)
+        }))
     }
 }
 

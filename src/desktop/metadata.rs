@@ -275,6 +275,7 @@ impl PreviewDeck {
                 match result {
                     Ok((count, rows)) => {
                         deck.metadata.close();
+                        deck.refresh_my_tag_library(cx);
                         deck.library.message = Some(match rows {
                             Ok(rows) => {
                                 deck.apply_metadata_rows(rows);
@@ -300,7 +301,7 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn apply_metadata_rows(&mut self, rows: HashMap<i64, TrackRow>) {
+    pub(super) fn apply_metadata_rows(&mut self, rows: HashMap<i64, TrackRow>) {
         let update = |track: &mut TrackRow| {
             if let TrackId::Catalog(id) = track.id
                 && let Some(row) = rows.get(&id)

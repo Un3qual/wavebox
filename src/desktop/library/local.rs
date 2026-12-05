@@ -1,20 +1,21 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui::{
-    Context, IntoElement, PathPromptOptions, ScrollStrategy, Window, div, prelude::*, px, rgb,
+    Context, Div, ExternalPaths, IntoElement, PathPromptOptions, ScrollStrategy, Stateful, Window,
+    div, prelude::*, px, rgb,
 };
 
 use crate::catalog::{
     PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio_with_ids,
     append_catalog_tracks, catalog_native_folders, catalog_playlists, create_native_folder,
-    create_native_playlist_in, create_smart_playlist, move_playlist_entries,
+    create_native_playlist_in, create_smart_playlist, import_audio_sources, move_playlist_entries,
     organize_native_playlist, remove_playlist_entries, save_setlist_playlist,
     save_smart_playlist_rules,
 };
 
 use super::{
-    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, load_playlist_rows,
-    playlist_label, prepare_catalog,
+    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, load_collection_rows,
+    load_playlist_rows, playlist_label, prepare_catalog,
 };
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
@@ -748,23 +749,149 @@ impl PreviewDeck {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        if self.library.busy || self.manual_playlist() != Some(playlist) || paths.is_empty() {
+        if self.manual_playlist() == Some(playlist) {
+            self.import_local_paths(Some(playlist), paths, cx);
+        }
+    }
+
+    pub(in crate::desktop) fn primary_audio_drop_target(
+        &self,
+        rows: Stateful<Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        if let Some(playlist) = self.manual_playlist() {
+            self.external_audio_drop_target(rows, Some(playlist), cx)
+        } else if matches!(
+            self.library.source,
+            TrackSource::AllTracks | TrackSource::Fixture
+        ) {
+            self.external_audio_drop_target(rows, None, cx)
+        } else {
+            rows
+        }
+    }
+
+    pub(super) fn external_audio_drop_target(
+        &self,
+        target: Stateful<Div>,
+        playlist: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        target.when(!self.library.busy, |target| {
+            target
+                .drag_over::<ExternalPaths>(|style, _, _, _| {
+                    style.bg(rgb(SELECTED)).border_color(rgb(super::ACCENT))
+                })
+                .on_drop(cx.listener(move |deck, paths: &ExternalPaths, _, cx| {
+                    deck.import_local_paths(playlist, paths.paths().to_vec(), cx);
+                }))
+        })
+    }
+
+    fn import_local_paths(
+        &mut self,
+        playlist: Option<i64>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.library.busy || paths.is_empty() {
             return;
         }
-        self.change_playlist(cx, move |catalog| {
-            let (report, ids) = add_local_audio_with_ids(&catalog, playlist, &paths)?;
-            let unit = if report.added == 1 { "track" } else { "tracks" };
-            let mut message = format!("Added {} {unit}", report.added);
-            if report.skipped != 0 {
-                message.push_str(&format!(" · {} skipped", report.skipped));
+        let destination = match playlist {
+            Some(id) => {
+                let Some(target) = self.library.playlists.iter().find(|target| {
+                    target.id == id && target.is_native() && target.smart_rules.is_none()
+                }) else {
+                    return;
+                };
+                playlist_label(&target.path)
             }
-            Ok(Change {
-                message: Some(message),
-                import_analysis: Some(AnalysisScope::appended(playlist, ids)),
-                ..Change::open(playlist)
-            })
-        });
+            None => "All Tracks".into(),
+        };
+        self.library.busy = true;
         self.library.message = Some("Adding audio…".into());
+        self.library.exported = None;
+        self.library.sync_plan = None;
+        self.library.usb_check_issues.clear();
+        let catalog = self.library.path.clone();
+        let source = self.library.source;
+        let smart = self
+            .library
+            .active_playlist()
+            .is_some_and(|entry| entry.smart_rules.is_some());
+        cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    prepare_catalog(&catalog)?;
+                    let (ids, skipped) = if let Some(playlist) = playlist {
+                        let (report, ids) = add_local_audio_with_ids(&catalog, playlist, &paths)?;
+                        (ids, report.skipped)
+                    } else {
+                        import_audio_sources(&catalog, &paths)?
+                    };
+                    let rows = if ids.is_empty() {
+                        Ok(None)
+                    } else {
+                        match source {
+                            TrackSource::Playlist(id) if Some(id) == playlist || smart => {
+                                load_playlist_rows(&catalog, id, smart).map(Some)
+                            }
+                            TrackSource::Playlist(_) => Ok(None),
+                            _ => load_collection_rows(&catalog).map(Some),
+                        }
+                    };
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ids, skipped, rows))
+                })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                match result {
+                    Ok((ids, skipped, rows)) => {
+                        let count = if playlist.is_some() {
+                            ids.len()
+                        } else {
+                            ids.iter().collect::<HashSet<_>>().len()
+                        };
+                        let verb = if playlist.is_some() {
+                            "Added"
+                        } else {
+                            "Indexed"
+                        };
+                        let unit = if count == 1 { "track" } else { "tracks" };
+                        let mut message = format!("{verb} {count} {unit} · {destination}");
+                        if skipped > 0 {
+                            message.push_str(&format!(" · {skipped} skipped"));
+                        }
+                        match rows {
+                            Ok(Some(rows)) if deck.library.source == source => {
+                                if source == TrackSource::Fixture {
+                                    deck.library.open(TrackSource::AllTracks);
+                                    deck.replace_tracks("All Tracks".into(), rows, cx);
+                                } else {
+                                    deck.browser.replace_rows(rows);
+                                    deck.refresh_collection_categories();
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                message.push_str(&format!(" · Could not refresh tracks: {error}"))
+                            }
+                        }
+                        deck.library.message = Some(message);
+                        if !ids.is_empty() {
+                            deck.refresh_split_browser(cx);
+                            deck.analyze_imported(AnalysisScope::imported(ids), cx);
+                        }
+                    }
+                    Err(error) => {
+                        deck.library.message = Some(format!("Audio import failed: {error}"))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -823,6 +950,9 @@ impl PreviewDeck {
                         }
                         if let Some(id) = change.active {
                             deck.library.source = TrackSource::Playlist(id);
+                        }
+                        if let Some(playlist) = playlist {
+                            deck.library.folder_columns.reveal(playlist);
                         }
                         deck.library.playlists = playlists;
                         deck.refresh_split_browser(cx);

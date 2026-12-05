@@ -302,18 +302,21 @@ impl PreviewDeck {
         target: i64,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        row.when(!self.library.busy && !self.performance.active, |row| {
-            row.drag_over::<TrackDrag>(move |style, drag, _, _| {
-                if drag.source != Some(target) {
-                    style.bg(rgb(SELECTED))
-                } else {
-                    style
-                }
-            })
-            .on_drop(cx.listener(move |deck, drag: &TrackDrag, _, cx| {
-                deck.copy_dragged_tracks(drag, target, cx);
-            }))
-        })
+        self.external_audio_drop_target(row, Some(target), cx).when(
+            !self.library.busy && !self.performance.active,
+            |row| {
+                row.drag_over::<TrackDrag>(move |style, drag, _, _| {
+                    if drag.source != Some(target) {
+                        style.bg(rgb(SELECTED))
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |deck, drag: &TrackDrag, _, cx| {
+                    deck.copy_dragged_tracks(drag, target, cx);
+                }))
+            },
+        )
     }
 
     pub(super) fn copy_dragged_tracks(

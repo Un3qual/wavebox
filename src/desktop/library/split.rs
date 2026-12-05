@@ -401,6 +401,9 @@ impl PreviewDeck {
             .when_some(target.filter(|_| !split.picker), |pane, target| {
                 self.playlist_track_drop_target(pane, target, cx)
             })
+            .when(!split.picker && split.source == Source::AllTracks, |pane| {
+                self.external_audio_drop_target(pane, None, cx)
+            })
             .when(!split.picker, |pane| {
                 pane.child(
                     div()
@@ -646,12 +649,10 @@ impl PreviewDeck {
                 deck.read_split_source(source, false, cx);
                 deck.library.split.focus.focus(window);
             }));
-        if let Source::Playlist(id) = source
-            && accepts_copy
-        {
-            self.playlist_track_drop_target(row, id, cx)
-        } else {
-            row
+        match source {
+            Source::Playlist(id) if accepts_copy => self.playlist_track_drop_target(row, id, cx),
+            Source::AllTracks => self.external_audio_drop_target(row, None, cx),
+            _ => row,
         }
     }
 

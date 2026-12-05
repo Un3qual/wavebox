@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -10,7 +10,7 @@ use std::{
 use beat_grid::neural::BeatModel;
 use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
 
-use crate::catalog::{AnalysisLocked, check_analysis_lock};
+use crate::catalog::{AnalysisLocked, catalog_metadata_rows, check_analysis_lock};
 use crate::{
     MusicalKey, TrackPreparation, catalog_playlist_tracks, catalog_track_preparation,
     detect_audio_key, save_detected_key,
@@ -24,23 +24,23 @@ enum Analysis {
     Key,
 }
 
-pub(super) struct AnalysisScope {
-    playlists: Vec<i64>,
-    imported: Option<HashSet<i64>>,
+pub(super) enum AnalysisScope {
+    Playlists(Vec<i64>),
+    Imported(Vec<i64>),
 }
 
 impl AnalysisScope {
     pub(super) fn playlists(ids: impl IntoIterator<Item = i64>) -> Self {
-        Self {
-            playlists: ids.into_iter().collect(),
-            imported: None,
-        }
+        Self::Playlists(ids.into_iter().collect())
     }
 
-    pub(super) fn appended(playlist: i64, tracks: impl IntoIterator<Item = i64>) -> Self {
-        Self {
-            playlists: vec![playlist],
-            imported: Some(tracks.into_iter().collect()),
+    pub(super) fn imported(tracks: Vec<i64>) -> Self {
+        Self::Imported(tracks)
+    }
+
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Playlists(ids) | Self::Imported(ids) => ids.is_empty(),
         }
     }
 }
@@ -60,33 +60,42 @@ fn prepare_work(
 ) -> crate::catalog::Result<PreparedWork> {
     let mut prepared = PreparedWork::default();
     let mut seen = HashSet::new();
-    for &playlist in &scope.playlists {
-        for track in catalog_playlist_tracks(path, playlist)? {
-            if scope
-                .imported
-                .as_ref()
-                .is_some_and(|tracks| !tracks.contains(&track.id))
-                || !seen.insert(track.id)
-            {
-                continue;
+    let mut accept = |track: crate::CatalogTrack| {
+        if !seen.insert(track.id) {
+            return;
+        }
+        if track.analysis_locked {
+            prepared.locked += 1;
+        } else if if keys {
+            track.key_code.is_some()
+        } else {
+            track.bpm.is_some()
+        } {
+            prepared.existing += 1;
+        } else if let Some(path) = track
+            .local_path
+            .map(PathBuf::from)
+            .filter(|path| path.is_file())
+        {
+            prepared.work.push((track.id, path));
+        } else {
+            prepared.unavailable += 1;
+        }
+    };
+    match scope {
+        AnalysisScope::Playlists(playlists) => {
+            for &playlist in playlists {
+                catalog_playlist_tracks(path, playlist)?
+                    .into_iter()
+                    .for_each(&mut accept);
             }
-            if track.analysis_locked {
-                prepared.locked += 1;
-            } else if if keys {
-                track.key_code.is_some()
-            } else {
-                track.bpm.is_some()
-            } {
-                prepared.existing += 1;
-            } else if let Some(path) = track
-                .local_path
-                .map(PathBuf::from)
-                .filter(|path| path.is_file())
-            {
-                prepared.work.push((track.id, path));
-            } else {
-                prepared.unavailable += 1;
-            }
+        }
+        AnalysisScope::Imported(ids) => {
+            let mut rows: HashMap<_, _> = catalog_metadata_rows(path, ids)?
+                .into_iter()
+                .map(|track| (track.id, track))
+                .collect();
+            ids.iter().filter_map(|id| rows.remove(id)).for_each(accept);
         }
     }
     Ok(prepared)
@@ -215,10 +224,7 @@ impl PreviewDeck {
 
     pub(super) fn analyze_imported(&mut self, scope: AnalysisScope, cx: &mut Context<Self>) {
         let (bpm, key) = self.preferences.analyze_on_import();
-        if !(bpm || key)
-            || scope.playlists.is_empty()
-            || scope.imported.as_ref().is_some_and(HashSet::is_empty)
-        {
+        if !(bpm || key) || scope.is_empty() {
             return;
         }
         let scope = Arc::new(scope);
@@ -397,6 +403,34 @@ mod tests {
     };
 
     #[test]
+    fn collection_folder_import_indexes_supported_audio_for_analysis_without_a_playlist()
+    -> crate::catalog::Result<()> {
+        let directory = tempfile::tempdir()?;
+        let catalog = directory.path().join("catalog.sqlite");
+        let folder = directory.path().join("drop");
+        std::fs::create_dir_all(folder.join("nested"))?;
+        let file = folder.join("nested/Track.wav");
+        let mut writer = hound::WavWriter::create(
+            &file,
+            hound::WavSpec {
+                channels: 1,
+                sample_rate: 44_100,
+                bits_per_sample: 16,
+                sample_format: hound::SampleFormat::Int,
+            },
+        )?;
+        writer.write_sample(1_i16)?;
+        writer.finalize()?;
+        std::fs::write(folder.join("ignore.txt"), "not audio")?;
+        let (ids, skipped) = crate::catalog::import_audio_sources(&catalog, &[folder])?;
+        assert_eq!((ids.len(), skipped), (1, 1));
+        assert!(crate::catalog_playlists(&catalog)?.is_empty());
+        let work = prepare_work(&catalog, &AnalysisScope::imported(ids.clone()), true)?;
+        assert_eq!(work.work, [(ids[0], file.canonicalize()?)]);
+        Ok(())
+    }
+
+    #[test]
     fn import_analysis_skips_existing_jobs_locks_and_preexisting_playlist_members()
     -> crate::catalog::Result<()> {
         let directory = tempfile::tempdir()?;
@@ -443,7 +477,7 @@ mod tests {
                 after: true,
             },
         )?;
-        let scope = AnalysisScope::appended(playlist, [new_id, locked_id, new_id]);
+        let scope = AnalysisScope::imported(vec![new_id, locked_id, new_id]);
         let bpm = prepare_work(&catalog, &scope, false)?;
         assert_eq!((bpm.work.len(), bpm.existing, bpm.locked), (0, 1, 1));
         let key = prepare_work(&catalog, &scope, true)?;

@@ -1428,6 +1428,7 @@ impl PreviewDeck {
                     .when(!self.performance.active, |toolbar| {
                         toolbar.child(self.track_inspector_toggle(cx))
                     })
+                    .child(self.my_tag_toggle(cx))
                     .child(
                         header_button("track-columns", "Columns")
                             .px_2()
@@ -1560,6 +1561,12 @@ impl PreviewDeck {
                         }))
                     }),
             )
+            .when(self.folder_columns_visible(), |table| {
+                table.child(self.render_folder_columns(cx))
+            })
+            .when(self.my_tags_visible(), |table| {
+                table.child(self.render_my_tags(cx))
+            })
             .when(self.filters.open, |table| {
                 table.child(self.track_filters(cx))
             })
@@ -1681,7 +1688,7 @@ impl PreviewDeck {
                 .min_h_0(),
             );
         }
-        table = table.child(rows);
+        table = table.child(self.primary_audio_drop_target(rows, cx));
         table
             .child(
                 self.track_list_footer(
