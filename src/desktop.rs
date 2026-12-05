@@ -1817,7 +1817,11 @@ impl Render for PreviewDeck {
                 }
             }))
             .on_action(cx.listener(|deck, _: &FocusSearch, window, cx| {
-                deck.search.read(cx).focus.focus(window)
+                if deck.preferences.open {
+                    deck.focus_preferences_search(window, cx);
+                } else {
+                    deck.search.read(cx).focus.focus(window);
+                }
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
                 if deck.search.read(cx).composing()
@@ -1932,6 +1936,10 @@ impl Render for PreviewDeck {
         .when(
             !self.performance.active && self.library.usb_adoption.is_some(),
             |workspace| workspace.child(self.usb_adoption_panel(cx)),
+        )
+        .when(
+            !self.performance.active && self.library.rekordbox_report.is_some(),
+            |workspace| workspace.child(self.rekordbox_migration_panel(cx)),
         )
         .when_some(self.library.message.clone(), |view, message| {
             view.child(

@@ -23,8 +23,9 @@ pub use catalog::{
     move_playlist_entry, rekordbox_playlist_paths, save_track_preparation,
 };
 pub use catalog::{
-    CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
-    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
+    CollectionImportReport, MissingMediaTrack, RekordboxMigrationAction, RekordboxMigrationItem,
+    RekordboxMigrationReport, RelinkReport, catalog_missing_media, import_rekordbox_collection,
+    import_rekordbox_database, relink_missing_media,
 };
 pub use catalog::{
     CueBank, CueBankEntry, CueBankPoint, catalog_cue_banks, create_cue_bank, save_cue_bank_slot,

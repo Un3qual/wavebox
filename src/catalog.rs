@@ -201,8 +201,9 @@ pub use duplicates::{
 };
 
 pub use migration::{
-    CollectionImportReport, MissingMediaTrack, RelinkReport, catalog_missing_media,
-    import_rekordbox_collection, import_rekordbox_database, relink_missing_media,
+    CollectionImportReport, MissingMediaTrack, RekordboxMigrationAction, RekordboxMigrationItem,
+    RekordboxMigrationReport, RelinkReport, catalog_missing_media, import_rekordbox_collection,
+    import_rekordbox_database, relink_missing_media,
 };
 pub use native::{
     LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,

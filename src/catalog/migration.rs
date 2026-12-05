@@ -32,6 +32,7 @@ pub(super) struct CollectionImport {
     pub playlists: Vec<CollectionPlaylist>,
     pub warnings: Vec<ImportWarning>,
     pub omitted_warnings: usize,
+    pub rekordbox: RekordboxMigrationReport,
 }
 
 #[derive(Debug)]
@@ -50,6 +51,53 @@ pub struct CollectionImportReport {
     /// Other source issues. Use `catalog_missing_media` for missing paths.
     pub warnings: Vec<ImportWarning>,
     pub omitted_warnings: usize,
+    pub rekordbox: RekordboxMigrationReport,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct RekordboxMigrationReport {
+    /// Smart playlists whose saved membership was imported as an ordinary playlist.
+    pub smart_playlists_snapshotted: usize,
+    /// Unsupported history folders, nested lists and history types from the source.
+    pub history_items_skipped: usize,
+    pub omitted_items: usize,
+    pub items: Vec<RekordboxMigrationItem>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct RekordboxMigrationItem {
+    pub action: RekordboxMigrationAction,
+    pub source_id: String,
+    pub path: Vec<String>,
+    /// Saved playlist entries retained or stored plays skipped, depending on action.
+    pub entries: usize,
+    /// Condition elements found in a readable native smart playlist rule document.
+    pub rule_count: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RekordboxMigrationAction {
+    SmartPlaylistSnapshot,
+    SkippedHistoryFolder,
+    SkippedNestedHistory,
+    SkippedHistoryType,
+}
+
+impl RekordboxMigrationReport {
+    pub(super) fn record(&mut self, item: RekordboxMigrationItem) {
+        match item.action {
+            RekordboxMigrationAction::SmartPlaylistSnapshot => {
+                self.smart_playlists_snapshotted += 1
+            }
+            _ => self.history_items_skipped += 1,
+        }
+        if self.items.len() < MAX_MIGRATION_WARNINGS {
+            self.items.push(item);
+        } else {
+            self.omitted_items += 1;
+        }
+    }
 }
 
 impl CatalogPlaylist {
@@ -133,6 +181,7 @@ pub(super) fn write_collection(
         missing,
         warnings: imported.warnings,
         omitted_warnings: imported.omitted_warnings,
+        rekordbox: imported.rekordbox,
     })
 }
 

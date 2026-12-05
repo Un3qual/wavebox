@@ -6,8 +6,8 @@ use rbox::{
     masterdb,
 };
 use wavebox::{
-    CueColor, MarkKind, catalog_playlist_tracks, catalog_playlists, catalog_track_preparation,
-    import_rekordbox_database,
+    CueColor, MarkKind, RekordboxMigrationAction, catalog_playlist_tracks, catalog_playlists,
+    catalog_track_preparation, import_rekordbox_database,
 };
 
 type Result = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -179,6 +179,62 @@ fn imports_flat_native_history_in_play_order_with_repeats() -> Result {
             .collect::<Vec<_>>(),
         [Some("Prepared"), Some("Missing"), Some("Prepared")]
     );
+    Ok(())
+}
+
+#[test]
+fn migration_reports_the_original_paths_and_dispositions_of_unsupported_items() -> Result {
+    use RekordboxMigrationAction::{
+        SkippedHistoryFolder, SkippedNestedHistory, SmartPlaylistSnapshot,
+    };
+
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("master.db");
+    create_database(&source, &directory.path().join("track.wav"))?;
+    let mut connection = masterdb::establish_connection(&source, &ConnectionOptions::default())?;
+    connection.batch_execute(r#"
+        ALTER TABLE djmdPlaylist ADD COLUMN SmartList TEXT;
+        INSERT INTO djmdPlaylist VALUES ('smart', 'Peak Time', 'nested', 4, 2, 0, '<NODE LogicalOperator="1"><CONDITION PropertyName="genre" Operator="1" ValueLeft="House"/><CONDITION PropertyName="bpm" Operator="3" ValueLeft="120"/></NODE>');
+        INSERT INTO djmdSongPlaylist VALUES ('s1', 'smart', '11', 1, 0), ('s2', 'smart', '11', 2, 0), ('s3', 'smart', 'missing', 3, 0);
+        CREATE TABLE djmdHistory (ID TEXT, Name TEXT, ParentID TEXT, Attribute INTEGER, Seq INTEGER, rb_local_deleted INTEGER);
+        CREATE TABLE djmdSongHistory (ID TEXT, HistoryID TEXT, ContentID TEXT, TrackNo INTEGER, rb_local_deleted INTEGER);
+        INSERT INTO djmdHistory VALUES ('weekend', 'Weekend', 'root', 1, 1, 0), ('nested-gig', 'Late Set', 'weekend', 0, 1, 0);
+        INSERT INTO djmdSongHistory VALUES ('h1', 'nested-gig', '11', 1, 0);
+    "#)?;
+    drop(connection);
+    let catalog = directory.path().join("catalog.sqlite");
+    let source_bytes = fs::read(&source)?;
+    let report = import_rekordbox_database(&source, &catalog)?.rekordbox;
+    assert_eq!(report.smart_playlists_snapshotted, 1);
+    assert_eq!(report.history_items_skipped, 2);
+    let smart = report
+        .items
+        .iter()
+        .find(|item| item.action == SmartPlaylistSnapshot)
+        .unwrap();
+    assert_eq!(smart.source_id, "smart");
+    assert_eq!(smart.path, ["Folder", "Nested", "Peak Time"]);
+    assert_eq!((smart.entries, smart.rule_count), (2, Some(2)));
+    let folder = report
+        .items
+        .iter()
+        .find(|item| item.action == SkippedHistoryFolder)
+        .unwrap();
+    assert_eq!(folder.path, ["Weekend"]);
+    let nested = report
+        .items
+        .iter()
+        .find(|item| item.action == SkippedNestedHistory)
+        .unwrap();
+    assert_eq!(nested.path, ["Weekend", "Late Set"]);
+    assert_eq!(nested.entries, 1);
+    let playlists = catalog_playlists(&catalog)?;
+    let snapshot = playlists
+        .iter()
+        .find(|playlist| playlist.path == smart.path)
+        .unwrap();
+    assert_eq!(catalog_playlist_tracks(&catalog, snapshot.id)?.len(), 2);
+    assert_eq!(fs::read(&source)?, source_bytes);
     Ok(())
 }
 

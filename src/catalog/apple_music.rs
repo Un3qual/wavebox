@@ -51,6 +51,7 @@ pub fn import_apple_music_xml(source: &Path, catalog: &Path) -> Result<AppleMusi
         playlists: Vec::new(),
         warnings: Vec::new(),
         omitted_warnings: 0,
+        rekordbox: Default::default(),
     };
     let track_nodes = root
         .get("Tracks")

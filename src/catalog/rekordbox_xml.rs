@@ -142,6 +142,7 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
         playlists: Vec::new(),
         warnings: Vec::new(),
         omitted_warnings: 0,
+        rekordbox: Default::default(),
     };
     for node in children(collection, "TRACK") {
         let id = node

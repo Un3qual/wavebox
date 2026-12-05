@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    MissingMediaTrack, catalog_missing_media, catalog_playlists, export_rekordbox_collection,
-    import_apple_music_xml, import_rekordbox_collection, import_rekordbox_database,
-    relink_missing_media,
+    MissingMediaTrack, RekordboxMigrationAction, catalog_missing_media, catalog_playlists,
+    export_rekordbox_collection, import_apple_music_xml, import_rekordbox_collection,
+    import_rekordbox_database, relink_missing_media,
 };
 
 use super::{PreviewDeck, prepare_catalog};
@@ -81,6 +81,7 @@ impl PreviewDeck {
         }
         self.library.busy = true;
         self.library.message = Some("Importing collection…".into());
+        self.library.rekordbox_report = None;
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
             let result = cx
@@ -150,6 +151,8 @@ impl PreviewDeck {
                         }
                         message.push_str(&skips);
                         deck.library.message = Some(message);
+                        deck.library.rekordbox_report =
+                            (!report.rekordbox.items.is_empty()).then_some(report.rekordbox);
                     }
                     Err(error) => {
                         deck.library.message = Some(format!("Collection import failed: {error}"))
@@ -160,6 +163,94 @@ impl PreviewDeck {
         })
         .detach();
         cx.notify();
+    }
+
+    pub(in crate::desktop) fn rekordbox_migration_panel(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div().when_some(self.library.rekordbox_report.as_ref(), |panel, report| {
+            panel
+                .flex_none()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .px_3()
+                .py_2()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_sm()
+                                .child("Rekordbox import details"),
+                        )
+                        .child(
+                            header_button("close-rekordbox-report", "Close")
+                                .h_6()
+                                .text_xs()
+                                .on_click(cx.listener(|deck, _, _, cx| {
+                                    deck.library.rekordbox_report = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "{} smart playlists saved as static · {} history items skipped",
+                    report.smart_playlists_snapshotted, report.history_items_skipped
+                )))
+                .child(
+                    div()
+                        .id("rekordbox-migration-items")
+                        .overflow_y_scroll()
+                        .max_h(px(114.0))
+                        .children(report.items.iter().map(|item| {
+                            use RekordboxMigrationAction::*;
+                            let outcome = match item.action {
+                                SmartPlaylistSnapshot => {
+                                    let rules = item.rule_count.map_or_else(
+                                        || "dynamic rules skipped".into(),
+                                        |rules| format!("{rules} rules skipped"),
+                                    );
+                                    format!("{} playlist entries kept · {rules}", item.entries)
+                                }
+                                SkippedHistoryFolder => "History folder skipped".into(),
+                                SkippedNestedHistory => format!(
+                                    "Nested history skipped · {} stored plays",
+                                    item.entries
+                                ),
+                                SkippedHistoryType => format!(
+                                    "Unsupported history type skipped · {} stored plays",
+                                    item.entries
+                                ),
+                            };
+                            div()
+                                .flex()
+                                .flex_col()
+                                .py_1()
+                                .text_xs()
+                                .child(div().child(item.path.join(" › ")))
+                                .child(
+                                    div().text_color(rgb(MUTED)).child(format!(
+                                        "{outcome} · Rekordbox ID {}",
+                                        item.source_id
+                                    )),
+                                )
+                        })),
+                )
+                .when(report.omitted_items > 0, |panel| {
+                    panel.child(div().text_xs().text_color(rgb(MUTED)).child(format!(
+                        "{} additional item details omitted",
+                        report.omitted_items
+                    )))
+                })
+        })
     }
 
     pub(super) fn choose_export_rekordbox_collection(&mut self, cx: &mut Context<Self>) {
