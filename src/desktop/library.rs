@@ -839,13 +839,15 @@ impl PreviewDeck {
                         super::icon_label(
                             "import-m3u-playlist",
                             super::Icon::Import,
-                            "Import M3U…",
+                            "Import Playlist File…",
                         )
                         .w_full()
                         .px_1()
                         .h_7()
                         .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| deck.choose_import_m3u(cx))),
+                        .on_click(
+                            cx.listener(|deck, _, _, cx| deck.choose_import_playlist_file(cx)),
+                        ),
                     ),
                 )
             })

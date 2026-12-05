@@ -43,7 +43,7 @@ pub use fixture::{
 
 pub use catalog::{
     M3uExportReport, M3uImportReport, M3uIssue, M3uIssueKind, export_m3u_playlist,
-    import_m3u_playlist,
+    import_m3u_playlist, import_pls_playlist,
 };
 pub use catalog::{MyTagEdit, TrackColor, TrackMetadataEdit, edit_catalog_metadata};
 pub use harmonic::{MusicalKey, detect_audio_key};

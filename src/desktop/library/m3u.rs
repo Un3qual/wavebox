@@ -2,12 +2,12 @@ use std::path::Path;
 
 use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
 
-use crate::{M3uIssueKind, export_m3u_playlist, import_m3u_playlist};
+use crate::{M3uIssueKind, export_m3u_playlist, import_m3u_playlist, import_pls_playlist};
 
 use super::{LINE, MUTED, PreviewDeck, local::Change, prepare_catalog};
 
 impl PreviewDeck {
-    pub(super) fn choose_import_m3u(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_import_playlist_file(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
@@ -20,7 +20,7 @@ impl PreviewDeck {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Import M3U playlist".into()),
+            prompt: Some("Choose an M3U, M3U8, or PLS playlist".into()),
         });
         cx.spawn(async move |view, cx| {
             let result: crate::catalog::Result<_> = match chooser.await {
@@ -29,7 +29,14 @@ impl PreviewDeck {
                         .background_executor()
                         .spawn(async move {
                             prepare_catalog(&catalog)?;
-                            import_m3u_playlist(&source, &catalog, &folder)
+                            if source
+                                .extension()
+                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pls"))
+                            {
+                                import_pls_playlist(&source, &catalog, &folder)
+                            } else {
+                                import_m3u_playlist(&source, &catalog, &folder)
+                            }
                         })
                         .await
                         .map(Some),

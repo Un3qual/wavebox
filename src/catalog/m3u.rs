@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
@@ -55,7 +55,7 @@ fn playlist_extension(path: &Path) -> Result<String> {
 }
 
 fn resolve_entry(value: &str, base: &Path) -> std::result::Result<PathBuf, M3uIssueKind> {
-    if value.contains('\0') {
+    if value.is_empty() || value.contains('\0') {
         return Err(M3uIssueKind::Unsupported);
     }
     if value.contains("://") {
@@ -86,6 +86,84 @@ pub fn import_m3u_playlist(
     folder: &[String],
 ) -> Result<M3uImportReport> {
     let extension = playlist_extension(source)?;
+    let text = read_playlist_text(source, extension == "m3u")?;
+    let entries = text
+        .split(['\r', '\n'])
+        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
+        .enumerate()
+        .map(|(index, line)| (index + 1, line));
+    import_local_entries(source, catalog, folder, entries)
+}
+
+/// Read numbered PLS file entries into a native playlist in index order.
+/// Relative paths are resolved beside the source PLS file. Stream URLs are reported.
+pub fn import_pls_playlist(
+    source: &Path,
+    catalog: &Path,
+    folder: &[String],
+) -> Result<M3uImportReport> {
+    if !source
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pls"))
+    {
+        return Err(invalid("Choose a .pls playlist file").into());
+    }
+    let text = read_playlist_text(source, true)?;
+    let mut lines = text.split(['\r', '\n']).filter(|line| {
+        let line = line.trim_start();
+        !line.is_empty() && !line.starts_with([';', '#'])
+    });
+    if !lines
+        .next()
+        .is_some_and(|line| line.trim().eq_ignore_ascii_case("[playlist]"))
+    {
+        return Err(invalid("The PLS file is missing its [playlist] header").into());
+    }
+    let mut files = BTreeMap::new();
+    for line in lines {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        if !key
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file"))
+        {
+            continue;
+        }
+        let number = key[4..]
+            .parse::<usize>()
+            .ok()
+            .filter(|number| *number != 0)
+            .ok_or_else(|| invalid(format!("Invalid PLS entry number in {key}")))?;
+        if files.insert(number, value).is_some() {
+            return Err(invalid(format!("Duplicate PLS entry File{number}")).into());
+        }
+    }
+    import_local_entries(source, catalog, folder, files)
+}
+
+fn read_playlist_text(source: &Path, allow_legacy: bool) -> Result<String> {
+    let mut bytes = fs::read(source)?;
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        bytes.drain(..3);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => Ok(text),
+        Err(error) if allow_legacy => Ok(encoding_rs::WINDOWS_1252
+            .decode_without_bom_handling(error.as_bytes())
+            .0
+            .into_owned()),
+        Err(_) => Err(invalid("M3U8 playlists must use UTF-8 encoding").into()),
+    }
+}
+
+fn import_local_entries<'a>(
+    source: &Path,
+    catalog: &Path,
+    folder: &[String],
+    entries: impl IntoIterator<Item = (usize, &'a str)>,
+) -> Result<M3uImportReport> {
     let name = source
         .file_stem()
         .and_then(|name| name.to_str())
@@ -94,27 +172,12 @@ pub fn import_m3u_playlist(
     let base = source
         .parent()
         .ok_or_else(|| invalid("The playlist file has no parent directory"))?;
-    let bytes = fs::read(&source)?;
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    let text = match std::str::from_utf8(bytes) {
-        Ok(text) => std::borrow::Cow::Borrowed(text),
-        Err(_) if extension == "m3u" => {
-            encoding_rs::WINDOWS_1252
-                .decode_without_bom_handling(bytes)
-                .0
-        }
-        Err(_) => return Err(invalid("M3U8 playlists must use UTF-8 encoding").into()),
-    };
 
     let mut cache = HashMap::new();
     let mut tracks = Vec::new();
     let mut order = Vec::new();
     let mut issues = Vec::new();
-    for (index, value) in text
-        .split(['\r', '\n'])
-        .filter(|line| !line.trim().is_empty() && !line.starts_with('#'))
-        .enumerate()
-    {
+    for (entry, value) in entries {
         let result = resolve_entry(value, base).and_then(|path| {
             *cache.entry(path.clone()).or_insert_with(|| {
                 let track = load_audio(path)?;
@@ -126,7 +189,7 @@ pub fn import_m3u_playlist(
         match result {
             Ok(index) => order.push(index),
             Err(kind) => issues.push(M3uIssue {
-                entry: index + 1,
+                entry,
                 location: value.to_owned(),
                 kind,
             }),

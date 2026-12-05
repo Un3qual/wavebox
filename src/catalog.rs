@@ -219,7 +219,7 @@ pub(crate) use native::save_setlist_playlist;
 pub use harmonic::save_detected_key;
 pub use m3u::{
     M3uExportReport, M3uImportReport, M3uIssue, M3uIssueKind, export_m3u_playlist,
-    import_m3u_playlist,
+    import_m3u_playlist, import_pls_playlist,
 };
 pub use metadata::{TrackMetadataEdit, edit_catalog_metadata};
 #[cfg(feature = "desktop")]

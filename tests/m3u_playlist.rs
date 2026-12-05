@@ -166,3 +166,42 @@ fn all_invalid_m3u_stays_unpublished_and_legacy_text_resolves() -> Result<()> {
     assert!(import_m3u_playlist(&invalid, &catalog, &[]).is_err());
     Ok(())
 }
+
+#[test]
+fn pls_import_orders_numbered_paths_and_reports_bad_entries_by_number() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let catalog = directory.path().join("catalog.sqlite");
+    let playlist = directory.path().join("Radio Mix.PLS");
+    audio(&directory.path().join("First.wav"))?;
+    audio(&directory.path().join("Second=Part.wav"))?;
+    let source = concat!(
+        "\u{feff}[Playlist]\r\nFile10=First.wav\r\nFile2=Second=Part.wav\r\n",
+        "File3=https://example.com/stream.mp3\r\nTitle2=Show name\r\n",
+        "FILE1=First.wav\r\nFile5=Missing.wav\r\nNumberOfEntries=5\r\nVersion=2\r\n",
+    );
+    fs::write(&playlist, source)?;
+    let report = wavebox::import_pls_playlist(&playlist, &catalog, &[])?;
+    assert_eq!(report.entries, 3);
+    let rows = catalog_playlist_tracks(&catalog, report.playlist_id.unwrap())?;
+    assert_eq!(rows[0].id, rows[2].id);
+    assert_eq!(rows[0].title.as_deref(), Some("First"));
+    assert_eq!(rows[1].title.as_deref(), Some("Second=Part"));
+    assert_eq!(
+        (report.issues[0].entry, report.issues[0].kind),
+        (3, M3uIssueKind::NonLocal)
+    );
+    assert_eq!(
+        (report.issues[1].entry, report.issues[1].kind),
+        (5, M3uIssueKind::Missing)
+    );
+    assert_eq!(fs::read_to_string(&playlist)?, source);
+
+    let broken = directory.path().join("Broken.pls");
+    fs::write(
+        &broken,
+        "[playlist]\nFile1=First.wav\nFile01=Second=Part.wav\n",
+    )?;
+    assert!(wavebox::import_pls_playlist(&broken, &catalog, &[]).is_err());
+    assert_eq!(catalog_playlists(&catalog)?.len(), 1);
+    Ok(())
+}
