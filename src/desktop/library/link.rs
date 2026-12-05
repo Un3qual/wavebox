@@ -62,7 +62,7 @@ impl PreviewDeck {
             .flex_col()
             .items_start()
             .child(
-                header_button("rx3-usb-check", "Check XDJ-RX3 USB connection")
+                header_button("rx3-usb-check", "Check RX3 USB connection")
                     .text_xs()
                     .px_1()
                     .on_click(cx.listener(|deck, _, _, cx| deck.check_rx3_usb(cx))),
