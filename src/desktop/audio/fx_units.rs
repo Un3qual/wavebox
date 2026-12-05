@@ -136,6 +136,7 @@ struct RackStage {
 pub(super) struct FxChain {
     manual: FxProcessor,
     stages: [RackStage; RACK_STAGES],
+    initialized: bool,
     filter: DeckFilter,
     rate: f64,
     ramp_frames: usize,
@@ -154,6 +155,7 @@ impl FxChain {
                 effects: FxProcessor::new(rate, channels),
                 active_frames: 0,
             }),
+            initialized: false,
             filter: DeckFilter::new(rate, channels, 0.0),
             rate: f64::from(rate),
             // Finish existing DSP mix ramps and allow the echo's 64-frame control update.
@@ -197,7 +199,8 @@ impl FxChain {
             } else {
                 stage.active_frames = stage.active_frames.saturating_sub(1);
             }
-            if stage.active_frames > 0 {
+            // Preload the dry mix on the first frame so a later enable ramps in.
+            if stage.active_frames > 0 || !self.initialized {
                 let preset = (depth > 0).then(|| {
                     FxPreset::new(
                         EffectKind::ALL[(bits >> 9) as usize],
@@ -210,6 +213,7 @@ impl FxChain {
                     .begin_frame(control, FxFrame::single(preset), phase, speed, None);
             }
         }
+        self.initialized = true;
         let manual = if releasing {
             FxFrame::single(None)
         } else {
@@ -376,6 +380,32 @@ mod tests {
         assert_eq!(&recorded[..2], &[0.75; 2]);
         assert_eq!(&recorded[2_202..2_204], &[0.5; 2]);
         assert_eq!(&recorded[4_404..4_406], &[0.0; 2]);
+    }
+
+    #[test]
+    fn first_live_rack_enable_ramps_from_the_running_dry_signal() {
+        let effects = EffectControl::default();
+        effects.set_preparation(None, Some(120.0));
+        let mut processor = FxChain::new(8_000, 2);
+        let render = |processor: &mut FxChain, frame| {
+            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            [processor.sample(0, 0.5), processor.sample(1, -0.5)]
+        };
+        assert_eq!(render(&mut processor, 0), [0.5, -0.5]);
+        effects.rack.set_presets([Some(FxPreset::new(
+            EffectKind::Echo,
+            EchoDivision::One,
+            100,
+        ))]);
+        for frame in 1..180 {
+            let now = render(&mut processor, frame);
+            if frame == 1 {
+                assert!(now[0] > 0.49 && now[1] < -0.49);
+            }
+            if frame == 179 {
+                assert_eq!(now, [0.0; 2]);
+            }
+        }
     }
 
     #[test]
