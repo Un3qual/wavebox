@@ -82,7 +82,7 @@ pub(in crate::desktop) enum EffectKind {
 }
 
 impl EffectKind {
-    const ALL: [Self; 6] = [
+    pub(super) const ALL: [Self; 6] = [
         Self::Echo,
         Self::Reverb,
         Self::PingPong,
@@ -150,10 +150,20 @@ const _: () = assert!(EffectKind::ALL.len() * PAD_BITS <= 64);
 pub(super) struct FxFrame {
     manual: Option<ActiveFx>,
     pads: u64,
-    rack: u64,
 }
 
 impl FxFrame {
+    pub fn single(preset: Option<FxPreset>) -> Self {
+        Self {
+            manual: preset.map(|preset| ActiveFx {
+                kind: preset.kind,
+                division: preset.division,
+                mix: f32::from(preset.depth) * 0.01,
+            }),
+            pads: 0,
+        }
+    }
+
     fn packed(presets: u64, kind: EffectKind) -> Option<ActiveFx> {
         let value = (presets >> (kind as usize * PAD_BITS)) & PAD_MASK;
         let depth = (value & PAD_DEPTH_MASK) as u8;
@@ -165,18 +175,12 @@ impl FxFrame {
     }
 
     pub fn effect(self, kind: EffectKind) -> Option<ActiveFx> {
-        Self::packed(self.pads, kind)
-            .or_else(|| Self::packed(self.rack, kind))
-            .or(self.manual.filter(|effect| effect.kind == kind))
+        Self::packed(self.pads, kind).or(self.manual.filter(|effect| effect.kind == kind))
     }
 
     pub fn delay(self) -> Option<ActiveFx> {
-        [self.pads, self.rack]
-            .into_iter()
-            .find_map(|presets| {
-                Self::packed(presets, EffectKind::Echo)
-                    .or_else(|| Self::packed(presets, EffectKind::PingPong))
-            })
+        Self::packed(self.pads, EffectKind::Echo)
+            .or_else(|| Self::packed(self.pads, EffectKind::PingPong))
             .or(self
                 .manual
                 .filter(|effect| matches!(effect.kind, EffectKind::Echo | EffectKind::PingPong)))
@@ -270,7 +274,6 @@ impl EffectControl {
                 mix,
             }),
             pads: self.pads.load(Ordering::Relaxed),
-            rack: self.rack.presets(),
         }
     }
 

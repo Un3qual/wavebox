@@ -172,6 +172,40 @@ pub(crate) fn assign(
     })
 }
 
+pub(crate) fn assign_empty(path: &Path, bank: usize, ids: &[i64]) -> Result<Vec<(usize, i64)>> {
+    let bank = bank_index(bank)?;
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    update_catalog(path, |connection| {
+        ensure_bank_table(connection)?;
+        let used = sql_query("SELECT pad AS id FROM sampler_bank_pads WHERE bank = ?")
+            .bind::<BigInt, _>(bank)
+            .load::<Id>(connection)?;
+        let mut available =
+            (0..PAD_COUNT).filter(|&pad| !used.iter().any(|row| row.id == pad as i64));
+        let mut assigned = Vec::new();
+        let mut slot = available.next();
+        for &id in ids {
+            let Some(pad) = slot else { break };
+            let track = super::duplicates::resolve_duplicate_id(connection, id)?;
+            let change = sql_query(
+                "INSERT INTO sampler_bank_pads (bank, pad, track_id)
+                 SELECT ?, ?, id FROM tracks WHERE id = ? AND local_path IS NOT NULL",
+            )
+            .bind::<BigInt, _>(bank)
+            .bind::<BigInt, _>(pad as i64)
+            .bind::<BigInt, _>(track)
+            .execute(connection)?;
+            if change > 0 {
+                assigned.push((pad, id));
+                slot = available.next();
+            }
+        }
+        Ok(assigned)
+    })
+}
+
 #[cfg(any(test, feature = "desktop"))]
 pub(crate) fn set_mode(path: &Path, bank: usize, pad: usize, mode: PlaybackMode) -> Result<()> {
     let bank = bank_index(bank)?;
@@ -451,6 +485,35 @@ mod tests {
 
     use super::*;
     use crate::catalog::sqlite::update_catalog;
+
+    #[test]
+    fn bulk_assignment_leaves_occupied_pads_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.sqlite");
+        crate::create_native_playlist(&path, "Samples").unwrap();
+        update_catalog(&path, |connection| {
+            connection.batch_execute(
+                "INSERT INTO tracks (id, source_id, external_key, location, local_path)
+                   SELECT 41, id, 'old', 'file:///old.wav', '/old.wav' FROM sources;
+                 INSERT INTO tracks (id, source_id, external_key, location, local_path)
+                   SELECT 42, id, 'first', 'file:///first.wav', '/first.wav' FROM sources;
+                 INSERT INTO tracks (id, source_id, external_key, location, local_path)
+                   SELECT 43, id, 'second', 'file:///second.wav', '/second.wav' FROM sources;",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assign(&path, 1, 1, Some(PadAssignment::one_shot(41))).unwrap();
+        assert_eq!(
+            assign_empty(&path, 1, &[42, 999, 43]).unwrap(),
+            [(0, 42), (2, 43)]
+        );
+        let pads = read(&path, 1).unwrap();
+        assert_eq!(
+            pads[..3],
+            [42, 41, 43].map(|id| Some(PadAssignment::one_shot(id)))
+        );
+    }
 
     #[test]
     fn legacy_sample_bank_keeps_existing_assignments_and_accepts_pad_sixteen() {

@@ -347,6 +347,16 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    pub(in crate::desktop) fn refresh_sampler_import(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            self.library.source,
+            TrackSource::AllTracks | TrackSource::Fixture
+        ) {
+            self.open_all_tracks(cx);
+        }
+        self.refresh_split_browser(cx);
+    }
+
     pub(super) fn open_all_tracks(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;

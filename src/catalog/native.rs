@@ -626,6 +626,25 @@ pub(crate) fn add_local_audio_with_ids(
     })
 }
 
+/// Index local audio with the same probe and deduplication as playlist import.
+#[cfg(feature = "desktop")]
+pub(crate) fn import_audio_sources(path: &Path, paths: &[PathBuf]) -> Result<(Vec<i64>, usize)> {
+    let mut skipped = 0;
+    let tracks = collect_tracks(paths, &mut skipped);
+    if tracks.is_empty() {
+        return Ok((Vec::new(), skipped));
+    }
+    let ids = write_catalog(path, |connection| {
+        let source = ensure_native_source(connection)?;
+        ensure_local_media_tables(connection)?;
+        tracks
+            .iter()
+            .map(|track| track.lookup_or_insert(connection, source))
+            .collect()
+    })?;
+    Ok((ids, skipped))
+}
+
 /// The track a caller saw at one playlist position. Repeated tracks have distinct positions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PlaylistEntrySelection {

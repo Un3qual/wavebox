@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     beat_effects::BeatEffects,
-    echo::{Echo, EchoDivision, EffectControl, EffectKind, EffectTempo, FxPreset, pack_presets},
+    echo::{Echo, EchoDivision, EffectControl, EffectKind, EffectTempo, FxFrame, FxPreset},
     filter::DeckFilter,
     reverb::Reverb,
 };
@@ -45,6 +45,11 @@ pub(in crate::desktop) struct ReleaseFx {
     pub beats: EchoDivision,
 }
 
+const RACK_STAGES: usize = 5;
+const STAGE_BITS: usize = 12;
+const STAGE_MASK: u64 = (1 << STAGE_BITS) - 1;
+const _: () = assert!(RACK_STAGES * STAGE_BITS <= 64);
+
 #[derive(Default)]
 pub(in crate::desktop) struct RackControl {
     presets: AtomicU64,
@@ -53,12 +58,17 @@ pub(in crate::desktop) struct RackControl {
 }
 
 impl RackControl {
-    pub fn set_presets(&self, presets: impl IntoIterator<Item = FxPreset>) {
-        self.presets.store(pack_presets(presets), Ordering::Relaxed);
-    }
-
-    pub(super) fn presets(&self) -> u64 {
-        self.presets.load(Ordering::Relaxed)
+    pub fn set_presets(&self, presets: impl IntoIterator<Item = Option<FxPreset>>) {
+        let mut packed = 0;
+        for (index, preset) in presets.into_iter().take(RACK_STAGES).enumerate() {
+            if let Some(preset) = preset {
+                let depth = u64::from(preset.depth.min(100));
+                let division = u64::from(preset.division as u8);
+                let kind = u64::from(preset.kind as u8);
+                packed |= (depth | division << 7 | kind << 9) << (index * STAGE_BITS);
+            }
+        }
+        self.presets.store(packed, Ordering::Relaxed);
     }
 
     pub fn set_release(&self, release: Option<ReleaseFx>) {
@@ -80,12 +90,55 @@ impl RackControl {
     }
 }
 
-pub(super) struct FxChain {
+struct FxProcessor {
     echo: Echo,
     beat: BeatEffects,
     reverb: Reverb,
+}
+
+impl FxProcessor {
+    fn new(rate: u32, channels: usize) -> Self {
+        Self {
+            echo: Echo::new(rate, channels),
+            beat: BeatEffects::new(rate, channels),
+            reverb: Reverb::new(rate, channels),
+        }
+    }
+
+    fn begin_frame(
+        &mut self,
+        control: &EffectControl,
+        frame: FxFrame,
+        phase: f64,
+        speed: f64,
+        echo_out: Option<EchoDivision>,
+    ) {
+        self.reverb
+            .begin_frame(frame.effect(EffectKind::Reverb).map_or(0.0, |fx| fx.mix()));
+        self.beat
+            .begin_frame(control, frame, phase, echo_out.is_some());
+        self.echo
+            .begin_frame(control, frame.delay(), phase, speed, echo_out);
+    }
+
+    fn sample(&mut self, channel: usize, sample: f32) -> f32 {
+        let sample = self.reverb.sample(channel, sample);
+        let sample = self.beat.sample(channel, sample);
+        self.echo.sample(channel, sample)
+    }
+}
+
+struct RackStage {
+    effects: FxProcessor,
+    active_frames: usize,
+}
+
+pub(super) struct FxChain {
+    manual: FxProcessor,
+    stages: [RackStage; RACK_STAGES],
     filter: DeckFilter,
     rate: f64,
+    ramp_frames: usize,
     fade: Option<EchoDivision>,
     fade_gain: f32,
     fade_step: f32,
@@ -96,11 +149,15 @@ pub(super) struct FxChain {
 impl FxChain {
     pub fn new(rate: u32, channels: usize) -> Self {
         Self {
-            echo: Echo::new(rate, channels),
-            beat: BeatEffects::new(rate, channels),
-            reverb: Reverb::new(rate, channels),
+            manual: FxProcessor::new(rate, channels),
+            stages: std::array::from_fn(|_| RackStage {
+                effects: FxProcessor::new(rate, channels),
+                active_frames: 0,
+            }),
             filter: DeckFilter::new(rate, channels, 0.0),
             rate: f64::from(rate),
+            // Finish existing DSP mix ramps and allow the echo's 64-frame control update.
+            ramp_frames: rate as usize / 50 + 64,
             fade: None,
             fade_gain: 1.0,
             fade_step: 0.0,
@@ -126,20 +183,40 @@ impl FxChain {
             .filter(|fx| fx.kind == ReleaseKind::Fade)
             .map(|fx| fx.beats);
         let releasing = echo_out.is_some() || fade.is_some();
-        let frame = control.frame();
-        let mix = (!releasing)
-            .then(|| frame.effect(EffectKind::Reverb))
-            .flatten();
-        self.reverb
-            .begin_frame(mix.map_or(0.0, |effect| effect.mix()));
-        self.beat.begin_frame(control, frame, phase, releasing);
-        self.echo.begin_frame(
-            control,
-            (!releasing).then(|| frame.delay()).flatten(),
-            phase,
-            speed,
-            echo_out,
-        );
+        let mut packed = if releasing {
+            0
+        } else {
+            rack.presets.load(Ordering::Relaxed)
+        };
+        for stage in &mut self.stages {
+            let bits = packed & STAGE_MASK;
+            packed >>= STAGE_BITS;
+            let depth = (bits & 0x7f) as u8;
+            if depth > 0 {
+                stage.active_frames = self.ramp_frames;
+            } else {
+                stage.active_frames = stage.active_frames.saturating_sub(1);
+            }
+            if stage.active_frames > 0 {
+                let preset = (depth > 0).then(|| {
+                    FxPreset::new(
+                        EffectKind::ALL[(bits >> 9) as usize],
+                        EchoDivision::ALL[((bits >> 7) & 3) as usize],
+                        depth,
+                    )
+                });
+                stage
+                    .effects
+                    .begin_frame(control, FxFrame::single(preset), phase, speed, None);
+            }
+        }
+        let manual = if releasing {
+            FxFrame::single(None)
+        } else {
+            control.frame()
+        };
+        self.manual
+            .begin_frame(control, manual, phase, speed, echo_out);
         self.filter
             .set_position(f32::from_bits(rack.sweep.load(Ordering::Relaxed)));
         self.filter.begin_frame();
@@ -161,14 +238,17 @@ impl FxChain {
     }
 
     pub fn echo_out_finished(&self) -> bool {
-        self.echo.echo_out_finished()
+        self.manual.echo.echo_out_finished()
     }
 
     pub fn sample(&mut self, channel: usize, sample: f32) -> f32 {
-        let sample = self.filter.sample(channel, f64::from(sample)) as f32;
-        let sample = self.reverb.sample(channel, sample);
-        let sample = self.beat.sample(channel, sample);
-        self.echo.sample(channel, sample) * self.fade_gain
+        let mut sample = self.filter.sample(channel, f64::from(sample)) as f32;
+        for stage in &mut self.stages {
+            if stage.active_frames > 0 {
+                sample = stage.effects.sample(channel, sample);
+            }
+        }
+        self.manual.sample(channel, sample) * self.fade_gain
     }
 }
 
@@ -299,21 +379,23 @@ mod tests {
     }
 
     #[test]
-    fn routed_units_compose_and_a_new_routing_leaves_the_old_target_dry() {
+    fn repeated_delays_in_the_rack_each_process_the_previous_stage() {
         let effects = EffectControl::default();
-        effects.rack.set_presets([
-            FxPreset::new(EffectKind::Trans, EchoDivision::Half, 80),
-            FxPreset::new(EffectKind::Echo, EchoDivision::One, 40),
-        ]);
-        let frame = effects.frame();
-        assert_eq!(
-            frame.effect(EffectKind::Trans).unwrap().division,
-            EchoDivision::Half
-        );
-        assert!((frame.delay().unwrap().mix() - 0.4).abs() < 0.0001);
+        effects.set_preparation(None, Some(120.0));
+        let delay = FxPreset::new(EffectKind::Echo, EchoDivision::Quarter, 50);
+        effects.rack.set_presets([Some(delay), Some(delay)]);
+        let mut processor = FxChain::new(8_000, 2);
+        processor.begin_frame(&effects, 0.0, 1.0, false);
+        assert_eq!(processor.sample(0, 0.5), 0.125);
+        assert_eq!(processor.sample(1, -0.5), -0.125);
         effects.rack.set_presets([]);
-        assert!(effects.frame().delay().is_none());
-        assert!(effects.frame().effect(EffectKind::Trans).is_none());
+        for frame in 1..200 {
+            processor.begin_frame(&effects, f64::from(frame), 1.0, false);
+            assert!(processor.sample(0, 0.5).is_finite());
+            assert!(processor.sample(1, -0.5).is_finite());
+        }
+        assert_eq!(processor.sample(0, 0.5), 0.5);
+        assert_eq!(processor.sample(1, -0.5), -0.5);
     }
 
     #[test]

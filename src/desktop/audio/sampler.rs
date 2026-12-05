@@ -121,6 +121,29 @@ pub(in crate::desktop) fn decode_with_censor(
     Ok(SamplesBuffer::new(channels, rate, samples))
 }
 
+pub(in crate::desktop) fn export_loop_wav(clip: SamplesBuffer, path: &Path) -> AudioResult<()> {
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    let spec = hound::WavSpec {
+        channels: clip.channels().get(),
+        sample_rate: clip.sample_rate().get(),
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::new(std::io::BufWriter::new(staged.as_file_mut()), spec)?;
+    for sample in clip {
+        let pcm = (finite(sample).clamp(-1.0, 1.0) * 32768.0).round() as i16;
+        writer.write_sample(pcm)?;
+    }
+    writer.finalize()?;
+    staged.as_file().sync_all()?;
+    staged.persist_noclobber(path)?;
+    Ok(())
+}
+
 fn bake_region(
     path: &Path,
     channels: ChannelCount,
@@ -448,6 +471,35 @@ mod tests {
             wav.write_sample(sample).unwrap();
         }
         wav.finalize().unwrap();
+    }
+
+    #[test]
+    fn exporting_a_captured_sample_writes_its_stereo_range_without_overwriting() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source.wav");
+        let destination = root.path().join("loop.wav");
+        stereo_wav(&source, [0.1, 0.2, 0.25, -0.25, 0.5, -0.5, 0.3, 0.4]);
+        let clip = decode_with_censor(
+            &source,
+            Some(SampleRegion {
+                start_us: 125,
+                end_us: 375,
+            }),
+            &[],
+        )
+        .unwrap();
+        export_loop_wav(clip.clone(), &destination).unwrap();
+        let mut exported = hound::WavReader::open(&destination).unwrap();
+        assert_eq!(exported.spec().channels, 2);
+        assert_eq!(exported.spec().sample_rate, 8_000);
+        assert_eq!(
+            exported
+                .samples::<i16>()
+                .collect::<hound::Result<Vec<_>>>()
+                .unwrap(),
+            [8192, -8192, 16384, -16384]
+        );
+        assert!(export_loop_wav(clip, &source).is_err());
     }
 
     #[test]

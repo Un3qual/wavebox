@@ -208,7 +208,7 @@ pub use migration::{
     import_rekordbox_database, relink_missing_media,
 };
 #[cfg(feature = "desktop")]
-pub(crate) use native::add_local_audio_with_ids;
+pub(crate) use native::{add_local_audio_with_ids, import_audio_sources};
 pub use native::{
     LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,
     append_catalog_tracks, catalog_native_folders, create_native_folder, create_native_playlist,

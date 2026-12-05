@@ -7,9 +7,10 @@ use crate::desktop::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL,
     audio::{EchoDivision, EffectKind, FxPreset, RackControl, ReleaseFx, ReleaseKind},
     header_button,
+    style::ControlHint,
 };
 
-use super::{Performance, Side};
+use super::{Performance, Side, sampler::TransitionSound};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -57,6 +58,8 @@ impl Target {
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Preset {
     effect: FxPreset,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    second: Option<FxPreset>,
     release: ReleaseFx,
 }
 
@@ -64,6 +67,7 @@ impl Preset {
     const fn new(kind: EffectKind, division: EchoDivision, depth: u8) -> Self {
         Self {
             effect: FxPreset::new(kind, division, depth),
+            second: None,
             release: ReleaseFx {
                 kind: ReleaseKind::Echo,
                 beats: EchoDivision::Half,
@@ -82,6 +86,8 @@ struct Unit {
 struct Settings {
     units: [Unit; 2],
     presets: [Preset; 3],
+    #[serde(default)]
+    transition: TransitionSettings,
 }
 
 impl Default for Settings {
@@ -105,6 +111,7 @@ impl Default for Settings {
                 },
             ],
             presets,
+            transition: TransitionSettings::default(),
         }
     }
 }
@@ -148,19 +155,26 @@ pub(super) struct Units {
 }
 
 impl Units {
-    fn effects_for(&self, target: Target) -> impl Iterator<Item = FxPreset> {
+    fn effects_for(&self, target: Target) -> impl Iterator<Item = Option<FxPreset>> {
         self.settings
             .units
             .into_iter()
             .zip(self.enabled)
-            .filter_map(move |(unit, enabled)| {
-                (enabled && unit.target == target).then_some(unit.preset.effect)
+            .flat_map(move |(unit, enabled)| {
+                if enabled && unit.target == target {
+                    [Some(unit.preset.effect), unit.preset.second]
+                } else {
+                    [None, None]
+                }
             })
-            .chain(self.transition.effect(target))
+            .chain(std::iter::once(
+                self.transition.effect(target, &self.settings.transition),
+            ))
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
 enum TransitionProgram {
     #[default]
     FilterRise,
@@ -185,13 +199,13 @@ impl TransitionProgram {
         }
     }
 
-    fn effect(self, amount: u8) -> FxPreset {
+    fn effect(self) -> FxPreset {
         let (kind, division, max_depth) = match self {
             Self::FilterRise => (EffectKind::Flanger, EchoDivision::One, 75),
             Self::DubSweep => (EffectKind::Echo, EchoDivision::Half, 65),
             Self::PulseCut => (EffectKind::Trans, EchoDivision::Quarter, 85),
         };
-        FxPreset::new(kind, division, (u16::from(amount) * max_depth / 100) as u8)
+        FxPreset::new(kind, division, max_depth)
     }
 
     fn sweep(self, amount: u8) -> f32 {
@@ -222,17 +236,44 @@ impl TransitionProgram {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+struct TransitionSettings {
+    program: TransitionProgram,
+    build: FxPreset,
+    release: ReleaseFx,
+    build_sound: Option<TransitionSound>,
+    drop_sound: Option<TransitionSound>,
+}
+
+impl Default for TransitionSettings {
+    fn default() -> Self {
+        let program = TransitionProgram::default();
+        Self {
+            program,
+            build: program.effect(),
+            release: program.release(),
+            build_sound: None,
+            drop_sound: None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Transition {
-    program: TransitionProgram,
     active: Option<Side>,
     amount: u8,
 }
 
 impl Transition {
-    fn effect(&self, target: Target) -> Option<FxPreset> {
-        (self.active.is_some() && self.active == target.deck() && self.amount > 0)
-            .then(|| self.program.effect(self.amount))
+    fn effect(&self, target: Target, settings: &TransitionSettings) -> Option<FxPreset> {
+        (self.active.is_some() && self.active == target.deck() && self.amount > 0).then(|| {
+            let depth =
+                (u16::from(self.amount) * u16::from(settings.build.depth.min(100)) / 100) as u8;
+            FxPreset {
+                depth,
+                ..settings.build
+            }
+        })
     }
 }
 
@@ -368,6 +409,9 @@ impl PreviewDeck {
             })
             .on_click(cx.listener(|deck, _, _, cx| {
                 deck.performance.fx_units.open = !deck.performance.fx_units.open;
+                if deck.performance.fx_units.open {
+                    deck.prime_transition_sounds(cx);
+                }
                 deck.update_fx_routing();
                 cx.notify();
             }))
@@ -403,11 +447,12 @@ impl PreviewDeck {
     }
 
     fn trigger_fx_transition(&mut self, cx: &mut Context<Self>) {
+        let settings = self.performance.fx_units.settings.transition;
         let transition = &mut self.performance.fx_units.transition;
         if let Some(side) = transition.active {
-            let program = transition.program;
             self.performance.cancel_fx_transition(Some(side));
-            self.release_fx_on(Target::ALL[side as usize], program.release(), cx);
+            self.release_fx_on(Target::ALL[side as usize], settings.release, cx);
+            self.play_transition_sound(1, settings.drop_sound, cx);
         } else {
             let side = self.performance.target;
             if self.performance.channels[side as usize]
@@ -416,6 +461,7 @@ impl PreviewDeck {
             {
                 transition.active = Some(side);
                 self.adjust_fx_build(25, cx);
+                self.play_transition_sound(0, settings.build_sound, cx);
             }
         }
     }
@@ -426,7 +472,13 @@ impl PreviewDeck {
             return;
         };
         transition.amount = (i16::from(transition.amount) + amount).clamp(0, 100) as u8;
-        let sweep = transition.program.sweep(transition.amount);
+        let sweep = self
+            .performance
+            .fx_units
+            .settings
+            .transition
+            .program
+            .sweep(transition.amount);
         if let Some(rack) = self.fx_target(Target::ALL[side as usize]) {
             rack.set_sweep(sweep);
         }
@@ -435,7 +487,9 @@ impl PreviewDeck {
     }
 
     fn render_fx_transition(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let transition = &self.performance.fx_units.transition;
+        let units = &self.performance.fx_units;
+        let transition = &units.transition;
+        let settings = units.settings.transition;
         let active = transition.active.is_some();
         let side = transition.active.unwrap_or(self.performance.target);
         let ready = self.performance.channels[side as usize]
@@ -453,14 +507,19 @@ impl PreviewDeck {
                     .child(format!("Transition · {}", side.deck())),
             )
             .child(
-                header_button("transition-program", transition.program.label())
+                header_button("transition-program", settings.program.label())
                     .h_5()
                     .px_1()
                     .text_xs()
                     .when(!active, |button| {
                         button.on_click(cx.listener(|deck, _, _, cx| {
-                            let program = &mut deck.performance.fx_units.transition.program;
-                            *program = program.next();
+                            deck.change_fx_settings(|settings| {
+                                let settings = &mut settings.transition;
+                                let program = settings.program.next();
+                                settings.program = program;
+                                settings.build = program.effect();
+                                settings.release = program.release();
+                            });
                             cx.notify();
                         }))
                     }),
@@ -479,6 +538,65 @@ impl PreviewDeck {
                     button.on_click(cx.listener(|deck, _, _, cx| deck.trigger_fx_transition(cx)))
                 }),
             )
+            .when(!active, |row| {
+                row.child(self.effect_editor(
+                    "transition-build-editor",
+                    settings.build,
+                    |settings| Some(&mut settings.transition.build),
+                    cx,
+                ))
+                .child(self.release_editor(
+                    settings.release,
+                    |settings| &mut settings.transition.release,
+                    cx,
+                ))
+                .children(
+                    [
+                        ("Build sound", settings.build_sound),
+                        ("Drop sound", settings.drop_sound),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(stage, (label, sound))| {
+                        let sampler = &self.performance.sampler;
+                        let title = sampler.transition_sound_label(sound);
+                        let next = sampler.next_transition_sound(sound);
+                        header_button(("transition-sound", stage), format!("{label} · {title}"))
+                            .h_5()
+                            .px_1()
+                            .text_xs()
+                            .max_w_48()
+                            .truncate()
+                            .tooltip(|_, cx| {
+                                cx.new(|_| {
+                                    ControlHint(
+                                        "Cycle through one-shots from the active sampler bank",
+                                    )
+                                })
+                                .into()
+                            })
+                            .when(
+                                self.output.route().is_external() || next == sound,
+                                |button| button.opacity(0.45),
+                            )
+                            .when(
+                                !self.output.route().is_external() && next != sound,
+                                |button| {
+                                    button.on_click(cx.listener(move |deck, _, _, cx| {
+                                        deck.change_fx_settings(|settings| {
+                                            if stage == 0 {
+                                                settings.transition.build_sound = next;
+                                            } else {
+                                                settings.transition.drop_sound = next;
+                                            }
+                                        });
+                                        cx.notify();
+                                    }))
+                                },
+                            )
+                    }),
+                )
+            })
             .when(active, |row| {
                 row.child(
                     header_button("transition-less", "−")
@@ -557,65 +675,60 @@ impl PreviewDeck {
                         }))
                     }),
             )
-            .child(
-                setting("fx-unit-kind", preset.effect.kind.label().into()).on_click(cx.listener(
-                    move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.units[index].preset.effect.kind = preset.effect.kind.next()
-                        });
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(self.effect_editor(
+                "fx-first-editor",
+                preset.effect,
+                move |settings| Some(&mut settings.units[index].preset.effect),
+                cx,
+            ))
+            .when_some(preset.second, |row, effect| {
+                row.child(div().text_color(rgb(MUTED)).child("→"))
+                    .child(self.effect_editor(
+                        "fx-second-editor",
+                        effect,
+                        move |settings| settings.units[index].preset.second.as_mut(),
+                        cx,
+                    ))
+                    .child(
+                        setting("fx-unit-reorder", "Swap effects".into()).on_click(cx.listener(
+                            move |deck, _, _, cx| {
+                                deck.change_fx_settings(|settings| {
+                                    let preset = &mut settings.units[index].preset;
+                                    if let Some(second) = &mut preset.second {
+                                        std::mem::swap(&mut preset.effect, second);
+                                    }
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    )
+            })
             .child(
                 setting(
-                    "fx-unit-beats",
-                    format!("{} beat", preset.effect.division.label()),
+                    "fx-unit-second",
+                    if preset.second.is_some() {
+                        "Remove effect"
+                    } else {
+                        "Add effect"
+                    }
+                    .into(),
                 )
                 .on_click(cx.listener(move |deck, _, _, cx| {
                     deck.change_fx_settings(|settings| {
-                        settings.units[index].preset.effect.division = preset.effect.division.next()
+                        let preset = &mut settings.units[index].preset;
+                        preset.second = preset
+                            .second
+                            .is_none()
+                            .then(|| FxPreset::new(EffectKind::Reverb, EchoDivision::One, 35));
                     });
                     cx.notify();
                 })),
             )
-            .child(
-                setting("fx-unit-depth", format!("{}%", preset.effect.depth)).on_click(
-                    cx.listener(move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.units[index].preset.effect.depth =
-                                if preset.effect.depth >= 100 {
-                                    10
-                                } else {
-                                    (preset.effect.depth + 10).min(100)
-                                };
-                        });
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                setting("fx-unit-release-kind", preset.release.kind.label().into()).on_click(
-                    cx.listener(move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.units[index].preset.release.kind = preset.release.kind.next()
-                        });
-                        cx.notify();
-                    }),
-                ),
-            )
-            .child(
-                setting(
-                    "fx-unit-release-beats",
-                    format!("{} beat tail", preset.release.beats.label()),
-                )
-                .on_click(cx.listener(move |deck, _, _, cx| {
-                    deck.change_fx_settings(|settings| {
-                        settings.units[index].preset.release.beats = preset.release.beats.next()
-                    });
-                    cx.notify();
-                })),
-            )
+            .child(self.release_editor(
+                preset.release,
+                move |settings| &mut settings.units[index].preset.release,
+                cx,
+            ))
             .child(
                 setting("fx-unit-release", "Release FX".into())
                     .when(!available, |button| button.opacity(0.45))
@@ -654,6 +767,86 @@ impl PreviewDeck {
                 )),
             )
     }
+    fn effect_editor(
+        &self,
+        editor: &'static str,
+        effect: FxPreset,
+        get: impl Fn(&mut Settings) -> Option<&mut FxPreset> + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let controls = [
+            ("fx-kind", effect.kind.label().into(), 0),
+            ("fx-beats", format!("{} beat", effect.division.label()), 1),
+            ("fx-depth", format!("{}%", effect.depth), 2),
+        ];
+        div()
+            .id(editor)
+            .flex()
+            .items_center()
+            .gap_1()
+            .children(controls.map(|(id, label, field)| {
+                header_button(id, label)
+                    .h_5()
+                    .px_1()
+                    .text_xs()
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        deck.change_fx_settings(move |settings| {
+                            let Some(effect) = get(settings) else { return };
+                            match field {
+                                0 => effect.kind = effect.kind.next(),
+                                1 => effect.division = effect.division.next(),
+                                _ => {
+                                    effect.depth = if effect.depth >= 100 {
+                                        10
+                                    } else {
+                                        (effect.depth + 10).min(100)
+                                    }
+                                }
+                            }
+                        });
+                        cx.notify();
+                    }))
+            }))
+    }
+
+    fn release_editor(
+        &self,
+        release: ReleaseFx,
+        get: impl Fn(&mut Settings) -> &mut ReleaseFx + Copy + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                header_button("fx-unit-release-kind", release.kind.label())
+                    .h_5()
+                    .px_1()
+                    .text_xs()
+                    .on_click(cx.listener(move |deck, _, _, cx| {
+                        deck.change_fx_settings(move |settings| {
+                            get(settings).kind = release.kind.next()
+                        });
+                        cx.notify();
+                    })),
+            )
+            .child(
+                header_button(
+                    "fx-unit-release-beats",
+                    format!("{} beat tail", release.beats.label()),
+                )
+                .h_5()
+                .px_1()
+                .text_xs()
+                .on_click(cx.listener(move |deck, _, _, cx| {
+                    deck.change_fx_settings(move |settings| {
+                        get(settings).beats = release.beats.next()
+                    });
+                    cx.notify();
+                })),
+            )
+    }
 }
 
 #[cfg(test)]
@@ -668,8 +861,40 @@ mod tests {
         let mut settings = Settings::default();
         settings.units[1].target = Target::Sampler;
         settings.presets[2].release.kind = ReleaseKind::Fade;
+        settings.presets[2].second = Some(FxPreset::new(EffectKind::Phaser, EchoDivision::Two, 90));
+        settings.transition.build = FxPreset::new(EffectKind::Trans, EchoDivision::One, 65);
+        settings.transition.release.kind = ReleaseKind::Fade;
+        settings.transition.build_sound = Some(TransitionSound { bank: 1, pad: 2 });
+        settings.transition.drop_sound = Some(TransitionSound { bank: 1, pad: 3 });
         settings.save(&path).unwrap();
         assert_eq!(Settings::load(&path).unwrap(), settings);
+    }
+
+    #[test]
+    fn legacy_settings_reopen_without_extra_stages_or_transition_sounds() {
+        let mut saved = serde_json::to_value(Settings::default()).unwrap();
+        saved.as_object_mut().unwrap().remove("transition");
+        let restored: Settings = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored, Settings::default());
+    }
+
+    #[test]
+    fn saved_extra_effect_is_routed_after_the_original_effect() {
+        let mut saved = serde_json::to_value(Settings::default()).unwrap();
+        saved["units"][0]["preset"]["second"] =
+            serde_json::to_value(FxPreset::new(EffectKind::PingPong, EchoDivision::One, 75))
+                .unwrap();
+        let mut units = Units {
+            settings: serde_json::from_value(saved).unwrap(),
+            ..Default::default()
+        };
+        units.enabled[0] = true;
+        let kinds: Vec<_> = units
+            .effects_for(Target::A)
+            .flatten()
+            .map(|fx| fx.kind)
+            .collect();
+        assert_eq!(kinds, [EffectKind::Echo, EffectKind::PingPong]);
     }
 
     #[test]
@@ -678,16 +903,24 @@ mod tests {
         let units = &mut performance.fx_units;
         units.enabled[0] = true;
         units.transition.active = Some(Side::A);
-        units.transition.program = TransitionProgram::PulseCut;
+        units.settings.transition.build = TransitionProgram::PulseCut.effect();
         units.transition.amount = 100;
         let effects: Vec<_> = units
             .effects_for(Target::A)
+            .flatten()
             .map(|preset| preset.kind)
             .collect();
         assert_eq!(effects, [EffectKind::Echo, EffectKind::Trans]);
-        assert_eq!(units.effects_for(Target::B).count(), 0);
+        assert_eq!(units.effects_for(Target::B).flatten().count(), 0);
         assert!(!performance.cancel_fx_transition(Some(Side::B)));
         assert!(performance.cancel_fx_transition(Some(Side::A)));
-        assert_eq!(performance.fx_units.effects_for(Target::A).count(), 1);
+        assert_eq!(
+            performance
+                .fx_units
+                .effects_for(Target::A)
+                .flatten()
+                .count(),
+            1
+        );
     }
 }
