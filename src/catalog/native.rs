@@ -343,13 +343,20 @@ pub(super) struct LocalTrack {
     tags: TrackTags,
 }
 
+pub(crate) fn has_audio_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "aac" | "aif" | "aifc" | "aiff" | "alac" | "flac" | "m4a" | "mp3" | "mp4" | "wav"
+            )
+        })
+}
+
 impl LocalTrack {
     pub(super) fn probe(path: PathBuf) -> Option<Self> {
-        let extension = path.extension()?.to_str()?.to_ascii_lowercase();
-        if !matches!(
-            extension.as_str(),
-            "aac" | "aif" | "aifc" | "aiff" | "alac" | "flac" | "m4a" | "mp3" | "mp4" | "wav"
-        ) {
+        if !has_audio_extension(&path) {
             return None;
         }
         let path = path.canonicalize().ok()?;

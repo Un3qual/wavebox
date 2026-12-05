@@ -1307,7 +1307,7 @@ impl PreviewDeck {
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.track_count();
-        let split = self.library.split.open();
+        let split = self.library.split.open() || self.local_files_visible();
         let smart = self
             .library
             .active_playlist()
@@ -1982,6 +1982,9 @@ impl Render for PreviewDeck {
                             .when(self.library.split.open(), |browser| {
                                 browser.child(self.render_split_browser(cx))
                             })
+                                .when(self.local_files_visible(), |browser| {
+                                    browser.child(self.render_local_files(cx))
+                                })
                     },
                 ),
         )

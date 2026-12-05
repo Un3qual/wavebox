@@ -2,6 +2,7 @@ mod analysis;
 mod backup;
 mod device;
 mod duplicates;
+mod files;
 mod link;
 mod local;
 mod m3u;
@@ -46,6 +47,7 @@ pub(super) struct Library {
     pub message: Option<String>,
     pub busy: bool,
     source: TrackSource,
+    files: files::FileBrowser,
     pub(super) related: Option<related::RelatedTracks>,
     restore_related_selection: Option<(TrackSource, TrackId)>,
     import: Option<ImportPicker>,
@@ -96,6 +98,7 @@ impl Library {
             message: None,
             busy: false,
             source: TrackSource::Fixture,
+            files: files::FileBrowser::default(),
             related: None,
             restore_related_selection: None,
             import: None,
@@ -579,7 +582,10 @@ impl PreviewDeck {
                             deck.table_focus.focus(window);
                         })),
                 )
-                .child(self.related_tracks_row(cx));
+                .child(self.related_tracks_row(cx))
+                .when(!self.performance.active, |sidebar| {
+                    sidebar.child(self.local_files_row(cx))
+                });
             let mut path_counts = HashMap::new();
             for playlist in &self.library.playlists {
                 *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
