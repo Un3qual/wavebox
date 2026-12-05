@@ -31,6 +31,9 @@ pub(super) fn translate(
 }
 
 fn translate_node(root: Node<'_, '_>, has_date: bool) -> Result<SmartPlaylistRules, String> {
+    if root.children().any(has_nonblank_text) {
+        return Err("Unexpected text in the rule document".into());
+    }
     let match_mode = match root.attribute("LogicalOperator") {
         Some("1") => SmartMatchMode::All,
         Some("2") => SmartMatchMode::Any,
@@ -53,7 +56,7 @@ fn translate_node(root: Node<'_, '_>, has_date: bool) -> Result<SmartPlaylistRul
         .enumerate()
         .map(|(index, node)| {
             translate_condition(node, has_date)
-                .map_err(|error| format!("Condition {}: {error}", index + 1))
+                .map_err(|error| format!("Condition {} · {error}", index + 1))
         })
         .collect::<Result<_, _>>()?;
     SmartPlaylistRules::from_conditions(match_mode, conditions).map_err(|error| error.to_string())
@@ -62,7 +65,11 @@ fn translate_node(root: Node<'_, '_>, has_date: bool) -> Result<SmartPlaylistRul
 fn translate_condition(node: Node<'_, '_>, has_date: bool) -> Result<SmartCondition, String> {
     use SmartField::*;
     use SmartOperator::*;
-    if !node.has_tag_name("CONDITION") || node.children().any(|child| child.is_element()) {
+    if !node.has_tag_name("CONDITION")
+        || node
+            .children()
+            .any(|child| child.is_element() || has_nonblank_text(child))
+    {
         return Err(format!(
             "Unsupported rule element {}",
             node.tag_name().name()
@@ -140,4 +147,8 @@ fn translate_condition(node: Node<'_, '_>, has_date: bool) -> Result<SmartCondit
         return Err(format!("Unexpected second value for {property}"));
     }
     Ok(condition)
+}
+
+fn has_nonblank_text(node: Node<'_, '_>) -> bool {
+    node.is_text() && node.text().is_some_and(|value| !value.trim().is_empty())
 }

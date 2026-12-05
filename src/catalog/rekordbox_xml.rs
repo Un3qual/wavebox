@@ -175,6 +175,7 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
             imported.rekordbox_metadata.insert(
                 id.to_owned(),
                 RekordboxTrackMetadata {
+                    source_has_date: date_added.is_some(),
                     date_added,
                     label,
                     play_count,

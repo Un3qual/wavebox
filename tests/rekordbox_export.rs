@@ -28,7 +28,7 @@ fn import_fixture(root: &Path, catalog: &Path) -> Result {
             .replace("@MEDIA@", url.path().trim_matches('/'))
             .replace(
                 "Name=\"Missing\"",
-                "Name=\"Missing\" AverageBpm=\"120,25\" Tonality=\"8A\"",
+                "Name=\"Missing\" AverageBpm=\"120,25\" Tonality=\"8A\" DateAdded=\"2024-02-29\" Label=\"A &amp; B Records\" PlayCount=\"7\"",
             ),
     )?;
     import_rekordbox_collection(&source, catalog)?;
@@ -196,6 +196,9 @@ fn exports_collection_tracks_effective_preparation_and_nested_order() -> Result 
         .unwrap();
     assert_eq!(missing.bpm, Some(120.25));
     assert_eq!(missing.key_code, Some(21));
+    assert_eq!(missing.date_added.as_deref(), Some("2024-02-29"));
+    assert_eq!(missing.label.as_deref(), Some("A & B Records"));
+    assert_eq!(missing.play_count, Some(7));
     assert!(
         catalog_track_preparation(&reimported, missing.id)?
             .grid

@@ -8,7 +8,8 @@ use rbox::{
 use wavebox::{
     CueColor, MarkKind, RekordboxMigrationAction, SmartCondition, SmartField, SmartMatchMode,
     SmartOperator, SmartPlaylistRules, catalog_playlist_tracks, catalog_playlists,
-    catalog_track_preparation, import_rekordbox_database, save_smart_playlist_rules,
+    catalog_track_preparation, import_rekordbox_collection, import_rekordbox_database,
+    save_smart_playlist_rules,
 };
 
 type Result = std::result::Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -223,6 +224,12 @@ fn migration_reports_the_original_paths_and_dispositions_of_unsupported_items() 
     assert_eq!(smart.source_id, "smart");
     assert_eq!(smart.path, ["Folder", "Nested", "Peak Time"]);
     assert_eq!((smart.entries, smart.rule_count), (2, Some(2)));
+    assert!(
+        smart
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("Condition 2") && reason.contains("counter"))
+    );
     let nested = report
         .items
         .iter()
@@ -285,10 +292,61 @@ fn native_smart_rules_use_hundredths_and_source_dates_and_keep_catalog_edits() -
         )],
     )?;
     save_smart_playlist_rules(&catalog, smart.id, &edited)?;
+    let unrelated = directory.path().join("unrelated.xml");
+    fs::write(
+        &unrelated,
+        r#"<DJ_PLAYLISTS><COLLECTION Entries="1">
+      <TRACK TrackID="1" Name="Missing" Location="file:///tmp/unrelated.wav"/>
+    </COLLECTION></DJ_PLAYLISTS>"#,
+    )?;
+    import_rekordbox_collection(&unrelated, &catalog)?;
     import_rekordbox_database(&source, &catalog)?;
     let after = catalog_playlist_tracks(&catalog, smart.id)?;
     assert_eq!(after.len(), 1);
     assert_eq!(after[0].title.as_deref(), Some("Missing"));
+    Ok(())
+}
+
+#[test]
+fn native_any_rules_match_each_supported_condition_and_refresh_to_saved_entries() -> Result {
+    let directory = tempfile::tempdir()?;
+    let source = directory.path().join("master.db");
+    create_database(&source, &directory.path().join("track.wav"))?;
+    let mut connection = masterdb::establish_connection(&source, &ConnectionOptions::default())?;
+    connection.batch_execute(r#"
+        ALTER TABLE djmdPlaylist ADD COLUMN SmartList TEXT;
+        INSERT INTO djmdPlaylist VALUES ('18', 'Either', 'root', 4, 4, 0,
+           '<NODE Id="18" LogicalOperator="2" AutomaticUpdate="0"><CONDITION PropertyName="name" Operator="10" ValueUnit="" ValueLeft="Miss" ValueRight=""/><CONDITION PropertyName="key" Operator="1" ValueUnit="" ValueLeft="Fm" ValueRight=""/></NODE>');
+        INSERT INTO djmdSongPlaylist VALUES ('snapshot', '18', '11', 1, 0);
+    "#)?;
+    drop(connection);
+    let catalog = directory.path().join("catalog.sqlite");
+    let report = import_rekordbox_database(&source, &catalog)?;
+    assert_eq!(report.rekordbox.smart_playlists_translated, 1);
+    let lists = catalog_playlists(&catalog)?;
+    let list = lists.iter().find(|list| list.path == ["Either"]).unwrap();
+    let rules = list.smart_rules.as_ref().unwrap();
+    assert_eq!(rules.match_mode, SmartMatchMode::Any);
+    assert_eq!(catalog_playlist_tracks(&catalog, list.id)?.len(), 2);
+
+    let mut connection = masterdb::establish_connection(&source, &ConnectionOptions::default())?;
+    connection
+        .batch_execute("UPDATE djmdPlaylist SET SmartList = 'invalid xml' WHERE ID = '18'")?;
+    drop(connection);
+    let report = import_rekordbox_database(&source, &catalog)?;
+    assert_eq!(report.rekordbox.smart_playlists_snapshotted, 1);
+    let lists = catalog_playlists(&catalog)?;
+    assert!(
+        lists
+            .iter()
+            .find(|playlist| playlist.id == list.id)
+            .unwrap()
+            .smart_rules
+            .is_none()
+    );
+    let rows = catalog_playlist_tracks(&catalog, list.id)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title.as_deref(), Some("Prepared"));
     Ok(())
 }
 

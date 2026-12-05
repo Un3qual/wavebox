@@ -8,7 +8,7 @@ use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection,
     connection::SimpleConnection,
     sql_query,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 use serde::Serialize;
 
@@ -45,6 +45,7 @@ pub(super) struct CollectionPlaylist {
 
 #[derive(Debug)]
 pub(super) struct RekordboxTrackMetadata {
+    pub source_has_date: bool,
     pub date_added: Option<String>,
     pub label: Option<String>,
     pub play_count: Option<i32>,
@@ -182,8 +183,7 @@ pub(super) fn write_collection(
         set_order(connection, collection_id, 0)?;
         let mut keys = HashMap::with_capacity(imported.tracks.len());
         let mut entries = Vec::with_capacity(imported.tracks.len());
-        let has_rb_metadata = !imported.rekordbox_metadata.is_empty();
-        if has_rb_metadata {
+        if !imported.rekordbox_metadata.is_empty() {
             connection.batch_execute(
                 "CREATE TABLE IF NOT EXISTS rekordbox_track_metadata (
                     track_id INTEGER PRIMARY KEY REFERENCES tracks(id) ON DELETE CASCADE,
@@ -191,17 +191,30 @@ pub(super) fn write_collection(
                 )",
             )?;
         }
+        if super::metadata::table_exists(connection, "rekordbox_track_metadata")? {
+            sql_query(
+                "DELETE FROM rekordbox_track_metadata WHERE track_id IN (
+                           SELECT id FROM tracks WHERE source_id = ?)",
+            )
+            .bind::<BigInt, _>(source_id)
+            .execute(connection)?;
+        }
         for (key, track) in &imported.tracks {
             let id = refresh_track(connection, source_id, key, track)?;
             if let Some(metadata) = imported.rekordbox_metadata.get(key) {
-                sql_query("INSERT INTO rekordbox_track_metadata (track_id, date_added, label, play_count)
-                           VALUES (?, ?, ?, ?) ON CONFLICT (track_id) DO UPDATE SET
-                           date_added = excluded.date_added, label = excluded.label, play_count = excluded.play_count")
-                    .bind::<BigInt, _>(id)
-                    .bind::<Nullable<Text>, _>(metadata.date_added.as_deref())
-                    .bind::<Nullable<Text>, _>(metadata.label.as_deref())
-                    .bind::<Nullable<Integer>, _>(metadata.play_count)
-                    .execute(connection)?;
+                sql_query(
+                    "INSERT INTO rekordbox_track_metadata (track_id, date_added, label, play_count)
+                     VALUES (?, CASE WHEN ? THEN ? ELSE (
+                         SELECT day FROM track_added_dates WHERE track_id = ?
+                     ) END, ?, ?)",
+                )
+                .bind::<BigInt, _>(id)
+                .bind::<Bool, _>(metadata.source_has_date)
+                .bind::<Nullable<Text>, _>(metadata.date_added.as_deref())
+                .bind::<BigInt, _>(id)
+                .bind::<Nullable<Text>, _>(metadata.label.as_deref())
+                .bind::<Nullable<Integer>, _>(metadata.play_count)
+                .execute(connection)?;
             }
             entries.push(id);
             keys.insert(key, id);

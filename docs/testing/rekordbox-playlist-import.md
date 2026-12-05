@@ -59,14 +59,24 @@ an outstanding database journal or WAL and opens a verified private
 copy. Reimport applies the same catalog refresh rules as XML.
 
 Supported fields include track titles, artists, albums, genre,
-comments, rating, color, BPM, key, cue and loop timing, cue colors,
-and nearby fixed analysis grids. A track can retain BPM without a grid.
-Regular playlists preserve their nested paths and entry order. Flat play
-histories become ordered playlists under **Rekordbox History**, including
-repeated plays. After a native import, **Rekordbox import details** lists
-smart playlists saved as static and skipped history folders and nested lists.
-Each row gives the source path and ID, plus the saved membership or skipped
-play count where applicable. The report counts readable rule conditions.
+comments, rating, color, BPM, key, label, Date Added, DJ play count, cue
+and loop timing, cue colors, and nearby fixed analysis grids. A track can
+retain BPM without a grid. Collection XML carries Label, DateAdded, and
+PlayCount through export and reimport.
+
+Playlists and history lists preserve nested paths, order, and repeated
+entries. Histories are grouped under **Rekordbox History**. The import
+report identifies unsupported or disconnected history items by source
+path and ID, with any stored play count.
+
+Native smart playlists with supported conditions become editable Wavebox
+smart playlists over the imported collection. Supported fields include
+title, artist, album, genre, comments, BPM, rating, key, palette color,
+and absolute Date Added. A rule using unavailable fields, values, or
+operators leaves a static playlist with the saved entries. **Rekordbox
+import details** identifies the affected condition and its source path.
+Reimport refreshes the editable rules unless they were edited in Wavebox.
+[AlphaTheta Intelligent Playlist guide](https://cdn.rekordbox.com/files/20261125175011/rekordbox7.3.0_manual_EN.pdf#page=58)
 
 The ZIP importer reads the root database and matching analysis files
 under `PIONEER/USBANLZ` or `share/PIONEER/USBANLZ`. Use **Missing**

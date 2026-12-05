@@ -222,10 +222,10 @@ pub(super) fn playlist_tracks_in(
     version: i64,
 ) -> Result<Vec<CatalogTrack>> {
     let rules = read_rules(connection, id)?;
-    let entries_id = if rules.is_some() {
+    let entries_id = if let Some(rules) = &rules {
         let Some(scope) = super::smart::imported_rules_scope(connection, id)? else {
             let mut tracks = catalog_tracks_in(connection, version)?;
-            let matcher = rules.as_ref().unwrap().matcher();
+            let matcher = rules.matcher();
             tracks.retain(|track| matcher.matches_catalog_track(track));
             return Ok(tracks);
         };

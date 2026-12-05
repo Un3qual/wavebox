@@ -270,6 +270,7 @@ fn read_snapshot(
             imported.rekordbox_metadata.insert(
                 id.clone(),
                 RekordboxTrackMetadata {
+                    source_has_date: has_date,
                     date_added,
                     label: row.label,
                     play_count: row.play_count.filter(|count| *count >= 0),
@@ -579,7 +580,7 @@ fn read_smart_rules(
                 imported,
                 &row.id,
                 "unsupported_smart_playlist_rules",
-                format!("{}: {reason}", path.join(" › ")),
+                format!("{} · {reason}", path.join(" › ")),
             );
             (SmartPlaylistSnapshot, Some(reason.clone()))
         }
@@ -756,7 +757,7 @@ fn skipped_history(
         imported,
         &row.id,
         "unsupported_history_shape",
-        format!("{}: {reason}", path.join(" › ")),
+        format!("{} · {reason}", path.join(" › ")),
     );
     imported.rekordbox.record(RekordboxMigrationItem {
         action,
