@@ -30,17 +30,25 @@ impl PreviewDeck {
             .map(|error| format!("Could not save crossfader settings: {error}"));
     }
 
-    pub(super) fn render_mixer(
+    pub(super) fn render_mixer(&self, pair: [Side; 2], cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_mixer_strips(&pair, pair, cx)
+    }
+
+    pub(super) fn render_mixer_strips(
         &self,
-        [left, right]: [Side; 2],
+        sides: &[Side],
+        pair: [Side; 2],
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> gpui::Div {
         let master = &self.performance.master;
         let external = self.output.route().is_external();
+        let multi = sides.len() > 2;
+        let (left, right) = sides.split_at(sides.len() / 2);
         div()
-            .w(relative(0.26))
-            .min_w(px(224.0))
-            .max_w(px(288.0))
+            .when(multi, |panel| panel.w_full())
+            .when(!multi, |panel| {
+                panel.w(relative(0.26)).min_w(px(224.0)).max_w(px(288.0))
+            })
             .flex_none()
             .flex()
             .flex_col()
@@ -56,7 +64,10 @@ impl PreviewDeck {
                 div()
                     .flex()
                     .gap_1()
-                    .child(self.render_mixer_channel(left, cx))
+                    .children(
+                        left.iter()
+                            .map(|&side| self.render_mixer_channel(side, multi, cx)),
+                    )
                     .when(!external, |mixer| {
                         mixer.child(
                             div()
@@ -70,7 +81,11 @@ impl PreviewDeck {
                                 .rounded_md()
                                 .pt_2()
                                 .child(div().text_xs().text_color(rgb(MUTED)).child("Master"))
-                                .child(div().h(px(116.0)).child(master.vertical()))
+                                .child(
+                                    div()
+                                        .h(px(if multi { 96.0 } else { 116.0 }))
+                                        .child(master.vertical()),
+                                )
                                 .child(
                                     div()
                                         .font_family("Menlo")
@@ -82,10 +97,14 @@ impl PreviewDeck {
                                 .child(master.clip_indicator()),
                         )
                     })
-                    .child(self.render_mixer_channel(right, cx)),
+                    .children(
+                        right
+                            .iter()
+                            .map(|&side| self.render_mixer_channel(side, multi, cx)),
+                    ),
             )
-            .child(self.render_effects([left, right], cx))
-            .child(self.render_gain_and_echo_out([left, right], cx))
+            .child(self.render_effects(pair, cx))
+            .child(self.render_gain_and_echo_out(pair, cx))
             .when(self.output.headphone_controls_visible(), |mixer| {
                 mixer.child(self.render_headphone_controls(cx))
             })
@@ -116,7 +135,7 @@ impl PreviewDeck {
                             )))
                             .child("B"),
                     )
-                    .child(self.render_crossfader_settings([left, right], cx))
+                    .child(self.render_crossfader_settings(sides, cx))
                     .when_some(self.performance.crossfader_error.clone(), |panel, error| {
                         panel.child(div().text_xs().text_color(rgb(WARNING)).child(error))
                     })
@@ -125,7 +144,7 @@ impl PreviewDeck {
 
     fn render_crossfader_settings(
         &self,
-        pair: [Side; 2],
+        sides: &[Side],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let curve = self.performance.crossfader_preferences.curve;
@@ -151,12 +170,13 @@ impl PreviewDeck {
                 cx.notify();
             }))
         };
+        let (left, right) = sides.split_at(sides.len() / 2);
         div()
             .flex()
             .items_center()
             .justify_between()
             .gap_1()
-            .child(assignment(pair[0]))
+            .children(left.iter().map(|&side| assignment(side)))
             .child(
                 header_button("crossfader-curve", curve.label())
                     .h_5()
@@ -177,7 +197,7 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             )
-            .child(assignment(pair[1]))
+            .children(right.iter().map(|&side| assignment(side)))
     }
 
     fn render_headphone_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -383,8 +403,14 @@ impl PreviewDeck {
             }))
     }
 
-    fn render_mixer_channel(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_mixer_channel(
+        &self,
+        side: Side,
+        multi: bool,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let channel = &self.performance.channels[side as usize];
+        let internal = !self.output.route().is_external();
         div()
             .id(("mixer-channel", side as usize))
             .flex_1()
@@ -392,6 +418,9 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .gap_0p5()
+            .when(multi, |strip| {
+                strip.px_2().border_r_1().border_color(rgb(LINE))
+            })
             .child(
                 div()
                     .flex()
@@ -447,6 +476,28 @@ impl PreviewDeck {
                             })),
                     ),
             )
+            .when(internal, |strip| {
+                strip.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .child("Trim")
+                        .child(div().flex_1().min_w_0().child(self.mixer_slider(
+                            Fader::Trim(side),
+                            0.5 + channel.trim_db / 24.0,
+                            cx,
+                        )))
+                        .child(
+                            div()
+                                .w(px(23.0))
+                                .text_right()
+                                .child(format!("{:+.0}", channel.trim_db)),
+                        ),
+                )
+            })
             .children(EqBand::ALL.into_iter().map(|band| {
                 let db = channel.transport.eq(band);
                 let value = 0.5 + if db < 0.0 { db / 48.0 } else { db / 12.0 };
@@ -504,7 +555,7 @@ impl PreviewDeck {
                                     channel.gain,
                                     cx,
                                 )))
-                                .child("Gain"),
+                                .child("Level"),
                         )
                     })
                     .child(

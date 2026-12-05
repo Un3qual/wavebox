@@ -1,6 +1,7 @@
 use gpui::{Bounds, Pixels, Point, Window, fill, point, px, rgb, size};
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum WaveAxis {
     #[default]
     Horizontal,
@@ -47,6 +48,14 @@ impl WaveArea {
             WaveAxis::Horizontal => self.bounds.size.height,
             WaveAxis::Vertical => self.bounds.size.width,
         }
+    }
+
+    pub fn band(self, index: usize, count: usize) -> Self {
+        let depth = self.cross_extent() / count as f32;
+        Self::new(
+            self.region(px(0.0), depth * index as f32, self.time_extent(), depth),
+            self.axis,
+        )
     }
 
     pub fn mark(self, fraction: f64) -> Pixels {

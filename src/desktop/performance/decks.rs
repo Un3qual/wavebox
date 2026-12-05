@@ -7,7 +7,8 @@ use super::{
     Performance, Side,
 };
 
-#[derive(Clone, Copy, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(super) enum DeckLayout {
     #[default]
     Two,
@@ -42,6 +43,10 @@ impl Performance {
     }
 
     pub(in crate::desktop) fn available_decks(&self) -> &'static [Side] {
+        self.layout.decks()
+    }
+
+    pub(super) fn mixer_decks(&self) -> &'static [Side] {
         self.layout.decks()
     }
 
@@ -132,6 +137,7 @@ impl PreviewDeck {
                             }
                         }
                         deck.performance.set_four_decks(!layout.four());
+                        deck.save_performance_workspace();
                         cx.notify();
                     })),
             )
@@ -161,6 +167,7 @@ impl PreviewDeck {
                             .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.performance.select_control_pair(pair);
+                                deck.save_performance_workspace();
                                 cx.notify();
                             }))
                     }),

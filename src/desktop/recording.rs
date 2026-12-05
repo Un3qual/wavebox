@@ -582,6 +582,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn recording_visible(&self) -> bool {
-        self.performance.active || self.recording.active.is_some()
+        (self.performance.active && self.performance.show_recording_panel())
+            || self.recording.active.is_some()
     }
 }

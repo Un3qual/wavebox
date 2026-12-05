@@ -17,6 +17,7 @@ mod pitch;
 mod rehearsal;
 mod sampler;
 mod sync;
+mod workspace_settings;
 
 #[cfg(any(target_os = "macos", test))]
 pub(super) use {beats::ManualLoopAction, marks::MemoryStep, pads::PadMode};
@@ -45,6 +46,7 @@ use super::{
     glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
+    wave_colors::WaveColors,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
     waveform::{WaveArea, WaveAxis},
 };
@@ -101,6 +103,7 @@ impl Side {
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Fader {
     Gain(Side),
+    Trim(Side),
     Tempo(Side),
     Eq(Side, EqBand),
     EffectMix,
@@ -131,10 +134,12 @@ struct Channel {
     cue: cue::Cue,
     fx: pad_fx::FxDeck,
     gain: f32,
+    trim_db: f32,
     tempo: f32,
     tempo_range: f32,
     vinyl: bool,
     wave_scale: f64,
+    wave_colors: WaveColors,
     selected_loop: usize,
     pad_mode: pads::PadMode,
     slice_hold: Option<pads::SlicerHold>,
@@ -170,10 +175,12 @@ impl Channel {
             cue: cue::Cue::default(),
             fx: pad_fx::FxDeck::default(),
             gain: 1.0,
+            trim_db: 0.0,
             tempo: 0.0,
             tempo_range: TEMPO_RANGE,
             vinyl: false,
             wave_scale: 1.0,
+            wave_colors: WaveColors::default(),
             selected_loop: 0,
             pad_mode: pads::PadMode::default(),
             slice_hold: None,
@@ -191,7 +198,8 @@ impl Channel {
             .as_ref()
             .filter(|_| enabled)
             .map_or(1.0, |loaded| loaded.audio.auto_gain());
-        self.transport.set_auto_gain(gain);
+        self.transport
+            .set_auto_gain(gain * 10.0_f32.powf(self.trim_db / 20.0));
     }
 
     fn allow_load(&mut self) -> bool {
@@ -213,6 +221,8 @@ pub(super) struct Performance {
     wave_axis: WaveAxis,
     browse_view: bool,
     all_deck_controls: bool,
+    workspace: workspace_settings::WorkspaceSettings,
+    workspace_error: Option<String>,
     crossfader: f32,
     crossfader_preferences: CrossfaderPreferences,
     crossfader_error: Option<String>,
@@ -246,6 +256,8 @@ impl Default for Performance {
             wave_axis: WaveAxis::default(),
             browse_view: false,
             all_deck_controls: false,
+            workspace: workspace_settings::WorkspaceSettings::default(),
+            workspace_error: None,
             crossfader: 0.5,
             crossfader_preferences: CrossfaderPreferences::default(),
             crossfader_error: None,
@@ -287,6 +299,16 @@ fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<TrackPreparation
 }
 
 impl Performance {
+    pub(in crate::desktop) fn wave_color_source(
+        &mut self,
+        side: Side,
+    ) -> Option<(&mut WaveColors, &PreviewAudio)> {
+        let channel = &mut self.channels[side as usize];
+        channel
+            .loaded
+            .as_ref()
+            .map(|loaded| (&mut channel.wave_colors, &loaded.audio))
+    }
     pub(super) fn headphone_controls(&self) -> Arc<HeadphoneMix> {
         self.headphones.clone()
     }
@@ -464,6 +486,7 @@ impl Performance {
         }
         let channel = &mut self.channels[side as usize];
         channel.transport.reset();
+        channel.wave_colors.reset_track();
         channel.cue = cue::Cue::default();
         channel.fx = pad_fx::FxDeck::default();
         channel.vinyl |= matches!(track.id, TrackId::Sample(_));
@@ -655,6 +678,12 @@ impl Performance {
         let value = value.clamp(0.0, 1.0);
         match fader {
             Fader::Gain(side) => self.channels[side as usize].gain = value,
+            Fader::Trim(side) => {
+                let channel = &mut self.channels[side as usize];
+                channel.trim_db = (value - 0.5) * 24.0;
+                channel.apply_auto_gain(self.auto_gain);
+                return;
+            }
             Fader::Crossfader => {
                 self.handoff_automix();
                 self.crossfader = value;
@@ -928,6 +957,7 @@ impl PreviewDeck {
         {
             self.recording.track_loaded(side as usize);
             self.clear_wave(WaveDeck::Performance(side));
+            self.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
             true
         } else {
             false
@@ -1268,6 +1298,7 @@ impl PreviewDeck {
                     deck.finish_wave();
                     deck.performance.cancel_interaction();
                     deck.performance.browse_view = !deck.performance.browse_view;
+                    deck.save_performance_workspace();
                     cx.notify();
                 })),
             )
@@ -1285,6 +1316,7 @@ impl PreviewDeck {
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             deck.finish_wave();
                             deck.performance.wave_axis = next_axis;
+                            deck.save_performance_workspace();
                             cx.notify();
                         })),
                 )
@@ -1296,7 +1328,7 @@ impl PreviewDeck {
                 performance.layout.four() && !performance.browse_view,
                 |row| {
                     row.child(
-                        header_button("performance-all-decks", "All deck controls")
+                        header_button("performance-all-decks", "Deck details")
                             .h_6()
                             .text_xs()
                             .when(performance.all_deck_controls, |button| {
@@ -1306,11 +1338,19 @@ impl PreviewDeck {
                                 deck.performance.cancel_interaction();
                                 deck.performance.all_deck_controls =
                                     !deck.performance.all_deck_controls;
+                                deck.save_performance_workspace();
                                 cx.notify();
                             })),
                     )
                 },
             )
+            .when(!performance.browse_view, |row| {
+                row.children(self.workspace_panel_buttons(cx))
+                    .child(self.wave_color_button(cx))
+            })
+            .when_some(performance.workspace_error.clone(), |row, error| {
+                row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
+            })
     }
 
     fn render_browse_decks(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1331,31 +1371,47 @@ impl PreviewDeck {
                         .flex_1()
                         .min_w_0()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap_1()
                         .child(
-                            header_button("target", side.label())
-                                .size(px(24.0))
-                                .px_0()
-                                .text_xs()
-                                .when(self.performance.target == side, |button| {
-                                    button.bg(rgb(SELECTED))
-                                })
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    deck.performance.select_deck(side);
-                                    cx.notify();
-                                })),
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    header_button("target", side.label())
+                                        .size(px(24.0))
+                                        .px_0()
+                                        .text_xs()
+                                        .when(self.performance.target == side, |button| {
+                                            button.bg(rgb(SELECTED))
+                                        })
+                                        .on_click(cx.listener(move |deck, _, _, cx| {
+                                            deck.performance.select_deck(side);
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(play_button("play", playing).on_click(cx.listener(
+                                    move |deck, _, _, cx| deck.toggle_performance(side, cx),
+                                )))
+                                .child(self.deck_cue_button(
+                                    side,
+                                    channel.loaded.is_some() && channel.load.is_none(),
+                                    cx,
+                                ))
+                                .child(
+                                    icon_button("load", Icon::Load, "Load selected track")
+                                        .w_7()
+                                        .on_click(cx.listener(move |deck, _, _, cx| {
+                                            deck.load_performance(side, cx)
+                                        })),
+                                )
+                                .child(self.instant_doubles_button(side, cx))
+                                .child(
+                                    div().min_w_0().truncate().text_xs().child(title.to_owned()),
+                                ),
                         )
-                        .child(play_button("play", playing).on_click(
-                            cx.listener(move |deck, _, _, cx| deck.toggle_performance(side, cx)),
-                        ))
-                        .child(self.deck_cue_button(
-                            side,
-                            channel.loaded.is_some() && channel.load.is_none(),
-                            cx,
-                        ))
-                        .child(self.instant_doubles_button(side, cx))
-                        .child(div().min_w_0().truncate().text_xs().child(title.to_owned()))
+                        .child(self.render_deck_overview(side, cx))
                 }),
         )
     }
@@ -1411,45 +1467,42 @@ impl PreviewDeck {
             .flex()
             .border_t_1()
             .border_color(rgb(LINE));
-        let controls = if all_controls {
+        let controls = if performance.layout.four() {
             controls
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_channel(Side::A, true, cx))
-                        .child(self.render_channel(Side::C, true, cx)),
-                )
-                .child(self.render_mixer([left, right], cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(self.render_channel(Side::B, true, cx))
-                        .child(self.render_channel(Side::D, true, cx)),
-                )
+                .flex_col()
+                .child(self.render_browse_decks(cx))
+                .when(performance.workspace.mixer, |panel| {
+                    panel.child(self.render_mixer_strips(
+                        performance.mixer_decks(),
+                        [left, right],
+                        cx,
+                    ))
+                })
+                .when(all_controls, |panel| {
+                    panel.child(
+                        div()
+                            .id("deck-detail-scroll")
+                            .overflow_y_scroll()
+                            .max_h((viewport_height - px(645.0)).max(px(102.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_none()
+                                    .child(self.render_channel(left, true, cx))
+                                    .child(self.render_channel(right, true, cx)),
+                            ),
+                    )
+                })
         } else {
             controls
                 .child(self.render_channel(left, compact, cx))
-                .child(self.render_mixer([left, right], cx))
+                .when(performance.workspace.mixer, |panel| {
+                    panel.child(self.render_mixer([left, right], cx))
+                })
                 .child(self.render_channel(right, compact, cx))
         };
-        let controls = div()
-            .id("all-deck-controls")
-            .when(all_controls, |viewport| {
-                viewport
-                    .flex()
-                    .flex_col()
-                    .overflow_y_scroll()
-                    .max_h((viewport_height - px(415.0)).max(px(134.0)))
-            })
-            .child(controls);
         let panel = panel
-            .child(lanes)
+            .when(performance.workspace.waveforms, |panel| panel.child(lanes))
             .child(controls)
             .when(!self.output.route().is_external(), |panel| {
                 panel.child(self.render_automix_status())
@@ -1473,6 +1526,66 @@ impl PreviewDeck {
                     .child(error),
             )
         })
+    }
+
+    fn render_deck_overview(&self, side: Side, cx: &mut Context<Self>) -> gpui::Div {
+        let bar = div()
+            .h_4()
+            .w_full()
+            .rounded_sm()
+            .bg(rgb(WELL))
+            .overflow_hidden();
+        let channel = &self.performance.channels[side as usize];
+        let Some(loaded) = &channel.loaded else {
+            return bar;
+        };
+        let waveform = loaded.audio.waveform.clone();
+        let duration = loaded.audio.duration_at(loaded.audio.frames).as_micros();
+        let position = channel.transport.frame() as f64 / loaded.audio.frames as f64;
+        let preparation = loaded.preparation.clone();
+        let appearance = channel
+            .wave_colors
+            .appearance(self.performance.wave_color_mode());
+        let range = crate::desktop::waveform::WaveRange::default();
+        let entity = cx.weak_entity();
+        bar.cursor_pointer().child(
+            canvas(
+                |_, _, _| (),
+                move |bounds, _, window, _| {
+                    let area = WaveArea::from(bounds);
+                    if bounds.size.width <= px(0.0) {
+                        return;
+                    }
+                    appearance.paint(
+                        window,
+                        area,
+                        &waveform,
+                        range,
+                        position as f32,
+                        (ACCENT, MUTED),
+                    );
+                    if let Some(preparation) = &preparation {
+                        paint_marks(area, &preparation.marks, duration, range, None, window);
+                    }
+                    window.paint_quad(fill(
+                        area.region(area.mark(position), px(0.0), px(1.0), area.cross_extent()),
+                        rgb(ACCENT),
+                    ));
+                    let entity = entity.clone();
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Bubble
+                            && event.button == MouseButton::Left
+                            && bounds.contains(&event.position)
+                        {
+                            let fraction = (event.position.x - bounds.left()) / bounds.size.width;
+                            let _ = entity
+                                .update(cx, |deck, cx| deck.seek_performance(side, fraction, cx));
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
     }
 
     fn render_wave_lane(
@@ -1529,6 +1642,9 @@ impl PreviewDeck {
                 WaveMotion::Scrub
             };
             let peaks = audio.waveform.clone();
+            let appearance = channel
+                .wave_colors
+                .appearance(self.performance.wave_color_mode());
             let preparation = loaded.preparation.clone();
             let cue_point = channel.cue.point as f64 / audio.frames as f64;
             let active_loop = channel.transport.loop_frames().map(|range| {
@@ -1561,7 +1677,15 @@ impl PreviewDeck {
                                         (prep.grid.as_slice(), prep.marks.as_slice())
                                     });
                                 let area = WaveArea::new(bounds, axis);
-                                paint_timeline(window, area, timeline, &peaks, grid, color);
+                                paint_timeline(
+                                    window,
+                                    area,
+                                    timeline,
+                                    &peaks,
+                                    grid,
+                                    color,
+                                    &appearance,
+                                );
                                 if let Some(preparation) = &preparation {
                                     paint_censor_regions(
                                         area,
@@ -1753,6 +1877,10 @@ impl PreviewDeck {
 
         panel
             .child(title)
+            .when(
+                !self.performance.layout.four() || self.performance.dual_player_active(),
+                |panel| panel.child(self.render_deck_overview(side, cx)),
+            )
             .child(
                 div()
                     .flex()
@@ -1997,7 +2125,7 @@ impl PreviewDeck {
     fn mixer_slider(&self, fader: Fader, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
-        let eq = matches!(fader, Fader::Eq(_, _));
+        let eq = matches!(fader, Fader::Eq(_, _) | Fader::Trim(_));
         let compact = eq
             || matches!(
                 fader,
@@ -2095,6 +2223,18 @@ impl PreviewDeck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixer_channels_follow_the_active_deck_count() {
+        let mut performance = Performance::default();
+        assert_eq!(performance.mixer_decks(), &[Side::A, Side::B]);
+        performance.set_four_decks(true);
+        performance.select_deck(Side::D);
+        assert_eq!(
+            performance.mixer_decks(),
+            &[Side::A, Side::B, Side::C, Side::D]
+        );
+    }
 
     #[cfg(target_os = "macos")]
     #[test]

@@ -3,15 +3,16 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
-use gpui::{Bounds, Context, IntoElement, Pixels, Window, fill, point, prelude::*, px, rgb, size};
+use gpui::{Context, IntoElement, Window, fill, prelude::*, px, rgb};
 
 use super::{
-    ACCENT, LINE, PreviewDeck, WaveRange, Waveform, header_button, paint_columns,
-    style::ControlHint,
+    LINE, PreviewDeck, WaveRange, Waveform, header_button, paint_columns, style::ControlHint,
+    wave_pointer::WaveDeck, waveform::WaveArea,
 };
 
-#[derive(Clone, Copy, Default)]
-enum Mode {
+#[derive(Clone, Copy, Default, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Mode {
     #[default]
     White,
     Blue,
@@ -29,7 +30,7 @@ impl Mode {
         }
     }
 
-    fn label(self) -> &'static str {
+    pub(super) fn label(self) -> &'static str {
         match self {
             Self::White => "White wave",
             Self::Blue => "Blue wave",
@@ -45,7 +46,6 @@ impl Mode {
 
 #[derive(Default)]
 pub(super) struct WaveColors {
-    mode: Mode,
     spectrum: Option<Arc<SpectralWave>>,
     pending: Option<Arc<AtomicBool>>,
 }
@@ -58,9 +58,9 @@ impl WaveColors {
         }
     }
 
-    pub fn appearance(&self) -> Appearance {
+    pub fn appearance(&self, mode: Mode) -> Appearance {
         Appearance {
-            mode: self.mode,
+            mode,
             spectrum: self.spectrum.clone(),
         }
     }
@@ -81,27 +81,24 @@ impl Appearance {
     pub fn paint(
         &self,
         window: &mut Window,
-        bounds: Bounds<Pixels>,
+        area: WaveArea,
         waveform: &Waveform,
         range: WaveRange,
         played: f32,
+        monochrome: (u32, u32),
     ) {
         let overview = range.span == 1.0;
         if let (Mode::ThreeBand, Some(spectrum)) = (self.mode, &self.spectrum) {
-            let lane_height = bounds.size.height / 3.0;
             for (index, (band, color)) in spectrum
                 .0
                 .iter()
                 .zip([0xf1836e, 0x79cf9f, 0x70afff])
                 .enumerate()
             {
-                let lane = Bounds::new(
-                    point(bounds.left(), bounds.top() + lane_height * index as f32),
-                    size(bounds.size.width, lane_height),
-                );
+                let lane = area.band(index, 3);
                 if index != 0 {
                     window.paint_quad(fill(
-                        Bounds::new(lane.origin, size(lane.size.width, px(1.0))),
+                        lane.region(px(0.0), px(0.0), lane.time_extent(), px(1.0)),
                         rgb(LINE),
                     ));
                 }
@@ -112,15 +109,17 @@ impl Appearance {
             return;
         }
         window.paint_quad(fill(
-            Bounds::new(
-                point(bounds.left(), bounds.center().y),
-                size(bounds.size.width, px(1.0)),
+            area.region(
+                px(0.0),
+                area.cross_extent() / 2.0,
+                area.time_extent(),
+                px(1.0),
             ),
             rgb(LINE),
         ));
         let spectral_bin =
-            range.span / f64::from((f32::from(bounds.size.width) / 3.0).ceil().max(1.0));
-        paint_columns(window, bounds, waveform, range, overview, |fraction| {
+            range.span / f64::from((f32::from(area.time_extent()) / 3.0).ceil().max(1.0));
+        paint_columns(window, area, waveform, range, overview, |fraction| {
             let inside = fraction < played;
             match (self.mode, &self.spectrum) {
                 (Mode::Blue, _) => {
@@ -136,9 +135,9 @@ impl Appearance {
                 }
                 _ => {
                     if inside {
-                        ACCENT
+                        monochrome.0
                     } else {
-                        0x858589
+                        monochrome.1
                     }
                 }
             }
@@ -207,14 +206,27 @@ impl SpectralWave {
 
 impl PreviewDeck {
     pub(super) fn prepare_wave_colors(&mut self, cx: &mut Context<Self>) {
-        let colors = &mut self.wave_colors;
-        if !colors.mode.spectral() || colors.spectrum.is_some() || colors.pending.is_some() {
+        self.prepare_wave_colors_for(WaveDeck::Preview, cx);
+    }
+
+    pub(super) fn prepare_wave_colors_for(&mut self, deck: WaveDeck, cx: &mut Context<Self>) {
+        if !self.performance.wave_color_mode().spectral() {
             return;
         }
-        let Some(loaded) = &self.loaded else {
+        let source = match deck {
+            WaveDeck::Preview => self
+                .loaded
+                .as_ref()
+                .map(|loaded| (&mut self.wave_colors, &loaded.audio)),
+            WaveDeck::Performance(side) => self.performance.wave_color_source(side),
+        };
+        let Some((colors, audio)) = source else {
             return;
         };
-        let (samples, channels, rate) = loaded.audio.waveform_input();
+        if colors.spectrum.is_some() || colors.pending.is_some() {
+            return;
+        }
+        let (samples, channels, rate) = audio.waveform_input();
         let cancel = Arc::new(AtomicBool::new(false));
         colors.pending = Some(cancel.clone());
         cx.spawn(async move |view, cx| {
@@ -223,15 +235,23 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move { SpectralWave::analyze(&samples, channels, rate, &work) })
                 .await;
-            let _ = view.update(cx, |deck, cx| {
-                if deck
-                    .wave_colors
+            let _ = view.update(cx, |view, cx| {
+                let colors = match deck {
+                    WaveDeck::Preview => &mut view.wave_colors,
+                    WaveDeck::Performance(side) => {
+                        let Some((colors, _)) = view.performance.wave_color_source(side) else {
+                            return;
+                        };
+                        colors
+                    }
+                };
+                if colors
                     .pending
                     .as_ref()
                     .is_some_and(|pending| Arc::ptr_eq(pending, &cancel))
                 {
-                    deck.wave_colors.pending = None;
-                    deck.wave_colors.spectrum = spectrum.map(Arc::new);
+                    colors.pending = None;
+                    colors.spectrum = spectrum.map(Arc::new);
                     cx.notify();
                 }
             });
@@ -240,19 +260,21 @@ impl PreviewDeck {
     }
 
     pub(super) fn wave_color_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = &self.wave_colors;
-        header_button("preparation-wave-color", colors.mode.label())
+        let mode = self.performance.wave_color_mode();
+        header_button("wave-color", mode.label())
             .w(px(98.0))
             .px_1()
             .text_xs()
-            .when(
-                colors.mode.spectral() && colors.pending.is_some(),
-                |button| button.opacity(0.7),
-            )
+            .when(self.wave_colors.pending.is_some(), |button| {
+                button.opacity(0.7)
+            })
             .tooltip(|_, cx| cx.new(|_| ControlHint("Change waveform colors")).into())
-            .on_click(cx.listener(|deck, _, _, cx| {
-                deck.wave_colors.mode = deck.wave_colors.mode.next();
+            .on_click(cx.listener(move |deck, _, _, cx| {
+                deck.set_wave_color_mode(mode.next());
                 deck.prepare_wave_colors(cx);
+                for side in crate::desktop::performance::Side::ALL {
+                    deck.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
+                }
                 cx.notify();
             }))
     }

@@ -10,6 +10,7 @@ mod metadata;
 #[cfg(any(target_os = "macos", test))]
 mod midi;
 mod performance;
+mod preferences;
 mod preparation;
 mod recording;
 mod smart_rules;
@@ -612,6 +613,7 @@ impl PreviewDeck {
             deck.restore_performance_pad_orders();
             deck.restore_pad_fx();
             deck.restore_crossfader_settings();
+            deck.restore_performance_workspace();
             match crate::catalog::catalog_native_folders(&deck.library.path) {
                 Ok(folders) => deck.library.organizer.folders = folders,
                 Err(error) => {
@@ -958,7 +960,9 @@ impl PreviewDeck {
         let waveform = loaded.audio.waveform.clone();
         let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
         let preparation = loaded.preparation.clone();
-        let appearance = self.wave_colors.appearance();
+        let appearance = self
+            .wave_colors
+            .appearance(self.performance.wave_color_mode());
         div()
             .flex_1()
             .min_h(px(98.0))
@@ -2093,7 +2097,14 @@ fn paint_waveform(
         ));
     }
     let played = range.screen_fraction(played).clamp(0.0, 1.0) as f32;
-    appearance.paint(window, bounds, waveform, range, played);
+    appearance.paint(
+        window,
+        bounds.into(),
+        waveform,
+        range,
+        played,
+        (ACCENT, 0x858589),
+    );
 
     let playhead = bounds.left() + (width * played).min(width - px(1.0));
     window.paint_quad(fill(

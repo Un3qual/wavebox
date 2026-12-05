@@ -83,6 +83,7 @@ impl PreviewDeck {
                 if deck.performance.double_track(side, &mut deck.output) {
                     deck.recording.track_loaded(side as usize);
                     deck.clear_wave(WaveDeck::Performance(side));
+                    deck.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
                 }
                 cx.notify();
             }))
