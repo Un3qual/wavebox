@@ -1,11 +1,14 @@
+use std::collections::BTreeSet;
+
 use gpui::{
     Context, Entity, FocusHandle, ScrollStrategy, Task, UniformListScrollHandle, Window, div,
-    prelude::*, px, rgb, uniform_list,
+    prelude::*, px, relative, rgb, uniform_list,
 };
 
 use super::{
     PreviewDeck, TextField, TrackRow, library_row, load_collection_rows, load_playlist_rows,
     playlist_label,
+    track_actions::{DragPane, TrackDrag},
 };
 use crate::desktop::{
     Browser, LINE, LoadTrack, MUTED, NextTrack, PreviousTrack, SELECTED, SURFACE, SelectGesture,
@@ -22,6 +25,7 @@ enum Source {
 pub(in crate::desktop) struct SplitBrowser {
     open: bool,
     picker: bool,
+    folder: Vec<String>,
     source: Source,
     browser: Browser,
     search: Entity<TextField>,
@@ -46,6 +50,7 @@ impl SplitBrowser {
         Self {
             open: false,
             picker: false,
+            folder: Vec::new(),
             source: Source::default(),
             browser: Browser::default(),
             search,
@@ -58,6 +63,17 @@ impl SplitBrowser {
 
     pub(in crate::desktop) fn open(&self) -> bool {
         self.open
+    }
+
+    pub(super) fn playlist_id(&self) -> Option<i64> {
+        match self.source {
+            Source::Playlist(id) => Some(id),
+            Source::AllTracks => None,
+        }
+    }
+
+    pub(super) fn tracks(&self) -> &Browser {
+        &self.browser
     }
 
     pub(in crate::desktop) fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -277,9 +293,17 @@ impl PreviewDeck {
                     |playlist| playlist_label(&playlist.path),
                 ),
         };
+        let target = split.playlist_id().filter(|&id| {
+            !self.performance.active
+                && !self.library.busy
+                && self.library.playlists.iter().any(|playlist| {
+                    playlist.id == id && playlist.is_native() && playlist.smart_rules.is_none()
+                })
+        });
         let rows = split.browser.matches.len();
         let total = split.browser.track_count();
         div()
+            .id("split-browser-pane")
             .w_1_3()
             .min_w(px(258.0))
             .max_w(px(470.0))
@@ -314,34 +338,10 @@ impl PreviewDeck {
                     .child(div().flex_1().min_w_0().child(split.search.clone())),
             )
             .when(split.picker, |pane| {
-                pane.child(
-                    div()
-                        .id("split-source-picker")
-                        .overflow_y_scroll()
-                        .flex_1()
-                        .min_h_0()
-                        .px_1()
-                        .child(self.split_source_row(
-                            Source::AllTracks,
-                            0,
-                            "All Tracks".to_owned(),
-                            cx,
-                        ))
-                        .children(
-                            self.library
-                                .playlists
-                                .iter()
-                                .filter(|playlist| !playlist.is_collection())
-                                .map(|playlist| {
-                                    self.split_source_row(
-                                        Source::Playlist(playlist.id),
-                                        playlist.id as usize,
-                                        playlist_label(&playlist.path),
-                                        cx,
-                                    )
-                                }),
-                        ),
-                )
+                pane.child(self.split_folder_columns(cx))
+            })
+            .when_some(target.filter(|_| !split.picker), |pane, target| {
+                self.playlist_track_drop_target(pane, target, cx)
             })
             .when(!split.picker, |pane| {
                 pane.child(
@@ -358,6 +358,18 @@ impl PreviewDeck {
                             self.split_sort_heading("Title", Some(SortColumn::Title), cx)
                                 .flex_1()
                                 .min_w_0(),
+                        )
+                        .child(
+                            self.split_sort_heading("Artist", Some(SortColumn::Artist), cx)
+                                .w(relative(0.26))
+                                .min_w_0()
+                                .truncate()
+                                .pr_1(),
+                        )
+                        .child(
+                            self.split_sort_heading("Key", Some(SortColumn::Key), cx)
+                                .w_9()
+                                .flex_none(),
                         )
                         .child(
                             self.split_sort_heading("BPM", Some(SortColumn::Bpm), cx)
@@ -456,21 +468,126 @@ impl PreviewDeck {
             })
     }
 
+    fn split_folder_columns(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let folder = &self.library.split.folder;
+        let folders: BTreeSet<_> = self
+            .library
+            .organizer
+            .folders
+            .iter()
+            .map(Vec::as_slice)
+            .chain(self.library.playlists.iter().filter_map(|playlist| {
+                if playlist.is_collection() {
+                    return None;
+                }
+                playlist.path.split_last().map(|(_, parent)| parent)
+            }))
+            .filter_map(|path| path.strip_prefix(folder.as_slice())?.first().cloned())
+            .collect();
+        let playlists = self.library.playlists.iter().filter_map(|playlist| {
+            let (title, parent) = playlist.path.split_last()?;
+            (!playlist.is_collection() && parent == folder).then_some((playlist, title))
+        });
+        let parent_label = folder.last().map(|name| format!("‹ {name}"));
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(self.split_source_row(Source::AllTracks, 0, "All Tracks".into(), false, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .child(
+                        div()
+                            .id("split-folders")
+                            .w_2_5()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .border_r_1()
+                            .border_color(rgb(LINE))
+                            .px_1()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Folders"),
+                            )
+                            .when_some(parent_label, |column, label| {
+                                column.child(
+                                    library_row(("split-folder-parent", 0), label.into()).on_click(
+                                        cx.listener(|deck, _, _, cx| {
+                                            deck.library.split.folder.pop();
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                            })
+                            .children(folders.into_iter().enumerate().map(|(index, folder)| {
+                                library_row(("split-folder", index), format!("{folder} ›").into())
+                                    .on_click(cx.listener(move |deck, _, _, cx| {
+                                        deck.library.split.folder.push(folder.clone());
+                                        cx.notify();
+                                    }))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("split-playlist-options")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .px_1()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_1()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child("Playlists"),
+                            )
+                            .children(playlists.map(|(playlist, title)| {
+                                self.split_source_row(
+                                    Source::Playlist(playlist.id),
+                                    playlist.id as usize,
+                                    title.clone(),
+                                    playlist.is_native() && playlist.smart_rules.is_none(),
+                                    cx,
+                                )
+                            })),
+                    ),
+            )
+    }
+
     fn split_source_row(
         &self,
         source: Source,
         index: usize,
         title: String,
+        accepts_copy: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        library_row(("split-source-option", index), title.into())
+        let row = library_row(("split-source-option", index), title.into())
             .when(self.library.split.source == source, |row| {
                 row.bg(rgb(SELECTED))
             })
             .on_click(cx.listener(move |deck, _, window, cx| {
                 deck.read_split_source(source, false, cx);
                 deck.library.split.focus.focus(window);
-            }))
+            }));
+        if let Source::Playlist(id) = source
+            && accepts_copy
+        {
+            self.playlist_track_drop_target(row, id, cx)
+        } else {
+            row
+        }
     }
 
     fn split_sort_heading(
@@ -499,7 +616,7 @@ impl PreviewDeck {
         let browser = &self.library.split.browser;
         let generation = browser.generation;
         let track = &browser.tracks[index];
-        div()
+        let row = div()
             .id(("split-track-row", index))
             .w_full()
             .h_7()
@@ -519,6 +636,25 @@ impl PreviewDeck {
                     .truncate()
                     .text_sm()
                     .child(track.title.clone()),
+            )
+            .child(
+                div()
+                    .w(relative(0.26))
+                    .min_w_0()
+                    .pr_1()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(SortColumn::Artist.text(track)),
+            )
+            .child(
+                div()
+                    .w_9()
+                    .flex_none()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(SortColumn::Key.text(track)),
             )
             .child(
                 div()
@@ -560,6 +696,20 @@ impl PreviewDeck {
                     }
                     cx.notify();
                 }),
-            )
+            );
+        row.when(
+            matches!(track.id, crate::desktop::TrackId::Catalog(_)) && !self.performance.active,
+            |row| {
+                row.on_drag(
+                    TrackDrag::for_row(
+                        DragPane::Split,
+                        browser,
+                        self.library.split.playlist_id(),
+                        index,
+                    ),
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+            },
+        )
     }
 }
