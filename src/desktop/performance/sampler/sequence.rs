@@ -1,14 +1,17 @@
-use std::time::Instant;
+use std::{sync::Arc, time::Instant};
 
 use gpui::{Context, IntoElement, Task, div, prelude::*, rgb};
 use rodio::Player;
 
 use crate::catalog::sampler::{
-    MAX_TEMPO, MIN_TEMPO, PATTERN_SLOTS, Pattern, STEPS, read_pattern, save_pattern,
+    MAX_STEPS, MAX_TEMPO, MIN_TEMPO, PATTERN_SLOTS, Pattern, read_pattern, save_pattern,
 };
 
 use super::{
-    super::super::audio::sampler::{play_source, sequence::PatternSource},
+    super::super::audio::sampler::{
+        play_source,
+        sequence::{PatternPlayback, PatternSource},
+    },
     MUTED, PreviewDeck, SELECTED, WARNING, header_button, pad_button,
 };
 
@@ -18,6 +21,7 @@ enum Record {
     Idle,
     Armed,
     Capturing(Instant),
+    Overdub,
 }
 
 #[derive(Default)]
@@ -30,6 +34,7 @@ pub(super) struct Sequencer {
     preparing: Option<Task<()>>,
     generation: usize,
     voice: Option<Player>,
+    controls: Option<Arc<PatternPlayback>>,
     message: Option<String>,
 }
 
@@ -58,8 +63,16 @@ impl Sequencer {
     pub(super) fn hit(&mut self, pad: usize, now: Instant) {
         let start = match self.record {
             Record::Idle => return,
+            Record::Overdub => {
+                if let Some(controls) = &self.controls {
+                    let step = controls.nearest_step();
+                    self.pattern.steps[step] |= 1 << pad;
+                    controls.add_hit(step, pad);
+                }
+                return;
+            }
             Record::Armed => {
-                self.pattern.steps = [0; STEPS];
+                self.pattern.steps = [0; MAX_STEPS];
                 self.record = Record::Capturing(now);
                 now
             }
@@ -75,6 +88,10 @@ impl Sequencer {
     fn stop_playback(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.preparing = None;
+        self.controls = None;
+        if matches!(self.record, Record::Overdub) {
+            self.record = Record::Idle;
+        }
         if let Some(voice) = self.voice.take() {
             voice.stop();
         }
@@ -88,6 +105,12 @@ impl Sequencer {
     pub(super) fn set_level(&self, level: f32) {
         if let Some(voice) = &self.voice {
             voice.set_volume(level);
+        }
+    }
+
+    pub(super) fn set_pad_gain(&self, pad: usize, gain: f32) {
+        if let Some(controls) = &self.controls {
+            controls.set_gain(pad, gain);
         }
     }
 }
@@ -114,13 +137,14 @@ impl PreviewDeck {
                 .cloned()
         });
         let pattern = sequence.pattern;
+        let gains = std::array::from_fn(|index| sampler.pads[index].gain());
         sequence.generation = sequence.generation.wrapping_add(1);
         let generation = sequence.generation;
         sequence.message = None;
         sequence.preparing = Some(cx.spawn(async move |view, cx| {
             let compiled = cx
                 .background_executor()
-                .spawn(async move { PatternSource::compile(pattern, clips) })
+                .spawn(async move { PatternSource::compile(pattern, clips, gains) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 let sampler = &mut deck.performance.sampler;
@@ -130,12 +154,18 @@ impl PreviewDeck {
                 }
                 sequence.preparing = None;
                 let result = compiled.map_err(str::to_owned).and_then(|source| {
+                    let controls = source.controls();
+                    for (index, pad) in sampler.pads.iter().enumerate() {
+                        controls.set_gain(index, pad.gain());
+                    }
                     play_source(source, &mut deck.output, sampler.level)
+                        .map(|voice| (voice, controls))
                         .map_err(|error| format!("Pattern playback failed: {error}"))
                 });
                 match result {
-                    Ok(voice) => {
+                    Ok((voice, controls)) => {
                         sequence.voice = Some(voice);
+                        sequence.controls = Some(controls);
                         deck.performance.output_error = None;
                     }
                     Err(error) => sequence.message = Some(error),
@@ -151,16 +181,32 @@ impl PreviewDeck {
             return;
         }
         let sequence = &mut self.performance.sampler.sequence;
-        if sequence.catalog_busy {
+        if sequence.catalog_busy || sequence.preparing.is_some() {
             return;
         }
-        sequence.stop_playback();
         sequence.record = if sequence.recording() {
             Record::Idle
+        } else if sequence.voice.is_some() {
+            Record::Overdub
         } else {
             Record::Armed
         };
         sequence.message = None;
+        cx.notify();
+    }
+
+    fn cycle_pattern_bars(&mut self, cx: &mut Context<Self>) {
+        let sequence = &mut self.performance.sampler.sequence;
+        if sequence.recording() || sequence.playing() || sequence.catalog_busy {
+            return;
+        }
+        sequence.pattern.bars = match sequence.pattern.bars {
+            1 => 2,
+            2 => 4,
+            _ => 1,
+        };
+        let steps = sequence.pattern.step_count();
+        sequence.pattern.steps[steps..].fill(0);
         cx.notify();
     }
 
@@ -228,8 +274,9 @@ impl PreviewDeck {
         let used = sequence.pattern.steps.iter().any(|&step| step != 0);
         let editable = !recording && !playing && !sequence.catalog_busy;
         let status = match sequence.record {
-            Record::Armed => Some("Tap a pad to start the bar"),
-            Record::Capturing(_) => Some("Recording one bar"),
+            Record::Armed => Some("Tap a pad to start recording"),
+            Record::Capturing(_) => Some("Recording pattern"),
+            Record::Overdub => Some("Overdubbing"),
             Record::Idle if sequence.preparing.is_some() => Some("Preparing pattern…"),
             Record::Idle if playing => Some("Playing pattern"),
             Record::Idle if sequence.catalog_busy => Some("Opening pattern slot…"),
@@ -242,6 +289,7 @@ impl PreviewDeck {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_1()
                     .child(
@@ -289,9 +337,9 @@ impl PreviewDeck {
                         ))
                         .child(pad_button(
                             "pattern-record",
-                            if recording { "Finish" } else { "Record" },
-                            "Record one bar of pad hits on the sixteenth-note grid",
-                            sampler.restored && !sequence.catalog_busy,
+                            if recording { "Finish" } else if playing { "Overdub" } else { "Record" },
+                            "Record pad hits on the sixteenth-note grid. During playback, add hits to the current pattern.",
+                            sampler.restored && !sequence.catalog_busy && sequence.preparing.is_none(),
                             |deck, cx| deck.toggle_pattern_capture(cx),
                             cx,
                         ))
@@ -303,12 +351,7 @@ impl PreviewDeck {
                             |deck, cx| deck.toggle_pattern_playback(cx),
                             cx,
                         ))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child("1 bar · 16 steps"),
-                        )
+                        .child(pad_button("pattern-length", format!("{} bar{}", sequence.pattern.bars, if sequence.pattern.bars == 1 { "" } else { "s" }), "Cycle sequence length between one, two, and four bars", editable, |deck, cx| deck.cycle_pattern_bars(cx), cx))
                         .when_some(
                             status.map(str::to_owned),
                             |row, status| {

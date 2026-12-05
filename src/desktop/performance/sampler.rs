@@ -1,6 +1,10 @@
 mod sequence;
 
-use std::{path::Path, sync::Arc, time::Instant};
+use std::{
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{Context, IntoElement, MouseButton, Task, div, prelude::*, px, rgb};
 use rodio::{Player, buffer::SamplesBuffer};
@@ -8,7 +12,8 @@ use rodio::{Player, buffer::SamplesBuffer};
 use crate::catalog::{
     Result, catalog_track_by_id,
     sampler::{
-        BANK_COUNT, PAD_COUNT, PadAssignment, PlaybackMode, SampleRegion, assign, read, set_mode,
+        BANK_COUNT, PAD_COUNT, PadAssignment, PadMix, PlaybackMode, SampleRegion, assign, read,
+        set_mix, set_mode,
     },
 };
 use crate::{CensorRegion, catalog_track_preparation};
@@ -18,8 +23,9 @@ use super::{
         ACCENT, LINE, MUTED, Media, SELECTED, WARNING, WELL,
         audio::{
             AudioOutput,
-            sampler::{decode_with_censor, play, scratch_audio},
+            sampler::{decode_with_censor, play, play_synced_loop, scratch_audio},
         },
+        beatgrid::{BeatGrid, bpm_at},
         style::ControlHint,
         wave_pointer::WaveDeck,
     },
@@ -43,6 +49,8 @@ struct Assignment {
     source: SampleOrigin,
     title: String,
     mode: PlaybackMode,
+    mix: PadMix,
+    bpm: Option<f64>,
     clip: Result<SamplesBuffer>,
 }
 
@@ -51,6 +59,11 @@ fn load_assignment(path: &Path, assignment: PadAssignment) -> Result<Assignment>
         catalog_track_by_id(path, assignment.track_id)?.ok_or("Catalog track no longer exists")?;
     let title = track.display_title().to_owned();
     let preparation = catalog_track_preparation(path, assignment.track_id)?;
+    let bpm = bpm_at(
+        &preparation.grid,
+        assignment.region.map_or(0, |region| region.start_us),
+    )
+    .or(track.bpm);
     let clip = track
         .local_path
         .as_deref()
@@ -70,6 +83,8 @@ fn load_assignment(path: &Path, assignment: PadAssignment) -> Result<Assignment>
         },
         title,
         mode: assignment.mode,
+        mix: assignment.mix,
+        bpm,
         clip,
     })
 }
@@ -85,6 +100,8 @@ fn restore(path: &Path, bank: usize) -> Result<[Option<Assignment>; PAD_COUNT]> 
                 },
                 title: "Unavailable track".into(),
                 mode: assignment.mode,
+                mix: assignment.mix,
+                bpm: None,
                 clip: Err(error),
             })
         })
@@ -110,6 +127,16 @@ impl Pad {
             .map_or(PlaybackMode::OneShot, |assignment| assignment.mode)
     }
 
+    fn mix(&self) -> PadMix {
+        self.assignment
+            .as_ref()
+            .map_or_else(PadMix::default, |assignment| assignment.mix)
+    }
+
+    fn gain(&self) -> f32 {
+        f32::from(self.mix().gain) * 0.01
+    }
+
     fn stop(&mut self) -> bool {
         if let Some(voice) = self.voice.take() {
             voice.stop();
@@ -119,10 +146,17 @@ impl Pad {
         }
     }
 
-    fn trigger(&mut self, output: &mut AudioOutput, level: f32) -> Result<bool> {
+    fn trigger(
+        &mut self,
+        output: &mut AudioOutput,
+        level: f32,
+        clock: SampleClock,
+    ) -> Result<bool> {
         let Some(Assignment {
             clip: Ok(clip),
             mode,
+            mix,
+            bpm,
             ..
         }) = &self.assignment
         else {
@@ -132,7 +166,19 @@ impl Pad {
             self.stop();
             return Ok(false);
         }
-        let voice = play(clip, output, level, *mode)?;
+        let level = level * self.gain();
+        let voice = if *mode == PlaybackMode::Loop && mix.sync {
+            let bpm = bpm
+                .filter(|bpm| bpm.is_finite() && (20.0..=400.0).contains(bpm))
+                .ok_or("Analyze or set the sample's BPM before syncing it")?;
+            let speed = (clock.bpm / bpm) as f32;
+            if !(0.25..=4.0).contains(&speed) {
+                return Err("The sample tempo is out of range for Loop Sync".into());
+            }
+            play_synced_loop(clip, output, level, speed, clock.delay)?
+        } else {
+            play(clip, output, level, *mode)?
+        };
         self.stop();
         self.voice = Some(voice);
         Ok(true)
@@ -140,9 +186,25 @@ impl Pad {
 }
 
 #[derive(Clone, Copy)]
+struct SampleClock {
+    bpm: f64,
+    delay: Duration,
+}
+
+impl Default for SampleClock {
+    fn default() -> Self {
+        Self {
+            bpm: 120.0,
+            delay: Duration::ZERO,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 enum PadEdit {
     Assignment(Option<PadAssignment>),
     Mode(PlaybackMode),
+    Mix(PadMix),
 }
 
 pub(super) struct Sampler {
@@ -284,7 +346,7 @@ impl Sampler {
         self.sequence.set_level(level);
         for pad in &self.pads {
             if let Some(voice) = &pad.voice {
-                voice.set_volume(level);
+                voice.set_volume(level * pad.gain());
             }
         }
     }
@@ -313,6 +375,45 @@ impl TrackRow {
 }
 
 impl Performance {
+    fn sampler_clock(&self) -> SampleClock {
+        let side = self
+            .sync_master
+            .or_else(|| {
+                [self.target]
+                    .into_iter()
+                    .chain(Side::ALL)
+                    .find(|&side| self.channels[side as usize].transport.is_playing())
+            })
+            .unwrap_or(self.target);
+        let channel = &self.channels[side as usize];
+        let Some(loaded) = &channel.loaded else {
+            return SampleClock::default();
+        };
+        let time_us = loaded
+            .audio
+            .duration_at(channel.transport.frame())
+            .as_secs_f64()
+            * 1_000_000.0;
+        let grid = super::beats::grid(loaded);
+        let speed = f64::from(self.speed(side));
+        let mut clock = SampleClock::default();
+        if let Some(bpm) = bpm_at(grid, time_us.round() as i64)
+            .or(loaded.track.bpm)
+            .map(|bpm| bpm * speed)
+            .filter(|bpm| bpm.is_finite() && (20.0..=400.0).contains(bpm))
+        {
+            clock.bpm = bpm;
+        }
+        if channel.transport.is_playing()
+            && !channel.transport.reversing()
+            && let Some(next) = BeatGrid(grid).next(time_us)
+        {
+            clock.delay =
+                Duration::from_secs_f64(((next - time_us) / (speed * 1_000_000.0)).clamp(0.0, 3.0));
+        }
+        clock
+    }
+
     fn scratch_clip(
         &self,
         side: Side,
@@ -546,6 +647,7 @@ impl PreviewDeck {
                 start_us: time_at(range.start)?,
                 end_us: time_at(range.end)?,
             }),
+            mix: PadMix::default(),
         })
     }
 
@@ -585,6 +687,10 @@ impl PreviewDeck {
                             set_mode(&catalog, bank, index, mode)?;
                             Ok(None)
                         }
+                        PadEdit::Mix(mix) => {
+                            set_mix(&catalog, bank, index, mix)?;
+                            Ok(None)
+                        }
                     }
                 })
                 .await;
@@ -597,20 +703,28 @@ impl PreviewDeck {
                 pad.busy = false;
                 pad.loading_track = None;
                 match result {
-                    Ok(assignment) => {
-                        pad.stop();
-                        match edit {
-                            PadEdit::Assignment(_) => {
-                                pad.assignment = assignment;
-                                sampler.sequence.park();
-                            }
-                            PadEdit::Mode(mode) => {
-                                if let Some(assignment) = &mut pad.assignment {
-                                    assignment.mode = mode;
-                                }
+                    Ok(assignment) => match edit {
+                        PadEdit::Assignment(_) => {
+                            pad.stop();
+                            pad.assignment = assignment;
+                            sampler.sequence.park();
+                        }
+                        PadEdit::Mode(mode) => {
+                            pad.stop();
+                            if let Some(assignment) = &mut pad.assignment {
+                                assignment.mode = mode;
                             }
                         }
-                    }
+                        PadEdit::Mix(mix) => {
+                            if let Some(assignment) = &mut pad.assignment {
+                                assignment.mix = mix;
+                            }
+                            if let Some(voice) = &pad.voice {
+                                voice.set_volume(sampler.level * pad.gain());
+                            }
+                            sampler.sequence.set_pad_gain(index, pad.gain());
+                        }
+                    },
                     Err(error) => {
                         sampler.message =
                             Some(format!("Could not update pad {}: {error}", index + 1))
@@ -625,12 +739,13 @@ impl PreviewDeck {
     }
 
     fn play_sampler_pad(&mut self, index: usize, cx: &mut Context<Self>) {
+        let clock = self.performance.sampler_clock();
         let sampler = &mut self.performance.sampler;
         let pad = &mut sampler.pads[index];
         if !sampler.restored || pad.busy {
             return;
         }
-        match pad.trigger(&mut self.output, sampler.level) {
+        match pad.trigger(&mut self.output, sampler.level, clock) {
             Ok(started) => {
                 if started {
                     sampler.sequence.hit(index, Instant::now());
@@ -749,8 +864,12 @@ impl PreviewDeck {
                         .child(message),
                 )
             });
-        let pads =
-            (0..PAD_COUNT).map(|pad| self.render_sampler_pad(pad, has_selection, has_loop, cx));
+        let pads = (0..PAD_COUNT / 4).map(|row| {
+            div().flex().gap_2().children(
+                (row * 4..row * 4 + 4)
+                    .map(|pad| self.render_sampler_pad(pad, has_selection, has_loop, cx)),
+            )
+        });
         div()
             .flex()
             .flex_col()
@@ -761,7 +880,16 @@ impl PreviewDeck {
             .border_color(rgb(LINE))
             .bg(rgb(WELL))
             .child(controls)
-            .child(div().flex().gap_2().children(pads))
+            .child(
+                div()
+                    .id("sampler-scroll")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .max_h(px(220.0))
+                    .overflow_y_scroll()
+                    .children(pads),
+            )
             .when(has_master, |panel| panel.child(self.render_sequence(cx)))
     }
 
@@ -789,6 +917,7 @@ impl PreviewDeck {
             None => "Empty",
         };
         let mode = pad.mode();
+        let mix = pad.mix();
         let (label, next, play_hint) = match mode {
             PlaybackMode::OneShot => (
                 "One-shot",
@@ -813,7 +942,7 @@ impl PreviewDeck {
         } else {
             "Select a local catalog track and choose Assign."
         };
-        let play_button = header_button(PLAY_IDS[index], format!("{} · {name}", index + 1))
+        let play_button = header_button(("sample-play", index), format!("{} · {name}", index + 1))
             .flex_1()
             .min_w_0()
             .justify_start()
@@ -863,7 +992,7 @@ impl PreviewDeck {
                     .gap_1()
                     .child(play_button)
                     .child(pad_button(
-                        ASSIGN_IDS[index],
+                        ("sample-assign", index),
                         "Assign",
                         "Assign the selected local catalog track",
                         editable && has_selection,
@@ -880,7 +1009,7 @@ impl PreviewDeck {
                         cx,
                     ))
                     .child(pad_button(
-                        CLEAR_IDS[index],
+                        ("sample-clear", index),
                         "Clear",
                         "Remove this pad assignment",
                         editable && assigned,
@@ -891,6 +1020,7 @@ impl PreviewDeck {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_1()
                     .child(pad_button(
                         ("sample-mode", index),
@@ -917,30 +1047,28 @@ impl PreviewDeck {
                         cx,
                     )),
             )
-            .child(div().flex().child(pad_button(
+            .child(div().flex().flex_wrap().gap_1().child(pad_button(
                 ("sample-scratch", index),
                 format!("Scratch → {}", target.label()),
                 "Load this sample into the selected idle deck and enable Vinyl mode",
                 scratch_ready,
                 move |deck, cx| deck.load_sample_scratch(target, index, cx),
                 cx,
-            )))
+            )).child(pad_button(
+                ("sample-gain", index), format!("{}%", mix.gain),
+                "Adjust this slot's gain", editable && assigned,
+                move |deck, cx| {
+                    let gain = if mix.gain >= 150 { 0 } else { (mix.gain + 10).min(150) };
+                    deck.edit_sampler_pad(index, PadEdit::Mix(PadMix { gain, ..mix }), cx);
+                }, cx,
+            )).when(mode == PlaybackMode::Loop, |row| row.child(pad_button(
+                ("sample-sync", index), if mix.sync { "Synced" } else { "Sync" },
+                "Launch loop at the next beat and change its playback speed to match the deck tempo",
+                editable && assigned,
+                move |deck, cx| deck.edit_sampler_pad(index, PadEdit::Mix(PadMix { sync: !mix.sync, ..mix }), cx), cx,
+            ))))
     }
 }
-
-const PLAY_IDS: [&str; PAD_COUNT] = ["sample-1", "sample-2", "sample-3", "sample-4"];
-const ASSIGN_IDS: [&str; PAD_COUNT] = [
-    "sample-assign-1",
-    "sample-assign-2",
-    "sample-assign-3",
-    "sample-assign-4",
-];
-const CLEAR_IDS: [&str; PAD_COUNT] = [
-    "sample-clear-1",
-    "sample-clear-2",
-    "sample-clear-3",
-    "sample-clear-4",
-];
 
 fn pad_button(
     id: impl Into<gpui::ElementId>,
@@ -966,6 +1094,44 @@ fn pad_button(
 mod tests {
     use super::*;
     use crate::desktop::audio::WaveMotion;
+
+    #[test]
+    fn synced_slot_quantizes_start_changes_tempo_and_applies_its_gain() {
+        let rate = rodio::nz!(8_000);
+        let channels = rodio::nz!(2);
+        let (mut output, mix) = AudioOutput::with_test_recording(channels, rate);
+        let clip = std::iter::repeat_n(0.5, 4_000)
+            .chain(std::iter::repeat_n(0.25, 4_000))
+            .collect::<Vec<_>>();
+        let mut pad = Pad {
+            assignment: Some(Assignment {
+                source: SampleOrigin {
+                    track_id: 1,
+                    region: None,
+                    censor_regions: Arc::default(),
+                },
+                title: "Sample".into(),
+                mode: PlaybackMode::Loop,
+                mix: PadMix {
+                    gain: 50,
+                    sync: true,
+                },
+                bpm: Some(100.0),
+                clip: Ok(SamplesBuffer::new(channels, rate, clip)),
+            }),
+            ..Pad::default()
+        };
+        let clock = SampleClock {
+            bpm: 200.0,
+            delay: Duration::from_millis(100),
+        };
+        assert!(pad.trigger(&mut output, 0.5, clock).unwrap());
+        let samples: Vec<_> = mix.step_by(2).take(3_000).collect();
+        assert!(samples[..799].iter().all(|&sample| sample == 0.0));
+        assert_eq!(samples[900], 0.125);
+        assert_eq!(samples[2_000], 0.0625);
+        assert_eq!(samples[2_900], 0.125);
+    }
 
     #[test]
     fn assignment_loads_rendered_catalog_pcm_from_the_saved_censor_regions() {
@@ -1032,13 +1198,15 @@ mod tests {
             source: origin.clone(),
             title: "Source".into(),
             mode: PlaybackMode::Loop,
+            mix: PadMix::default(),
+            bpm: None,
             clip: Ok(clip.clone()),
         });
         let (mut output, _master) =
             AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
         assert!(
             performance.sampler.pads[0]
-                .trigger(&mut output, 1.0)
+                .trigger(&mut output, 1.0, SampleClock::default())
                 .unwrap()
         );
         let loaded_id = TrackId::Sample(1);
@@ -1120,6 +1288,8 @@ mod tests {
             },
             title: "Source".into(),
             mode: PlaybackMode::Loop,
+            mix: PadMix::default(),
+            bpm: None,
             clip: decode_with_censor(
                 &path,
                 Some(SampleRegion {
@@ -1202,6 +1372,8 @@ mod tests {
             },
             title: "Unavailable".into(),
             mode: PlaybackMode::OneShot,
+            mix: PadMix::default(),
+            bpm: None,
             clip: Err("Missing file".into()),
         });
         assert!(performance.scratch_clip(Side::A, 0).is_none());
@@ -1261,13 +1433,19 @@ mod tests {
             },
             title: "Gate".into(),
             mode: PlaybackMode::Gate,
+            mix: PadMix::default(),
+            bpm: None,
             clip: Ok(SamplesBuffer::new(
                 rodio::nz!(2),
                 rodio::nz!(8_000),
                 [0.25; 240],
             )),
         });
-        assert!(sampler.pads[0].trigger(&mut output, 1.0).unwrap());
+        assert!(
+            sampler.pads[0]
+                .trigger(&mut output, 1.0, SampleClock::default())
+                .unwrap()
+        );
         sampler.pads[1].assignment = Some(Assignment {
             source: SampleOrigin {
                 track_id: 1,
@@ -1276,13 +1454,19 @@ mod tests {
             },
             title: "Loop".into(),
             mode: PlaybackMode::Loop,
+            mix: PadMix::default(),
+            bpm: None,
             clip: Ok(SamplesBuffer::new(
                 rodio::nz!(2),
                 rodio::nz!(8_000),
                 [0.5; 2],
             )),
         });
-        assert!(sampler.pads[1].trigger(&mut output, 1.0).unwrap());
+        assert!(
+            sampler.pads[1]
+                .trigger(&mut output, 1.0, SampleClock::default())
+                .unwrap()
+        );
         assert_eq!(master.next(), Some(0.75));
         assert_eq!(master.next(), Some(0.75));
         assert!(sampler.release_gates());
@@ -1296,7 +1480,11 @@ mod tests {
                 .take(16)
                 .all(|sample| sample == 0.5)
         );
-        assert!(!sampler.pads[1].trigger(&mut output, 1.0).unwrap());
+        assert!(
+            !sampler.pads[1]
+                .trigger(&mut output, 1.0, SampleClock::default())
+                .unwrap()
+        );
         assert!(
             master
                 .by_ref()
@@ -1304,7 +1492,11 @@ mod tests {
                 .take(16)
                 .all(|sample| sample == 0.0)
         );
-        assert!(sampler.pads[1].trigger(&mut output, 1.0).unwrap());
+        assert!(
+            sampler.pads[1]
+                .trigger(&mut output, 1.0, SampleClock::default())
+                .unwrap()
+        );
         assert_eq!(master.next(), Some(0.5));
         assert_eq!(master.next(), Some(0.5));
         assert!(sampler.begin_bank_load(1).is_some());
@@ -1342,6 +1534,8 @@ mod tests {
             },
             title: "Fourth bank clip".into(),
             mode: PlaybackMode::OneShot,
+            mix: PadMix::default(),
+            bpm: None,
             clip: Err("fixture".into()),
         });
         assert!(sampler.finish_bank_load(fourth_bank, Ok(pads)));

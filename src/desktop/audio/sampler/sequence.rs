@@ -1,10 +1,16 @@
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
 
 use rodio::{
     ChannelCount, SampleRate, Source, buffer::SamplesBuffer, nz, source::UniformSourceIterator,
 };
 
-use crate::catalog::sampler::{PAD_COUNT, Pattern, STEPS};
+use crate::catalog::sampler::{MAX_STEPS, PAD_COUNT, Pattern};
 
 use super::MAX_SECONDS;
 
@@ -15,7 +21,8 @@ const SAMPLES_PER_MINUTE: u32 = RATE.get() * 60;
 pub(in crate::desktop) struct PatternSource {
     clips: [Option<Box<[f32]>>; PAD_COUNT],
     cursors: [usize; PAD_COUNT],
-    pattern: Pattern,
+    performance: Arc<PatternPlayback>,
+    steps: usize,
     step: usize,
     next_step: bool,
     clock: u32,
@@ -23,10 +30,39 @@ pub(in crate::desktop) struct PatternSource {
     right: bool,
 }
 
+pub(in crate::desktop) struct PatternPlayback {
+    hits: [AtomicU16; MAX_STEPS],
+    gains: [AtomicU32; PAD_COUNT],
+    nearest: AtomicUsize,
+}
+
+impl PatternPlayback {
+    fn new(pattern: Pattern, gains: [f32; PAD_COUNT]) -> Self {
+        Self {
+            hits: pattern.steps.map(AtomicU16::new),
+            gains: gains.map(|gain| AtomicU32::new(gain.to_bits())),
+            nearest: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn nearest_step(&self) -> usize {
+        self.nearest.load(Ordering::Relaxed)
+    }
+
+    pub fn add_hit(&self, step: usize, pad: usize) {
+        self.hits[step].fetch_or(1 << pad, Ordering::Relaxed);
+    }
+
+    pub fn set_gain(&self, pad: usize, gain: f32) {
+        self.gains[pad].store(gain.to_bits(), Ordering::Relaxed);
+    }
+}
+
 impl PatternSource {
     pub(in crate::desktop) fn compile(
         pattern: Pattern,
         clips: [Option<SamplesBuffer>; PAD_COUNT],
+        gains: [f32; PAD_COUNT],
     ) -> Result<Self, &'static str> {
         if !pattern.valid() {
             return Err("Invalid sampler pattern");
@@ -42,11 +78,8 @@ impl PatternSource {
         {
             return Err("Assign audio to every pad used by this pattern");
         }
-        let mut index = 0;
         let clips = clips.map(|clip| {
-            let enabled = used & (1 << index) != 0;
-            index += 1;
-            clip.filter(|_| enabled).map(|clip| {
+            clip.map(|clip| {
                 let limit = (RATE.get() * MAX_SECONDS * u32::from(CHANNELS.get())) as usize;
                 UniformSourceIterator::new(clip, CHANNELS, RATE)
                     .take(limit)
@@ -58,7 +91,8 @@ impl PatternSource {
         Ok(Self {
             clips,
             cursors: [usize::MAX; PAD_COUNT],
-            pattern,
+            performance: Arc::new(PatternPlayback::new(pattern, gains)),
+            steps: pattern.step_count(),
             step: 0,
             next_step: true,
             // Keep sub-frame remainder across steps and bars. The half-frame
@@ -68,6 +102,10 @@ impl PatternSource {
             right: false,
         })
     }
+
+    pub(in crate::desktop) fn controls(&self) -> Arc<PatternPlayback> {
+        self.performance.clone()
+    }
 }
 
 impl Iterator for PatternSource {
@@ -75,8 +113,9 @@ impl Iterator for PatternSource {
 
     fn next(&mut self) -> Option<f32> {
         if self.next_step {
+            let hits = self.performance.hits[self.step].load(Ordering::Relaxed);
             for (pad, cursor) in self.cursors.iter_mut().enumerate() {
-                if self.pattern.steps[self.step] & (1 << pad) != 0 {
+                if hits & (1 << pad) != 0 {
                     *cursor = 0;
                 }
             }
@@ -84,19 +123,29 @@ impl Iterator for PatternSource {
         }
 
         let mut sum = 0.0;
-        for (clip, cursor) in self.clips.iter().zip(&mut self.cursors) {
+        for ((clip, cursor), gain) in self
+            .clips
+            .iter()
+            .zip(&mut self.cursors)
+            .zip(&self.performance.gains)
+        {
             if let Some(sample) = clip.as_ref().and_then(|clip| clip.get(*cursor)) {
-                sum += sample;
+                sum += sample * f32::from_bits(gain.load(Ordering::Relaxed));
                 *cursor += 1;
             }
         }
 
         if self.right {
             self.clock += self.step_rate;
+            let next = (self.step + 1) % self.steps;
             if self.clock >= SAMPLES_PER_MINUTE {
                 self.clock -= SAMPLES_PER_MINUTE;
-                self.step = (self.step + 1) % STEPS;
+                self.step = next;
                 self.next_step = true;
+            } else if (SAMPLES_PER_MINUTE / 2..SAMPLES_PER_MINUTE / 2 + self.step_rate)
+                .contains(&self.clock)
+            {
+                self.performance.nearest.store(next, Ordering::Relaxed);
             }
         }
         self.right = !self.right;
@@ -127,6 +176,16 @@ mod tests {
     use super::*;
     use crate::desktop::audio::{AudioOutput, metered_mixer, recording, sampler::play_source};
 
+    fn two_clips(
+        first: SamplesBuffer,
+        second: SamplesBuffer,
+    ) -> [Option<SamplesBuffer>; PAD_COUNT] {
+        let mut clips = std::array::from_fn(|_| None);
+        clips[0] = Some(first);
+        clips[1] = Some(second);
+        clips
+    }
+
     #[test]
     fn pattern_bar_keeps_sample_time_across_repetitions_and_reaches_master_recording() {
         let mut pattern = Pattern {
@@ -135,13 +194,11 @@ mod tests {
         };
         pattern.steps[0] = 1;
         pattern.steps[1] = 2;
-        let clips = [
-            Some(SamplesBuffer::new(CHANNELS, RATE, [0.5, -0.5])),
-            Some(SamplesBuffer::new(CHANNELS, RATE, [0.25, -0.25])),
-            None,
-            None,
-        ];
-        let source = PatternSource::compile(pattern, clips).unwrap();
+        let clips = two_clips(
+            SamplesBuffer::new(CHANNELS, RATE, [0.5, -0.5]),
+            SamplesBuffer::new(CHANNELS, RATE, [0.25, -0.25]),
+        );
+        let source = PatternSource::compile(pattern, clips, [1.0; PAD_COUNT]).unwrap();
         let (mixer, mut master) = metered_mixer(CHANNELS, RATE, Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer);
         let (capture, progress, blocks) = recording::capture();
@@ -178,25 +235,23 @@ mod tests {
         pattern.steps[0] = 1;
         pattern.steps[1] = 1;
         pattern.steps[15] = 2;
-        let clips = [
-            Some(SamplesBuffer::new(
+        let clips = two_clips(
+            SamplesBuffer::new(
                 CHANNELS,
                 RATE,
                 std::iter::repeat_n([0.1, -0.1], 9_000)
                     .flatten()
                     .collect::<Vec<_>>(),
-            )),
-            Some(SamplesBuffer::new(
+            ),
+            SamplesBuffer::new(
                 CHANNELS,
                 RATE,
                 std::iter::repeat_n([0.2, -0.2], 8_000)
                     .flatten()
                     .collect::<Vec<_>>(),
-            )),
-            None,
-            None,
-        ];
-        let samples: Vec<_> = PatternSource::compile(pattern, clips)
+            ),
+        );
+        let samples: Vec<_> = PatternSource::compile(pattern, clips, [1.0; PAD_COUNT])
             .unwrap()
             .step_by(2)
             .take(96_005)
@@ -205,5 +260,29 @@ mod tests {
         assert_eq!(samples[14_999], 0.1);
         assert_eq!(samples[15_000], 0.0);
         assert!((samples[96_000] - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn overdub_adds_slot_sixteen_on_the_second_bar_at_its_saved_gain() {
+        let mut pattern = Pattern {
+            bars: 2,
+            ..Pattern::default()
+        };
+        pattern.steps[0] = 1;
+        let mut clips = std::array::from_fn(|_| None);
+        clips[0] = Some(SamplesBuffer::new(CHANNELS, RATE, [0.4, -0.4]));
+        clips[15] = Some(SamplesBuffer::new(CHANNELS, RATE, [0.8, -0.8]));
+        let mut source = PatternSource::compile(pattern, clips, [1.0; PAD_COUNT]).unwrap();
+        let controls = source.controls();
+        assert_eq!(source.next(), Some(0.4));
+        assert_eq!(source.next(), Some(-0.4));
+        source.by_ref().take(95_200 * 2).for_each(drop);
+        let step = controls.nearest_step();
+        assert_eq!(step, 16);
+        controls.set_gain(15, 0.25);
+        controls.add_hit(step, 15);
+        source.by_ref().take(799 * 2).for_each(drop);
+        assert_eq!(source.next(), Some(0.2));
+        assert_eq!(source.next(), Some(-0.2));
     }
 }

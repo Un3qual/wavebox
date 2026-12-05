@@ -208,6 +208,20 @@ pub(in crate::desktop) fn play(
     }
 }
 
+pub(in crate::desktop) fn play_synced_loop(
+    clip: &SamplesBuffer,
+    output: &mut AudioOutput,
+    level: f32,
+    speed: f32,
+    delay: Duration,
+) -> AudioResult<Player> {
+    let source = LoopSource {
+        start: clip.clone(),
+        current: clip.clone(),
+    };
+    play_source(source.speed(speed).delay(delay), output, level)
+}
+
 // SamplesBuffer clones share the decoded samples, including at the loop boundary.
 struct LoopSource {
     start: SamplesBuffer,
