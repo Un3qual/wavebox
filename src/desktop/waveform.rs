@@ -1,4 +1,4 @@
-use gpui::{Bounds, Pixels, Point, Window, fill, point, px, rgb, size};
+use gpui::{Bounds, Pixels, Point, point, px, size};
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,14 +48,6 @@ impl WaveArea {
             WaveAxis::Horizontal => self.bounds.size.height,
             WaveAxis::Vertical => self.bounds.size.width,
         }
-    }
-
-    pub fn band(self, index: usize, count: usize) -> Self {
-        let depth = self.cross_extent() / count as f32;
-        Self::new(
-            self.region(px(0.0), depth * index as f32, self.time_extent(), depth),
-            self.axis,
-        )
     }
 
     pub fn mark(self, fraction: f64) -> Pixels {
@@ -179,7 +171,11 @@ impl Waveform {
         waveform
     }
 
-    fn overview_peak(&self, column: usize, columns: usize) -> f32 {
+    pub(super) fn overview_columns(&self) -> usize {
+        self.overview.len()
+    }
+
+    pub(super) fn overview_peak(&self, column: usize, columns: usize) -> f32 {
         let count = self.overview.len();
         let left = column * count / columns;
         let right = ((column + 1) * count).div_ceil(columns);
@@ -218,57 +214,6 @@ impl Waveform {
             right /= 2;
         }
         peak
-    }
-}
-
-pub(super) fn paint_columns(
-    window: &mut Window,
-    bounds: impl Into<WaveArea>,
-    waveform: &Waveform,
-    range: WaveRange,
-    overview: bool,
-    color: impl Fn(f32) -> u32,
-) {
-    let area = bounds.into();
-    let width = area.time_extent();
-    let columns = (f32::from(width) / 3.0).ceil() as usize;
-    let columns = if overview {
-        columns.min(waveform.overview.len())
-    } else {
-        columns
-    };
-    if columns == 0 {
-        return;
-    }
-    let step = width / columns as f32;
-    let bar_width = (step * 0.7).max(px(1.0));
-    let mid = area.cross_extent() / 2.0;
-    let origin = if overview {
-        -width * range.start as f32
-    } else {
-        px(0.0)
-    };
-    let bin = range.span / columns as f64;
-    for column in 0..columns {
-        let x = origin + step * column as f32;
-        let left = x.max(px(0.0));
-        let right = (x + bar_width).min(width);
-        if right <= left {
-            continue;
-        }
-        let amplitude = if overview {
-            waveform.overview_peak(column, columns)
-        } else {
-            let start = range.start + bin * column as f64;
-            waveform.peak(start, start + bin)
-        };
-        let height = area.cross_extent() * (amplitude * 0.84);
-        if height >= px(1.0) {
-            window.paint_quad(fill(
-                area.region(left, mid - height / 2.0, right - left, height),
-                rgb(color(x / width)),
-            ));
-        }
     }
 }
 

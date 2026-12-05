@@ -1,10 +1,9 @@
-use gpui::{Window, fill, px, rgb, rgba};
+use gpui::{Window, fill, px, rgba};
 
 use crate::GridAnchor;
 
 use super::{
-    MUTED,
-    wave_colors::Appearance,
+    wave_colors::{Appearance, WaveView},
     waveform::{WaveArea, WaveRange, Waveform},
 };
 
@@ -196,7 +195,6 @@ pub(super) fn paint_timeline(
     timeline: Timeline,
     waveform: &Waveform,
     grid: &[GridAnchor],
-    color: u32,
     appearance: &Appearance,
 ) {
     let width = area.time_extent();
@@ -209,8 +207,7 @@ pub(super) fn paint_timeline(
         area,
         waveform,
         timeline.track_range(),
-        0.5,
-        (color, color),
+        WaveView::Detail,
     );
     let ticks = beats_in(
         grid,
@@ -229,10 +226,6 @@ pub(super) fn paint_timeline(
             },
         ));
     }
-    window.paint_quad(fill(
-        area.region(width / 2.0, px(0.0), px(1.0), height),
-        rgb(MUTED),
-    ));
 }
 
 #[cfg(test)]

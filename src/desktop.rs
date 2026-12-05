@@ -45,9 +45,9 @@ use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
-use wave_colors::WaveColors;
+use wave_colors::{WaveColors, WaveView, paint_playhead};
 use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
-use waveform::{WaveRange, Waveform, paint_columns};
+use waveform::{WaveRange, Waveform};
 
 use style::{
     ACCENT, FOREGROUND, HOVER, Icon, Icons, LINE, MUTED, SELECTED, SURFACE, WARNING, WELL, glass,
@@ -991,10 +991,11 @@ impl PreviewDeck {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        paint_waveform(bounds, &waveform, range, played, &appearance, window);
+                        paint_waveform(bounds, &waveform, range, &appearance, window);
                         if let Some(preparation) = preparation.as_deref() {
                             paint_preparation(bounds, preparation, duration_us, range, window);
                         }
+                        paint_playhead(window, bounds.into(), range.screen_fraction(played));
                         bind_wave_pointer(
                             window,
                             entity,
@@ -1061,7 +1062,7 @@ impl PreviewDeck {
             );
         let deck = div()
             .flex_none()
-            .h(px(194.0))
+            .h(px(206.0))
             .flex()
             .flex_col()
             .px_3()
@@ -1073,19 +1074,28 @@ impl PreviewDeck {
             } else {
                 "Load a track to preview it"
             });
-            return deck.child(header.h_8()).child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(rgb(WELL))
-                    .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
-                    .text_sm()
-                    .px_4()
-                    .child(div().truncate().child(message.to_owned())),
-            );
+            return deck
+                .child(header.h_8().child(self.wave_color_controls(cx)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(rgb(WELL))
+                        .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
+                        .text_sm()
+                        .px_4()
+                        .child(div().truncate().child(message.to_owned())),
+                )
+                .child(self.full_track_waveform(
+                    WaveDeck::Preview,
+                    None,
+                    &self.transport,
+                    &self.wave_colors,
+                    cx,
+                ));
         };
         let audio = &loaded.audio;
         let frame = self.transport.frame();
@@ -1121,7 +1131,7 @@ impl PreviewDeck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
                 )
             })
-            .child(self.wave_color_button(cx))
+            .child(self.wave_color_controls(cx))
             .child(
                 icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
                     .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
@@ -1161,6 +1171,13 @@ impl PreviewDeck {
                         }))
                     })),
             )
+            .child(self.full_track_waveform(
+                WaveDeck::Preview,
+                Some(loaded),
+                &self.transport,
+                &self.wave_colors,
+                cx,
+            ))
             .when_some(
                 self.error
                     .as_deref()
@@ -2113,34 +2130,19 @@ fn paint_waveform(
     bounds: Bounds<Pixels>,
     waveform: &Waveform,
     range: WaveRange,
-    played: f64,
     appearance: &wave_colors::Appearance,
     window: &mut Window,
 ) {
     let width = bounds.size.width;
     let height = bounds.size.height;
+    appearance.paint(window, bounds.into(), waveform, range, WaveView::Detail);
     for index in 1..8 {
         let x = bounds.left() + width * (index as f32 / 8.0);
         window.paint_quad(fill(
             Bounds::new(point(x, bounds.top()), size(px(1.0), height)),
-            rgb(LINE),
+            rgba(0xa0a0ab35),
         ));
     }
-    let played = range.screen_fraction(played).clamp(0.0, 1.0) as f32;
-    appearance.paint(
-        window,
-        bounds.into(),
-        waveform,
-        range,
-        played,
-        (ACCENT, 0x858589),
-    );
-
-    let playhead = bounds.left() + (width * played).min(width - px(1.0));
-    window.paint_quad(fill(
-        Bounds::new(point(playhead, bounds.origin.y), size(px(1.0), height)),
-        rgb(ACCENT),
-    ));
 }
 
 fn clock(position: Duration, fractional: bool) -> String {

@@ -16,8 +16,11 @@ use crate::{
 
 use super::{
     super::{
-        MUTED, PreviewDeck, TrackId, WELL, WaveRange, beatgrid::BeatGrid, header_button,
-        paint_waveform, waveform::WaveArea,
+        MUTED, PreviewDeck, TrackId, WELL, WaveRange,
+        beatgrid::BeatGrid,
+        header_button,
+        wave_colors::{WaveView, paint_playhead},
+        waveform::WaveArea,
     },
     SelectAfterSave, ensure_memory_cue, position_label,
 };
@@ -532,18 +535,17 @@ impl PreviewDeck {
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, _| {
-                            paint_waveform(
-                                bounds,
+                            let area = WaveArea::from(bounds);
+                            appearance.paint(
+                                window,
+                                area,
                                 &waveform,
                                 WaveRange::default(),
-                                played,
-                                &appearance,
-                                window,
+                                WaveView::Overview { position: played },
                             );
                             if duration_us <= 0 {
                                 return;
                             }
-                            let area = WaveArea::from(bounds);
                             let mark = |time: i64| area.mark(time as f64 / duration_us as f64);
                             for guide in &guides {
                                 window.paint_quad(fill(
@@ -580,6 +582,7 @@ impl PreviewDeck {
                                     rgb(color),
                                 ));
                             }
+                            paint_playhead(window, area, played);
                         },
                     )
                     .size_full(),

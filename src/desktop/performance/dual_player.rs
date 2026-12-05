@@ -80,7 +80,12 @@ impl PreviewDeck {
         self.switch_performance(mode != Workspace::Preparation, window, cx);
     }
 
-    pub(super) fn seek_deck_overview(&mut self, side: Side, fraction: f32, cx: &mut Context<Self>) {
+    pub(in crate::desktop) fn seek_deck_overview(
+        &mut self,
+        side: Side,
+        fraction: f32,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(peer) = self.performance.dual_linked_peer(side) {
             let anchor = |side: Side| {
                 let channel = &self.performance.channels[side as usize];
@@ -229,7 +234,8 @@ impl PreviewDeck {
                                 .text_color(rgb(MUTED))
                                 .child("Load tracks into Deck A and Deck B"),
                         )
-                    }),
+                    })
+                    .child(div().ml_auto().child(self.wave_color_controls(cx))),
             )
             .child(self.render_rehearsal(cx))
             .when_some(self.performance.output_error.clone(), |panel, error| {

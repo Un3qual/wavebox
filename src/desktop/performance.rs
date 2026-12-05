@@ -47,7 +47,7 @@ use super::{
     glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
-    wave_colors::WaveColors,
+    wave_colors::{WaveColors, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
     waveform::{WaveArea, WaveAxis},
 };
@@ -1406,9 +1406,9 @@ impl PreviewDeck {
             )
             .when(!performance.browse_view, |row| {
                 row.children(self.workspace_panel_buttons(cx))
-                    .child(self.wave_color_button(cx))
                     .child(self.fx_units_toggle(cx))
             })
+            .child(self.wave_color_controls(cx))
             .when_some(performance.workspace_error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))
             })
@@ -1433,9 +1433,10 @@ impl PreviewDeck {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap_0p5()
                         .child(
                             div()
+                                .h_8()
                                 .flex()
                                 .items_center()
                                 .gap_1()
@@ -1469,34 +1470,28 @@ impl PreviewDeck {
                                 )
                                 .child(self.instant_doubles_button(side, cx))
                                 .child(
-                                    div().min_w_0().truncate().text_xs().child(title.to_owned()),
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .truncate()
+                                        .text_xs()
+                                        .child(title.to_owned()),
                                 ),
                         )
-                        .child(self.render_compact_deck_overview(side, cx));
+                        .child(self.render_compact_deck_status(side))
+                        .child(self.render_deck_overview(side, cx));
                     self.deck_drop_target(deck, side, playing, cx)
                 }),
         )
     }
 
-    fn render_compact_deck_overview(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_compact_deck_status(&self, side: Side) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let row = div().flex().items_center().gap_2().h_4().child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .child(self.render_deck_overview(side, cx)),
-        );
+        let row = div().h_4().truncate().text_xs().text_color(rgb(MUTED));
         if let Some(error) = channel.error.as_deref() {
-            return row.child(
-                div()
-                    .max_w_40()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(WARNING))
-                    .child(error.to_owned()),
-            );
+            return row.text_color(rgb(WARNING)).child(error.to_owned());
         }
-        row.when_some(channel.loaded.as_ref(), |deck, loaded| {
+        row.when_some(channel.loaded.as_ref(), |status, loaded| {
             let frame = channel.transport.frame();
             let time = loaded.audio.duration_at(frame);
             let left = loaded
@@ -1508,24 +1503,21 @@ impl PreviewDeck {
                 .and_then(|prep| bpm_at(&prep.grid, time.as_micros() as i64))
                 .or(loaded.track.bpm)
                 .map(|bpm| format!("{:.1}", bpm * f64::from(self.performance.speed(side))));
-            let key = self.performance.sounding_key(side);
-            deck.child(
-                div()
-                    .flex()
-                    .gap_1p5()
-                    .min_w_0()
-                    .max_w(gpui::relative(0.68))
-                    .overflow_hidden()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .font_family("Menlo")
-                    .child(format!("{} −{}", clock(time, false), clock(left, false)))
-                    .children(tempo)
-                    .children(key.map(|key| key.to_string()))
-                    .when(channel.transport.loop_frames().is_some(), |status| {
-                        status.child(div().text_color(rgb(ACCENT)).child("LOOP"))
-                    }),
-            )
+            status
+                .flex()
+                .items_center()
+                .gap_1p5()
+                .font_family("Menlo")
+                .child(format!("{} −{}", clock(time, false), clock(left, false)))
+                .children(tempo)
+                .children(
+                    self.performance
+                        .sounding_key(side)
+                        .map(|key| key.to_string()),
+                )
+                .when(channel.transport.loop_frames().is_some(), |status| {
+                    status.child(div().text_color(rgb(ACCENT)).child("LOOP"))
+                })
         })
     }
 
@@ -1540,7 +1532,7 @@ impl PreviewDeck {
         let four_decks = performance.layout.four();
         let all_controls = four_decks && performance.all_deck_controls;
         let lane_height = if four_decks {
-            waveform_height.min(px(18.0))
+            waveform_height.min(px(22.0))
         } else {
             waveform_height
         };
@@ -1567,13 +1559,7 @@ impl PreviewDeck {
             .bg(rgb(WELL))
             .when(axis == WaveAxis::Horizontal, |lanes| lanes.flex_col())
             .when(axis == WaveAxis::Vertical, |lanes| {
-                lanes.h(if four_decks {
-                    px(60.0)
-                } else if compact {
-                    px(94.0)
-                } else {
-                    px(132.0)
-                })
+                lanes.h(if compact { px(94.0) } else { px(132.0) })
             })
             .when(axis == WaveAxis::Horizontal && four_decks, |lanes| {
                 lanes.children([Side::MAIN, Side::EXTRA].map(|pair| {
@@ -1661,63 +1647,14 @@ impl PreviewDeck {
         })
     }
 
-    fn render_deck_overview(&self, side: Side, cx: &mut Context<Self>) -> gpui::Div {
-        let bar = div()
-            .h_4()
-            .w_full()
-            .rounded_sm()
-            .bg(rgb(WELL))
-            .overflow_hidden();
+    fn render_deck_overview(&self, side: Side, cx: &Context<Self>) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let Some(loaded) = &channel.loaded else {
-            return bar;
-        };
-        let waveform = loaded.audio.waveform.clone();
-        let duration = loaded.audio.duration_at(loaded.audio.frames).as_micros();
-        let position = channel.transport.frame() as f64 / loaded.audio.frames as f64;
-        let preparation = loaded.preparation.clone();
-        let appearance = channel
-            .wave_colors
-            .appearance(self.performance.wave_color_mode());
-        let range = crate::desktop::waveform::WaveRange::default();
-        let entity = cx.weak_entity();
-        bar.cursor_pointer().child(
-            canvas(
-                |_, _, _| (),
-                move |bounds, _, window, _| {
-                    let area = WaveArea::from(bounds);
-                    if bounds.size.width <= px(0.0) {
-                        return;
-                    }
-                    appearance.paint(
-                        window,
-                        area,
-                        &waveform,
-                        range,
-                        position as f32,
-                        (ACCENT, MUTED),
-                    );
-                    if let Some(preparation) = &preparation {
-                        paint_marks(area, &preparation.marks, duration, range, None, window);
-                    }
-                    window.paint_quad(fill(
-                        area.region(area.mark(position), px(0.0), px(1.0), area.cross_extent()),
-                        rgb(ACCENT),
-                    ));
-                    let entity = entity.clone();
-                    window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble
-                            && event.button == MouseButton::Left
-                            && bounds.contains(&event.position)
-                        {
-                            let fraction = (event.position.x - bounds.left()) / bounds.size.width;
-                            let _ = entity
-                                .update(cx, |deck, cx| deck.seek_deck_overview(side, fraction, cx));
-                        }
-                    });
-                },
-            )
-            .size_full(),
+        self.full_track_waveform(
+            WaveDeck::Performance(side),
+            channel.loaded.as_ref(),
+            &channel.transport,
+            &channel.wave_colors,
+            cx,
         )
     }
 
@@ -1787,13 +1724,6 @@ impl PreviewDeck {
                 )
             });
             let entity = cx.weak_entity();
-            let color = match side {
-                Side::A => 0xe3e3e5,
-                Side::B => 0x9c9ca3,
-                Side::C => 0xbacfd9,
-                Side::D => 0xd2bdd8,
-            };
-
             lane = lane.child(
                 surface
                     .cursor_grab()
@@ -1810,15 +1740,7 @@ impl PreviewDeck {
                                         (prep.grid.as_slice(), prep.marks.as_slice())
                                     });
                                 let area = WaveArea::new(bounds, axis);
-                                paint_timeline(
-                                    window,
-                                    area,
-                                    timeline,
-                                    &peaks,
-                                    grid,
-                                    color,
-                                    &appearance,
-                                );
+                                paint_timeline(window, area, timeline, &peaks, grid, &appearance);
                                 if let Some(preparation) = &preparation {
                                     paint_censor_regions(
                                         area,
@@ -1849,6 +1771,7 @@ impl PreviewDeck {
                                         rgb(ACCENT),
                                     ));
                                 }
+                                paint_playhead(window, area, 0.5);
                                 bind_wave_pointer(
                                     window,
                                     entity,
@@ -1958,21 +1881,27 @@ impl PreviewDeck {
             .when(!compact, |panel| panel.py_2());
         let panel = self.deck_drop_target(panel, side, channel.transport.is_playing(), cx);
         let Some(loaded) = loaded else {
-            return panel.child(title.h(px(36.0))).when_some(
-                channel
-                    .error
-                    .as_deref()
-                    .or(channel.load.is_some().then_some("Loading track…")),
-                |panel, status| {
-                    panel.child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(status.to_owned()),
-                    )
-                },
-            );
+            return panel
+                .child(title.h(px(36.0)))
+                .when(
+                    !self.performance.layout.four() || self.performance.dual_player_active(),
+                    |panel| panel.child(self.render_deck_overview(side, cx)),
+                )
+                .when_some(
+                    channel
+                        .error
+                        .as_deref()
+                        .or(channel.load.is_some().then_some("Loading track…")),
+                    |panel, status| {
+                        panel.child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(status.to_owned()),
+                        )
+                    },
+                );
         };
         let playing = channel.transport.is_playing();
         let following = self.performance.following(side);
