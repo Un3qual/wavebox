@@ -1327,6 +1327,7 @@ impl PreviewDeck {
     fn render_tracks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let matches = self.browser.matches.len();
         let tracks = self.browser.track_count();
+        let split = self.library.split.open();
         let smart = self
             .library
             .active_playlist()
@@ -1338,23 +1339,48 @@ impl PreviewDeck {
             .min_h_0()
             .flex()
             .flex_col()
+            .when(split, |table| {
+                table.child(
+                    div()
+                        .h(px(41.0))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .child(
+                            div()
+                                .w_1_2()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.playlist.clone()),
+                        )
+                        .child(div().flex_1().min_w_0().child(self.search.clone())),
+                )
+            })
             .child(
                 div()
+                    .id("tracks-toolbar")
                     .flex()
                     .items_center()
                     .gap_2()
                     .px_3()
                     .h(px(41.0))
                     .flex_none()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(self.playlist.clone()),
-                    )
-                    .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    .when(split, |toolbar| toolbar.overflow_x_scroll())
+                    .when(!split, |toolbar| {
+                        toolbar
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.playlist.clone()),
+                            )
+                            .child(div().w_1_3().min_w_0().child(self.search.clone()))
+                    })
                     .child(self.queue_toggle(cx))
                     .child(self.split_browser_toggle(cx))
                     .child(
@@ -1933,7 +1959,13 @@ impl Render for PreviewDeck {
             .child(self.render_mode_bar(cx))
             .when(
                 self.performance.active && !self.performance.dual_player_active(),
-                |view| view.child(self.render_performance(waveform_height, cx)),
+                |view| {
+                    view.child(self.render_performance(
+                        waveform_height,
+                        window.viewport_size().height,
+                        cx,
+                    ))
+                },
             )
             .when(self.performance.dual_player_active(), |view| {
                 view.child(self.render_dual_player(waveform_height, cx))

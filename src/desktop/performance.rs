@@ -1163,7 +1163,11 @@ impl PreviewDeck {
                     .when(cfg!(target_os = "macos"), |brand| brand.pl(px(71.0)))
                     .h_full()
                     .flex_1()
-                    .min_w_0()
+                    .min_w(if cfg!(target_os = "macos") {
+                        px(170.0)
+                    } else {
+                        px(98.0)
+                    })
                     .flex()
                     .items_center()
                     .gap_2()
@@ -1363,6 +1367,7 @@ impl PreviewDeck {
     pub(super) fn render_performance(
         &self,
         waveform_height: Pixels,
+        viewport_height: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let performance = &self.performance;
@@ -1405,7 +1410,11 @@ impl PreviewDeck {
                     .copied()
                     .map(|side| self.render_wave_lane(side, lane_height, axis, cx)),
             );
-        let controls = div().flex().border_t_1().border_color(rgb(LINE));
+        let controls = div()
+            .flex_none()
+            .flex()
+            .border_t_1()
+            .border_color(rgb(LINE));
         let controls = if all_controls {
             controls
                 .child(
@@ -1433,6 +1442,16 @@ impl PreviewDeck {
                 .child(self.render_mixer([left, right], cx))
                 .child(self.render_channel(right, compact, cx))
         };
+        let controls = div()
+            .id("all-deck-controls")
+            .when(all_controls, |viewport| {
+                viewport
+                    .flex()
+                    .flex_col()
+                    .overflow_y_scroll()
+                    .max_h((viewport_height - px(360.0)).max(px(134.0)))
+            })
+            .child(controls);
         let panel = panel
             .child(lanes)
             .child(controls)

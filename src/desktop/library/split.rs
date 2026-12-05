@@ -499,11 +499,27 @@ impl PreviewDeck {
         let browser = &self.library.split.browser;
         let generation = browser.generation;
         let track = &browser.tracks[index];
-        library_row(("split-track-row", index), track.title.clone().into())
+        div()
+            .id(("split-track-row", index))
+            .w_full()
             .h_7()
             .px_3()
-            .gap_0()
+            .flex()
+            .items_center()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .hover(|row| row.bg(rgb(SURFACE)))
             .when(browser.is_selected(index), |row| row.bg(rgb(SELECTED)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .pr_2()
+                    .truncate()
+                    .text_sm()
+                    .child(track.title.clone()),
+            )
             .child(
                 div()
                     .w_12()
