@@ -1,6 +1,6 @@
 use gpui::{
-    Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, Pixels, Point, canvas, div, fill,
+    point, prelude::*, px, rgb, size,
 };
 
 use super::{MixerDrag, Performance, Side};
@@ -252,13 +252,12 @@ impl PreviewDeck {
                                 .corner_radii(dot / 2.0),
                         );
 
-                        let press = entity.clone();
                         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                             if phase == DispatchPhase::Bubble
                                 && event.button == MouseButton::Left
                                 && bounds.contains(&event.position)
                             {
-                                let _ = press.update(cx, |deck, cx| {
+                                let _ = entity.update(cx, |deck, cx| {
                                     if !deck.performance.active {
                                         return;
                                     }
@@ -277,31 +276,14 @@ impl PreviewDeck {
                                 });
                             }
                         });
-
-                        let dragging = entity.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble && event.dragging() {
-                                let _ = dragging.update(cx, |deck, cx| {
-                                    deck.move_knob(knob, event.position, false, cx);
-                                });
-                            }
-                        });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                                let _ = entity.update(cx, |deck, cx| {
-                                    deck.move_knob(knob, event.position, true, cx);
-                                });
-                            }
-                        });
                     },
                 )
                 .size_full(),
             )
     }
 
-    fn move_knob(
+    pub(super) fn move_knob(
         &mut self,
-        knob: Knob,
         pointer: Point<Pixels>,
         released: bool,
         cx: &mut Context<Self>,
@@ -309,10 +291,7 @@ impl PreviewDeck {
         let Some(MixerDrag::Knob(drag)) = &mut self.performance.drag else {
             return;
         };
-        if drag.knob != knob {
-            return;
-        }
-
+        let knob = drag.knob;
         let position = drag.move_to(pointer);
         let click = drag.reset_on_click;
         if released {

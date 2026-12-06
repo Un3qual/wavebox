@@ -155,7 +155,8 @@ impl Performance {
         if self.bending.is_some_and(|(deck, _)| deck == side) {
             self.release_bend();
         }
-        if self.drag == Some(super::MixerDrag::Slider(super::Fader::Tempo(side))) {
+        if matches!(self.drag, Some(super::MixerDrag::Slider(super::Fader::Tempo(dragged), _)) if dragged == side)
+        {
             self.drag = None;
         }
         self.apply_sync(side, link, speed);

@@ -1,9 +1,12 @@
-use gpui::{Context, Div, IntoElement, MouseButton, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Div, IntoElement, MouseButton, Stateful, Window, base::h_flex, div, prelude::*, px,
+    rgb,
+};
 
 use crate::catalog::performance_pads::{self, Layout, PadOrders};
 use crate::desktop::{
-    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, audio::MAX_KEY_SHIFT, header_button,
-    preparation::HOT_SLOTS, style::control_hint,
+    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, audio::MAX_KEY_SHIFT,
+    header_button, preparation::HOT_SLOTS, style::control_hint,
 };
 
 #[cfg(target_os = "macos")]
@@ -33,6 +36,31 @@ pub(super) enum SlicerHold {
     Key(usize),
     #[cfg(target_os = "macos")]
     Midi(usize, PadControl),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PadInput {
+    Click,
+    Hold,
+    EditFx,
+}
+
+pub(super) fn outlined_pad(
+    id: (&'static str, usize),
+    border: u32,
+    highlight: Option<u32>,
+) -> Stateful<Div> {
+    h_flex()
+        .id(id)
+        .justify_center()
+        .max_w(px(40.0))
+        .rounded_sm()
+        .border_1()
+        .border_color(rgb(border))
+        .when_some(highlight, |pad, color| {
+            pad.cursor_pointer()
+                .hover(move |pad| pad.border_color(rgb(color)))
+        })
 }
 
 impl SlicerHold {
@@ -297,16 +325,14 @@ impl PreviewDeck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match self.performance.channels[side as usize].pad_mode {
-            PadMode::Slicer => {
-                self.main.focus.focus(window, cx);
-                self.start_slicer(side, SlicerHold::Key(slot), cx);
-            }
-            PadMode::PadFx => {
-                self.main.focus.focus(window, cx);
-                self.trigger_fx_pad(side, SlicerHold::Key(slot), cx);
-            }
-            _ => self.trigger_performance_pad(side, slot, cx),
+        if matches!(
+            self.performance.channels[side as usize].pad_mode,
+            PadMode::Slicer | PadMode::PadFx
+        ) {
+            self.main.focus.focus(window, cx);
+            self.press_held_pad(side, SlicerHold::Key(slot), cx);
+        } else {
+            self.trigger_performance_pad(side, slot, cx);
         }
     }
 
@@ -321,10 +347,19 @@ impl PreviewDeck {
     ) {
         let hold = SlicerHold::Midi(usize::from(slot), control);
         match self.performance.channels[side as usize].pad_mode {
-            PadMode::Slicer if window_active => self.start_slicer(side, hold, cx),
-            PadMode::PadFx if window_active => self.trigger_fx_pad(side, hold, cx),
+            PadMode::Slicer | PadMode::PadFx if window_active => {
+                self.press_held_pad(side, hold, cx)
+            }
             PadMode::Slicer | PadMode::PadFx => {}
             _ => self.apply_performance_midi(MidiAction::ActivePad(side, slot), 1.0, cx),
+        }
+    }
+
+    fn press_held_pad(&mut self, side: Side, hold: SlicerHold, cx: &mut Context<Self>) {
+        match self.performance.channels[side as usize].pad_mode {
+            PadMode::Slicer => self.start_slicer(side, hold, cx),
+            PadMode::PadFx => self.trigger_fx_pad(side, hold, cx),
+            _ => {}
         }
     }
 
@@ -461,6 +496,48 @@ impl PreviewDeck {
             })
     }
 
+    pub(super) fn render_pad_strip(
+        side: Side,
+        track: TrackId,
+        input: PadInput,
+        cx: &Context<Self>,
+        mut tile: impl FnMut(usize, &'static str) -> Option<(Stateful<Div>, bool)>,
+    ) -> Div {
+        let tiles = HOT_SLOTS
+            .into_iter()
+            .enumerate()
+            .filter_map(|(slot, label)| {
+                let (button, enabled) = tile(slot, label)?;
+                let button = button.flex_1().min_w_0().h_7();
+                if !enabled {
+                    return Some(button);
+                }
+                let run = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                    let deck = &view.performance.channels[side as usize].deck;
+                    if deck.loaded.as_ref().map(|loaded| loaded.track.id) != Some(track) {
+                        return;
+                    }
+                    if !matches!(input, PadInput::EditFx) {
+                        view.main.focus.focus(window, cx);
+                    }
+                    match input {
+                        PadInput::Click => view.click_performance_pad(side, slot, cx),
+                        PadInput::Hold => view.press_held_pad(side, SlicerHold::Pointer(slot), cx),
+                        PadInput::EditFx => view.select_fx_pad(side, slot, cx),
+                    }
+                };
+                Some(match input {
+                    PadInput::Hold => button.on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |view, _, window, cx| run(view, window, cx)),
+                    ),
+                    _ => button
+                        .on_click(cx.listener(move |view, _, window, cx| run(view, window, cx))),
+                })
+            });
+        div().flex().gap_1().children(tiles)
+    }
+
     pub(super) fn render_slicer_pads(
         &self,
         side: Side,
@@ -472,58 +549,36 @@ impl PreviewDeck {
         let position = transport.slicer_frame();
         let can_slice = self.performance.can_slice(side);
         let ranges = slicer_ranges(loaded, position);
-        let track = loaded.track.id;
         let playing_slice = transport
             .is_slicing()
             .then_some(channel.slice_hold)
             .flatten();
-        div()
-            .flex()
-            .gap_1()
-            .children(ranges.into_iter().enumerate().map(|(slot, range)| {
-                let enabled = channel.deck.load.is_none() && can_slice && range.is_some();
-                let current =
-                    range.is_some_and(|range| (range.start..range.end).contains(&position));
-                let hint = if grid(loaded).is_empty() {
-                    "Add a beat grid to use Slicer"
-                } else if !can_slice {
-                    "Slicer needs forward playback without a loop or beat sync"
-                } else if range.is_none() {
-                    "This slice is outside the track"
-                } else {
-                    "Hold to repeat this beat. Release to resume playback."
-                };
-                header_button(("slicer-pad", slot), (slot + 1).to_string())
-                    .flex_1()
-                    .min_w_0()
-                    .max_w(px(40.0))
-                    .h_7()
-                    .px_0()
-                    .text_xs()
-                    .when(current, |pad| pad.text_color(rgb(ACCENT)))
-                    .when(
-                        playing_slice.is_some_and(|held| held.slot() == slot),
-                        |pad| pad.bg(rgb(SELECTED)),
-                    )
-                    .tooltip(control_hint(hint))
-                    .when(!enabled, |pad| pad.opacity(0.45).cursor_default())
-                    .when(enabled, |pad| {
-                        pad.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |deck, _, window, cx| {
-                                if deck.performance.channels[side as usize]
-                                    .deck
-                                    .loaded
-                                    .as_ref()
-                                    .is_some_and(|loaded| loaded.track.id == track)
-                                {
-                                    deck.main.focus.focus(window, cx);
-                                    deck.start_slicer(side, SlicerHold::Pointer(slot), cx);
-                                }
-                            }),
-                        )
-                    })
-            }))
+        Self::render_pad_strip(side, loaded.track.id, PadInput::Hold, cx, |slot, _| {
+            let range = ranges[slot];
+            let enabled = channel.deck.load.is_none() && can_slice && range.is_some();
+            let current = range.is_some_and(|range| (range.start..range.end).contains(&position));
+            let hint = if grid(loaded).is_empty() {
+                "Add a beat grid to use Slicer"
+            } else if !can_slice {
+                "Slicer needs forward playback without a loop or beat sync"
+            } else if range.is_none() {
+                "This slice is outside the track"
+            } else {
+                "Hold to repeat this beat. Release to resume playback."
+            };
+            let button = header_button(("slicer-pad", slot), (slot + 1).to_string())
+                .max_w(px(40.0))
+                .px_0()
+                .text_xs()
+                .when(current, |pad| pad.text_color(rgb(ACCENT)))
+                .tooltip(control_hint(hint))
+                .when(!enabled, |pad| pad.opacity(0.45).cursor_default())
+                .when(
+                    playing_slice.is_some_and(|held| held.slot() == slot),
+                    |pad| pad.bg(rgb(SELECTED)),
+                );
+            Some((button, enabled))
+        })
     }
 
     pub(super) fn render_assigned_pads(
@@ -533,70 +588,39 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> Div {
         let channel = &self.performance.channels[side as usize];
-        let track_id = loaded.track.id;
         let no_grid = grid(loaded).is_empty();
         let edit = self.performance.pad_edit.filter(|(deck, _)| *deck == side);
-        div()
-            .flex()
-            .gap_1()
-            .children(HOT_SLOTS.into_iter().enumerate().filter_map(|(slot, key)| {
-                let pad = channel
-                    .pad_mode
-                    .configured_assignment(&self.performance.pad_orders, slot)?;
-                let enabled = edit.is_some() || pad.enabled(channel, loaded);
-                let queued_exit =
-                    pad.action == PadAction::Exit && channel.deck.transport.loop_exit_pending();
-                let selected = pad.key_shift_selected(channel)
-                    || edit.is_some_and(|(_, first)| first == Some(slot));
-                let hint = if edit.is_some() {
-                    "Choose this pad to swap its action"
-                } else if no_grid && matches!(pad.action, PadAction::Beat(_)) {
-                    "Add a beat grid to use this pad"
-                } else if queued_exit {
-                    "Cancel the queued loop exit"
-                } else {
-                    pad.hint
-                };
-                Some(
+        Self::render_pad_strip(side, loaded.track.id, PadInput::Click, cx, |slot, key| {
+            let pad = channel
+                .pad_mode
+                .configured_assignment(&self.performance.pad_orders, slot)?;
+            let enabled = edit.is_some() || pad.enabled(channel, loaded);
+            let queued_exit =
+                pad.action == PadAction::Exit && channel.deck.transport.loop_exit_pending();
+            let selected = pad.key_shift_selected(channel)
+                || edit.is_some_and(|(_, first)| first == Some(slot));
+            let hint = if edit.is_some() {
+                "Choose this pad to swap its action"
+            } else if no_grid && matches!(pad.action, PadAction::Beat(_)) {
+                "Add a beat grid to use this pad"
+            } else if queued_exit {
+                "Cancel the queued loop exit"
+            } else {
+                pad.hint
+            };
+            let button = outlined_pad(("beat-pad", slot), LINE, enabled.then_some(ACCENT))
+                .flex_col()
+                .when(queued_exit || selected, |pad| pad.bg(rgb(SELECTED)))
+                .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(key))
+                .child(
                     div()
-                        .id(("beat-pad", slot))
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .flex_1()
-                        .min_w_0()
-                        .max_w(px(40.0))
-                        .h_7()
-                        .rounded_sm()
-                        .border_1()
-                        .border_color(rgb(LINE))
-                        .when(queued_exit || selected, |pad| pad.bg(rgb(SELECTED)))
-                        .child(div().text_size(px(9.0)).text_color(rgb(MUTED)).child(key))
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .text_color(rgb(if enabled { ACCENT } else { MUTED }))
-                                .child(pad.label),
-                        )
-                        .tooltip(control_hint(hint))
-                        .when(enabled, |pad| {
-                            pad.cursor_pointer()
-                                .hover(|pad| pad.border_color(rgb(ACCENT)))
-                                .on_click(cx.listener(move |deck, _, window, cx| {
-                                    if deck.performance.channels[side as usize]
-                                        .deck
-                                        .loaded
-                                        .as_ref()
-                                        .is_some_and(|loaded| loaded.track.id == track_id)
-                                    {
-                                        deck.main.focus.focus(window, cx);
-                                        deck.click_performance_pad(side, slot, cx);
-                                    }
-                                }))
-                        }),
+                        .text_size(px(9.0))
+                        .text_color(rgb(if enabled { ACCENT } else { MUTED }))
+                        .child(pad.label),
                 )
-            }))
+                .tooltip(control_hint(hint));
+            Some((button, enabled))
+        })
     }
 }
 

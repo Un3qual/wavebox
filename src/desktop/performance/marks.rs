@@ -1,12 +1,15 @@
 use gpui::{
-    App, ClickEvent, Context, Div, Stateful, Window, assets::IconName, div, prelude::*, px, rgb,
+    App, ClickEvent, Context, Div, Stateful, Window, assets::IconName, div, prelude::*, rgb,
 };
 
 use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
 #[cfg(target_os = "macos")]
 use super::Performance;
-use super::{Channel, Side, pads::PadMode};
+use super::{
+    Channel, Side,
+    pads::{PadInput, PadMode, outlined_pad},
+};
 use crate::desktop::{
     ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
     audio::{AudioOutput, LoopFrames},
@@ -65,6 +68,10 @@ fn hot_pad(loaded: &LoadedTrack, slot: usize) -> HotPad {
         .map_or(HotPad::Unavailable, HotPad::Assigned)
 }
 
+fn is_keyboard_cue(loaded: &LoadedTrack, slot: usize) -> bool {
+    matches!(hot_pad(loaded, slot), HotPad::Assigned(HotMark::Cue(_)))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum MemoryStep {
@@ -74,7 +81,7 @@ pub(in crate::desktop) enum MemoryStep {
 
 impl Channel {
     pub(super) fn keyboard_hot_cue(&self, loaded: &LoadedTrack) -> Option<usize> {
-        let assigned = |slot| matches!(hot_pad(loaded, slot), HotPad::Assigned(HotMark::Cue(_)));
+        let assigned = |slot| is_keyboard_cue(loaded, slot);
         self.keyboard_cue
             .filter(|&slot| assigned(slot))
             .or_else(|| (0..HOT_SLOTS.len()).find(|&slot| assigned(slot)))
@@ -413,7 +420,6 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let track_id = loaded.track.id;
-        let hot_cues = channel.pad_mode == PadMode::HotCues;
         let can_launch = channel.deck.load.is_none();
         let active = channel.deck.transport.loop_frames();
         let count = saved_loops(loaded).count();
@@ -430,140 +436,84 @@ impl PreviewDeck {
             },
         );
         let can_engage = can_launch && selection.is_some_and(|(_, range)| Some(range) != active);
+        let pads = match channel.pad_mode {
+            PadMode::HotCues => {
+                Self::render_pad_strip(side, track_id, PadInput::Click, cx, |slot, label| {
+                    let pad = hot_pad(loaded, slot);
+                    let enabled =
+                        can_launch && (!matches!(pad, HotPad::Empty) || !self.editor.saving);
+                    let selected = matches!(&pad, HotPad::Assigned(_));
+                    let border = if matches!(&pad, HotPad::Assigned(HotMark::Loop(_))) {
+                        LOOP_COLOR
+                    } else {
+                        LINE
+                    };
+                    let (label, color) = match pad {
+                        HotPad::Assigned(HotMark::Cue(_)) => (label.to_owned(), ACCENT),
+                        HotPad::Assigned(HotMark::Loop(_)) => (label.to_owned(), LOOP_COLOR),
+                        HotPad::Empty => (format!("{label}+"), MUTED),
+                        HotPad::Unavailable => (format!("{label}!"), WARNING),
+                    };
+                    let color = if can_launch { color } else { MUTED };
+                    let button = outlined_pad(("hot-pad", slot), border, enabled.then_some(color))
+                        .when(selected, |pad| pad.bg(rgb(SELECTED)))
+                        .text_xs()
+                        .text_color(rgb(color))
+                        .child(label);
+                    Some((button, enabled))
+                })
+                .items_center()
+            }
+            PadMode::PadFx => self.render_fx_pads(side, loaded, cx),
+            PadMode::Slicer => self.render_slicer_pads(side, loaded, cx),
+            _ => self.render_assigned_pads(side, loaded, cx),
+        };
         div()
             .flex()
             .flex_col()
             .gap_1()
             .child(self.render_pad_modes(side, cx))
-            .when(hot_cues, |panel| {
-                panel.child(div().flex().items_center().gap_1().children(
-                    HOT_SLOTS.into_iter().enumerate().map(|(slot, label)| {
-                        let pad = hot_pad(loaded, slot);
-                        let enabled =
-                            can_launch && (!matches!(pad, HotPad::Empty) || !self.editor.saving);
-                        let assigned = matches!(&pad, HotPad::Assigned(_));
-                        let is_loop = matches!(&pad, HotPad::Assigned(HotMark::Loop(_)));
-                        let (label, color) = match pad {
-                            HotPad::Assigned(HotMark::Cue(_)) => (label.to_owned(), ACCENT),
-                            HotPad::Assigned(HotMark::Loop(_)) => (label.to_owned(), LOOP_COLOR),
-                            HotPad::Empty => (format!("{label}+"), MUTED),
-                            HotPad::Unavailable => (format!("{label}!"), WARNING),
-                        };
-                        let color = if can_launch { color } else { MUTED };
-                        div()
-                            .id(("hot-pad", slot))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_1()
-                            .min_w_0()
-                            .max_w(px(40.0))
-                            .h_7()
-                            .rounded_sm()
-                            .border_1()
-                            .border_color(rgb(if is_loop { LOOP_COLOR } else { LINE }))
-                            .when(assigned, |pad| pad.bg(rgb(SELECTED)))
-                            .text_xs()
-                            .text_color(rgb(color))
-                            .child(label)
-                            .when(enabled, |pad| {
-                                pad.cursor_pointer()
-                                    .hover(|pad| pad.border_color(rgb(color)))
-                                    .on_click(cx.listener(move |deck, _, window, cx| {
-                                        if deck.performance.channels[side as usize]
-                                            .deck
-                                            .loaded
-                                            .as_ref()
-                                            .is_some_and(|loaded| loaded.track.id == track_id)
-                                        {
-                                            deck.main.focus.focus(window, cx);
-                                            deck.trigger_performance_pad(side, slot, cx);
-                                        }
-                                    }))
-                            })
-                    }),
-                ))
-            })
-            .when(channel.pad_mode == PadMode::PadFx, |panel| {
-                panel.child(self.render_fx_pads(side, loaded, cx))
-            })
-            .when(channel.pad_mode == PadMode::Slicer, |panel| {
-                panel.child(self.render_slicer_pads(side, loaded, cx))
-            })
             .when(channel.pad_mode == PadMode::Keyboard, |panel| {
                 let selected = channel.keyboard_hot_cue(loaded);
-                let chooser = div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
+                let label = if selected.is_some() {
+                    "Source cue"
+                } else {
+                    "Set a hot cue to use Keyboard"
+                };
+                let choices = HOT_SLOTS
+                    .into_iter()
+                    .enumerate()
+                    .filter_map(|(slot, label)| {
+                        if !is_keyboard_cue(loaded, slot) {
+                            return None;
+                        }
+                        let button = header_button(("keyboard-hot-cue", slot), label)
+                            .h_5()
                             .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(if selected.is_some() {
-                                "Source cue"
-                            } else {
-                                "Set a hot cue to use Keyboard"
-                            }),
-                    )
-                    .children(
-                        HOT_SLOTS
-                            .into_iter()
-                            .enumerate()
-                            .filter_map(|(slot, label)| {
-                                if !matches!(
-                                    hot_pad(loaded, slot),
-                                    HotPad::Assigned(HotMark::Cue(_))
-                                ) {
-                                    return None;
-                                }
-                                Some(
-                                    header_button(("keyboard-hot-cue", slot), label)
-                                        .h_5()
-                                        .text_xs()
-                                        .when(selected == Some(slot), |button| {
-                                            button.bg(rgb(SELECTED))
-                                        })
-                                        .when(can_launch, |button| {
-                                            button.on_click(cx.listener(
-                                                move |deck, _, window, cx| {
-                                                    let channel = &mut deck.performance.channels
-                                                        [side as usize];
-                                                    if channel.deck.load.is_none()
-                                                        && channel.deck.loaded.as_ref().is_some_and(
-                                                            |loaded| {
-                                                                loaded.track.id == track_id
-                                                                    && matches!(
-                                                                        hot_pad(loaded, slot),
-                                                                        HotPad::Assigned(
-                                                                            HotMark::Cue(_)
-                                                                        )
-                                                                    )
-                                                            },
-                                                        )
-                                                    {
-                                                        channel.keyboard_cue = Some(slot);
-                                                        deck.performance.select_deck(side);
-                                                        deck.main.focus.focus(window, cx);
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                        }),
-                                )
-                            }),
-                    );
-                panel
-                    .child(chooser)
-                    .child(self.render_assigned_pads(side, loaded, cx))
+                            .when(selected == Some(slot), |button| button.bg(rgb(SELECTED)))
+                            .when(can_launch, |button| {
+                                button.on_click(cx.listener(move |deck, _, window, cx| {
+                                    let channel = &mut deck.performance.channels[side as usize];
+                                    if channel.deck.ready_track().is_some_and(|loaded| {
+                                        loaded.track.id == track_id && is_keyboard_cue(loaded, slot)
+                                    }) {
+                                        channel.keyboard_cue = Some(slot);
+                                        deck.performance.select_deck(side);
+                                        deck.main.focus.focus(window, cx);
+                                        cx.notify();
+                                    }
+                                }))
+                            });
+                        Some(button)
+                    });
+                panel.child(
+                    gpui::base::h_flex()
+                        .gap_1()
+                        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                        .children(choices),
+                )
             })
-            .when(
-                matches!(
-                    channel.pad_mode,
-                    PadMode::BeatJump | PadMode::BeatLoop | PadMode::KeyShift
-                ),
-                |panel| panel.child(self.render_assigned_pads(side, loaded, cx)),
-            )
+            .child(pads)
             .child(
                 div()
                     .flex()

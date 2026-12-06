@@ -23,11 +23,18 @@ mod workspace_settings;
 #[cfg(any(target_os = "macos", test))]
 pub(super) use {beats::ManualLoopAction, marks::MemoryStep, pads::PadMode};
 
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use gpui::{
-    Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window, assets::IconName, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, Pixels, Point, Window,
+    assets::IconName,
+    base::{h_flex, v_flex},
+    canvas, div, fill, point,
+    prelude::*,
+    px, rgb, rgba, size,
 };
 
 use crate::catalog::{
@@ -44,9 +51,9 @@ use super::{
     beatgrid::{Timeline, bpm_at, paint_timeline_grid},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
-    glass, header_button, icon_button, icon_label, play_button,
+    glass, header_button, icon_button, icon_label,
     preparation::{paint_censor_regions, paint_grid_anchors, paint_marks},
-    style::{control_hint, wavebox_mark},
+    style::{control_hint, play_button, wavebox_mark},
     track_update::{PendingLoad, TrackUpdate, decode_local_track, sorted_preparation},
     wave_colors::{WaveView, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
@@ -135,9 +142,9 @@ enum Fader {
     HeadphoneLevel,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy)]
 enum MixerDrag {
-    Slider(Fader),
+    Slider(Fader, Bounds<Pixels>),
     Knob(KnobDrag),
 }
 
@@ -348,6 +355,17 @@ impl Performance {
             return true;
         }
         false
+    }
+
+    pub(super) fn mixer_dragging(&self) -> bool {
+        self.drag.is_some()
+    }
+
+    pub(super) fn release_pointer_holds(&mut self) -> bool {
+        self.release_bend()
+            | self.release_pointer_slices()
+            | self.release_pointer_cues()
+            | self.sampler.release_gates()
     }
 
     pub fn cancel_interaction(&mut self) -> bool {
@@ -1388,67 +1406,39 @@ impl PreviewDeck {
                 .iter()
                 .copied()
                 .map(|side| {
-                    let channel = &self.performance.channels[side as usize];
-                    let playing = channel.deck.transport.is_playing();
-                    let title = channel
-                        .deck
-                        .loaded
-                        .as_ref()
-                        .map_or("Empty", |loaded| &loaded.track.title);
-                    let deck = div()
+                    let target = WaveDeck::Performance(side);
+                    let state = self.deck_state(target);
+                    let controls = h_flex()
+                        .h_8()
+                        .gap_1()
+                        .child(self.deck_target_button(side, true, cx))
+                        .child(self.deck_play_button("play", target, cx))
+                        .child(self.deck_cue_button(side, state.ready_track().is_some(), cx))
+                        .child(
+                            icon_button("load", IconName::Download, "Load selected track")
+                                .w_7()
+                                .on_click(cx.listener(move |deck, _, _, cx| {
+                                    deck.load_performance(side, cx)
+                                })),
+                        )
+                        .child(self.instant_doubles_button(side, cx))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .text_xs()
+                                .child(state.title("Empty").to_owned()),
+                        );
+                    let deck = v_flex()
                         .id(("browse-deck", side as usize))
                         .flex_1()
                         .min_w_0()
-                        .flex()
-                        .flex_col()
                         .gap_0p5()
-                        .child(
-                            div()
-                                .h_8()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
-                                    header_button("target", side.label())
-                                        .size(px(24.0))
-                                        .px_0()
-                                        .text_xs()
-                                        .when(self.performance.target == side, |button| {
-                                            button.bg(rgb(SELECTED))
-                                        })
-                                        .on_click(cx.listener(move |deck, _, _, cx| {
-                                            deck.performance.select_deck(side);
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(play_button("play", playing).on_click(cx.listener(
-                                    move |deck, _, _, cx| deck.toggle_performance(side, cx),
-                                )))
-                                .child(self.deck_cue_button(
-                                    side,
-                                    channel.deck.ready_track().is_some(),
-                                    cx,
-                                ))
-                                .child(
-                                    icon_button("load", IconName::Download, "Load selected track")
-                                        .w_7()
-                                        .on_click(cx.listener(move |deck, _, _, cx| {
-                                            deck.load_performance(side, cx)
-                                        })),
-                                )
-                                .child(self.instant_doubles_button(side, cx))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .truncate()
-                                        .text_xs()
-                                        .child(title.to_owned()),
-                                ),
-                        )
+                        .child(controls)
                         .child(self.render_compact_deck_status(side))
                         .child(self.render_deck_overview(side, cx));
-                    self.deck_drop_target(deck, side, playing, cx)
+                    self.deck_drop_target(deck, side, state.transport.is_playing(), cx)
                 }),
         )
     }
@@ -1465,12 +1455,8 @@ impl PreviewDeck {
             let left = loaded
                 .audio
                 .duration_at(loaded.audio.frames.saturating_sub(frame));
-            let tempo = loaded
-                .preparation
-                .as_deref()
-                .and_then(|prep| bpm_at(&prep.grid, time.as_micros() as i64))
-                .or(loaded.track.bpm)
-                .map(|bpm| format!("{:.1}", bpm * f64::from(self.performance.speed(side))));
+            let tempo = Self::deck_bpm(loaded, time, self.performance.speed(side))
+                .map(|bpm| format!("{bpm:.1}"));
             status
                 .flex()
                 .items_center()
@@ -1783,6 +1769,104 @@ impl PreviewDeck {
             )
     }
 
+    pub(super) fn deck_heading(
+        &self,
+        target: WaveDeck,
+        metadata: Option<gpui::Div>,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let (empty, artwork_size, picker) = match target {
+            WaveDeck::Preview => ("Preview", 30.0, None),
+            WaveDeck::Performance(side) => (
+                "No track loaded",
+                24.0,
+                Some(self.deck_target_button(side, false, cx)),
+            ),
+        };
+        let deck = self.deck_state(target);
+        let artwork = deck
+            .loaded
+            .as_ref()
+            .and_then(|loaded| self.track_artwork(loaded.track.id));
+        let title = div()
+            .truncate()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .map(|title| match target {
+                WaveDeck::Preview => title.text_base(),
+                WaveDeck::Performance(_) => title.text_sm(),
+            })
+            .child(deck.title(empty).to_owned());
+        h_flex()
+            .gap_2()
+            .children(picker)
+            .children(artwork.map(|cover| artwork_thumbnail(cover, artwork_size)))
+            .child(v_flex().min_w_0().flex_1().child(title).children(metadata))
+    }
+
+    fn deck_target_button(
+        &self,
+        side: Side,
+        browse: bool,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let target = self.performance.target == side;
+        header_button(if browse { "target" } else { "choose-deck" }, side.label())
+            .size(px(if browse { 24.0 } else { 26.0 }))
+            .px_0()
+            .text_xs()
+            .when(target, |button| button.bg(rgb(SELECTED)))
+            .when(!browse, |button| {
+                button
+                    .font_family("Menlo")
+                    .text_color(rgb(if target { ACCENT } else { MUTED }))
+                    .tooltip(control_hint(side.deck()))
+            })
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                deck.performance.select_deck(side);
+                if !browse {
+                    deck.main.focus.focus(window, cx);
+                }
+                cx.notify();
+            }))
+    }
+
+    pub(super) fn deck_play_button(
+        &self,
+        id: &'static str,
+        target: WaveDeck,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        play_button(id, self.deck_state(target).transport.is_playing()).on_click(cx.listener(
+            move |deck, _, _, cx| match target {
+                WaveDeck::Preview => deck.toggle(cx),
+                WaveDeck::Performance(side) => deck.toggle_performance(side, cx),
+            },
+        ))
+    }
+
+    pub(super) fn deck_restart_button(
+        &self,
+        id: &'static str,
+        target: WaveDeck,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        icon_button(id, IconName::SkipBack, "Go to start").on_click(cx.listener(
+            move |deck, _, _, cx| match target {
+                WaveDeck::Preview => deck.seek(0.0, cx),
+                WaveDeck::Performance(side) => deck.seek_performance(side, 0.0, cx),
+            },
+        ))
+    }
+
+    fn deck_bpm(loaded: &LoadedTrack, position: Duration, speed: f32) -> Option<f64> {
+        loaded
+            .preparation
+            .as_deref()
+            .and_then(|prep| bpm_at(&prep.grid, position.as_micros() as i64))
+            .or(loaded.track.bpm)
+            .map(|bpm| bpm * f64::from(speed))
+    }
+
     fn render_channel(
         &self,
         side: Side,
@@ -1791,83 +1875,42 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let state = &channel.deck;
-        let target = self.performance.target == side;
+        let target = WaveDeck::Performance(side);
         let loaded = state.loaded.as_ref();
-        let title = loaded.map_or("No track loaded", |loaded| &loaded.track.title);
         let artist = loaded
             .and_then(|loaded| loaded.track.artist.as_deref())
             .filter(|artist| !artist.is_empty());
         let key = self.performance.sounding_key(side);
-        let title = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                header_button("choose-deck", side.label())
-                    .size(px(26.0))
-                    .px_0()
-                    .font_family("Menlo")
-                    .text_xs()
-                    .text_color(rgb(if target { ACCENT } else { MUTED }))
-                    .when(target, |button| button.bg(rgb(SELECTED)))
-                    .tooltip(control_hint(side.deck()))
-                    .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.performance.select_deck(side);
-                        deck.main.focus.focus(window, cx);
-                        cx.notify();
-                    })),
-            )
-            .when_some(
-                loaded.and_then(|loaded| self.track_artwork(loaded.track.id)),
-                |title, cover| title.child(artwork_thumbnail(cover, 24.0)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(
+        let metadata = (artist.is_some() || key.is_some()).then(|| {
+            div()
+                .flex()
+                .items_baseline()
+                .gap_1()
+                .text_xs()
+                .when_some(artist, |row, artist| {
+                    row.child(
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .min_w_0()
                             .truncate()
-                            .child(title.to_owned()),
+                            .text_color(rgb(MUTED))
+                            .child(artist.to_owned()),
                     )
-                    .when(artist.is_some() || key.is_some(), |column| {
-                        column.child(
-                            div()
-                                .flex()
-                                .items_baseline()
-                                .gap_1()
-                                .text_xs()
-                                .when_some(artist, |metadata, artist| {
-                                    metadata.child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(rgb(MUTED))
-                                            .child(artist.to_owned()),
-                                    )
-                                })
-                                .when_some(key, |metadata, key| {
-                                    metadata.child(
-                                        div()
-                                            .flex_none()
-                                            .font_family("Menlo")
-                                            .text_color(rgb(ACCENT))
-                                            .child(key.to_string()),
-                                    )
-                                }),
-                        )
-                    }),
-            );
-        let panel = div()
+                })
+                .when_some(key, |row, key| {
+                    row.child(
+                        div()
+                            .flex_none()
+                            .font_family("Menlo")
+                            .text_color(rgb(ACCENT))
+                            .child(key.to_string()),
+                    )
+                })
+        });
+        let title = self.deck_heading(target, metadata, cx).h(px(36.0));
+        let panel = v_flex()
             .id(side.deck())
             .flex_1()
             .min_w_0()
-            .flex()
-            .flex_col()
             .gap_1()
             .when(compact, |panel| panel.gap(px(2.0)).py_1())
             .px_3()
@@ -1875,7 +1918,7 @@ impl PreviewDeck {
         let panel = self.deck_drop_target(panel, side, state.transport.is_playing(), cx);
         let Some(loaded) = loaded else {
             return panel
-                .child(title.h(px(36.0)))
+                .child(title)
                 .when(
                     !self.performance.workspace.layout.four()
                         && state.load.is_none()
@@ -1902,13 +1945,7 @@ impl PreviewDeck {
                     },
                 )
                 .when_some(state.status("Loading track…"), |panel, status| {
-                    panel.child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(MUTED))
-                            .child(status.to_owned()),
-                    )
+                    panel.child(Self::deck_notice(status.to_owned(), MUTED))
                 });
         };
         let playing = state.transport.is_playing();
@@ -1926,13 +1963,8 @@ impl PreviewDeck {
         let can_play = state.load.is_none() || playing;
         let audio = &loaded.audio;
         let position = audio.duration_at(state.transport.frame());
-        let bpm = loaded
-            .preparation
-            .as_ref()
-            .and_then(|prep| bpm_at(&prep.grid, position.as_micros() as i64))
-            .or(loaded.track.bpm)
-            .map(|bpm| bpm * f64::from(speed));
-        let title = title.h(px(36.0)).child(
+        let bpm = Self::deck_bpm(loaded, position, speed);
+        let title = title.child(
             div()
                 .flex_none()
                 .flex()
@@ -1954,28 +1986,15 @@ impl PreviewDeck {
                 panel.child(self.render_deck_overview(side, cx))
             })
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                h_flex()
                     .gap_1()
                     .child(
-                        play_button("play-deck", playing)
-                            .when(!can_play, |button| button.opacity(0.5))
-                            .on_click(
-                                cx.listener(move |deck, _, _, cx| {
-                                    deck.toggle_performance(side, cx)
-                                }),
-                            ),
+                        self.deck_play_button("play-deck", target, cx)
+                            .when(!can_play, |button| button.opacity(0.5)),
                     )
                     .child(self.deck_cue_button(side, can_play, cx))
                     .child(self.instant_doubles_button(side, cx))
-                    .child(
-                        icon_button("start-deck", IconName::SkipBack, "Go to start")
-                            .w_7()
-                            .on_click(cx.listener(move |deck, _, _, cx| {
-                                deck.seek_performance(side, 0.0, cx)
-                            })),
-                    )
+                    .child(self.deck_restart_button("start-deck", target, cx).w_7())
                     .child(
                         icon_button("vinyl-mode", IconName::Disc3, "Vinyl mode")
                             .w_7()
@@ -1997,11 +2016,7 @@ impl PreviewDeck {
                             .text_right()
                             .text_xs()
                             .font_family("Menlo")
-                            .child(div().truncate().child(format!(
-                                "{} / {}",
-                                clock(position, true),
-                                clock(audio.duration_at(audio.frames), false)
-                            )))
+                            .child(div().truncate().child(loaded.playback_clock(position)))
                             .children(
                                 self.performance.hot_cue_countdown(side).map(|count| {
                                     div().truncate().text_color(rgb(MUTED)).child(count)
@@ -2010,9 +2025,7 @@ impl PreviewDeck {
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                h_flex()
                     .gap_1()
                     .child(
                         div()
@@ -2051,9 +2064,7 @@ impl PreviewDeck {
                     .child(self.render_motion_controls(side, cx)),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                h_flex()
                     .gap_1()
                     .child(self.render_sync_controls(side, cx))
                     .child(
@@ -2089,9 +2100,7 @@ impl PreviewDeck {
             )
             .child(self.render_key_controls(side, cx))
             .child(
-                div()
-                    .flex()
-                    .flex_col()
+                v_flex()
                     .gap_1()
                     .pt_1()
                     .border_t_1()
@@ -2105,13 +2114,7 @@ impl PreviewDeck {
                     .child(self.render_performance_marks(side, loaded, cx)),
             )
             .when_some(state.status("Loading new track…"), |panel, status| {
-                panel.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(WARNING))
-                        .child(status.to_owned()),
-                )
+                panel.child(Self::deck_notice(status.to_owned(), WARNING))
             })
     }
 
@@ -2222,6 +2225,30 @@ impl PreviewDeck {
             )
     }
 
+    pub(super) fn drag_mixer(
+        &mut self,
+        cursor: Point<Pixels>,
+        release: bool,
+        cx: &mut Context<Self>,
+    ) {
+        match self.performance.drag {
+            Some(MixerDrag::Knob(_)) => self.move_knob(cursor, release, cx),
+            Some(MixerDrag::Slider(fader, track)) => {
+                let value = if matches!(fader, Fader::Gain(_)) {
+                    1.0 - (cursor.y - track.top()) / track.size.height
+                } else {
+                    (cursor.x - track.left()) / track.size.width
+                };
+                self.performance.set_fader(fader, value);
+                if release {
+                    self.performance.drag = None;
+                }
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
     fn mixer_slider(&self, fader: Fader, value: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.weak_entity();
         let vertical = matches!(fader, Fader::Gain(_));
@@ -2241,9 +2268,7 @@ impl PreviewDeck {
                     let top = bounds.top() + padding;
                     let width = (bounds.size.width - padding * 2.0).max(px(1.0));
                     let height = (bounds.size.height - padding * 2.0).max(px(1.0));
-                    let position = move |pointer: gpui::Point<Pixels>| {
-                        if vertical { 1.0 - (pointer.y - top) / height } else { (pointer.x - left) / width }
-                    };
+                    let hit_track = Bounds::new(point(left, top), size(width, height));
                     let (track, thumb) = if vertical {
                         (
                             Bounds::new(point(center.x - px(1.0), top), size(px(2.0), height)),
@@ -2263,44 +2288,17 @@ impl PreviewDeck {
                     };
                     window.paint_quad(fill(track, rgb(0x66666a)));
                     window.paint_quad(fill(thumb, rgb(FOREGROUND)).corner_radii(px(1.0)));
-                    let on_press = entity.clone();
-                    let on_move = entity.clone();
                     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
                         if phase == DispatchPhase::Bubble
                             && event.button == MouseButton::Left
                             && bounds.contains(&event.position)
                         {
-                            let _ = on_press.update(cx, |deck, cx| {
+                            let _ = entity.update(cx, |deck, cx| {
                                 if deck.performance.active
                                     && !matches!(fader, Fader::Tempo(side) if deck.performance.following(side))
                                 {
-                                    deck.performance.drag = Some(MixerDrag::Slider(fader));
-                                    deck.performance
-                                        .set_fader(fader, position(event.position));
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && event.dragging() {
-                            let _ = on_move.update(cx, |deck, cx| {
-                                if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
-                                    deck.performance
-                                        .set_fader(fader, position(event.position));
-                                    cx.notify();
-                                }
-                            });
-                        }
-                    });
-                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-                        if phase == DispatchPhase::Bubble && event.button == MouseButton::Left {
-                            let _ = entity.update(cx, |deck, cx| {
-                                if deck.performance.drag == Some(MixerDrag::Slider(fader)) {
-                                    deck.performance
-                                        .set_fader(fader, position(event.position));
-                                    deck.performance.drag = None;
-                                    cx.notify();
+                                    deck.performance.drag = Some(MixerDrag::Slider(fader, hit_track));
+                                    deck.drag_mixer(event.position, false, cx);
                                 }
                             });
                         }

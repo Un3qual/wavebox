@@ -34,6 +34,7 @@ use gpui::{
     Pixels, ScrollStrategy, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, actions,
     assets::IconName,
+    base::v_flex,
     component::{Theme, ThemeMode, menu::PopupMenu},
     div, point,
     prelude::*,
@@ -58,7 +59,7 @@ use waveform::{WaveRange, Waveform};
 
 use style::{
     ACCENT, FOREGROUND, HOVER, Icons, LINE, MUTED, SELECTED, SURFACE, WARNING, WELL, glass,
-    header_button, icon, icon_button, icon_label, play_button,
+    header_button, icon, icon_button, icon_label,
 };
 
 actions!(
@@ -75,14 +76,17 @@ actions!(
         ApplyCueDetails,
         CreateCueBank,
         CreatePlaylist,
-        PreviousTrack,
-        NextTrack,
-        ExtendPreviousTrack,
-        ExtendNextTrack,
         OpenPreferences,
         Quit
     ]
 );
+
+#[derive(gpui::Action, Clone, PartialEq)]
+#[action(namespace = preview, no_json)]
+struct MoveTrack {
+    offset: isize,
+    extend: bool,
+}
 
 /// Open the Wavebox preparation deck with the default catalog.
 pub fn run_preview_deck() -> ExitCode {
@@ -102,17 +106,20 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             theme.foreground = rgb(FOREGROUND).into();
             theme.muted_foreground = rgb(MUTED).into();
         });
+        let move_track = |offset, extend| MoveTrack { offset, extend };
+        let track_or_queue = Some("TrackTable || SetQueue");
+        let track_table = Some("TrackTable");
         cx.bind_keys([
             KeyBinding::new(
                 "space",
                 TogglePlayback,
                 Some("PreviewDeck && !PerformanceWorkspace && !PreferencesWorkspace && !TextEntry"),
             ),
-            KeyBinding::new("enter", LoadTrack, Some("TrackTable || SetQueue")),
-            KeyBinding::new("up", PreviousTrack, Some("TrackTable || SetQueue")),
-            KeyBinding::new("down", NextTrack, Some("TrackTable || SetQueue")),
-            KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
-            KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
+            KeyBinding::new("enter", LoadTrack, track_or_queue),
+            KeyBinding::new("up", move_track(-1, false), track_or_queue),
+            KeyBinding::new("down", move_track(1, false), track_or_queue),
+            KeyBinding::new("shift-up", move_track(-1, true), track_table),
+            KeyBinding::new("shift-down", move_track(1, true), track_table),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
             KeyBinding::new("cmd-f", FocusSearch, Some("TextEntry > Input")),
             KeyBinding::new(
@@ -120,7 +127,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 FocusTracks,
                 Some("PreviewDeck && !PreferencesWorkspace"),
             ),
-            KeyBinding::new("cmd-enter", AuditionTrack, Some("TrackTable")),
+            KeyBinding::new("cmd-enter", AuditionTrack, track_table),
             KeyBinding::new("cmd-shift-m", ToggleMixerPanel, Some("BoothWorkspace")),
             KeyBinding::new("cmd-shift-w", ToggleWaveformPanel, Some("BoothWorkspace")),
             KeyBinding::new("cmd-,", OpenPreferences, Some("PreviewDeck")),
@@ -339,6 +346,13 @@ struct LoadedTrack {
     preparation: Option<Arc<TrackPreparation>>,
 }
 
+impl LoadedTrack {
+    fn playback_clock(&self, position: Duration) -> String {
+        let duration = self.audio.duration_at(self.audio.frames);
+        format!("{} / {}", clock(position, true), clock(duration, false))
+    }
+}
+
 #[derive(Default)]
 struct DeckState {
     loaded: Option<LoadedTrack>,
@@ -349,6 +363,12 @@ struct DeckState {
 }
 
 impl DeckState {
+    fn title(&self, placeholder: &'static str) -> &str {
+        self.loaded
+            .as_ref()
+            .map_or(placeholder, |loaded| loaded.track.title.as_str())
+    }
+
     fn ready_track(&self) -> Option<&LoadedTrack> {
         self.loaded.as_ref().filter(|_| self.load.is_none())
     }
@@ -912,10 +932,17 @@ impl PreviewDeck {
         }
     }
 
+    fn deck_notice(text: String, color: u32) -> gpui::Div {
+        div()
+            .truncate()
+            .text_xs()
+            .text_color(rgb(color))
+            .child(text)
+    }
+
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let preview = &self.preview;
         let loaded = preview.loaded.as_ref();
-        let title = loaded.map_or("Preview", |loaded| &loaded.track.title);
         let key = loaded
             .and_then(|loaded| loaded.track.key)
             .map(|key| key.to_string());
@@ -932,64 +959,25 @@ impl PreviewDeck {
             .filter(|text| !text.is_empty())
             .collect::<Vec<_>>()
             .join(" · ");
-        let header = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .when_some(
-                loaded.and_then(|loaded| self.track_artwork(loaded.track.id)),
-                |header, cover| header.child(artwork::artwork_thumbnail(cover, 30.0)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .text_base()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .truncate()
-                            .child(title.to_owned()),
-                    )
-                    .when(!details.is_empty(), |column| {
-                        column.child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(details),
-                        )
-                    }),
-            );
-        let deck = div()
-            .flex_none()
-            .h(px(206.0))
-            .flex()
-            .flex_col()
-            .px_3()
-            .py_2()
-            .gap_1();
+        let details = (!details.is_empty()).then(|| Self::deck_notice(details, MUTED));
+        let header = self.deck_heading(WaveDeck::Preview, details, cx);
+        let deck = v_flex().flex_none().h(px(206.0)).px_3().py_2().gap_1();
         let Some(loaded) = loaded else {
             let message = preview
                 .status("Loading track…")
                 .unwrap_or("Double-click a track to preview it.");
-            return deck.h(px(92.0)).child(header.h_7()).child(
-                div()
-                    .text_color(rgb(if preview.error.is_some() {
-                        WARNING
-                    } else {
-                        MUTED
-                    }))
-                    .text_sm()
-                    .truncate()
-                    .child(message.to_owned()),
-            );
+            let color = if preview.error.is_some() {
+                WARNING
+            } else {
+                MUTED
+            };
+            return deck
+                .h(px(92.0))
+                .child(header.h_7())
+                .child(Self::deck_notice(message.to_owned(), color).text_sm());
         };
         let audio = &loaded.audio;
         let frame = preview.transport.frame();
-        let playing = preview.transport.is_playing();
         let played = frame as f64 / audio.frames as f64;
         let range = self.preview_wave.follow(played);
         let duration = audio.duration_at(audio.frames).as_secs_f64();
@@ -1000,20 +988,10 @@ impl PreviewDeck {
                     .font_family("Menlo")
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .child(format!(
-                        "{} / {}",
-                        clock(audio.duration_at(frame), true),
-                        clock(audio.duration_at(audio.frames), false)
-                    )),
+                    .child(loaded.playback_clock(audio.duration_at(frame))),
             )
-            .child(
-                play_button("play-pause", playing)
-                    .on_click(cx.listener(|deck, _, _, cx| deck.toggle(cx))),
-            )
-            .child(
-                icon_button("to-start", IconName::SkipBack, "Go to start")
-                    .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
-            )
+            .child(self.deck_play_button("play-pause", WaveDeck::Preview, cx))
+            .child(self.deck_restart_button("to-start", WaveDeck::Preview, cx))
             .when(preview.transport.loop_frames().is_some(), |bar| {
                 bar.child(
                     icon_button("stop-preview-loop", IconName::LogOut, "Exit loop")
@@ -1084,13 +1062,7 @@ impl PreviewDeck {
             )
             .child(self.full_track_waveform(WaveDeck::Preview, cx))
             .when_some(preview.status("Loading track…"), |panel, message| {
-                panel.child(
-                    div()
-                        .truncate()
-                        .text_xs()
-                        .text_color(rgb(WARNING))
-                        .child(message.to_owned()),
-                )
+                panel.child(Self::deck_notice(message.to_owned(), WARNING))
             })
     }
 
@@ -1248,13 +1220,10 @@ impl PreviewDeck {
             .hover(|heading| heading.text_color(rgb(FOREGROUND)))
             .child(format!("{label}{direction}"))
             .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.pane_mut(pane).browser.sort(column);
-                let pane = deck.pane(pane);
-                let (browser, focus, scroll) = (&pane.browser, &pane.focus, &pane.scroll);
-                if let Some(row) = browser.selected_visible() {
-                    scroll.scroll_to_item(row, ScrollStrategy::Center);
-                }
-                focus.focus(window, cx);
+                let pane = deck.pane_mut(pane);
+                pane.browser.sort(column);
+                pane.reveal(ScrollStrategy::Center);
+                pane.focus.focus(window, cx);
                 cx.notify();
             }))
     }
@@ -1518,7 +1487,7 @@ impl PreviewDeck {
                     && !self.performance.active,
                 |table| table.child(self.playlist_organizer(cx)),
             )
-            .child(self.render_track_heading(density, cx))
+            .child(self.render_track_row(None, density, cx))
             .child(self.primary_audio_drop_target(
                 self.render_track_list(
                     density,
@@ -1584,71 +1553,37 @@ impl PreviewDeck {
             .child(text)
     }
 
-    fn render_track_heading(&self, density: TableDensity, cx: &mut Context<Self>) -> gpui::Div {
-        let pane = density.pane();
-        let split = pane == TrackPane::Split;
-        let preview = density == TableDensity::Full && self.inline_preview_visible();
-        let number = |cx: &mut Context<Self>| {
-            self.sort_heading(pane, None, "#", cx)
-                .w(density.number_width())
-                .flex_none()
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .h_6()
-            .px_3()
-            .text_xs()
-            .text_color(rgb(MUTED))
-            .bg(rgb(SURFACE))
-            .when(!split, |row| row.border_b_1().border_color(rgb(LINE)))
-            .when(!split, |row| row.child(number(cx)))
-            .when(preview, |row| row.child(div().w_6().flex_none()))
-            .children(self.columns.table_columns(density).map(|column| {
-                if matches!(density, TableDensity::Title | TableDensity::Split) {
-                    self.columns
-                        .table_cell(column, density)
-                        .id(("track-column", column as usize))
-                        .child(self.sort_heading(pane, Some(column), column.label(), cx))
-                } else {
-                    self.resizable_track_heading(column, cx)
-                }
-            }))
-            .when(preview, |row| {
-                row.child(
-                    div()
-                        .w(px(library::STRIP_WIDTH))
-                        .flex_none()
-                        .child("Preview"),
-                )
-            })
-            .when(density == TableDensity::Full, |row| {
-                row.child(div().w(px(78.0)).child("Status"))
-            })
-            .when(split, |row| row.child(number(cx)))
-            .when(!split, |row| row.child(div().w_6().flex_none()))
-    }
-
-    fn resize_pointer_events(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn pointer_events(&self, cx: &Context<Self>) -> impl IntoElement {
         let deck = cx.weak_entity();
-        // Keep tracking when the pointer outruns the handle, including its release position.
-        let track = move |position, finish, window: &mut Window, cx: &mut App| {
-            if let Some(deck) = deck.upgrade()
-                && (deck.read(cx).resizing_track_column()
-                    || deck.read(cx).resizing_performance.is_some())
-            {
-                deck.update(cx, |deck, cx| {
-                    if let Some(gpui::Point { x, y }) = position {
-                        deck.drag_track_column(x, cx);
-                        deck.resize_performance_panel(y, window.viewport_size().height, cx);
-                    }
-                    if finish {
-                        deck.finish_column_resize(cx);
-                        deck.finish_performance_resize();
-                    }
-                });
+        // Capture the final position even when another element is under the pointer.
+        let track = move |position, released: bool, window: &mut Window, cx: &mut App| {
+            let Some(deck) = deck.upgrade() else { return };
+            let view = deck.read(cx);
+            let dragging = view.wave_pointer.is_some()
+                || view.performance.mixer_dragging()
+                || view.resizing_track_column()
+                || view.resizing_performance.is_some();
+            if !released && !dragging {
+                return;
             }
+            deck.update(cx, |deck, cx| {
+                if let Some(cursor @ gpui::Point { x, y }) = position {
+                    deck.drag_wave(cursor, cx);
+                    deck.drag_mixer(cursor, released, cx);
+                    deck.drag_track_column(x, cx);
+                    deck.resize_performance_panel(y, window.viewport_size().height, cx);
+                }
+                if released || position.is_none() {
+                    deck.finish_column_resize(cx);
+                    deck.finish_performance_resize();
+                    if deck.finish_wave() {
+                        cx.notify();
+                    }
+                }
+                if released && (deck.performance.release_pointer_holds() | deck.release_held_fx()) {
+                    cx.notify();
+                }
+            });
         };
         gpui::canvas(
             |_, _, _| (),
@@ -1657,7 +1592,7 @@ impl PreviewDeck {
                 window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
                     if phase.capture() {
                         let dragging = event.dragging();
-                        moved(dragging.then_some(event.position), !dragging, window, cx);
+                        moved(dragging.then_some(event.position), false, window, cx);
                     }
                 });
                 window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
@@ -1681,15 +1616,13 @@ impl PreviewDeck {
         let state = self.pane(pane);
         let (browser, focus, scroll) = (&state.browser, &state.focus, &state.scroll);
         let count = browser.matches.len();
-        let rows = div()
+        let rows = gpui::base::v_flex()
             .id(match pane {
                 TrackPane::Main => "track-table-focus",
                 TrackPane::Split => "split-table-focus",
             })
             .flex_1()
             .min_h_0()
-            .flex()
-            .flex_col()
             .key_context("TrackTable")
             .track_focus(focus)
             .focus(|style| style.border_color(rgb(ACCENT)))
@@ -1701,24 +1634,13 @@ impl PreviewDeck {
             .on_action(cx.listener(move |deck, _: &AuditionTrack, _, cx| {
                 deck.audition_selected_track(pane, cx)
             }))
-            .on_action(cx.listener(move |deck, _: &PreviousTrack, _, cx| {
-                deck.move_selection(pane, -1, false, cx)
-            }))
-            .on_action(cx.listener(move |deck, _: &NextTrack, _, cx| {
-                deck.move_selection(pane, 1, false, cx)
-            }))
-            .on_action(cx.listener(move |deck, _: &ExtendPreviousTrack, _, cx| {
-                deck.move_selection(pane, -1, true, cx)
-            }))
-            .on_action(cx.listener(move |deck, _: &ExtendNextTrack, _, cx| {
-                deck.move_selection(pane, 1, true, cx)
+            .on_action(cx.listener(move |deck, action: &MoveTrack, _, cx| {
+                deck.move_selection(pane, action.offset, action.extend, cx)
             }));
         if count == 0 {
             return rows.child(
-                div()
+                gpui::base::h_flex()
                     .flex_1()
-                    .flex()
-                    .items_center()
                     .justify_center()
                     .text_color(rgb(MUTED))
                     .text_sm()
@@ -1739,7 +1661,7 @@ impl PreviewDeck {
                     let browser = &deck.pane(pane).browser;
                     range
                         .filter_map(|visible| browser.matches.get(visible).copied())
-                        .map(|index| deck.render_track_row(index, density, cx))
+                        .map(|index| deck.render_track_row(Some(index), density, cx))
                         .collect()
                 }),
             )
@@ -1752,129 +1674,129 @@ impl PreviewDeck {
 
     fn render_track_row(
         &self,
-        index: usize,
+        index: Option<usize>,
         density: TableDensity,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         let pane = density.pane();
         let split = pane == TrackPane::Split;
         let browser = &self.pane(pane).browser;
-        let track = &browser.tracks[index];
-        let compact = density != TableDensity::Full;
-        let selected = browser.is_selected(index);
-        let generation = browser.generation;
-        let played = !split && self.performance.active && self.played.contains(&track.id);
-        let number = || {
-            div()
-                .w(density.number_width())
-                .flex_none()
-                .truncate()
-                .text_xs()
-                .text_color(rgb(if split {
+        let entry = index.map(|index| (index, &browser.tracks[index]));
+        let preview = density == TableDensity::Full && self.inline_preview_visible();
+        let selected = index.is_some_and(|index| browser.is_selected(index));
+        let played = !split
+            && self.performance.active
+            && entry.is_some_and(|(_, track)| self.played.contains(&track.id));
+        let number = match entry {
+            Some((index, track)) => {
+                let color = if split {
                     MUTED
                 } else {
                     track.color.map_or(MUTED, TrackColor::display_rgb)
-                }))
-                .child(browser.row_number(index).to_string())
+                };
+                div()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(color))
+                    .w(density.number_width())
+                    .flex_none()
+                    .child(browser.row_number(index).to_string())
+                    .into_any_element()
+            }
+            None => self
+                .sort_heading(pane, None, "#", cx)
+                .w(density.number_width())
+                .flex_none()
+                .into_any_element(),
         };
-        let row = div()
+        let (leading, trailing) = if split {
+            (None, Some(number))
+        } else {
+            (Some(number), None)
+        };
+        let mut row = gpui::base::h_flex()
+            .px_3()
+            .when(!split || entry.is_some(), |row| {
+                row.border_b_1().border_color(rgb(LINE))
+            })
+            .children(leading)
+            .when(preview, |row| match entry {
+                Some((_, track)) => row.child(self.render_library_cover(track.id)),
+                None => row.child(div().w_6().flex_none()),
+            });
+        for column in self.columns.table_columns(density) {
+            row = match entry {
+                None => row.child(self.track_column_heading(density, column, cx)),
+                Some((_, track)) => {
+                    let title = column == SortColumn::Title;
+                    row.child(
+                        self.columns
+                            .table_cell(column, density)
+                            .when(!split || title, |cell| cell.pr_2())
+                            .overflow_hidden()
+                            .truncate()
+                            .when(!title, |cell| cell.text_xs())
+                            .when(!title || (played && !selected), |cell| {
+                                cell.text_color(rgb(MUTED))
+                            })
+                            .child(column.text(track)),
+                    )
+                }
+            };
+        }
+        let row = row
+            .when(preview, |row| match entry {
+                Some((index, _)) => row.child(self.render_inline_preview(index, cx)),
+                None => row.child(
+                    div()
+                        .w(px(library::STRIP_WIDTH))
+                        .flex_none()
+                        .child("Preview"),
+                ),
+            })
+            .when(density == TableDensity::Full, |row| {
+                row.child(self.track_status_cell(entry.map(|(_, track)| track), played))
+            })
+            .children(trailing);
+        let Some(index) = index else {
+            return row
+                .flex_none()
+                .h_6()
+                .text_xs()
+                .text_color(rgb(MUTED))
+                .bg(rgb(SURFACE))
+                .when(!split, |row| row.child(div().w_6().flex_none()))
+                .into_any_element();
+        };
+        let generation = browser.generation;
+        let row = row
             .id(gpui::SharedString::from(format!(
                 "track-{generation}-{index}"
             )))
-            .flex()
             .w_full()
-            .items_center()
             .h_7()
             .text_sm()
             .when(self.columns.larger_rows(), |row| row.h_9().text_base())
-            .px_3()
-            .border_b_1()
-            .border_color(rgb(LINE))
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(SELECTED)))
             .hover(|row| row.bg(rgb(if selected { SELECTED } else { HOVER })))
-            .when(!split, |row| row.child(number()))
-            .when(!compact && self.inline_preview_visible(), |row| {
-                row.child(self.render_library_cover(track.id))
-            })
-            .children(self.columns.table_columns(density).map(|column| {
-                self.columns
-                    .table_cell(column, density)
-                    .when(!split || column == SortColumn::Title, |cell| cell.pr_2())
-                    .overflow_hidden()
-                    .truncate()
-                    .when(column != SortColumn::Title, |cell| {
-                        cell.text_xs().text_color(rgb(MUTED))
-                    })
-                    .when(played && !selected && column == SortColumn::Title, |cell| {
-                        cell.text_color(rgb(MUTED))
-                    })
-                    .child(column.text(track))
-            }))
-            .when(!compact && self.inline_preview_visible(), |row| {
-                row.child(self.render_inline_preview(index, cx))
-            })
-            .when(!compact, |row| {
-                let assignment = if self.performance.active {
-                    self.performance.row_status(track.id)
-                } else if self
-                    .preview
-                    .loaded
-                    .as_ref()
-                    .is_some_and(|loaded| loaded.track.id == track.id)
-                {
-                    "Loaded".into()
-                } else {
-                    String::new()
-                };
-                let loaded = !assignment.is_empty();
-                let status = match (&track.media, loaded) {
-                    (_, true) => assignment,
-                    (
-                        Media::Unavailable {
-                            reason: "Missing file",
-                            ..
-                        },
-                        _,
-                    ) => "Missing file".into(),
-                    (Media::Unavailable { .. }, _) => "Unavailable".into(),
-                    (_, false) if played => "Played".into(),
-                    _ => String::new(),
-                };
-                row.child(
-                    div()
-                        .w(px(78.0))
-                        .text_xs()
-                        .text_color(rgb(if loaded {
-                            ACCENT
-                        } else if played {
-                            MUTED
-                        } else {
-                            WARNING
-                        }))
-                        .child(status),
-                )
-            })
-            .when(split, |row| row.child(number()))
             .on_click(
                 cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
                     let modifiers = event.modifiers();
-                    let gesture = if modifiers.shift {
-                        SelectGesture::Range
-                    } else if modifiers.secondary(cx) {
-                        SelectGesture::Toggle
-                    } else {
-                        SelectGesture::Single
+                    let gesture = match (modifiers.shift, modifiers.secondary(cx)) {
+                        (true, _) => SelectGesture::Range,
+                        (_, true) => SelectGesture::Toggle,
+                        _ => SelectGesture::Single,
                     };
-                    let Some(load) = deck.pane_mut(pane).browser.click(
-                        index,
-                        generation,
-                        event.click_count(),
-                        gesture,
-                    ) else {
+                    let browser_pane = deck.pane_mut(pane);
+                    let count = event.click_count();
+                    let Some(load) = browser_pane
+                        .browser
+                        .click(index, generation, count, gesture)
+                    else {
                         return;
                     };
-                    deck.pane(pane).focus.focus(window, cx);
+                    browser_pane.focus.focus(window, cx);
                     deck.use_split_track_inspector(split);
                     if load {
                         deck.load_track_from(pane, cx);
@@ -1883,6 +1805,37 @@ impl PreviewDeck {
                 }),
             );
         self.render_track_actions(pane, row, index, cx)
+    }
+
+    fn track_status_cell(&self, track: Option<&TrackRow>, played: bool) -> gpui::Div {
+        let cell = div().w(px(78.0));
+        let Some(track) = track else {
+            return cell.child("Status");
+        };
+        let cell = cell.text_xs();
+        let assignment = if self.performance.active {
+            self.performance.row_status(track.id)
+        } else if self
+            .preview
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.track.id == track.id)
+        {
+            "Loaded".into()
+        } else {
+            String::new()
+        };
+        if !assignment.is_empty() {
+            return cell.text_color(rgb(ACCENT)).child(assignment);
+        }
+        let label = match &track.media {
+            Media::Unavailable { reason, .. } if *reason == "Missing file" => *reason,
+            Media::Unavailable { .. } => "Unavailable",
+            _ if played => "Played",
+            _ => "",
+        };
+        cell.text_color(rgb(if played { MUTED } else { WARNING }))
+            .child(label)
     }
 }
 
@@ -1911,19 +1864,6 @@ impl Render for PreviewDeck {
         } else {
             px(43.0)
         };
-        let release_pointer = |deck: &mut Self,
-                               event: &gpui::MouseUpEvent,
-                               _: &mut Window,
-                               cx: &mut Context<Self>| {
-            if event.button == MouseButton::Left
-                && (deck.performance.release_bend()
-                    | deck.performance.release_pointer_slices()
-                    | deck.performance.release_pointer_cues()
-                    | deck.release_held_fx())
-            {
-                cx.notify();
-            }
-        };
         let view = div()
             .size_full()
             .flex()
@@ -1941,15 +1881,13 @@ impl Render for PreviewDeck {
             } else {
                 "PreviewDeck"
             })
-            .child(self.resize_pointer_events(cx))
-            .capture_any_mouse_up(cx.listener(release_pointer))
+            .child(self.pointer_events(cx))
             .on_action(
                 cx.listener(|deck, _: &ToggleMixerPanel, _, cx| deck.toggle_workspace_mixer(cx)),
             )
             .on_action(cx.listener(|deck, _: &ToggleWaveformPanel, _, cx| {
                 deck.toggle_workspace_waveforms(cx)
             }))
-            .on_mouse_up_out(MouseButton::Left, cx.listener(release_pointer))
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck
                     .visible_panes()

@@ -25,15 +25,6 @@ pub(super) enum SortColumn {
 }
 
 impl SortColumn {
-    pub const FIXED: [(Self, f32); 6] = [
-        (Self::Genre, 86.0),
-        (Self::Rating, 55.0),
-        (Self::Key, 42.0),
-        (Self::Bpm, 48.0),
-        (Self::DateAdded, 98.0),
-        (Self::Comment, 138.0),
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             Self::Title => "Title",

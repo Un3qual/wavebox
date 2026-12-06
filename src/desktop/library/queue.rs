@@ -5,8 +5,8 @@ use gpui::{
 
 use crate::catalog::catalog_track_by_id;
 use crate::desktop::{
-    Browser, LINE, LoadTrack, MUTED, NextTrack, PreviewDeck, PreviousTrack, SELECTED, SURFACE,
-    Side, TrackId, header_button, icon_button,
+    Browser, LINE, LoadTrack, MUTED, MoveTrack, PreviewDeck, SELECTED, SURFACE, Side, TrackId,
+    header_button, icon_button,
 };
 
 use super::library_row;
@@ -171,12 +171,8 @@ impl PreviewDeck {
             .on_action(cx.listener(|deck, _: &LoadTrack, _, cx| {
                 deck.load_queue_track(deck.performance.target, cx);
             }))
-            .on_action(cx.listener(|deck, _: &PreviousTrack, _, cx| {
-                deck.library.queue.select_adjacent(-1);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|deck, _: &NextTrack, _, cx| {
-                deck.library.queue.select_adjacent(1);
+            .on_action(cx.listener(|deck, action: &MoveTrack, _, cx| {
+                deck.library.queue.select_adjacent(action.offset);
                 cx.notify();
             }))
             .child(

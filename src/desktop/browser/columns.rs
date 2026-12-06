@@ -9,7 +9,7 @@ use std::{
 use gpui::{
     Axis, Context, Div, Empty, EmptyView, IntoElement, MouseButton, MouseDownEvent, Pixels, Render,
     ScrollStrategy, Stateful, Window,
-    base::{ElementExt as _, resize_handle},
+    base::{ElementExt as _, StyledExt as _, h_flex, resize_handle},
     div,
     prelude::*,
     px, relative, rgb,
@@ -17,20 +17,20 @@ use gpui::{
 use serde::{Deserialize, Serialize};
 
 use super::{
-    super::{LINE, PreviewDeck, SELECTED, TrackPane, WARNING, WELL, header_button},
+    super::{LINE, PreviewDeck, SELECTED, WARNING, WELL, header_button},
     SortColumn,
 };
 
-const COLUMN_ORDER: [SortColumn; 9] = [
-    SortColumn::Title,
-    SortColumn::Artist,
-    SortColumn::Album,
-    SortColumn::Genre,
-    SortColumn::Rating,
-    SortColumn::Key,
-    SortColumn::Bpm,
-    SortColumn::DateAdded,
-    SortColumn::Comment,
+const TRACK_COLUMNS: [(SortColumn, f32); 9] = [
+    (SortColumn::Title, 238.0),
+    (SortColumn::Artist, 132.0),
+    (SortColumn::Album, 142.0),
+    (SortColumn::Genre, 86.0),
+    (SortColumn::Rating, 55.0),
+    (SortColumn::Key, 42.0),
+    (SortColumn::Bpm, 48.0),
+    (SortColumn::DateAdded, 98.0),
+    (SortColumn::Comment, 138.0),
 ];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -67,7 +67,7 @@ impl Default for Layout {
     fn default() -> Self {
         Self {
             hidden: BTreeSet::from([SortColumn::DateAdded, SortColumn::Comment]),
-            order: COLUMN_ORDER.to_vec(),
+            order: TRACK_COLUMNS.map(|(column, _)| column).to_vec(),
             widths: BTreeMap::new(),
             inspector: false,
             larger_rows: false,
@@ -128,8 +128,9 @@ impl TableColumns {
                 let mut seen = BTreeSet::new();
                 layout.order.retain(|&column| seen.insert(column));
                 layout.order.extend(
-                    COLUMN_ORDER
+                    TRACK_COLUMNS
                         .into_iter()
+                        .map(|(column, _)| column)
                         .filter(|column| !seen.contains(column)),
                 );
                 Ok(Self {
@@ -228,20 +229,17 @@ impl TableColumns {
         }
     }
 
-    pub(in crate::desktop) fn cell(&self, column: SortColumn) -> Div {
+    fn cell(&self, column: SortColumn) -> Div {
         let saved = self.width(column);
         let flexible = matches!(
             column,
             SortColumn::Title | SortColumn::Artist | SortColumn::Album
         );
-        let width = saved.unwrap_or_else(|| match column {
-            SortColumn::Title => 238.0,
-            SortColumn::Artist => 132.0,
-            SortColumn::Album => 142.0,
-            _ => SortColumn::FIXED
+        let width = saved.unwrap_or_else(|| {
+            TRACK_COLUMNS
                 .iter()
                 .find(|&&(item, _)| item == column)
-                .map_or(64.0, |&(_, size)| size),
+                .map_or(64.0, |&(_, size)| size)
         });
         div()
             .w(px(width))
@@ -279,11 +277,21 @@ impl PreviewDeck {
         self.save_columns();
     }
 
-    pub(in crate::desktop) fn resizable_track_heading(
+    pub(in crate::desktop) fn track_column_heading(
         &self,
+        density: TableDensity,
         column: SortColumn,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let pane = density.pane();
+        let cell = self
+            .columns
+            .table_cell(column, density)
+            .id(("track-column", column as usize));
+        let heading = self.sort_heading(pane, Some(column), column.label(), cx);
+        if matches!(density, TableDensity::Title | TableDensity::Split) {
+            return cell.child(heading);
+        }
         let width = Rc::new(Cell::new(px(0.0)));
         let reorder =
             move |deck: &mut Self, drag: &ColumnDrag, _: &mut Window, cx: &mut Context<Self>| {
@@ -293,19 +301,15 @@ impl PreviewDeck {
                     cx.notify();
                 }
             };
-        self.columns
-            .cell(column)
-            .overflow_hidden()
-            .id(("track-column", column as usize))
+        cell.overflow_hidden()
             .relative()
-            .flex()
-            .items_center()
+            .h_flex()
             .on_prepaint({
                 let width = width.clone();
                 move |bounds, _, _| width.set(bounds.size.width)
             })
             .child(
-                self.sort_heading(TrackPane::Main, Some(column), column.label(), cx)
+                heading
                     .flex_1()
                     .min_w_0()
                     .on_drag(ColumnDrag(column), |drag, _, _, cx| cx.new(|_| *drag)),
@@ -380,11 +384,10 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
+        let button = |id: gpui::ElementId, label| header_button(id, label).h_6().text_xs();
+        h_flex()
             .flex_none()
-            .flex()
             .flex_wrap()
-            .items_center()
             .gap_1()
             .px_3()
             .py_1()
@@ -392,28 +395,27 @@ impl PreviewDeck {
             .border_t_1()
             .border_color(rgb(LINE))
             .children(
-                [SortColumn::Artist, SortColumn::Album]
+                TRACK_COLUMNS
                     .into_iter()
-                    .chain(SortColumn::FIXED.map(|(column, _)| column))
-                    .map(|column| {
-                        header_button(("show-track-column", column as usize), column.label())
-                            .h_6()
-                            .text_xs()
-                            .when(self.columns.visible(column), |button| {
-                                button.bg(rgb(SELECTED))
-                            })
-                            .on_click(cx.listener(move |deck, _, _, cx| {
-                                deck.columns.toggle(column);
-                                deck.save_columns();
-                                cx.notify();
-                            }))
+                    .filter(|(column, _)| *column != SortColumn::Title)
+                    .map(|(column, _)| {
+                        button(
+                            ("show-track-column", column as usize).into(),
+                            column.label(),
+                        )
+                        .when(self.columns.visible(column), |button| {
+                            button.bg(rgb(SELECTED))
+                        })
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            deck.columns.toggle(column);
+                            deck.save_columns();
+                            cx.notify();
+                        }))
                     }),
             )
             .child(self.inline_preview_toggle(cx))
             .child(
-                header_button("track-row-size", "Larger rows")
-                    .h_6()
-                    .text_xs()
+                button("track-row-size".into(), "Larger rows")
                     .when(self.columns.larger_rows(), |button| {
                         button.bg(rgb(SELECTED))
                     })
@@ -427,21 +429,18 @@ impl PreviewDeck {
                 self.performance.active && !self.played.is_empty(),
                 |controls| {
                     controls.child(
-                        header_button("clear-played-tracks", "Clear played")
-                            .h_6()
-                            .text_xs()
-                            .on_click(cx.listener(|deck, _, _, cx| {
+                        button("clear-played-tracks".into(), "Clear played").on_click(cx.listener(
+                            |deck, _, _, cx| {
                                 deck.played.clear();
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                 },
             )
             .child(
-                header_button("reset-track-columns", "Reset")
-                    .h_6()
-                    .text_xs()
-                    .on_click(cx.listener(|deck, _, _, cx| {
+                button("reset-track-columns".into(), "Reset").on_click(cx.listener(
+                    |deck, _, _, cx| {
                         let inspector = deck.columns.layout.inspector;
                         deck.columns.layout = Layout {
                             inspector,
@@ -451,7 +450,8 @@ impl PreviewDeck {
                         deck.columns.resizing = None;
                         deck.save_columns();
                         cx.notify();
-                    })),
+                    },
+                )),
             )
             .when_some(self.columns.error.clone(), |row, error| {
                 row.child(div().text_xs().text_color(rgb(WARNING)).child(error))

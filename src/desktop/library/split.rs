@@ -137,7 +137,7 @@ impl PreviewDeck {
                 |pane| self.external_audio_drop_target(pane, None, cx),
             )
             .when(!split.folders.open, |pane| {
-                pane.child(self.render_track_heading(TableDensity::Split, cx))
+                pane.child(self.render_track_row(None, TableDensity::Split, cx))
                     .child(self.render_track_list(
                         TableDensity::Split,
                         if split.load.is_some() {

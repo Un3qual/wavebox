@@ -1,6 +1,6 @@
 use std::{io, path::Path};
 
-use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
+use gpui::{Context, Div, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
@@ -13,7 +13,7 @@ use crate::desktop::{
 use super::{
     Channel, LoadedTrack, Performance, Side,
     fx_units::{EffectField, effect_buttons, fx_button},
-    pads::SlicerHold,
+    pads::{PadInput, SlicerHold},
 };
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -221,6 +221,11 @@ impl PreviewDeck {
             .map(|error| format!("Could not save Pad FX presets: {error}"));
     }
 
+    pub(super) fn select_fx_pad(&mut self, side: Side, slot: usize, cx: &mut Context<Self>) {
+        self.performance.channels[side as usize].fx.editor = Some(slot);
+        cx.notify();
+    }
+
     pub(super) fn render_fx_pads(
         &self,
         side: Side,
@@ -231,6 +236,31 @@ impl PreviewDeck {
         let bank = channel.fx.bank;
         let pads = self.performance.fx_banks.0[bank];
         let editing = channel.fx.editor;
+        let input = if editing.is_some() {
+            PadInput::EditFx
+        } else {
+            PadInput::Hold
+        };
+        let strip = Self::render_pad_strip(side, loaded.track.id, input, cx, |slot, _| {
+            let pad = pads[slot];
+            let enabled = editing.is_some()
+                || (channel.deck.load.is_none() && pad.available(channel, loaded));
+            let held = channel.fx.held.iter().any(|(hold, _)| hold.slot() == slot);
+            let label = match pad {
+                FxPad::Effect(effect) if effect.kind == EffectKind::PingPong => "Ping",
+                _ => pad.label(),
+            };
+            let button = header_button(("effect-pad", slot), label)
+                .truncate()
+                .px_1()
+                .text_xs()
+                .tooltip(control_hint(pad.label()))
+                .when(!enabled, |button| button.opacity(0.45))
+                .when(held || editing == Some(slot), |button| {
+                    button.bg(rgb(SELECTED))
+                });
+            Some((button, enabled))
+        });
         div()
             .flex()
             .flex_col()
@@ -263,46 +293,7 @@ impl PreviewDeck {
                         })),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .children(pads.into_iter().enumerate().map(|(slot, pad)| {
-                        let enabled = channel.deck.load.is_none() && pad.available(channel, loaded);
-                        let held = channel.fx.held.iter().any(|(hold, _)| hold.slot() == slot);
-                        let label = match pad {
-                            FxPad::Effect(effect) if effect.kind == EffectKind::PingPong => "Ping",
-                            _ => pad.label(),
-                        };
-                        header_button(("effect-pad", slot), label)
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .h_7()
-                            .px_1()
-                            .text_xs()
-                            .tooltip(control_hint(pad.label()))
-                            .when(held || editing == Some(slot), |button| {
-                                button.bg(rgb(SELECTED))
-                            })
-                            .when(!enabled && editing.is_none(), |button| button.opacity(0.45))
-                            .when(editing.is_some(), |button| {
-                                button.on_click(cx.listener(move |deck, _, _, cx| {
-                                    deck.performance.channels[side as usize].fx.editor = Some(slot);
-                                    cx.notify();
-                                }))
-                            })
-                            .when(enabled && editing.is_none(), |button| {
-                                button.on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |deck, _, window, cx| {
-                                        deck.main.focus.focus(window, cx);
-                                        deck.trigger_fx_pad(side, SlicerHold::Pointer(slot), cx);
-                                    }),
-                                )
-                            })
-                    })),
-            )
+            .child(strip)
             .when_some(editing, |panel, slot| {
                 let pad = pads[slot];
                 let effect = match pad {

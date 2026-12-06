@@ -1,6 +1,6 @@
 use gpui::{
-    Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollEvent, WeakEntity, Window, px,
+    Context, DispatchPhase, MouseButton, MouseDownEvent, Pixels, Point, ScrollEvent, WeakEntity,
+    Window, px,
 };
 
 use super::{
@@ -59,8 +59,6 @@ pub(super) fn bind_wave_pointer(
     motion: WaveMotion,
 ) {
     let press = entity.clone();
-    let movement = entity.clone();
-    let wheel = entity.clone();
     window.on_mouse_event(move |event: &MouseDownEvent, phase, _, cx| {
         if phase == DispatchPhase::Bubble
             && event.button == MouseButton::Left
@@ -72,38 +70,13 @@ pub(super) fn bind_wave_pointer(
             });
         }
     });
-    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
-        if phase == DispatchPhase::Capture {
-            let _ = movement.update(cx, |view, cx| {
-                if view.waveform_grabbed(deck) {
-                    if event.dragging() {
-                        view.drag_wave(area.position(event.position), cx);
-                    } else if view.finish_wave() {
-                        cx.notify();
-                    }
-                }
-            });
-        }
-    });
     window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
         let delta = f64::from(f32::from(event.delta.pixel_delta(px(24.0)).y));
         if phase == DispatchPhase::Bubble && delta != 0.0 && area.contains(event.position) {
             let factor = (-delta / 120.0).clamp(-1.0, 1.0).exp2();
-            let _ = wheel.update(cx, |view, cx| {
+            let _ = entity.update(cx, |view, cx| {
                 view.zoom_wave(deck, factor, cx);
                 cx.stop_propagation();
-            });
-        }
-    });
-    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
-        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-            let _ = entity.update(cx, |view, cx| {
-                if view.waveform_grabbed(deck) {
-                    view.drag_wave(area.position(event.position), cx);
-                    if view.finish_wave() {
-                        cx.notify();
-                    }
-                }
             });
         }
     });
@@ -209,11 +182,11 @@ impl PreviewDeck {
         }
     }
 
-    fn drag_wave(&mut self, x: Pixels, cx: &mut Context<Self>) {
+    pub(super) fn drag_wave(&mut self, cursor: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(mut pointer) = self.wave_pointer else {
             return;
         };
-        let Some(frame) = pointer.target(x) else {
+        let Some(frame) = pointer.target(pointer.area.position(cursor)) else {
             return;
         };
         let Some((state, output)) = self.wave_audio(pointer.deck) else {

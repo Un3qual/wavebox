@@ -1262,13 +1262,6 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn release_sampler_pad(&mut self, index: usize, cx: &mut Context<Self>) {
-        let pad = &mut self.performance.sampler.pads[index];
-        if pad.mode() == PlaybackMode::Gate && pad.stop() {
-            cx.notify();
-        }
-    }
-
     pub(super) fn render_sampler_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sequence = &self.performance.sampler.sequence;
         let label = if sequence.playing() {
@@ -1488,21 +1481,6 @@ impl PreviewDeck {
                     MouseButton::Left,
                     cx.listener(move |deck, _, _, cx| deck.play_sampler_pad(index, cx)),
                 )
-            })
-            .when(mode == PlaybackMode::Gate, |button| {
-                button
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(move |deck, _, _, cx| {
-                            deck.release_sampler_pad(index, cx);
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        MouseButton::Left,
-                        cx.listener(move |deck, _, _, cx| {
-                            deck.release_sampler_pad(index, cx);
-                        }),
-                    )
             })
             .when(can_play && mode != PlaybackMode::Gate, |button| {
                 button.on_click(cx.listener(move |deck, _, _, cx| deck.play_sampler_pad(index, cx)))
