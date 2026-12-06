@@ -3,12 +3,14 @@ use std::path::{Path, PathBuf};
 use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
-    MissingMediaTrack, RekordboxMigrationAction, catalog_missing_media, catalog_playlists,
+    MissingMediaTrack, RekordboxMigrationAction, catalog_missing_media,
     export_rekordbox_collection, import_apple_music_xml, import_rekordbox_collection,
     import_rekordbox_database, relink_missing_media,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, prepare_catalog, prompt_folder};
+use super::{
+    Change, PlaylistWrite, PreviewDeck, analysis::AnalysisScope, prepare_catalog, prompt_folder,
+};
 use crate::desktop::{LINE, MUTED, header_button};
 
 pub(super) fn is_rekordbox_database(path: &Path) -> bool {
@@ -74,96 +76,56 @@ impl PreviewDeck {
     }
 
     fn import_collection_as(&mut self, source: PathBuf, kind: ImportKind, cx: &mut Context<Self>) {
-        if self.library.busy
-            || (matches!(kind, ImportKind::AppleMusic) && !self.can_import_apple_music())
-        {
+        if matches!(kind, ImportKind::AppleMusic) && !self.can_import_apple_music() {
             return;
         }
-        self.library.busy = true;
-        self.library.message = Some("Importing collection…".into());
-        self.library.rekordbox_report = None;
-        let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    prepare_catalog(&catalog)?;
-                    let mut skips = String::new();
-                    let report = match kind {
-                        ImportKind::Rekordbox if is_rekordbox_database(&source) => {
-                            import_rekordbox_database(&source, &catalog)?
-                        }
-                        ImportKind::Rekordbox => import_rekordbox_collection(&source, &catalog)?,
-                        ImportKind::AppleMusic => {
-                            let report = import_apple_music_xml(&source, &catalog)?;
-                            for (count, label) in [
-                                (report.nonlocal_tracks, "nonlocal tracks skipped"),
-                                (report.unsupported_tracks, "unsupported tracks skipped"),
-                                (report.skipped_entries, "playlist entries skipped"),
-                            ] {
-                                if count != 0 {
-                                    skips.push_str(&format!(" · {count} {label}"));
-                                }
-                            }
-                            report.collection
-                        }
-                    };
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        report,
-                        catalog_playlists(&catalog)?,
-                        skips,
-                    ))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok((report, playlists, skips)) => {
-                        let mut selected = report.collection_id;
-                        if matches!(kind, ImportKind::AppleMusic)
-                            && report.playlists == 1
-                            && let Some(collection) =
-                                playlists.iter().find(|playlist| playlist.id == selected)
-                            && let Some(playlist) = playlists.iter().find(|playlist| {
-                                playlist.source == collection.source && !playlist.is_collection()
-                            })
-                        {
-                            selected = playlist.id;
-                        }
-                        deck.library.playlists = playlists;
-                        deck.open_playlist(selected, cx);
-                        deck.analyze_imported(AnalysisScope::playlists([report.collection_id]), cx);
-                        let warnings = report
-                            .warnings
-                            .iter()
-                            .filter(|warning| {
-                                !matches!(warning.kind, "missing_media" | "unavailable_media")
-                            })
-                            .count();
-                        let mut message = format!(
-                            "Imported {} tracks · {} playlists · {} unavailable",
-                            report.tracks, report.playlists, report.missing
-                        );
-                        if warnings != 0 || report.omitted_warnings != 0 {
-                            message.push_str(&format!(
-                                " · {warnings} other warnings · {} omitted",
-                                report.omitted_warnings
-                            ));
-                        }
-                        message.push_str(&skips);
-                        deck.library.message = Some(message);
-                        deck.library.rekordbox_report =
-                            (!report.rekordbox.items.is_empty()).then_some(report.rekordbox);
-                    }
-                    Err(error) => {
-                        deck.library.message = Some(format!("Collection import failed: {error}"))
-                    }
+        self.write_playlist(PlaylistWrite::ImportCollection, cx, move |catalog| {
+            prepare_catalog(&catalog)?;
+            let mut skips = String::new();
+            let report = match kind {
+                ImportKind::Rekordbox if is_rekordbox_database(&source) => {
+                    import_rekordbox_database(&source, &catalog)?
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                ImportKind::Rekordbox => import_rekordbox_collection(&source, &catalog)?,
+                ImportKind::AppleMusic => {
+                    let report = import_apple_music_xml(&source, &catalog)?;
+                    for (count, label) in [
+                        (report.nonlocal_tracks, "nonlocal tracks skipped"),
+                        (report.unsupported_tracks, "unsupported tracks skipped"),
+                        (report.skipped_entries, "playlist entries skipped"),
+                    ] {
+                        if count != 0 {
+                            skips.push_str(&format!(" · {count} {label}"));
+                        }
+                    }
+                    report.collection
+                }
+            };
+            let warnings = report
+                .warnings
+                .iter()
+                .filter(|warning| !matches!(warning.kind, "missing_media" | "unavailable_media"))
+                .count();
+            let mut message = format!(
+                "Imported {} tracks · {} playlists · {} unavailable",
+                report.tracks, report.playlists, report.missing
+            );
+            if warnings != 0 || report.omitted_warnings != 0 {
+                message.push_str(&format!(
+                    " · {warnings} other warnings · {} omitted",
+                    report.omitted_warnings
+                ));
+            }
+            message.push_str(&skips);
+            let mut change = Change::open(report.collection_id);
+            change.message = Some(message);
+            change.open_single_member =
+                matches!(kind, ImportKind::AppleMusic) && report.playlists == 1;
+            change.import_analysis = Some(AnalysisScope::playlists([report.collection_id]));
+            change.rekordbox_report =
+                (!report.rekordbox.items.is_empty()).then_some(report.rekordbox);
+            Ok(change)
+        });
     }
 
     pub(in crate::desktop) fn rekordbox_migration_panel(

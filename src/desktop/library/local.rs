@@ -68,34 +68,56 @@ pub(super) enum Destination {
     },
 }
 
-pub(super) struct Change {
+#[derive(Default)]
+pub(in crate::desktop) struct Change {
     active: Option<i64>,
-    pub(super) message: Option<String>,
+    pub(in crate::desktop) message: Option<String>,
     select: Vec<usize>,
     folder: Option<Vec<String>>,
     pub(super) import_analysis: Option<AnalysisScope>,
+    pub(super) open_single_member: bool,
+    pub(super) rekordbox_report: Option<crate::RekordboxMigrationReport>,
 }
 
 impl Change {
     pub(super) fn message(message: String) -> Self {
         Self {
-            active: None,
             message: Some(message),
-            select: Vec::new(),
-            folder: None,
-            import_analysis: None,
+            ..Self::default()
         }
     }
 
-    pub(super) fn open(id: i64) -> Self {
+    pub(in crate::desktop) fn open(id: i64) -> Self {
         Self {
             active: Some(id),
-            message: None,
-            select: Vec::new(),
-            folder: None,
-            import_analysis: None,
+            ..Self::default()
         }
     }
+
+    fn resolve_target(&mut self, playlists: &[crate::CatalogPlaylist]) -> Result<()> {
+        if let Some(id) = self.active {
+            let playlist = playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+                .ok_or("The playlist no longer exists")?;
+            if self.open_single_member
+                && let Some(member) = playlists
+                    .iter()
+                    .find(|member| member.source == playlist.source && !member.is_collection())
+            {
+                self.active = Some(member.id);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::desktop) enum PlaylistWrite {
+    Edit,
+    ImportPlaylist,
+    ImportCollection,
+    Setlist,
 }
 
 impl PreviewDeck {
@@ -285,9 +307,7 @@ impl PreviewDeck {
                 NameEdit::Folder(parent) => Ok(Change {
                     active,
                     folder: Some(create_native_folder(&catalog, &name, &parent)?),
-                    message: None,
-                    select: Vec::new(),
-                    import_analysis: None,
+                    ..Change::default()
                 }),
             }
         });
@@ -779,78 +799,118 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
         edit: impl FnOnce(PathBuf) -> Result<Change> + Send + 'static,
     ) {
+        self.write_playlist(PlaylistWrite::Edit, cx, edit);
+    }
+
+    pub(in crate::desktop) fn write_playlist(
+        &mut self,
+        kind: PlaylistWrite,
+        cx: &mut Context<Self>,
+        edit: impl FnOnce(PathBuf) -> Result<Change> + Send + 'static,
+    ) {
         if self.library.busy {
             return;
         }
+        let (progress, failed) = match kind {
+            PlaylistWrite::Edit => {
+                self.library.exported = None;
+                self.library.sync_plan = None;
+                (None, "Playlist change failed")
+            }
+            PlaylistWrite::ImportPlaylist => (Some("Importing playlist…"), "Import failed"),
+            PlaylistWrite::ImportCollection => {
+                self.library.rekordbox_report = None;
+                (Some("Importing collection…"), "Collection import failed")
+            }
+            PlaylistWrite::Setlist => (None, "Could not make playlist"),
+        };
         self.library.busy = true;
-        self.library.message = None;
-        self.library.exported = None;
-        self.library.sync_plan = None;
+        if kind != PlaylistWrite::Setlist {
+            self.library.message = progress.map(str::to_owned);
+        }
         let catalog = self.library.path.clone();
         cx.spawn(async move |view, cx| {
-            let result = cx
+            let result: Result<_> = cx
                 .background_executor()
                 .spawn(async move {
-                    let change = edit(catalog.clone())?;
-                    let playlists = catalog_playlists(&catalog)?;
-                    let rows = change
-                        .active
-                        .map(|id| load_playlist_rows(&catalog, id))
-                        .transpose()?;
-                    let folders = catalog_native_folders(&catalog)?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        change, rows, playlists, folders,
-                    ))
+                    let mut change = edit(catalog.clone())?;
+                    let reopened = catalog_playlists(&catalog).map(|playlists| {
+                        let details = (|| -> Result<_> {
+                            change.resolve_target(&playlists)?;
+                            let rows = change
+                                .active
+                                .map(|id| load_playlist_rows(&catalog, id))
+                                .transpose()?;
+                            Ok((rows, catalog_native_folders(&catalog)?))
+                        })();
+                        (playlists, details)
+                    });
+                    Ok((change, reopened))
                 })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 deck.library.busy = false;
-                match result {
-                    Ok((change, rows, playlists, folders)) => {
-                        let playlist = playlists
-                            .iter()
-                            .find(|playlist| Some(playlist.id) == change.active);
-                        let label = playlist
-                            .map_or_else(String::new, |playlist| playlist_label(&playlist.path));
-                        let folder = change.folder.or_else(|| {
-                            let playlist = playlist.filter(|playlist| playlist.is_native())?;
-                            Some(playlist.path.split_last()?.1.to_vec())
+                let (saved, message) = match result {
+                    Ok((change, reopened)) => {
+                        let collection_refreshed =
+                            kind == PlaylistWrite::ImportCollection && reopened.is_ok();
+                        let applied = reopened.and_then(|(playlists, details)| {
+                            deck.library.playlists = playlists;
+                            let (rows, folders) = details?;
+                            deck.library.organizer.folders = folders;
+                            match kind {
+                                PlaylistWrite::Edit => deck.library.organizer.cancel_edit(),
+                                PlaylistWrite::ImportPlaylist => {
+                                    deck.library.import = None;
+                                    deck.library.exported = None;
+                                    deck.library.usb_options = false;
+                                }
+                                _ => {}
+                            }
+                            let keep_workspace =
+                                matches!(kind, PlaylistWrite::Edit | PlaylistWrite::ImportPlaylist);
+                            let label =
+                                deck.select_playlist(change.active, change.folder, keep_workspace);
+                            deck.refresh_split_browser(cx);
+                            if let Some(rows) = rows {
+                                deck.replace_tracks(label, rows, cx);
+                                if !change.select.is_empty() {
+                                    deck.browser.select_positions(&change.select);
+                                    if let Some(visible) = deck.browser.selected_visible() {
+                                        deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
+                                    }
+                                }
+                            }
+                            Ok(())
                         });
-                        if let Some(folder) = folder {
-                            if let Some(collapsed) = deck.library.collapsed_folders.get_mut("") {
-                                for depth in 1..=folder.len() {
-                                    collapsed.remove(&folder[..depth]);
-                                }
-                            }
-                            deck.library.organizer.selected_folder = folder;
-                        }
-                        if let Some(id) = change.active {
-                            deck.library.source = TrackSource::Playlist(id);
-                        }
-                        if let Some(playlist) = playlist {
-                            deck.library.folder_columns.reveal(playlist);
-                        }
-                        deck.library.playlists = playlists;
-                        deck.refresh_split_browser(cx);
-                        deck.library.message = change.message;
-                        deck.library.organizer.folders = folders;
-                        deck.library.organizer.cancel_edit();
-                        if let Some(rows) = rows {
-                            deck.replace_tracks(label, rows, cx);
-                            if !change.select.is_empty() {
-                                deck.browser.select_positions(&change.select);
-                                if let Some(visible) = deck.browser.selected_visible() {
-                                    deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
-                                }
-                            }
-                        }
-                        if let Some(scope) = change.import_analysis {
+                        if (collection_refreshed || applied.is_ok())
+                            && let Some(scope) = change.import_analysis
+                        {
                             deck.analyze_imported(scope, cx);
                         }
+                        if let Some(report) = change.rekordbox_report {
+                            deck.library.rekordbox_report = Some(report);
+                        }
+                        let message = match (applied, kind, change.message) {
+                            (Ok(()), _, message) => message,
+                            (Err(error), PlaylistWrite::ImportCollection, Some(summary)) => {
+                                Some(format!("{summary} · Could not reopen the catalog: {error}"))
+                            }
+                            (Err(error), PlaylistWrite::Setlist, None) => {
+                                Some(format!("Could not reopen the recorded playlist: {error}"))
+                            }
+                            (Err(error), _, _) => Some(format!(
+                                "Playlist saved. Could not reopen the catalog: {error}"
+                            )),
+                        };
+                        (change.active, message)
                     }
-                    Err(error) => {
-                        deck.library.message = Some(format!("Playlist change failed: {error}"))
-                    }
+                    Err(error) => (None, Some(format!("{failed}: {error}"))),
+                };
+                if kind == PlaylistWrite::Setlist {
+                    deck.finish_setlist_playlist(saved, message);
+                } else {
+                    deck.library.message = message;
                 }
                 cx.notify();
             });
@@ -866,4 +926,9 @@ fn creation_label(action: &str, parent: &[String]) -> String {
     } else {
         format!("{action} in {}", playlist_label(parent))
     }
+}
+
+#[test]
+fn a_missing_playlist_cannot_reopen_as_an_empty_playlist() {
+    assert!(Change::open(1).resolve_target(&[]).is_err());
 }

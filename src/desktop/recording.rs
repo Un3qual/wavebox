@@ -21,8 +21,9 @@ use super::{
         recording::{Block, Progress, capture},
     },
     clock, header_button,
+    library::{Change, PlaylistWrite},
 };
-use crate::{catalog::save_setlist_playlist, catalog_playlists};
+use crate::catalog::save_setlist_playlist;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const SETLIST_FILE: &str = "Setlist.json";
@@ -436,8 +437,9 @@ impl PreviewDeck {
         else {
             return;
         };
-        if let Some(playlist) = saved.playlist {
-            self.open_playlist(playlist, cx);
+        if let Some(id) = saved.playlist {
+            self.recording.pending = true;
+            self.write_playlist(PlaylistWrite::Setlist, cx, move |_| Ok(Change::open(id)));
             return;
         }
         let ids: Vec<_> = saved
@@ -453,42 +455,24 @@ impl PreviewDeck {
             .and_then(|name| name.to_str())
             .unwrap_or("Recorded Set")
             .to_owned();
-        let catalog = self.library.path.clone();
         self.recording.pending = true;
-        self.library.busy = true;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let id = save_setlist_playlist(&catalog, &name, &ids)?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        id,
-                        catalog_playlists(&catalog)?,
-                    ))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.recording.pending = false;
-                deck.library.busy = false;
-                match result {
-                    Ok((playlist, playlists)) => {
-                        if let Some(saved) = &mut deck.recording.saved {
-                            saved.playlist = Some(playlist);
-                        }
-                        deck.library.playlists = playlists;
-                        deck.open_playlist(playlist, cx);
-                        deck.recording.message =
-                            Some(format!("Playlist created with {} plays", count));
-                    }
-                    Err(error) => {
-                        deck.recording.message = Some(format!("Could not make playlist: {error}"))
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.write_playlist(PlaylistWrite::Setlist, cx, move |catalog| {
+            let id = save_setlist_playlist(&catalog, &name, &ids)?;
+            let mut change = Change::open(id);
+            change.message = Some(format!("Playlist created with {count} plays"));
+            Ok(change)
+        });
+    }
+
+    pub(super) fn finish_setlist_playlist(&mut self, id: Option<i64>, message: Option<String>) {
+        self.recording.pending = false;
+        if let Some(id) = id
+            && let Some(saved) = &mut self.recording.saved
+        {
+            saved.playlist = Some(id);
+        }
+        self.recording.message =
+            message.or_else(|| id.map(|_| "Opened recorded set playlist".into()));
     }
 
     pub(super) fn recording_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

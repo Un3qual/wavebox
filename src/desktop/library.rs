@@ -29,13 +29,14 @@ use gpui::{
 };
 
 use crate::{
-    CatalogPlaylist, SmartPlaylistRules, catalog::catalog_playlist_candidates, catalog_playlists,
-    catalog_tracks, import_rekordbox_playlist, rekordbox_playlist_paths,
+    CatalogPlaylist, SmartPlaylistRules, catalog::catalog_playlist_candidates, catalog_tracks,
+    import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
 use super::{
     ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow,
 };
+pub(super) use local::{Change, PlaylistWrite};
 pub(super) use navigation::Category;
 pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
@@ -433,51 +434,28 @@ impl PreviewDeck {
     }
 
     fn import_selected(&mut self, source: PathBuf, path: Vec<String>, cx: &mut Context<Self>) {
-        if self.library.busy {
-            return;
-        }
-        self.library.busy = true;
-        self.library.message = Some("Importing playlist…".into());
-        let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx.background_executor().spawn(async move {
-                prepare_catalog(&catalog)?;
-                let report = import_rekordbox_playlist(&source, &catalog, &path)?;
-                let reopened = load_playlist_rows(&catalog, report.playlist_id)
-                    .and_then(|rows| catalog_playlists(&catalog).map(|playlists| (rows, playlists)));
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((report, reopened))
-            }).await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok((report, Ok((tracks, playlists)))) => {
-                        deck.library.import = None;
-                        deck.library.exported = None;
-                        deck.library.usb_options = false;
-                        deck.library.source = TrackSource::Playlist(report.playlist_id);
-                        deck.library.playlists = playlists;
-                        let warnings = report.warnings.len();
-                        deck.library.message = (warnings > 0).then(|| {
-                            let media = report.warnings.iter().filter(|warning| {
-                                matches!(warning.kind, "missing_media" | "unavailable_media")
-                            }).count();
-                            let unsupported = warnings - media;
-                            match (media, unsupported) {
-                                (0, _) => format!("{unsupported} unsupported position marks"),
-                                (_, 0) => format!("{media} unavailable tracks"),
-                                (_, _) => format!("{media} unavailable tracks · {unsupported} unsupported position marks"),
-                            }
-                        });
-                        deck.replace_tracks(playlist_label(&report.path), tracks, cx);
-                        deck.analyze_imported(analysis::AnalysisScope::playlists([report.playlist_id]), cx);
-                    }
-                    Ok((_, Err(error))) => deck.library.message = Some(format!("Playlist saved. Could not reopen the catalog: {error}")),
-                    Err(error) => deck.library.message = Some(format!("Import failed: {error}")),
+        self.write_playlist(PlaylistWrite::ImportPlaylist, cx, move |catalog| {
+            prepare_catalog(&catalog)?;
+            let report = import_rekordbox_playlist(&source, &catalog, &path)?;
+            let mut change = Change::open(report.playlist_id);
+            change.import_analysis = Some(analysis::AnalysisScope::playlists([report.playlist_id]));
+            change.message = (!report.warnings.is_empty()).then(|| {
+                let media = report
+                    .warnings
+                    .iter()
+                    .filter(|warning| matches!(warning.kind, "missing_media" | "unavailable_media"))
+                    .count();
+                let unsupported = report.warnings.len() - media;
+                match (media, unsupported) {
+                    (0, _) => format!("{unsupported} unsupported position marks"),
+                    (_, 0) => format!("{media} unavailable tracks"),
+                    (_, _) => format!(
+                        "{media} unavailable tracks · {unsupported} unsupported position marks"
+                    ),
                 }
-                cx.notify();
             });
-        }).detach();
-        cx.notify();
+            Ok(change)
+        });
     }
 
     pub(in crate::desktop) fn refresh_sampler_import(&mut self, cx: &mut Context<Self>) {
@@ -532,14 +510,6 @@ impl PreviewDeck {
         else {
             return;
         };
-        let label = playlist_label(&playlist.path);
-        let native_parent = playlist.is_native().then(|| {
-            playlist
-                .path
-                .split_last()
-                .map(|(_, parent)| parent.to_vec())
-                .unwrap_or_default()
-        });
         if playlist.smart_rules.is_some() {
             let catalog = self.library.path.clone();
             self.library.busy = true;
@@ -551,13 +521,13 @@ impl PreviewDeck {
                     .await;
                 let _ = view.update(cx, |deck, cx| {
                     deck.library.busy = false;
-                    deck.show_playlist(id, label, native_parent, tracks, cx);
+                    deck.show_playlist(id, tracks, cx);
                 });
             })
             .detach();
         } else {
             let tracks = load_playlist_rows(&self.library.path, id);
-            self.show_playlist(id, label, native_parent, tracks, cx);
+            self.show_playlist(id, tracks, cx);
         }
         cx.notify();
     }
@@ -565,25 +535,50 @@ impl PreviewDeck {
     fn show_playlist(
         &mut self,
         id: i64,
-        label: String,
-        native_parent: Option<Vec<String>>,
         tracks: crate::catalog::Result<BrowseRows>,
         cx: &mut Context<Self>,
     ) {
         match tracks {
             Ok(tracks) => {
-                self.library.open(TrackSource::Playlist(id));
-                if let Some(parent) = native_parent {
-                    self.library.organizer.selected_folder = parent;
-                }
-                if let Some(playlist) = self.library.playlists.iter().find(|entry| entry.id == id) {
-                    self.library.folder_columns.reveal(playlist);
-                }
+                let label = self.select_playlist(Some(id), None, false);
                 self.replace_tracks(label, tracks, cx);
             }
             Err(error) => self.library.message = Some(format!("Could not read playlist: {error}")),
         }
         cx.notify();
+    }
+
+    fn select_playlist(
+        &mut self,
+        id: Option<i64>,
+        folder: Option<Vec<String>>,
+        editing: bool,
+    ) -> String {
+        let library = &mut self.library;
+        if let Some(id) = id {
+            let source = TrackSource::Playlist(id);
+            if editing {
+                library.source = source;
+            } else {
+                library.open(source);
+            }
+        }
+        let playlist = library.playlists.iter().find(|entry| Some(entry.id) == id);
+        if let Some(folder) = folder.or_else(|| {
+            let playlist = playlist.filter(|playlist| playlist.is_native())?;
+            Some(playlist.path.split_last()?.1.to_vec())
+        }) {
+            if editing && let Some(collapsed) = library.collapsed_folders.get_mut("") {
+                for depth in 1..=folder.len() {
+                    collapsed.remove(&folder[..depth]);
+                }
+            }
+            library.organizer.selected_folder = folder;
+        }
+        playlist.map_or_else(String::new, |playlist| {
+            library.folder_columns.reveal(playlist);
+            playlist_label(&playlist.path)
+        })
     }
 
     fn sidebar_frame() -> gpui::Div {
