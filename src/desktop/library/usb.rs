@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, div, prelude::*, px, rgb, uniform_list};
+use gpui::{AsyncApp, Context, WeakEntity, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     BackedUpUsbAdoption, CatalogExportSelection, CatalogSyncChangeKind, UsbAdoptionPreview,
@@ -28,37 +28,100 @@ fn sync_action(kind: CatalogSyncChangeKind) -> &'static str {
     }
 }
 
-pub(super) async fn resolve_drive(
-    selected: Option<&DriveId>,
-    chooser: Option<impl Future<Output = Result<Option<PathBuf>, String>>>,
-) -> Result<Option<PathBuf>, String> {
-    if let Some(selected) = selected {
-        return Ok(Some(selected.root.clone()));
-    }
-    match chooser {
-        Some(chooser) => chooser.await,
-        None => Ok(None),
-    }
-}
-
 enum UsbCheck {
-    Cancelled,
     Ready(Box<crate::CatalogSyncPlan>),
     Blocked(Vec<String>),
     Recovered,
 }
 
 impl PreviewDeck {
+    pub(super) fn usb_task<T: 'static>(
+        &mut self,
+        work: impl AsyncFnOnce(&WeakEntity<Self>, &mut AsyncApp) -> T + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.busy = true;
+        cx.spawn(async move |view, cx| {
+            let result = work(&view, cx).await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.library.busy = false;
+                finish(deck, result, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn usb_work<T: Send + 'static>(
+        &mut self,
+        progress: impl Into<String>,
+        work: impl FnOnce() -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.message = Some(progress.into());
+        self.usb_task(
+            async move |_, cx| cx.background_executor().spawn(async move { work() }).await,
+            finish,
+            cx,
+        );
+    }
+
+    pub(super) fn choose_usb_path<T: Send + 'static, E: std::fmt::Display + 'static>(
+        &mut self,
+        (selected, prompt): (Option<DriveId>, &'static str),
+        progress: Option<&'static str>,
+        work: impl FnOnce(PathBuf) -> Result<T, E> + Send + 'static,
+        finish: impl FnOnce(&mut Self, Result<Option<T>, String>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let chooser = selected.is_none().then(|| prompt_folder(cx, prompt));
+        self.usb_task(
+            async move |view, cx| {
+                let path = match chooser {
+                    Some(chooser) => chooser.await?,
+                    None => selected.as_ref().map(|drive| drive.root.clone()),
+                };
+                let Some(path) = path else { return Ok(None) };
+                if let Some(progress) = progress {
+                    let _ = view.update(cx, |deck, cx| {
+                        deck.library.message = Some(progress.into());
+                        cx.notify();
+                    });
+                }
+                cx.background_executor()
+                    .spawn(async move {
+                        if let Some(drive) = selected {
+                            drive.check_mounted().map_err(|error| error.to_string())?;
+                        }
+                        work(path).map(Some).map_err(|error| error.to_string())
+                    })
+                    .await
+            },
+            finish,
+            cx,
+        );
+    }
+
+    fn clear_usb_transfer(&mut self) {
+        self.library.sync_plan = None;
+        self.library.usb_check_issues.clear();
+        self.library.usb_adoption = None;
+        self.library.exported = None;
+        self.library.message = None;
+    }
+
     pub(super) fn choose_restore_usb(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
         self.library.exported = None;
         let chooser = prompt_folder(cx, "Choose a Wavebox USB backup");
-        cx.spawn(async move |view, cx| {
-            let result = async {
+        self.usb_task(
+            async move |view, cx| {
                 let Some(backup) = chooser.await? else {
                     return Ok(false);
                 };
@@ -75,26 +138,20 @@ impl PreviewDeck {
                     cx.notify();
                 });
                 cx.background_executor()
-                    .spawn(async move {
-                        crate::restore_usb_backup(&backup, &drive)
-                            .map_err(|error| error.to_string())
-                    })
-                    .await?;
+                    .spawn(async move { crate::restore_usb_backup(&backup, &drive) })
+                    .await
+                    .map_err(|error| error.to_string())?;
                 Ok::<_, String>(true)
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+            },
+            |deck, result, _| {
                 deck.library.message = match result {
                     Ok(true) => Some("USB backup restored and verified".into()),
                     Ok(false) => None,
                     Err(error) => Some(format!("USB restore failed. {error}")),
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn toggle_usb_options(&mut self, cx: &mut Context<Self>) {
@@ -527,39 +584,26 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
-        let chooser = prompt_folder(cx, "Choose a My Settings folder or source USB drive");
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Some(path)) => cx
-                    .background_executor()
-                    .spawn(async move { UsbMySettingsProfile::load(&path).map(Some) })
-                    .await
-                    .map_err(|error| error.to_string()),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some(profile)) => {
-                        deck.library.usb_settings = Some(profile);
-                        deck.library.usb_edit_settings = false;
-                        deck.library.sync_plan = None;
-                        deck.library.message =
-                            Some("My Settings will be included in the next package or sync".into());
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        deck.library.message = Some(format!("Could not load My Settings. {error}"))
-                    }
+        self.choose_usb_path(
+            (None, "Choose a My Settings folder or source USB drive"),
+            None,
+            |path| UsbMySettingsProfile::load(&path),
+            |deck, result, _| match result {
+                Ok(Some(profile)) => {
+                    deck.library.usb_settings = Some(profile);
+                    deck.library.usb_edit_settings = false;
+                    deck.library.sync_plan = None;
+                    deck.library.message =
+                        Some("My Settings will be included in the next package or sync".into());
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not load My Settings. {error}"));
+                }
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn sync_preview(
@@ -723,88 +767,56 @@ impl PreviewDeck {
         }
         let catalog = self.library.path.clone();
         let settings = self.library.usb_settings.clone();
-        self.library.busy = true;
-        self.library.sync_plan = None;
-        self.library.usb_check_issues.clear();
-        self.library.usb_adoption = None;
-        self.library.exported = None;
-        self.library.message = None;
-        let chooser = selected.is_none().then(|| {
-            let prompt = if hfs_plus.is_some() {
-                "Choose the USB root to preview sync"
-            } else {
-                "Choose the Wavebox-managed USB root to recover"
-            };
-            prompt_folder(cx, prompt)
-        });
-        cx.spawn(async move |view, cx| {
-            let result = async {
-                let Some(root) = resolve_drive(selected.as_ref(), chooser).await? else {
-                    return Ok(UsbCheck::Cancelled);
+        self.clear_usb_transfer();
+        let (prompt, progress) = if hfs_plus.is_some() {
+            (
+                "Choose the USB root to preview sync",
+                "Comparing selected playlists and USB…",
+            )
+        } else {
+            (
+                "Choose the Wavebox-managed USB root to recover",
+                "Checking the recovery journal…",
+            )
+        };
+        self.choose_usb_path(
+            (selected, prompt),
+            Some(progress),
+            move |root| {
+                let Some(hfs_plus) = hfs_plus else {
+                    return recover_managed_export(&root)
+                        .map(|()| UsbCheck::Recovered)
+                        .map_err(|error| error.to_string());
                 };
-                let _ = view.update(cx, |deck, cx| {
-                    deck.library.message = Some(
-                        if hfs_plus.is_some() {
-                            "Comparing selected playlists and USB…"
-                        } else {
-                            "Checking the recovery journal…"
-                        }
-                        .into(),
-                    );
-                    cx.notify();
-                });
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Some(selected) = selected {
-                            selected
-                                .check_mounted()
-                                .map_err(|error| error.to_string())?;
-                        }
-                        if let Some(hfs_plus) = hfs_plus {
-                            let result = match settings.as_ref() {
-                                Some(profile) => crate::preview_catalog_tree_sync_with_settings(
-                                    &catalog, &selection, &root, hfs_plus, profile,
-                                ),
-                                None => {
-                                    preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus)
-                                }
-                            };
-                            match result {
-                                Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
-                                Err(error) => match error.downcast_ref::<crate::UsbMediaIssues>() {
-                                    Some(issues) => {
-                                        Ok(UsbCheck::Blocked(issues.messages().to_vec()))
-                                    }
-                                    None => Err(error.to_string()),
-                                },
-                            }
-                        } else {
-                            recover_managed_export(&root)
-                                .map(|()| UsbCheck::Recovered)
-                                .map_err(|error| error.to_string())
-                        }
-                    })
-                    .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+                let result = match settings.as_ref() {
+                    Some(profile) => crate::preview_catalog_tree_sync_with_settings(
+                        &catalog, &selection, &root, hfs_plus, profile,
+                    ),
+                    None => preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus),
+                };
+                match result {
+                    Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
+                    Err(error) => match error.downcast_ref::<crate::UsbMediaIssues>() {
+                        Some(issues) => Ok(UsbCheck::Blocked(issues.messages().to_vec())),
+                        None => Err(error.to_string()),
+                    },
+                }
+            },
+            |deck, result, cx| {
                 deck.library.message = None;
                 match result {
-                    Ok(UsbCheck::Ready(plan)) => deck.library.sync_plan = Some(*plan),
-                    Ok(UsbCheck::Blocked(issues)) => deck.library.usb_check_issues = issues,
-                    Ok(UsbCheck::Recovered) => {
+                    Ok(Some(UsbCheck::Ready(plan))) => deck.library.sync_plan = Some(*plan),
+                    Ok(Some(UsbCheck::Blocked(issues))) => deck.library.usb_check_issues = issues,
+                    Ok(Some(UsbCheck::Recovered)) => {
                         deck.library.message = Some("USB recovery check finished".into());
                         deck.refresh_devices(cx);
                     }
-                    Ok(UsbCheck::Cancelled) => {}
+                    Ok(None) => {}
                     Err(error) => deck.library.message = Some(format!("USB check failed. {error}")),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn apply_usb_sync(&mut self, cx: &mut Context<Self>) {
@@ -815,15 +827,10 @@ impl PreviewDeck {
             return;
         };
         let target = plan.destination().to_owned();
-        self.library.busy = true;
-        self.library.message = Some("Syncing both USB libraries…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { sync_catalog_playlist(plan) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.usb_work(
+            "Syncing both USB libraries…",
+            move || sync_catalog_playlist(plan),
+            move |deck, result, cx| {
                 deck.library.message = Some(match result {
                     Ok(()) => format!(
                         "Both USB libraries synced and verified at {}",
@@ -832,11 +839,9 @@ impl PreviewDeck {
                     Err(error) => format!("USB sync failed. {error}"),
                 });
                 deck.refresh_devices(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn choose_usb_folder(&mut self, hfs_plus: bool, cx: &mut Context<Self>) {
@@ -849,43 +854,21 @@ impl PreviewDeck {
             cx.notify();
             return;
         }
-        self.library.busy = true;
         self.library.usb_options = false;
-        self.library.sync_plan = None;
-        self.library.usb_check_issues.clear();
-        self.library.usb_adoption = None;
-        self.library.exported = None;
-        self.library.message = None;
+        self.clear_usb_transfer();
         let catalog = self.library.path.clone();
         let settings = self.library.usb_settings.clone();
         let include_settings = settings.is_some();
-        let chooser = prompt_folder(cx, "Choose where to save the USB export folder");
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Some(parent)) => {
-                    let _ = view.update(cx, |deck, cx| {
-                        deck.library.message = Some("Building USB export…".into());
-                        cx.notify();
-                    });
-                    cx.background_executor()
-                        .spawn(async move {
-                            match settings.as_ref() {
-                                Some(profile) => export_catalog_tree_with_settings(
-                                    &catalog, &selection, &parent, hfs_plus, profile,
-                                ),
-                                None => {
-                                    export_catalog_tree(&catalog, &selection, &parent, hfs_plus)
-                                }
-                            }
-                            .map(Some)
-                        })
-                        .await
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.choose_usb_path(
+            (None, "Choose where to save the USB export folder"),
+            Some("Building USB export…"),
+            move |parent| match settings.as_ref() {
+                Some(profile) => export_catalog_tree_with_settings(
+                    &catalog, &selection, &parent, hfs_plus, profile,
+                ),
+                None => export_catalog_tree(&catalog, &selection, &parent, hfs_plus),
+            },
+            move |deck, result, _| {
                 deck.library.message = match result {
                     Ok(Some(exported)) => {
                         deck.library.exported = Some(exported);
@@ -906,11 +889,9 @@ impl PreviewDeck {
                     Ok(None) => None,
                     Err(error) => Some(format!("USB export failed: {error}")),
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 }
 
@@ -1038,35 +1019,13 @@ impl PreviewDeck {
             return;
         }
         let catalog = self.library.path.clone();
-        self.library.busy = true;
         self.library.usb_options = false;
-        self.library.sync_plan = None;
-        self.library.usb_check_issues.clear();
-        self.library.usb_adoption = None;
-        self.library.exported = None;
-        self.library.message = None;
-        let chooser = prompt_folder(cx, "Choose a Rekordbox USB root to inspect");
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Some(root)) => {
-                    let _ = view.update(cx, |deck, cx| {
-                        deck.library.message =
-                            Some("Inspecting the existing USB libraries…".into());
-                        cx.notify();
-                    });
-                    cx.background_executor()
-                        .spawn(async move {
-                            preview_usb_adoption(&catalog, &selection, &root)
-                                .map(Some)
-                                .map_err(|error| error.to_string())
-                        })
-                        .await
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.clear_usb_transfer();
+        self.choose_usb_path(
+            (None, "Choose a Rekordbox USB root to inspect"),
+            Some("Inspecting the existing USB libraries…"),
+            move |root| preview_usb_adoption(&catalog, &selection, &root),
+            |deck, result, _| {
                 deck.library.message = None;
                 match result {
                     Ok(review) => deck.library.usb_adoption = review.map(AdoptionReview::Inspected),
@@ -1075,50 +1034,43 @@ impl PreviewDeck {
                         deck.library.message = Some(format!("USB adoption check failed: {error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn choose_adoption_backup(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
         let chooser = prompt_folder(cx, "Choose a backup folder outside the Rekordbox USB");
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Some(parent)) => {
-                    let review = view
-                        .update(cx, |deck, cx| {
-                            deck.library.message =
-                                Some("Copying and verifying the USB backup…".into());
-                            cx.notify();
-                            deck.library.usb_adoption.take()
-                        })
-                        .ok()
-                        .flatten();
-                    if let Some(AdoptionReview::Inspected(review)) = review {
-                        cx.background_executor()
-                            .spawn(async move {
-                                review
-                                    .back_up(&parent)
-                                    .map(Some)
-                                    .map_err(|error| error.to_string())
-                            })
-                            .await
-                    } else {
-                        Ok(None)
-                    }
-                }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.usb_task(
+            async move |view, cx| {
+                let Some(parent) = chooser.await? else {
+                    return Ok(None);
+                };
+                let review = view
+                    .update(cx, |deck, cx| {
+                        deck.library.message = Some("Copying and verifying the USB backup…".into());
+                        cx.notify();
+                        deck.library.usb_adoption.take()
+                    })
+                    .ok()
+                    .flatten();
+                let Some(AdoptionReview::Inspected(review)) = review else {
+                    return Ok(None);
+                };
+                cx.background_executor()
+                    .spawn(async move {
+                        review
+                            .back_up(&parent)
+                            .map(Some)
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+            },
+            |deck, result, _| {
                 deck.library.message = None;
                 match result {
                     Ok(Some(review)) => {
@@ -1130,11 +1082,9 @@ impl PreviewDeck {
                         deck.library.message = Some(format!("USB backup failed: {error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn apply_usb_adoption(&mut self, cx: &mut Context<Self>) {
@@ -1146,15 +1096,10 @@ impl PreviewDeck {
         };
         let target = review.destination().to_owned();
         let backup = review.backup_path().to_owned();
-        self.library.busy = true;
-        self.library.message = Some("Verifying backup and adopting the USB…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { review.apply() })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.usb_work(
+            "Verifying backup and adopting the USB…",
+            move || review.apply(),
+            move |deck, result, _| {
                 deck.library.message = Some(match result {
                     Ok(()) => format!(
                         "Adopted {}. Original libraries and Contents backed up at {}",
@@ -1167,10 +1112,8 @@ impl PreviewDeck {
                         format!("USB adoption failed: {error}")
                     }
                 });
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 }

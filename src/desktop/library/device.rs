@@ -444,63 +444,33 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.sync_plan = None;
         let catalog = self.library.path.clone();
-        let chooser = selected
-            .is_none()
-            .then(|| prompt_folder(cx, "Choose the USB root to inspect"));
-        cx.spawn(async move |view, cx| {
-            let result = async {
-                let Some(path) = super::usb::resolve_drive(selected.as_ref(), chooser).await?
-                else {
-                    return Ok(None);
-                };
-                let _ = view.update(cx, |deck, cx| {
-                    deck.library.message = Some(
-                        if browse_playlists {
-                            "Reading USB playlists…"
-                        } else {
-                            "Reading USB history and cues…"
-                        }
-                        .into(),
-                    );
-                    cx.notify();
-                });
-                cx.background_executor()
-                    .spawn(async move {
-                        if let Some(selected) = selected {
-                            selected
-                                .check_mounted()
-                                .map_err(|error| error.to_string())?;
-                        }
-                        let review = if browse_playlists {
-                            browse_usb_playlists(&path)
-                                .map(|browse| DeviceView::browse(Arc::new(browse)))
-                        } else {
-                            inspect_usb_device(&path, &catalog).map(DeviceView::new)
-                        };
-                        review.map(Some).map_err(|error| error.to_string())
-                    })
-                    .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some(review)) => {
-                        deck.library.message = None;
-                        deck.library.missing = None;
-                        deck.library.device_review = Some(review);
-                    }
-                    Ok(None) => {}
-                    Err(error) => deck.library.message = Some(format!("USB read failed. {error}")),
+        self.choose_usb_path(
+            (selected, "Choose the USB root to inspect"),
+            Some(if browse_playlists {
+                "Reading USB playlists…"
+            } else {
+                "Reading USB history and cues…"
+            }),
+            move |path| {
+                if browse_playlists {
+                    browse_usb_playlists(&path).map(|browse| DeviceView::browse(Arc::new(browse)))
+                } else {
+                    inspect_usb_device(&path, &catalog).map(DeviceView::new)
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            |deck, result, _| match result {
+                Ok(Some(review)) => {
+                    deck.library.message = None;
+                    deck.library.missing = None;
+                    deck.library.device_review = Some(review);
+                }
+                Ok(None) => {}
+                Err(error) => deck.library.message = Some(format!("USB read failed. {error}")),
+            },
+            cx,
+        );
     }
 
     fn review_usb_history_format(&mut self, format: UsbLibraryFormat, cx: &mut Context<Self>) {
@@ -517,27 +487,18 @@ impl PreviewDeck {
         };
         let root = review.root.clone();
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        self.library.message = Some(format!("Reading {} history and cues…", format.label()));
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { inspect_usb_device_format(&root, &catalog, format) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(review) => {
-                        deck.library.message = None;
-                        deck.library.device_review = Some(DeviceView::new(review));
-                    }
-                    Err(error) => deck.library.message = Some(format!("USB read failed: {error}")),
+        self.usb_work(
+            format!("Reading {} history and cues…", format.label()),
+            move || inspect_usb_device_format(&root, &catalog, format),
+            |deck, result, _| match result {
+                Ok(review) => {
+                    deck.library.message = None;
+                    deck.library.device_review = Some(DeviceView::new(review));
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Err(error) => deck.library.message = Some(format!("USB read failed: {error}")),
+            },
+            cx,
+        );
     }
 
     fn review_usb_selection(&mut self, selection: UsbSelection, cx: &mut Context<Self>) {
@@ -554,55 +515,41 @@ impl PreviewDeck {
         };
         let browse = browse.clone();
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        self.library.message = Some(
+        self.usb_work(
             if matches!(selection, UsbSelection::Cleanup) {
                 "Checking managed playlist copies…"
             } else {
                 "Matching playlist audio and reviewing cues…"
-            }
-            .into(),
-        );
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let reviewed = match selection {
-                        UsbSelection::Playlist(index) => {
-                            preview_usb_playlist(&browse, index, &catalog)
-                        }
-                        UsbSelection::Folder(format, path) => {
-                            preview_usb_folder(&browse, format, &path, &catalog)
-                        }
-                        UsbSelection::Reconcile(format) => {
-                            preview_usb_reconciliation(&browse, format, &catalog)
-                        }
-                        UsbSelection::Cleanup => {
-                            let review = preview_usb_duplicate_cleanup(&browse.root)?;
-                            return Ok(DeviceView::cleanup(browse, review));
-                        }
-                    }?;
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeviceView::playlist(
-                        browse, reviewed,
-                    ))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(reviewed) => {
-                        deck.library.message = None;
-                        deck.library.device_review = Some(reviewed);
+            },
+            move || {
+                let reviewed = match selection {
+                    UsbSelection::Playlist(index) => preview_usb_playlist(&browse, index, &catalog),
+                    UsbSelection::Folder(format, path) => {
+                        preview_usb_folder(&browse, format, &path, &catalog)
                     }
-                    Err(error) => {
-                        deck.library.message = Some(format!("USB playlist review failed: {error}"))
+                    UsbSelection::Reconcile(format) => {
+                        preview_usb_reconciliation(&browse, format, &catalog)
                     }
+                    UsbSelection::Cleanup => {
+                        let review = preview_usb_duplicate_cleanup(&browse.root)?;
+                        return Ok(DeviceView::cleanup(browse, review));
+                    }
+                }?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(DeviceView::playlist(
+                    browse, reviewed,
+                ))
+            },
+            |deck, result, _| match result {
+                Ok(reviewed) => {
+                    deck.library.message = None;
+                    deck.library.device_review = Some(reviewed);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Err(error) => {
+                    deck.library.message = Some(format!("USB playlist review failed: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     fn apply_usb_duplicate_cleanup(&mut self, cx: &mut Context<Self>) {
@@ -620,22 +567,16 @@ impl PreviewDeck {
         else {
             return;
         };
-        self.library.busy = true;
-        self.library.message = Some("Publishing duplicate playlist cleanup…".into());
-        cx.spawn(async move |view, cx| {
-            let root = browse.root.clone();
-            let (result, refreshed) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = review.apply();
-                    let refreshed = browse_usb_playlists(&root)
-                        .ok()
-                        .map(|browse| DeviceView::browse(Arc::new(browse)));
-                    (result, refreshed)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.usb_work(
+            "Publishing duplicate playlist cleanup…",
+            move || {
+                let result = review.apply();
+                let refreshed = browse_usb_playlists(&browse.root)
+                    .ok()
+                    .map(|browse| DeviceView::browse(Arc::new(browse)));
+                (result, refreshed)
+            },
+            |deck, (result, refreshed), _| {
                 deck.library.device_review = refreshed;
                 deck.library.message = Some(match result {
                     Ok(removed) => format!("Removed {removed} duplicate USB playlist copies"),
@@ -643,11 +584,9 @@ impl PreviewDeck {
                         format!("USB duplicate cleanup failed. Review the USB again. {error}")
                     }
                 });
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn import_reviewed_device(&mut self, cx: &mut Context<Self>) {
@@ -674,7 +613,6 @@ impl PreviewDeck {
             _ => None,
         };
 
-        self.library.busy = true;
         self.library.message = Some(
             if playlist {
                 "Importing USB playlist…"
@@ -685,8 +623,8 @@ impl PreviewDeck {
         );
         let replacements = device.replacements;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = async {
+        self.usb_task(
+            async move |_, cx| {
                 let folder = if let Some(chooser) = chooser {
                     let Some(folder) = chooser.await? else {
                         return Ok(None);
@@ -722,66 +660,57 @@ impl PreviewDeck {
                         )))
                     })
                     .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((report, playlists, adoption))) => {
-                        deck.library.playlists = playlists;
-                        for (id, prep) in report.updated_tracks {
-                            deck.show_saved_preparation(id, prep, cx);
-                        }
-                        deck.library.device_review = None;
-                        if let Some(&id) = report.playlist_ids.first() {
-                            deck.open_playlist(id, cx);
-                        }
-                        if playlist {
-                            deck.analyze_imported(
-                                AnalysisScope::playlists(report.playlist_ids.iter().copied()),
-                                cx,
-                            );
-                        }
-                        let entries = if playlist {
-                            format!(
-                                "{} entries imported across {} playlists",
-                                report.plays,
-                                report.playlist_ids.len(),
-                            )
-                        } else {
-                            format!(
-                                "{} plays imported · {} unmatched",
-                                report.plays, report.unmatched_plays
-                            )
-                        };
-                        deck.library.message = Some(format!(
-                            "{entries} · {} marks added · {} replaced · {} skipped",
-                            report.added_marks, report.replaced_marks, report.skipped_conflicts
-                        ));
-                        match adoption {
-                            Some(Ok(preview)) => {
-                                deck.library.usb_adoption =
-                                    Some(AdoptionReview::Inspected(preview));
-                            }
-                            Some(Err(error)) => {
-                                deck.library.usb_adoption = None;
-                                deck.library.message = Some(format!(
-                                    "{entries} · USB publication preview failed: {error}"
-                                ));
-                            }
-                            None => {}
-                        }
+            },
+            move |deck, result, cx| match result {
+                Ok(Some((report, playlists, adoption))) => {
+                    deck.library.playlists = playlists;
+                    for (id, prep) in report.updated_tracks {
+                        deck.show_saved_preparation(id, prep, cx);
                     }
-                    Ok(None) => deck.library.message = None,
-                    Err(error) => {
-                        deck.library.message = Some(format!("USB import failed: {error}"))
+                    deck.library.device_review = None;
+                    if let Some(&id) = report.playlist_ids.first() {
+                        deck.open_playlist(id, cx);
+                    }
+                    if playlist {
+                        deck.analyze_imported(
+                            AnalysisScope::playlists(report.playlist_ids.iter().copied()),
+                            cx,
+                        );
+                    }
+                    let entries = if playlist {
+                        format!(
+                            "{} entries imported across {} playlists",
+                            report.plays,
+                            report.playlist_ids.len(),
+                        )
+                    } else {
+                        format!(
+                            "{} plays imported · {} unmatched",
+                            report.plays, report.unmatched_plays
+                        )
+                    };
+                    deck.library.message = Some(format!(
+                        "{entries} · {} marks added · {} replaced · {} skipped",
+                        report.added_marks, report.replaced_marks, report.skipped_conflicts
+                    ));
+                    match adoption {
+                        Some(Ok(preview)) => {
+                            deck.library.usb_adoption = Some(AdoptionReview::Inspected(preview));
+                        }
+                        Some(Err(error)) => {
+                            deck.library.usb_adoption = None;
+                            deck.library.message = Some(format!(
+                                "{entries} · USB publication preview failed: {error}"
+                            ));
+                        }
+                        None => {}
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => deck.library.message = None,
+                Err(error) => deck.library.message = Some(format!("USB import failed: {error}")),
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn device_review_panel(

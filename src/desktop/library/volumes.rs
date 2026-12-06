@@ -207,15 +207,10 @@ impl PreviewDeck {
         }
         self.library.sync_plan = None;
         self.library.usb_adoption = None;
-        self.library.busy = true;
-        self.library.message = Some("Ejecting volume…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { id.eject() })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.usb_work(
+            "Ejecting volume…",
+            move || id.eject(),
+            |deck, result, cx| {
                 deck.library.message = Some(match result {
                     Ok(()) => {
                         deck.library.device_review = None;
@@ -224,11 +219,9 @@ impl PreviewDeck {
                     Err(error) => format!("Could not eject volume. {error}"),
                 });
                 deck.refresh_devices(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn mounted_devices(&self, cx: &mut Context<Self>) -> impl IntoElement {
