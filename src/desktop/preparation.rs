@@ -308,7 +308,7 @@ fn paint_loop_span(
 
 impl PreviewDeck {
     pub(super) fn preparation(&self) -> Option<&TrackPreparation> {
-        self.loaded.as_ref()?.preparation.as_deref()
+        self.preview.loaded.as_ref()?.preparation.as_deref()
     }
 
     pub(super) fn reset_editor(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
@@ -349,16 +349,17 @@ impl PreviewDeck {
     }
 
     pub(super) fn playhead_us(&self) -> Option<i64> {
-        let audio = &self.loaded.as_ref()?.audio;
-        let frame = self.transport.frame();
+        let audio = &self.preview.loaded.as_ref()?.audio;
+        let frame = self.preview.transport.frame();
         i64::try_from(audio.duration_at(frame).as_micros()).ok()
     }
 
     pub(super) fn jump_to(&mut self, position: i64, cx: &mut Context<Self>) {
         self.finish_wave_for(super::WaveDeck::Preview);
-        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
+        if let Some(LoadedTrack { audio, .. }) = &self.preview.loaded {
             let frame = audio.frame_at_us(position);
-            self.error = self
+            self.preview.error = self
+                .preview
                 .transport
                 .seek_frame(frame, audio, &mut self.output)
                 .err()
@@ -411,7 +412,10 @@ impl PreviewDeck {
     }
 
     pub(super) fn apply_mark_details(&mut self, cx: &mut Context<Self>) {
-        if !self.editor.open || self.editor.saving || self.load.is_some() || self.performance.active
+        if !self.editor.open
+            || self.editor.saving
+            || self.preview.load.is_some()
+            || self.performance.active
         {
             return;
         }
@@ -566,7 +570,7 @@ impl PreviewDeck {
         if !self.editor.open
             || self.editor.tab != Tab::Beatgrid
             || self.editor.saving
-            || self.load.is_some()
+            || self.preview.load.is_some()
             || self.preparation().is_some_and(|prep| prep.analysis_locked)
         {
             return;
@@ -597,7 +601,9 @@ impl PreviewDeck {
         {
             return;
         }
-        let Some(loaded) = &self.loaded else { return };
+        let Some(loaded) = &self.preview.loaded else {
+            return;
+        };
         let (TrackId::Catalog(id), Media::Local(media)) = (loaded.track.id, &loaded.track.media)
         else {
             return;
@@ -622,6 +628,7 @@ impl PreviewDeck {
             let _ = view.update(cx, |deck, cx| {
                 deck.editor.analyzing = false;
                 let is_loaded = deck
+                    .preview
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));
@@ -701,10 +708,10 @@ impl PreviewDeck {
         selection: SelectAfterSave,
         cx: &mut Context<Self>,
     ) {
-        if self.editor.saving || self.load.is_some() {
+        if self.editor.saving || self.preview.load.is_some() {
             return;
         }
-        let Some(loaded) = &self.loaded else {
+        let Some(loaded) = &self.preview.loaded else {
             return;
         };
         let (TrackId::Catalog(id), Some(before)) = (loaded.track.id, loaded.preparation.clone())
@@ -744,6 +751,7 @@ impl PreviewDeck {
                     deck.finish_sampler_censor_edit();
                 }
                 if deck
+                    .preview
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id))
@@ -820,6 +828,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         if let Some(current) = self
+            .preview
             .loaded
             .as_ref()
             .filter(|loaded| loaded.track.id == TrackId::Catalog(id))
@@ -860,7 +869,7 @@ impl PreviewDeck {
         cx.listener(move |deck, _, _, cx| {
             if !deck.performance.active
                 && deck.editor.generation == generation
-                && deck.load.is_none()
+                && deck.preview.load.is_none()
                 && !deck.editor.saving
             {
                 edit(deck, cx);

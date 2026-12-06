@@ -107,7 +107,7 @@ impl PreviewDeck {
     }
 
     fn save_censor(&mut self, remove: bool, cx: &mut Context<Self>) {
-        let (Some(prep), Some(loaded)) = (self.preparation(), &self.loaded) else {
+        let (Some(prep), Some(loaded)) = (self.preparation(), &self.preview.loaded) else {
             return;
         };
         let mut edited = prep.clone();

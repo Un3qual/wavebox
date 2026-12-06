@@ -58,7 +58,7 @@ pub(super) fn slicer_ranges(loaded: &LoadedTrack, frame: usize) -> [Option<LoopF
 fn beat_loop(channel: &Channel, loaded: &LoadedTrack, count: i32) -> Option<LoopFrames> {
     let audio = &loaded.audio;
     let grid = BeatGrid(grid(loaded));
-    let frame = channel.transport.frame();
+    let frame = channel.deck.transport.frame();
     let start = if channel.quantize {
         let beat = grid.at_or_before(grid_time_at(audio, &grid, frame))?;
         if beat < 0.0 { grid.next(beat)? } else { beat }
@@ -76,15 +76,15 @@ fn jump_target(
 ) -> Option<(usize, Option<LoopFrames>)> {
     let audio = &loaded.audio;
     let grid = BeatGrid(grid(loaded));
-    let frame = channel.transport.frame();
-    let quantize = channel.quantize && !channel.transport.is_synced();
+    let frame = channel.deck.transport.frame();
+    let quantize = channel.quantize && !channel.deck.transport.is_synced();
     let project = |frame, snap| {
         frame_at(
             audio,
             grid.offset(grid_time_at(audio, &grid, frame), count, snap)?,
         )
     };
-    if let Some(range) = channel.transport.loop_frames() {
+    if let Some(range) = channel.deck.transport.loop_frames() {
         let shifted = LoopFrames::new(
             project(range.start, false)?,
             project(range.end, false)?,
@@ -126,11 +126,11 @@ pub(in crate::desktop) enum ManualLoopAction {
 
 impl ManualLoopAction {
     fn enabled(self, channel: &Channel) -> bool {
-        channel.load.is_none()
+        channel.deck.load.is_none()
             && match self {
                 Self::In => true,
                 Self::Out => channel.manual_loop_in.is_some(),
-                Self::Reloop => channel.transport.can_reloop(),
+                Self::Reloop => channel.deck.transport.can_reloop(),
             }
     }
 }
@@ -141,14 +141,23 @@ impl Channel {
         action: BeatAction,
         output: &mut AudioOutput,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+        let Some(loaded) = self
+            .deck
+            .loaded
+            .as_ref()
+            .filter(|_| self.deck.load.is_none())
+        else {
             return Ok(());
         };
         let result = match action {
-            BeatAction::Loop(count) => beat_loop(self, loaded, count)
-                .map(|range| self.transport.engage_loop(range, &loaded.audio, output)),
+            BeatAction::Loop(count) => beat_loop(self, loaded, count).map(|range| {
+                self.deck
+                    .transport
+                    .engage_loop(range, &loaded.audio, output)
+            }),
             BeatAction::Jump(count) => jump_target(self, loaded, count).map(|(frame, range)| {
-                self.transport
+                self.deck
+                    .transport
                     .beat_jump(frame, range, &loaded.audio, output)
             }),
         };
@@ -162,11 +171,12 @@ impl Channel {
         action: ManualLoopAction,
         output: &mut AudioOutput,
     ) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+        let deck = &mut self.deck;
+        let Some(loaded) = deck.loaded.as_ref().filter(|_| deck.load.is_none()) else {
             return Ok(());
         };
         let audio = &loaded.audio;
-        let frame = self.transport.frame();
+        let frame = deck.transport.frame();
         match action {
             ManualLoopAction::In => {
                 if frame >= audio.frames {
@@ -179,13 +189,13 @@ impl Channel {
                 let start = self.manual_loop_in.ok_or("Set Loop In first")?;
                 let range = LoopFrames::new(start, frame, audio.frames)
                     .ok_or("Set Loop Out after Loop In")?;
-                self.transport
+                deck.transport
                     .engage_loop_from_start(range, audio, output)
                     .map_err(|error| format!("Could not engage manual loop: {error}"))?;
                 self.manual_loop_in = None;
                 Ok(())
             }
-            ManualLoopAction::Reloop => self
+            ManualLoopAction::Reloop => deck
                 .transport
                 .reloop(audio, output)
                 .map_err(|error| format!("Could not reloop: {error}")),
@@ -203,7 +213,7 @@ impl PreviewDeck {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
             || !self.performance.layout.enables(side)
-            || channel.loaded.is_none()
+            || channel.deck.loaded.is_none()
             || !action.enabled(channel)
         {
             return;
@@ -212,8 +222,8 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
-        channel.error = channel.apply_manual_loop(action, &mut self.output).err();
-        if channel.error.is_none() && !matches!(action, ManualLoopAction::In) {
+        channel.deck.error = channel.apply_manual_loop(action, &mut self.output).err();
+        if channel.deck.error.is_none() && !matches!(action, ManualLoopAction::In) {
             self.performance.output_error = None;
         }
         cx.notify();
@@ -228,8 +238,7 @@ impl PreviewDeck {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
             || !self.performance.layout.enables(side)
-            || channel.load.is_some()
-            || channel.loaded.is_none()
+            || channel.deck.ready_track().is_none()
         {
             return;
         }
@@ -237,8 +246,8 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.select_deck(side);
         let channel = &mut self.performance.channels[side as usize];
-        channel.error = channel.apply_beat_action(action, &mut self.output).err();
-        if channel.error.is_none() {
+        channel.deck.error = channel.apply_beat_action(action, &mut self.output).err();
+        if channel.deck.error.is_none() {
             self.performance.output_error = None;
         }
         cx.notify();
@@ -248,6 +257,7 @@ impl PreviewDeck {
         if !self.performance.active
             || !self.performance.layout.enables(side)
             || self.performance.channels[side as usize]
+                .deck
                 .transport
                 .loop_frames()
                 .is_none()
@@ -257,7 +267,7 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
-        let transport = &mut channel.transport;
+        let transport = &mut channel.deck.transport;
         if transport.cancel_loop_exit() {
             cx.notify();
             return;
@@ -265,7 +275,7 @@ impl PreviewDeck {
         if channel.quantize
             && self.preferences.quantized_loop_exit()
             && let Some(range) = transport.loop_frames()
-            && let Some(loaded) = &channel.loaded
+            && let Some(loaded) = &channel.deck.loaded
             && let Some(beat) = {
                 let grid = BeatGrid(grid(loaded));
                 grid.next(grid_time_at(&loaded.audio, &grid, transport.frame()))
@@ -288,9 +298,9 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let has_grid = !grid(loaded).is_empty();
-        let ready = has_grid && channel.load.is_none();
-        let active = channel.transport.loop_frames().is_some();
-        let exit_pending = channel.transport.loop_exit_pending();
+        let ready = has_grid && channel.deck.load.is_none();
+        let active = channel.deck.transport.loop_frames().is_some();
+        let exit_pending = channel.deck.transport.loop_exit_pending();
         let mut counts = div().flex().items_center().gap_1();
         if has_grid {
             for (count, label) in BEAT_COUNTS {
@@ -325,7 +335,7 @@ impl PreviewDeck {
                 let channel = &mut deck.performance.channels[side as usize];
                 channel.quantize = !channel.quantize;
                 if !channel.quantize {
-                    channel.transport.cancel_loop_exit();
+                    channel.deck.transport.cancel_loop_exit();
                 }
                 cx.notify();
             }));
@@ -466,19 +476,26 @@ mod tests {
         use rodio::nz;
 
         let mut channel = Channel {
-            loaded: Some(LoadedTrack {
-                track: TrackRow::fixture(FIXTURE_TRACKS[0]),
-                audio: PreviewAudio::fixture(110),
-                preparation: None,
-            }),
-            transport: crate::desktop::audio::Transport::default(),
+            deck: crate::desktop::DeckState {
+                loaded: Some(LoadedTrack {
+                    track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+                    audio: PreviewAudio::fixture(110),
+                    preparation: None,
+                }),
+                ..Default::default()
+            },
             ..Channel::default()
         };
         let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
         let mut output = AudioOutput::with_test_mixer(mixer);
         channel
+            .deck
             .transport
-            .seek_frame(1_001, &channel.loaded.as_ref().unwrap().audio, &mut output)
+            .seek_frame(
+                1_001,
+                &channel.deck.loaded.as_ref().unwrap().audio,
+                &mut output,
+            )
             .unwrap();
         channel
             .apply_manual_loop(ManualLoopAction::In, &mut output)
@@ -488,37 +505,43 @@ mod tests {
                 .apply_manual_loop(ManualLoopAction::Out, &mut output)
                 .is_err()
         );
-        assert!(channel.transport.loop_frames().is_none());
+        assert!(channel.deck.transport.loop_frames().is_none());
         channel
+            .deck
             .transport
-            .seek_frame(1_018, &channel.loaded.as_ref().unwrap().audio, &mut output)
+            .seek_frame(
+                1_018,
+                &channel.deck.loaded.as_ref().unwrap().audio,
+                &mut output,
+            )
             .unwrap();
         channel
             .apply_manual_loop(ManualLoopAction::Out, &mut output)
             .unwrap();
-        let range = channel.transport.loop_frames().unwrap();
+        let range = channel.deck.transport.loop_frames().unwrap();
         assert_eq!((range.start, range.end), (1_001, 1_018));
-        assert_eq!(channel.transport.frame(), range.start);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), range.start);
+        assert!(!channel.deck.transport.is_playing());
         channel
+            .deck
             .transport
-            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         assert_eq!(samples.by_ref().take(21).count(), 21);
-        assert_eq!(channel.transport.frame(), 1_005);
-        channel.transport.exit_loop();
-        assert!(channel.transport.loop_frames().is_none());
+        assert_eq!(channel.deck.transport.frame(), 1_005);
+        channel.deck.transport.exit_loop();
+        assert!(channel.deck.transport.loop_frames().is_none());
         channel
             .apply_manual_loop(ManualLoopAction::Reloop, &mut output)
             .unwrap();
-        assert!(channel.transport.is_playing());
-        assert_eq!(channel.transport.frame(), 1_001);
+        assert!(channel.deck.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 1_001);
         assert_eq!(samples.by_ref().take(35).count(), 35);
-        assert_eq!(channel.transport.frame(), 1_002);
-        channel.transport.exit_loop();
-        assert!(channel.transport.can_reloop());
-        channel.transport.reset();
-        assert!(!channel.transport.can_reloop());
+        assert_eq!(channel.deck.transport.frame(), 1_002);
+        channel.deck.transport.exit_loop();
+        assert!(channel.deck.transport.can_reloop());
+        channel.deck.transport.reset();
+        assert!(!channel.deck.transport.can_reloop());
     }
 
     #[test]
@@ -554,11 +577,12 @@ mod tests {
         channel.pad_mode = PadMode::BeatJump;
         let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
         let mut output = AudioOutput::with_test_mixer(mixer);
-        let audio = &channel.loaded.as_ref().unwrap().audio;
+        let audio = &channel.deck.loaded.as_ref().unwrap().audio;
         let initial = audio.frame_at_us(1_125_000);
         let target = audio.frame_at_us(2_000_000);
         let loop_end = audio.frame_at_us(3_000_000);
         channel
+            .deck
             .transport
             .seek_frame(initial, audio, &mut output)
             .unwrap();
@@ -567,8 +591,8 @@ mod tests {
             panic!("Pad F must jump forward two beats")
         };
         channel.apply_beat_action(jump, &mut output).unwrap();
-        assert_eq!(channel.transport.frame(), target);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), target);
+        assert!(!channel.deck.transport.is_playing());
         assert_eq!(channel.beat_count, 4);
 
         channel.pad_mode = PadMode::BeatLoop;
@@ -576,11 +600,11 @@ mod tests {
             panic!("Pad B must loop two beats")
         };
         channel.apply_beat_action(loop_action, &mut output).unwrap();
-        let range = channel.transport.loop_frames().unwrap();
+        let range = channel.deck.transport.loop_frames().unwrap();
         assert_eq!((range.start, range.end), (target, loop_end));
-        assert!(channel.transport.is_playing());
+        assert!(channel.deck.transport.is_playing());
         assert_eq!(samples.by_ref().take(44_101).count(), 44_101);
-        assert_eq!(channel.transport.frame(), target + 1);
+        assert_eq!(channel.deck.transport.frame(), target + 1);
         assert_eq!(channel.beat_count, 4);
     }
 
@@ -649,6 +673,7 @@ mod tests {
         let audio = &loaded.audio;
         let mut output = AudioOutput::default();
         channel
+            .deck
             .transport
             .beat_jump(audio.frame_at_us(1_250_000), None, audio, &mut output)
             .unwrap();
@@ -657,6 +682,7 @@ mod tests {
         assert_eq!(range.end, audio.frame_at_us(5_000_010));
 
         channel
+            .deck
             .transport
             .beat_jump(
                 audio.frame_at_us(1_250_000),

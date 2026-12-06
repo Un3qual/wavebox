@@ -36,10 +36,10 @@ impl Performance {
         match knob {
             Knob::Trim(_) => channel.trim_db / 12.0,
             Knob::Eq(_, band) => {
-                let db = channel.transport.eq(band);
+                let db = channel.deck.transport.eq(band);
                 db / eq_range(db)
             }
-            Knob::Filter(_) => channel.transport.filter(),
+            Knob::Filter(_) => channel.deck.transport.filter(),
         }
     }
 
@@ -51,9 +51,10 @@ impl Performance {
                 channel.apply_auto_gain(self.auto_gain);
             }
             Knob::Eq(_, band) => channel
+                .deck
                 .transport
                 .set_eq(band, position * eq_range(position)),
-            Knob::Filter(_) => channel.transport.set_filter(position),
+            Knob::Filter(_) => channel.deck.transport.set_filter(position),
         }
     }
 }
@@ -100,6 +101,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let color = self.performance.channels[side as usize]
+            .deck
             .transport
             .color_kind();
         let (label, left, right, hint) = match color {
@@ -141,6 +143,7 @@ impl PreviewDeck {
                     .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Sound Color FX")).into())
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         deck.performance.channels[side as usize]
+                            .deck
                             .transport
                             .set_color_kind(color.next());
                         cx.notify();
@@ -347,12 +350,15 @@ mod tests {
 
         assert_eq!(drag.move_to(start), None);
         performance.set_knob(high, drag.move_to(point(px(100.0), px(4.0))).unwrap());
-        assert_eq!(performance.channels[0].transport.eq(EqBand::High), 6.0);
+        assert_eq!(performance.channels[0].deck.transport.eq(EqBand::High), 6.0);
         performance.set_knob(high, drag.move_to(point(px(100.0), px(196.0))).unwrap());
-        assert_eq!(performance.channels[0].transport.eq(EqBand::High), -24.0);
+        assert_eq!(
+            performance.channels[0].deck.transport.eq(EqBand::High),
+            -24.0
+        );
         assert_eq!(performance.knob_position(high), -1.0);
-        assert_eq!(performance.channels[0].transport.eq(EqBand::Mid), 0.0);
-        assert_eq!(performance.channels[1].transport.eq(EqBand::High), 0.0);
+        assert_eq!(performance.channels[0].deck.transport.eq(EqBand::Mid), 0.0);
+        assert_eq!(performance.channels[1].deck.transport.eq(EqBand::High), 0.0);
 
         performance.set_knob(trim, -1.0);
         assert_eq!(performance.channels[1].trim_db, -12.0);

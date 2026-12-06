@@ -46,13 +46,13 @@ impl Rehearsal {
 
 impl Channel {
     fn rehearsal_track(&self) -> Option<&LoadedTrack> {
-        self.loaded.as_ref().filter(|_| self.load.is_none())
+        self.deck.ready_track()
     }
 
     fn capture_position(&self) -> Option<Point> {
         let loaded = self.rehearsal_track()?;
-        let frame = self.transport.frame();
-        if self.transport.is_playing() || frame >= loaded.audio.frames {
+        let frame = self.deck.transport.frame();
+        if self.deck.transport.is_playing() || frame >= loaded.audio.frames {
             return None;
         }
         Some(Point {
@@ -136,8 +136,8 @@ impl Performance {
             let channel = &self.channels[side as usize];
             self.layout.enables(side)
                 && channel.rehearsal_track().is_some()
-                && !channel.transport.reversing()
-                && !channel.transport.is_synced()
+                && !channel.deck.transport.reversing()
+                && !channel.deck.transport.is_synced()
         })
     }
 
@@ -146,7 +146,7 @@ impl Performance {
         self.rehearsal_decks_ready(pair)
             && pair
                 .iter()
-                .all(|&side| !self.channels[side as usize].transport.is_playing())
+                .all(|&side| !self.channels[side as usize].deck.transport.is_playing())
     }
 
     fn planned_entry(&self) -> Result<PendingEntry, &'static str> {
@@ -171,7 +171,7 @@ impl Performance {
 
     fn live_entry_ready(&self) -> bool {
         let pair = self.rehearsal_pair();
-        let [outgoing, incoming] = pair.map(|side| &self.channels[side as usize].transport);
+        let [outgoing, incoming] = pair.map(|side| &self.channels[side as usize].deck.transport);
         self.rehearsal_decks_ready(pair)
             && outgoing.is_playing()
             && !incoming.is_playing()
@@ -200,17 +200,19 @@ impl Performance {
         self.handoff_automix();
         let channel = &mut self.channels[entry.pair[0] as usize];
         let audio = &channel
+            .deck
             .loaded
             .as_ref()
             .ok_or("Load the outgoing deck")?
             .audio;
         let preroll = audio.sample_rate.get() as usize * PREROLL_SECONDS;
         channel
+            .deck
             .transport
             .launch(entry.exit_frame.saturating_sub(preroll), audio, output)
             .map_err(|error| format!("Could not start rehearsal: {error}"))?;
 
-        channel.error = None;
+        channel.deck.error = None;
         self.output_error = None;
         self.rehearsal.entry = Some(entry);
         self.rehearsal.message = None;
@@ -223,15 +225,16 @@ impl Performance {
         };
         let [outgoing, incoming] = entry.pair.map(|side| &self.channels[side as usize]);
         // The source position follows the outgoing deck through tempo changes.
-        let frame = outgoing.transport.frame();
+        let frame = outgoing.deck.transport.frame();
         let outgoing_finished = outgoing
+            .deck
             .loaded
             .as_ref()
             .is_none_or(|loaded| frame >= loaded.audio.frames);
         if outgoing_finished
-            || !outgoing.transport.is_playing()
-            || incoming.transport.is_playing()
-            || outgoing.transport.loop_frames().is_some()
+            || !outgoing.deck.transport.is_playing()
+            || incoming.deck.transport.is_playing()
+            || outgoing.deck.transport.loop_frames().is_some()
             || !self.rehearsal_decks_ready(entry.pair)
             || [outgoing, incoming]
                 .into_iter()
@@ -251,14 +254,15 @@ impl Performance {
         self.rehearsal.entry = None;
         let incoming_side = entry.pair[1];
         let incoming = &mut self.channels[incoming_side as usize];
-        if let Some(loaded) = &incoming.loaded {
+        if let Some(loaded) = &incoming.deck.loaded {
             self.rehearsal.message =
                 match incoming
+                    .deck
                     .transport
                     .launch(entry_frame, &loaded.audio, output)
                 {
                     Ok(()) => {
-                        incoming.error = None;
+                        incoming.deck.error = None;
                         None
                     }
                     Err(error) => Some(format!(
@@ -536,9 +540,9 @@ mod tests {
         let mut performance = rehearsal_fixture(&mut output);
 
         performance.start_rehearsal(&mut output).unwrap();
-        assert!(performance.channels[0].transport.is_playing());
-        assert_eq!(performance.channels[0].transport.frame(), 44_100);
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(performance.channels[0].deck.transport.is_playing());
+        assert_eq!(performance.channels[0].deck.transport.frame(), 44_100);
+        assert!(!performance.channels[1].deck.transport.is_playing());
         assert!(!performance.advance_rehearsal(&mut output));
 
         let preroll_frames = 44_100 * 4;
@@ -546,9 +550,9 @@ mod tests {
         assert!(!performance.advance_rehearsal(&mut output));
         assert!(samples.next().is_some());
         assert!(performance.advance_rehearsal(&mut output));
-        assert!(performance.channels[0].transport.is_playing());
-        assert!(performance.channels[1].transport.is_playing());
-        assert_eq!(performance.channels[1].transport.frame(), 44_100);
+        assert!(performance.channels[0].deck.transport.is_playing());
+        assert!(performance.channels[1].deck.transport.is_playing());
+        assert_eq!(performance.channels[1].deck.transport.frame(), 44_100);
         assert!(!performance.advance_rehearsal(&mut output));
         assert_eq!(performance.crossfader, 0.3);
     }
@@ -569,37 +573,40 @@ mod tests {
         );
         let incoming = &mut performance.channels[Side::C as usize];
         incoming
+            .deck
             .transport
             .seek_frame(
                 22_050,
-                &incoming.loaded.as_ref().unwrap().audio,
+                &incoming.deck.loaded.as_ref().unwrap().audio,
                 &mut output,
             )
             .unwrap();
         performance.capture_rehearsal_point(Side::C).unwrap();
         let outgoing = &mut performance.channels[0];
         outgoing
+            .deck
             .transport
             .launch(
                 44_100,
-                &outgoing.loaded.as_ref().unwrap().audio,
+                &outgoing.deck.loaded.as_ref().unwrap().audio,
                 &mut output,
             )
             .unwrap();
         samples.by_ref().take(44_100).for_each(drop);
-        let before = performance.channels[0].transport.frame();
+        let before = performance.channels[0].deck.transport.frame();
         performance.arm_live_entry().unwrap();
-        assert_eq!(performance.channels[0].transport.frame(), before);
+        assert_eq!(performance.channels[0].deck.transport.frame(), before);
         assert!(!performance.advance_rehearsal(&mut output));
         samples.by_ref().take(44_100 * 3).for_each(drop);
         assert!(performance.advance_rehearsal(&mut output));
-        assert!(performance.channels[0].transport.is_playing());
+        assert!(performance.channels[0].deck.transport.is_playing());
         assert!(
             !performance.channels[Side::B as usize]
+                .deck
                 .transport
                 .is_playing()
         );
-        let target = &performance.channels[Side::C as usize].transport;
+        let target = &performance.channels[Side::C as usize].deck.transport;
         assert!(target.is_playing());
         assert_eq!(target.frame(), 22_050);
         assert_eq!(performance.crossfader, 0.3);
@@ -616,8 +623,8 @@ mod tests {
         performance.cancel_rehearsal();
         assert_eq!(samples.by_ref().take(44_100 * 4).count(), 44_100 * 4);
         assert!(!performance.advance_rehearsal(&mut output));
-        assert!(performance.channels[0].transport.is_playing());
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(performance.channels[0].deck.transport.is_playing());
+        assert!(!performance.channels[1].deck.transport.is_playing());
     }
 
     #[test]
@@ -627,17 +634,19 @@ mod tests {
         let mut performance = rehearsal_fixture(&mut output);
 
         let outgoing = &mut performance.channels[0];
-        let audio = &outgoing.loaded.as_ref().unwrap().audio;
+        let audio = &outgoing.deck.loaded.as_ref().unwrap().audio;
         let end = audio.frames;
         outgoing
+            .deck
             .transport
             .seek_frame(end, audio, &mut output)
             .unwrap();
         assert!(performance.capture_rehearsal_point(Side::A).is_err());
 
         let outgoing = &mut performance.channels[0];
-        let audio = &outgoing.loaded.as_ref().unwrap().audio;
+        let audio = &outgoing.deck.loaded.as_ref().unwrap().audio;
         outgoing
+            .deck
             .transport
             .seek_frame(audio.frames - 1, audio, &mut output)
             .unwrap();
@@ -645,9 +654,9 @@ mod tests {
         performance.start_rehearsal(&mut output).unwrap();
 
         samples.by_ref().take(44_100 * 5).for_each(drop);
-        assert_eq!(performance.channels[0].transport.frame(), end);
+        assert_eq!(performance.channels[0].deck.transport.frame(), end);
         assert!(performance.advance_rehearsal(&mut output));
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(!performance.channels[1].deck.transport.is_playing());
         assert!(!performance.advance_rehearsal(&mut output));
     }
 
@@ -664,8 +673,9 @@ mod tests {
             );
             let channel = &mut performance.channels[side as usize];
             channel
+                .deck
                 .transport
-                .seek_frame(frame, &channel.loaded.as_ref().unwrap().audio, output)
+                .seek_frame(frame, &channel.deck.loaded.as_ref().unwrap().audio, output)
                 .unwrap();
             performance.capture_rehearsal_point(side).unwrap();
         }

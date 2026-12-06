@@ -331,7 +331,7 @@ impl PreviewDeck {
             let loaded = self.performance.selected_deck_track()?;
             Some((loaded, self.performance.harmonic_reference()))
         } else {
-            let loaded = &self.loaded.as_ref()?.track;
+            let loaded = &self.preview.loaded.as_ref()?.track;
             Some((loaded, loaded.key))
         }
     }

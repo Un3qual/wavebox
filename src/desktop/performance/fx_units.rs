@@ -305,7 +305,7 @@ impl Performance {
         transition.active = None;
         transition.amount = 0;
         let target = Target::ALL[side as usize];
-        if let Some(rack) = self.channels[side as usize].transport.rack_control() {
+        if let Some(rack) = self.channels[side as usize].deck.transport.rack_control() {
             rack.set_sweep(0.0);
             rack.set_presets(self.fx_units.effects_for(target));
         }
@@ -329,6 +329,7 @@ impl PreviewDeck {
             Target::Master => Some(self.output.master_fx()),
             Target::Sampler => Some(self.output.sampler_fx()),
             deck => self.performance.channels[deck.deck()? as usize]
+                .deck
                 .transport
                 .rack_control(),
         }
@@ -341,6 +342,7 @@ impl PreviewDeck {
             .or(performance.sync_master)
             .unwrap_or(performance.target);
         performance.channels[side as usize]
+            .deck
             .loaded
             .as_ref()
             .and_then(|loaded| loaded.track.bpm)
@@ -393,7 +395,7 @@ impl PreviewDeck {
     ) -> Option<ReleaseId> {
         let running = if let Some(side) = target.deck() {
             self.performance.cancel_fx_transition(Some(side));
-            let transport = &self.performance.channels[side as usize].transport;
+            let transport = &self.performance.channels[side as usize].deck.transport;
             transport.set_effect_enabled(false);
             transport.is_playing()
         } else {
@@ -485,6 +487,7 @@ impl PreviewDeck {
         } else {
             let side = self.performance.target;
             if !self.performance.channels[side as usize]
+                .deck
                 .transport
                 .is_playing()
             {
@@ -528,6 +531,7 @@ impl PreviewDeck {
         let active = transition.active.is_some();
         let side = transition.active.unwrap_or(self.performance.target);
         let ready = self.performance.channels[side as usize]
+            .deck
             .transport
             .is_playing();
         div()

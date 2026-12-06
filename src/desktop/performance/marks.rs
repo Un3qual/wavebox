@@ -79,14 +79,14 @@ impl Channel {
     }
 
     fn memory_cue_target(&self, step: MemoryStep) -> Option<usize> {
-        let loaded = self.loaded.as_ref()?;
-        let frame = self.transport.frame();
+        let loaded = self.deck.loaded.as_ref()?;
+        let frame = self.deck.transport.frame();
         // Browse from the last recalled cue while the playhead is near it, so
         // consecutive button presses can step through cues during playback.
         let reference = self
             .recalled_memory_cue
             .filter(|&cue| {
-                self.transport.is_playing()
+                self.deck.transport.is_playing()
                     && frame.abs_diff(cue) <= loaded.audio.sample_rate.get() as usize / 4
             })
             .unwrap_or(frame);
@@ -106,10 +106,15 @@ impl Channel {
         step: MemoryStep,
         output: &mut AudioOutput,
     ) -> Result<(), String> {
-        if let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none())
+        if let Some(loaded) = self
+            .deck
+            .loaded
+            .as_ref()
+            .filter(|_| self.deck.load.is_none())
             && let Some(frame) = self.memory_cue_target(step)
         {
-            self.transport
+            self.deck
+                .transport
                 .beat_jump(frame, None, &loaded.audio, output)
                 .map_err(|error| format!("Could not recall memory cue: {error}"))?;
             self.recalled_memory_cue = Some(frame);
@@ -128,18 +133,19 @@ impl Performance {
 
         match action {
             Action::Play(side) => {
-                self.layout.enables(side) && self.channels[side as usize].transport.is_playing()
+                self.layout.enables(side)
+                    && self.channels[side as usize].deck.transport.is_playing()
             }
             Action::DeckCue(side) => self.deck_cue_lit(side),
             Action::Load(side) => {
                 let channel = &self.channels[side as usize];
-                self.layout.enables(side) && channel.load.is_none() && channel.loaded.is_some()
+                self.layout.enables(side) && channel.deck.ready_track().is_some()
             }
             Action::HotCue(side, slot) => {
                 let channel = &self.channels[side as usize];
                 self.layout.enables(side)
-                    && channel.load.is_none()
-                    && channel.loaded.as_ref().is_some_and(|loaded| {
+                    && channel.deck.load.is_none()
+                    && channel.deck.loaded.as_ref().is_some_and(|loaded| {
                         matches!(hot_pad(loaded, usize::from(slot)), HotPad::Assigned(_))
                     })
             }
@@ -163,7 +169,7 @@ impl PreviewDeck {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
             || !self.performance.layout.enables(side)
-            || channel.load.is_some()
+            || channel.deck.load.is_some()
             || channel.memory_cue_target(step).is_none()
         {
             return;
@@ -172,8 +178,8 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
-        channel.error = channel.recall_memory_cue(step, &mut self.output).err();
-        if channel.error.is_none() {
+        channel.deck.error = channel.recall_memory_cue(step, &mut self.output).err();
+        if channel.deck.error.is_none() {
             self.performance.output_error = None;
         }
         cx.notify();
@@ -193,7 +199,7 @@ impl PreviewDeck {
             return;
         }
         let channel = &self.performance.channels[side as usize];
-        let Some(loaded) = channel.loaded.as_ref().filter(|_| channel.load.is_none()) else {
+        let Some(loaded) = channel.deck.ready_track() else {
             return;
         };
         let pad = hot_pad(loaded, slot);
@@ -207,7 +213,7 @@ impl PreviewDeck {
                 return;
             }
             HotPad::Unavailable => {
-                self.performance.channels[side as usize].error = Some(format!(
+                self.performance.channels[side as usize].deck.error = Some(format!(
                     "Hot cue {} is outside this track or has an invalid loop range",
                     HOT_SLOTS[slot]
                 ));
@@ -221,7 +227,7 @@ impl PreviewDeck {
 
     pub(super) fn trigger_keyboard_note(&mut self, side: Side, shift: i8, cx: &mut Context<Self>) {
         let channel = &self.performance.channels[side as usize];
-        let Some(loaded) = channel.loaded.as_ref().filter(|_| channel.load.is_none()) else {
+        let Some(loaded) = channel.deck.ready_track() else {
             return;
         };
         let Some(slot) = channel.keyboard_hot_cue(loaded) else {
@@ -243,18 +249,20 @@ impl PreviewDeck {
         self.performance.handoff_automix();
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
-        if let Some(loaded) = &channel.loaded {
+        if let Some(loaded) = &channel.deck.loaded {
             if let Some(shift) = shift {
-                channel.transport.set_key_shift(Some(shift));
+                channel.deck.transport.set_key_shift(Some(shift));
             }
             let result = match mark {
                 HotMark::Cue(frame) => {
                     channel
+                        .deck
                         .transport
                         .launch(frame, &loaded.audio, &mut self.output)
                 }
                 HotMark::Loop(range) => {
                     channel
+                        .deck
                         .transport
                         .audition(range, &loaded.audio, &mut self.output)
                 }
@@ -262,7 +270,7 @@ impl PreviewDeck {
             if result.is_ok() {
                 self.performance.output_error = None;
             }
-            channel.error = result
+            channel.deck.error = result
                 .err()
                 .map(|error| format!("Could not launch hot cue: {error}"));
         }
@@ -274,11 +282,11 @@ impl PreviewDeck {
             return;
         }
         let channel = &mut self.performance.channels[side as usize];
-        let Some(loaded) = &channel.loaded else {
+        let Some(loaded) = &channel.deck.loaded else {
             return;
         };
         let audio = &loaded.audio;
-        let frame = channel.transport.frame().min(audio.frames - 1);
+        let frame = channel.deck.transport.frame().min(audio.frames - 1);
         let position_us = audio.duration_at(frame).as_micros() as i64;
         let position_us = if channel.quantize && self.preferences.hot_cue_snap() {
             let grid = crate::desktop::beatgrid::BeatGrid(super::beats::grid(loaded));
@@ -295,7 +303,7 @@ impl PreviewDeck {
             position_us
         };
         let track_id = loaded.track.id;
-        channel.error = None;
+        channel.deck.error = None;
         let TrackId::Catalog(id) = track_id else {
             let mut preparation = loaded.preparation.as_deref().cloned().unwrap_or_default();
             preparation
@@ -317,11 +325,12 @@ impl PreviewDeck {
                 Err(error) => {
                     let channel = &mut deck.performance.channels[side as usize];
                     if channel
+                        .deck
                         .loaded
                         .as_ref()
                         .is_some_and(|loaded| loaded.track.id == track_id)
                     {
-                        channel.error = Some(format!("Could not save hot cue: {error}"));
+                        channel.deck.error = Some(format!("Could not save hot cue: {error}"));
                     }
                 }
             },
@@ -330,7 +339,7 @@ impl PreviewDeck {
 
     fn step_saved_loop(&mut self, side: Side, step: isize, cx: &mut Context<Self>) {
         let channel = &mut self.performance.channels[side as usize];
-        if let Some(loaded) = channel.loaded.as_ref().filter(|_| channel.load.is_none()) {
+        if let Some(loaded) = channel.deck.ready_track() {
             let last = saved_loops(loaded).count().saturating_sub(1);
             channel.selected_loop = channel
                 .selected_loop
@@ -347,30 +356,26 @@ impl PreviewDeck {
             return;
         }
         let channel = &self.performance.channels[side as usize];
-        let Some(range) = channel
-            .loaded
-            .as_ref()
-            .filter(|_| channel.load.is_none())
-            .and_then(|loaded| {
-                let last = saved_loops(loaded).count().checked_sub(1)?;
-                saved_loops(loaded)
-                    .nth(channel.selected_loop.min(last))
-                    .map(|(_, range)| range)
-            })
-        else {
+        let Some(range) = channel.deck.ready_track().and_then(|loaded| {
+            let last = saved_loops(loaded).count().checked_sub(1)?;
+            saved_loops(loaded)
+                .nth(channel.selected_loop.min(last))
+                .map(|(_, range)| range)
+        }) else {
             return;
         };
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.target = side;
         let channel = &mut self.performance.channels[side as usize];
-        if let Some(loaded) = &channel.loaded {
+        if let Some(loaded) = &channel.deck.loaded {
             let result = channel
+                .deck
                 .transport
                 .engage_loop(range, &loaded.audio, &mut self.output);
             if result.is_ok() {
                 self.performance.output_error = None;
             }
-            channel.error = result
+            channel.deck.error = result
                 .err()
                 .map(|error| format!("Could not engage loop: {error}"));
         }
@@ -384,6 +389,7 @@ impl PreviewDeck {
     ) {
         if self.performance.active {
             if self.performance.channels[side as usize]
+                .deck
                 .transport
                 .loop_frames()
                 .is_some()
@@ -404,8 +410,8 @@ impl PreviewDeck {
         let channel = &self.performance.channels[side as usize];
         let track_id = loaded.track.id;
         let hot_cues = channel.pad_mode == PadMode::HotCues;
-        let can_launch = channel.load.is_none();
-        let active = channel.transport.loop_frames();
+        let can_launch = channel.deck.load.is_none();
+        let active = channel.deck.transport.loop_frames();
         let count = saved_loops(loaded).count();
         let index = channel.selected_loop.min(count.saturating_sub(1));
         let selection = saved_loops(loaded).nth(index);
@@ -461,6 +467,7 @@ impl PreviewDeck {
                                     .hover(|pad| pad.border_color(rgb(color)))
                                     .on_click(cx.listener(move |deck, _, window, cx| {
                                         if deck.performance.channels[side as usize]
+                                            .deck
                                             .loaded
                                             .as_ref()
                                             .is_some_and(|loaded| loaded.track.id == track_id)
@@ -481,66 +488,67 @@ impl PreviewDeck {
             })
             .when(channel.pad_mode == PadMode::Keyboard, |panel| {
                 let selected = channel.keyboard_hot_cue(loaded);
-                let chooser =
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(
-                            if selected.is_some() {
+                let chooser = div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(if selected.is_some() {
                                 "Source cue"
                             } else {
                                 "Set a hot cue to use Keyboard"
-                            },
-                        ))
-                        .children(
-                            HOT_SLOTS
-                                .into_iter()
-                                .enumerate()
-                                .filter_map(|(slot, label)| {
-                                    if !matches!(
-                                        hot_pad(loaded, slot),
-                                        HotPad::Assigned(HotMark::Cue(_))
-                                    ) {
-                                        return None;
-                                    }
-                                    Some(
-                                        header_button(("keyboard-hot-cue", slot), label)
-                                            .h_5()
-                                            .text_xs()
-                                            .when(selected == Some(slot), |button| {
-                                                button.bg(rgb(SELECTED))
-                                            })
-                                            .when(can_launch, |button| {
-                                                button.on_click(cx.listener(
-                                                    move |deck, _, window, cx| {
-                                                        let channel =
-                                                            &mut deck.performance.channels
-                                                                [side as usize];
-                                                        if channel.load.is_none()
-                                                            && channel.loaded.as_ref().is_some_and(
-                                                                |loaded| {
-                                                                    loaded.track.id == track_id
-                                                                        && matches!(
-                                                                            hot_pad(loaded, slot),
-                                                                            HotPad::Assigned(
-                                                                                HotMark::Cue(_)
-                                                                            )
+                            }),
+                    )
+                    .children(
+                        HOT_SLOTS
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(slot, label)| {
+                                if !matches!(
+                                    hot_pad(loaded, slot),
+                                    HotPad::Assigned(HotMark::Cue(_))
+                                ) {
+                                    return None;
+                                }
+                                Some(
+                                    header_button(("keyboard-hot-cue", slot), label)
+                                        .h_5()
+                                        .text_xs()
+                                        .when(selected == Some(slot), |button| {
+                                            button.bg(rgb(SELECTED))
+                                        })
+                                        .when(can_launch, |button| {
+                                            button.on_click(cx.listener(
+                                                move |deck, _, window, cx| {
+                                                    let channel = &mut deck.performance.channels
+                                                        [side as usize];
+                                                    if channel.deck.load.is_none()
+                                                        && channel.deck.loaded.as_ref().is_some_and(
+                                                            |loaded| {
+                                                                loaded.track.id == track_id
+                                                                    && matches!(
+                                                                        hot_pad(loaded, slot),
+                                                                        HotPad::Assigned(
+                                                                            HotMark::Cue(_)
                                                                         )
-                                                                },
-                                                            )
-                                                        {
-                                                            channel.keyboard_cue = Some(slot);
-                                                            deck.performance.select_deck(side);
-                                                            deck.table_focus.focus(window);
-                                                            cx.notify();
-                                                        }
-                                                    },
-                                                ))
-                                            }),
-                                    )
-                                }),
-                        );
+                                                                    )
+                                                            },
+                                                        )
+                                                    {
+                                                        channel.keyboard_cue = Some(slot);
+                                                        deck.performance.select_deck(side);
+                                                        deck.table_focus.focus(window);
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                        }),
+                                )
+                            }),
+                    );
                 panel
                     .child(chooser)
                     .child(self.render_assigned_pads(side, loaded, cx))
@@ -680,21 +688,23 @@ mod tests {
             color: None,
         };
         let mut channel = Channel {
-            loaded: Some(LoadedTrack {
-                track: TrackRow::fixture(FIXTURE_TRACKS[0]),
-                audio: PreviewAudio::fixture(110),
-                preparation: Some(Arc::new(TrackPreparation {
-                    marks: vec![
-                        memory(800_000),
-                        memory(100_000),
-                        PositionMark::hot_cue(0, 40_000),
-                        memory(200_000),
-                        memory(i64::MAX),
-                    ],
-                    ..TrackPreparation::default()
-                })),
-            }),
-            transport: crate::desktop::audio::Transport::default(),
+            deck: crate::desktop::DeckState {
+                loaded: Some(LoadedTrack {
+                    track: TrackRow::fixture(FIXTURE_TRACKS[0]),
+                    audio: PreviewAudio::fixture(110),
+                    preparation: Some(Arc::new(TrackPreparation {
+                        marks: vec![
+                            memory(800_000),
+                            memory(100_000),
+                            PositionMark::hot_cue(0, 40_000),
+                            memory(200_000),
+                            memory(i64::MAX),
+                        ],
+                        ..TrackPreparation::default()
+                    })),
+                }),
+                ..Default::default()
+            },
             ..Default::default()
         };
         let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
@@ -702,22 +712,23 @@ mod tests {
         channel
             .recall_memory_cue(MemoryStep::Next, &mut output)
             .unwrap();
-        assert_eq!(channel.transport.frame(), 4_410);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 4_410);
+        assert!(!channel.deck.transport.is_playing());
         channel
             .recall_memory_cue(MemoryStep::Next, &mut output)
             .unwrap();
-        assert_eq!(channel.transport.frame(), 8_820);
+        assert_eq!(channel.deck.transport.frame(), 8_820);
         channel
+            .deck
             .transport
-            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         assert_eq!(samples.by_ref().take(12).count(), 12);
         channel
             .recall_memory_cue(MemoryStep::Previous, &mut output)
             .unwrap();
-        assert_eq!(channel.transport.frame(), 4_410);
-        assert!(channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 4_410);
+        assert!(channel.deck.transport.is_playing());
         assert!(channel.memory_cue_target(MemoryStep::Previous).is_none());
     }
 

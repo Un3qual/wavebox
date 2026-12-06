@@ -116,7 +116,7 @@ impl PreviewDeck {
 
     fn audition_loop(&mut self, cx: &mut Context<Self>) {
         self.finish_wave_for(super::WaveDeck::Preview);
-        let Some(loaded) = &self.loaded else {
+        let Some(loaded) = &self.preview.loaded else {
             return;
         };
         let (_, frames) = match self.editor.loops.endpoints(&loaded.audio) {
@@ -126,7 +126,8 @@ impl PreviewDeck {
                 return;
             }
         };
-        self.error = self
+        self.preview.error = self
+            .preview
             .transport
             .audition(frames, &loaded.audio, &mut self.output)
             .err()
@@ -136,15 +137,15 @@ impl PreviewDeck {
 
     pub(super) fn leave_loop(&mut self, cx: &mut Context<Self>) {
         self.finish_wave_for(super::WaveDeck::Preview);
-        if self.loaded.is_some() {
-            self.transport.exit_loop();
-            self.error = None;
+        if self.preview.loaded.is_some() {
+            self.preview.transport.exit_loop();
+            self.preview.error = None;
             cx.notify();
         }
     }
 
     fn save_loop(&mut self, cx: &mut Context<Self>) {
-        let Some(loaded) = &self.loaded else {
+        let Some(loaded) = &self.preview.loaded else {
             return;
         };
         let (endpoints, _) = match self.editor.loops.endpoints(&loaded.audio) {
@@ -208,7 +209,7 @@ impl PreviewDeck {
         );
         let endpoint =
             |position: Option<i64>| position.map_or_else(|| "—".to_owned(), position_label);
-        let active = self.transport.loop_frames().is_some();
+        let active = self.preview.transport.loop_frames().is_some();
 
         div()
             .flex()

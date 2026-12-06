@@ -328,7 +328,7 @@ impl PreviewDeck {
                                         Analyzed::Grid(preparation, bar_aligned) => {
                                             review += usize::from(!bar_aligned);
                                             deck.show_analyzed_grid(id, preparation, cx);
-                                            if deck.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
+                                            if deck.preview.loaded.as_ref().is_some_and(|track| track.track.id == TrackId::Catalog(id)) {
                                                 deck.reset_anchor(cx);
                                             }
                                         }

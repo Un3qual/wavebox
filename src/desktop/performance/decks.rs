@@ -87,9 +87,9 @@ impl Performance {
             for side in Side::EXTRA {
                 self.release_sync(side);
                 let channel = &mut self.channels[side as usize];
-                channel.load = None;
-                channel.transport.park();
-                channel.transport.reset_peak();
+                channel.deck.load = None;
+                channel.deck.transport.park();
+                channel.deck.transport.reset_peak();
                 channel.recorded_peak = 0.0;
                 channel.level = Default::default();
             }
@@ -234,7 +234,11 @@ mod tests {
         ]) {
             let audio = stereo_track(directory.path(), side, pair);
             let channel = &mut performance.channels[side as usize];
-            channel.transport.launch(0, &audio, &mut output).unwrap();
+            channel
+                .deck
+                .transport
+                .launch(0, &audio, &mut output)
+                .unwrap();
         }
 
         let expected = [
@@ -247,6 +251,7 @@ mod tests {
         performance.set_fader(Fader::Crossfader, 1.0);
         performance.set_fader(Fader::Gain(Side::C), 0.0);
         performance.channels[Side::B as usize]
+            .deck
             .transport
             .toggle_cue();
         for _ in 0..128 {
@@ -271,8 +276,9 @@ mod tests {
             assert!(performance.replace_track(side, track.clone(), audio, None));
             let channel = &mut performance.channels[side as usize];
             channel
+                .deck
                 .transport
-                .launch(0, &channel.loaded.as_ref().unwrap().audio, &mut output)
+                .launch(0, &channel.deck.loaded.as_ref().unwrap().audio, &mut output)
                 .unwrap();
         }
 
@@ -331,20 +337,20 @@ mod tests {
         performance.set_assignment(Side::A, CrossfaderAssignment::A);
         performance.set_fader(Fader::Gain(Side::A), 1.0);
 
-        let c_frame = performance.channels[2].transport.frame();
+        let c_frame = performance.channels[2].deck.transport.frame();
         performance.set_four_decks(false);
         assert_eq!(performance.shown_decks(), Side::MAIN);
-        assert!(performance.channels[0].transport.is_playing());
-        assert!(performance.channels[1].transport.is_playing());
-        assert!(!performance.channels[2].transport.is_playing());
-        assert!(!performance.channels[3].transport.is_playing());
+        assert!(performance.channels[0].deck.transport.is_playing());
+        assert!(performance.channels[1].deck.transport.is_playing());
+        assert!(!performance.channels[2].deck.transport.is_playing());
+        assert!(!performance.channels[3].deck.transport.is_playing());
         assert_eq!(performance.row_status(track.id), "A + B");
         assert_eq!(master.by_ref().nth(128), Some(0.125));
         assert_eq!(master.next(), Some(-0.125));
         performance.set_four_decks(true);
-        assert_eq!(performance.channels[2].transport.frame(), c_frame);
-        assert!(performance.channels[2].loaded.is_some());
-        assert!(!performance.channels[2].transport.is_playing());
+        assert_eq!(performance.channels[2].deck.transport.frame(), c_frame);
+        assert!(performance.channels[2].deck.loaded.is_some());
+        assert!(!performance.channels[2].deck.transport.is_playing());
 
         progress.stop();
         assert!(master.next().is_some());

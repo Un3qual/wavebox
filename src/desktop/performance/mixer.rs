@@ -246,7 +246,7 @@ impl PreviewDeck {
     }
 
     fn render_effects(&self, sides: &[Side], cx: &mut Context<Self>) -> impl IntoElement {
-        let settings = &self.performance.channels[Side::A as usize].transport;
+        let settings = &self.performance.channels[Side::A as usize].deck.transport;
         let kind = settings.effect_kind();
         let division = settings.echo_division();
         let mix = settings.effect_mix();
@@ -269,15 +269,15 @@ impl PreviewDeck {
                     .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Beat FX")).into())
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         for channel in &deck.performance.channels {
-                            channel.transport.set_effect_kind(kind.next());
+                            channel.deck.transport.set_effect_kind(kind.next());
                         }
                         cx.notify();
                     })),
             )
             .children(sides.iter().copied().map(|side| {
                 let channel = &self.performance.channels[side as usize];
-                let enabled = channel.transport.effect_enabled();
-                let available = channel.loaded.as_ref().is_some_and(|deck| {
+                let enabled = channel.deck.transport.effect_enabled();
+                let available = channel.deck.loaded.as_ref().is_some_and(|deck| {
                     !kind.needs_tempo()
                         || deck
                             .track
@@ -305,6 +305,7 @@ impl PreviewDeck {
                     .when(available || enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.channels[side as usize]
+                                .deck
                                 .transport
                                 .set_effect_enabled(!enabled);
                             cx.notify();
@@ -325,7 +326,7 @@ impl PreviewDeck {
                         })
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             for channel in &deck.performance.channels {
-                                channel.transport.set_echo_division(division.next());
+                                channel.deck.transport.set_echo_division(division.next());
                             }
                             cx.notify();
                         })),
@@ -374,7 +375,7 @@ impl PreviewDeck {
                     })),
             )
             .children(sides.iter().copied().map(|side| {
-                let transport = &self.performance.channels[side as usize].transport;
+                let transport = &self.performance.channels[side as usize].deck.transport;
                 let active = transport.echo_out_active();
                 let playing = transport.is_playing();
                 let (id, label) = match side {
@@ -405,6 +406,7 @@ impl PreviewDeck {
                     .when(playing, |button| {
                         button.on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.channels[side as usize]
+                                .deck
                                 .transport
                                 .toggle_echo_out();
                             cx.notify();
@@ -453,7 +455,7 @@ impl PreviewDeck {
                                 .px_1()
                                 .h_5()
                                 .text_xs()
-                                .when(channel.transport.cue_selected(), |button| {
+                                .when(channel.deck.transport.cue_selected(), |button| {
                                     button.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
                                 })
                                 .tooltip(|_, cx| {
@@ -466,6 +468,7 @@ impl PreviewDeck {
                                 })
                                 .on_click(cx.listener(move |deck, _, _, cx| {
                                     deck.performance.channels[side as usize]
+                                        .deck
                                         .transport
                                         .toggle_cue();
                                     cx.notify();
@@ -478,7 +481,8 @@ impl PreviewDeck {
                             .w_6()
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.performance.target = side;
-                                let transport = &deck.performance.channels[side as usize].transport;
+                                let transport =
+                                    &deck.performance.channels[side as usize].deck.transport;
                                 for band in EqBand::ALL {
                                     transport.set_eq(band, 0.0);
                                 }
@@ -493,7 +497,7 @@ impl PreviewDeck {
                 self.render_mixer_knob(
                     Knob::Eq(side, band),
                     band.label(),
-                    channel.transport.eq(band),
+                    channel.deck.transport.eq(band),
                     cx,
                 )
             }))
@@ -503,7 +507,7 @@ impl PreviewDeck {
                     .when(multi, |row| row.items_end().gap_3())
                     .when(!multi, |row| row.flex_col().gap_0p5())
                     .justify_center()
-                    .child(self.render_filter(side, channel.transport.filter(), cx))
+                    .child(self.render_filter(side, channel.deck.transport.filter(), cx))
                     .child(
                         div()
                             .flex()

@@ -9,11 +9,11 @@ impl Performance {
         let source = &self.channels[side.other() as usize];
         if self.active
             && self.layout.enables(side)
-            && source.load.is_none()
-            && source.transport.can_double()
-            && self.channels[side as usize].load.is_none()
+            && source.deck.load.is_none()
+            && source.deck.transport.can_double()
+            && self.channels[side as usize].deck.load.is_none()
         {
-            source.loaded.as_ref()
+            source.deck.loaded.as_ref()
         } else {
             None
         }
@@ -24,10 +24,10 @@ impl Performance {
             return false;
         }
         let source = &self.channels[side.other() as usize];
-        let Some(loaded) = source.loaded.as_ref() else {
+        let Some(loaded) = source.deck.loaded.as_ref() else {
             return false;
         };
-        let playback = source.transport.double_snapshot(loaded.audio.frames);
+        let playback = source.deck.transport.double_snapshot(loaded.audio.frames);
         let cue = source.cue.point;
         let speed = playback.speed;
         let (track, audio, preparation) = (
@@ -44,14 +44,15 @@ impl Performance {
         let channel = &mut self.channels[side as usize];
         channel.cue.point = cue;
         channel.tempo = speed - 1.0;
-        if let Some(loaded) = &channel.loaded {
+        if let Some(loaded) = &channel.deck.loaded {
             let result = channel
+                .deck
                 .transport
                 .load_double(playback, &loaded.audio, output);
-            if result.is_ok() && channel.transport.is_playing() {
+            if result.is_ok() && channel.deck.transport.is_playing() {
                 self.output_error = None;
             }
-            channel.error = result
+            channel.deck.error = result
                 .err()
                 .map(|error| format!("Could not start Instant Doubles: {error}"));
         }
@@ -67,6 +68,7 @@ impl PreviewDeck {
     ) -> Stateful<Div> {
         let enabled = self.performance.double_source(side).is_some()
             && !self.performance.channels[side as usize]
+                .deck
                 .transport
                 .is_playing();
         icon_button(
@@ -128,47 +130,51 @@ mod tests {
         let (mixer, mut samples) = mixer(nz!(1), nz!(44_100));
         let mut output = AudioOutput::with_test_mixer(mixer);
         let a = &mut performance.channels[0];
-        let audio = &a.loaded.as_ref().unwrap().audio;
+        let audio = &a.deck.loaded.as_ref().unwrap().audio;
         let range = LoopFrames::new(1_000, 19_000, audio.frames).unwrap();
         a.tempo = 0.175;
-        a.transport.set_speed(1.175);
-        a.transport.set_key_lock(true);
-        a.transport.set_key_shift(Some(-4));
+        a.deck.transport.set_speed(1.175);
+        a.deck.transport.set_key_lock(true);
+        a.deck.transport.set_key_shift(Some(-4));
         a.cue.point = 400;
-        a.transport.audition(range, audio, &mut output).unwrap();
+        a.deck
+            .transport
+            .audition(range, audio, &mut output)
+            .unwrap();
         samples.by_ref().take(200).for_each(drop);
-        let from_frame = a.transport.frame();
+        let from_frame = a.deck.transport.frame();
 
         assert!(performance.double_track(Side::B, &mut output));
         let [a, b, ..] = &performance.channels;
-        assert!(b.transport.is_playing());
-        assert_eq!(b.transport.frame(), from_frame);
-        assert_eq!(b.transport.loop_frames(), Some(range));
+        assert!(b.deck.transport.is_playing());
+        assert_eq!(b.deck.transport.frame(), from_frame);
+        assert_eq!(b.deck.transport.loop_frames(), Some(range));
         assert_eq!(b.cue.point, 400);
-        assert_eq!(b.transport.key_shift(), Some(-4));
-        assert!(b.transport.key_locked());
+        assert_eq!(b.deck.transport.key_shift(), Some(-4));
+        assert!(b.deck.transport.key_locked());
         assert_eq!(
             performance.sounding_key(Side::A),
             performance.sounding_key(Side::B)
         );
         assert!((performance.speed(Side::B) - 1.175).abs() < f32::EPSILON);
         assert!(performance.tempo_limit(Side::B) >= 0.175 - f32::EPSILON);
-        let a_loaded = a.loaded.as_ref().unwrap();
-        let b_loaded = b.loaded.as_ref().unwrap();
+        let a_loaded = a.deck.loaded.as_ref().unwrap();
+        let b_loaded = b.deck.loaded.as_ref().unwrap();
         assert!(b_loaded.track.id == a_loaded.track.id);
         assert!(a_loaded.audio.shares_pcm(&b_loaded.audio));
         assert!(Arc::ptr_eq(b_loaded.preparation.as_ref().unwrap(), &prep));
         samples.by_ref().take(512).for_each(drop);
-        assert!(a.transport.frame().abs_diff(b.transport.frame()) <= 4);
+        assert!(a.deck.transport.frame().abs_diff(b.deck.transport.frame()) <= 4);
 
         let a = &mut performance.channels[0];
-        a.transport
-            .seek_frame(12_000, &a.loaded.as_ref().unwrap().audio, &mut output)
+        a.deck
+            .transport
+            .seek_frame(12_000, &a.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
-        a.transport.set_speed(1.0);
+        a.deck.transport.set_speed(1.0);
         samples.by_ref().take(512).for_each(drop);
         let [a, b, ..] = &performance.channels;
-        assert!(a.transport.frame().abs_diff(b.transport.frame()) > 1_000);
+        assert!(a.deck.transport.frame().abs_diff(b.deck.transport.frame()) > 1_000);
         assert!((performance.speed(Side::B) - 1.175).abs() < f32::EPSILON);
     }
 
@@ -189,20 +195,23 @@ mod tests {
         let (mixer, _samples) = mixer(nz!(1), nz!(44_100));
         let mut output = AudioOutput::with_test_mixer(mixer);
         let b = &mut performance.channels[1];
-        b.transport
-            .launch(2_000, &b.loaded.as_ref().unwrap().audio, &mut output)
+        b.deck
+            .transport
+            .launch(2_000, &b.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         assert!(!performance.double_track(Side::B, &mut output));
         let [a, b, ..] = &mut performance.channels;
-        assert!(b.transport.is_playing());
-        assert_eq!(b.transport.frame(), 2_000);
-        assert!(a.loaded.as_ref().unwrap().track.id != b.loaded.as_ref().unwrap().track.id);
-        b.transport.park();
-        a.transport.park_at_cue(4_500);
+        assert!(b.deck.transport.is_playing());
+        assert_eq!(b.deck.transport.frame(), 2_000);
+        assert!(
+            a.deck.loaded.as_ref().unwrap().track.id != b.deck.loaded.as_ref().unwrap().track.id
+        );
+        b.deck.transport.park();
+        a.deck.transport.park_at_cue(4_500);
 
         assert!(performance.double_track(Side::B, &mut output));
         let b = &performance.channels[1];
-        assert_eq!(b.transport.frame(), 4_500);
-        assert!(!b.transport.is_playing());
+        assert_eq!(b.deck.transport.frame(), 4_500);
+        assert!(!b.deck.transport.is_playing());
     }
 }

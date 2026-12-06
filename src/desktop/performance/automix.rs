@@ -197,10 +197,10 @@ impl Performance {
             return Err("Assign the two Automix decks to opposite crossfader sides");
         }
         if self.channels.iter().any(|channel| {
-            channel.load.is_some()
-                || channel.transport.is_playing()
-                || channel.transport.reversing()
-                || channel.transport.is_synced()
+            channel.deck.load.is_some()
+                || channel.deck.transport.is_playing()
+                || channel.deck.transport.reversing()
+                || channel.deck.transport.is_synced()
         }) {
             return Err("Pause both decks in forward mode and release Beat Sync to start Automix");
         }
@@ -230,7 +230,7 @@ impl Performance {
         if let Some(run) = self.automix.run.take() {
             self.automix.load = None;
             for channel in &mut self.channels {
-                channel.transport.park();
+                channel.deck.transport.park();
             }
             self.crossfader = run.previous_crossfader;
             self.update_volumes();
@@ -292,10 +292,12 @@ impl Performance {
     ) -> Result<(), String> {
         let channel = &mut self.channels[side as usize];
         let track = channel
+            .deck
             .loaded
             .as_ref()
             .ok_or("Automix track was unloaded")?;
         channel
+            .deck
             .transport
             .launch(frame, &track.audio, output)
             .map_err(|error| format!("Could not play {}: {error}", track.track.title))?;
@@ -336,7 +338,9 @@ impl Performance {
 
     fn advance_run(&mut self, run: &mut Run, output: &mut AudioOutput) -> Result<Step, String> {
         if self.channels.iter().any(|channel| {
-            channel.load.is_some() || channel.transport.reversing() || channel.transport.is_synced()
+            channel.deck.load.is_some()
+                || channel.deck.transport.reversing()
+                || channel.deck.transport.is_synced()
         }) {
             return Err("Automix stopped · manual control".into());
         }
@@ -346,7 +350,7 @@ impl Performance {
             if self
                 .channels
                 .iter()
-                .any(|channel| channel.transport.is_playing())
+                .any(|channel| channel.deck.transport.is_playing())
             {
                 return Err("Automix stopped · manual control".into());
             }
@@ -365,25 +369,35 @@ impl Performance {
         };
 
         let deck = &self.channels[current.side as usize];
-        let track = deck.loaded.as_ref().ok_or("Automix track was unloaded")?;
-        let frame = deck.transport.frame();
+        let track = deck
+            .deck
+            .loaded
+            .as_ref()
+            .ok_or("Automix track was unloaded")?;
+        let frame = deck.deck.transport.frame();
         let end = track.audio.frames;
-        if deck.transport.loop_frames().is_some() || (!deck.transport.is_playing() && frame < end) {
+        if deck.deck.transport.loop_frames().is_some()
+            || (!deck.deck.transport.is_playing() && frame < end)
+        {
             return Err("Automix stopped · manual control".into());
         }
         let other = &self.channels[current.side.other() as usize];
-        if other.transport.is_playing() != run.fade.is_some() {
+        if other.deck.transport.is_playing() != run.fade.is_some() {
             return Err("Automix stopped · manual control".into());
         }
         if let Some((incoming, points)) = incoming {
-            let next = other.loaded.as_ref().ok_or("Automix track was unloaded")?;
+            let next = other
+                .deck
+                .loaded
+                .as_ref()
+                .ok_or("Automix track was unloaded")?;
             if frame >= end || run.fade.as_ref().is_some_and(|fade| frame >= fade.end) {
                 let entry = Transition::plan(&track.audio, &next.audio, points).entry;
                 self.move_mix(incoming.side, 1.0);
                 if run.fade.is_none() {
                     self.launch_automix(incoming.side, entry, output)?;
                 }
-                self.channels[current.side as usize].transport.park();
+                self.channels[current.side as usize].deck.transport.park();
                 self.target = incoming.side;
                 run.promote(incoming);
                 return Ok(Step::Changed);
@@ -613,7 +627,7 @@ mod tests {
         performance.advance_automix(&mut output);
         assert!((samples.by_ref().nth(999).unwrap() - 0.4).abs() < 1e-6);
         assert!(performance.advance_automix(&mut output));
-        assert!(!performance.channels[0].transport.is_playing());
+        assert!(!performance.channels[0].deck.transport.is_playing());
         assert_eq!(performance.crossfader, 1.0);
 
         let third = install(&mut performance, dir.path(), 0.4);
@@ -624,7 +638,7 @@ mod tests {
         performance.advance_automix(&mut output);
         assert!((samples.by_ref().nth(999).unwrap() - 0.5).abs() < 1e-6);
         assert!(performance.advance_automix(&mut output));
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(!performance.channels[1].deck.transport.is_playing());
         assert_eq!(performance.crossfader, 0.0);
 
         assert_eq!(samples.by_ref().nth(5_999), Some(0.4));
@@ -632,7 +646,7 @@ mod tests {
         assert!(performance.automix.run.is_none());
         assert_eq!(performance.crossfader, 0.5);
         performance.tick(0.0);
-        assert!(!performance.channels[0].transport.is_playing());
+        assert!(!performance.channels[0].deck.transport.is_playing());
     }
 
     #[test]
@@ -669,6 +683,7 @@ mod tests {
         assert!(!performance.automix.active());
         assert!(
             performance.channels[Side::B as usize]
+                .deck
                 .transport
                 .is_playing()
         );
@@ -690,18 +705,18 @@ mod tests {
 
         assert_eq!(samples.by_ref().nth(2_998), Some(0.2));
         assert!(!performance.advance_automix(&mut output));
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(!performance.channels[1].deck.transport.is_playing());
         assert_eq!(samples.next(), Some(0.2));
         assert!(performance.advance_automix(&mut output));
-        assert_eq!(performance.channels[1].transport.frame(), 4_000);
+        assert_eq!(performance.channels[1].deck.transport.frame(), 4_000);
 
         samples.by_ref().take(500).for_each(drop);
         assert!(performance.advance_automix(&mut output));
         assert!((performance.crossfader - 0.5).abs() < 1e-6);
         assert!((samples.by_ref().nth(499).unwrap() - 0.4).abs() < 1e-6);
         assert!(performance.advance_automix(&mut output));
-        assert!(!performance.channels[0].transport.is_playing());
-        assert_eq!(performance.channels[0].transport.frame(), 4_000);
+        assert!(!performance.channels[0].deck.transport.is_playing());
+        assert_eq!(performance.channels[0].deck.transport.frame(), 4_000);
         assert_eq!(performance.crossfader, 1.0);
         assert_eq!(samples.next(), Some(0.6));
     }
@@ -797,7 +812,7 @@ mod tests {
             .next_request()
             .unwrap();
         performance.stop_automix();
-        assert!(!performance.channels[0].transport.is_playing());
+        assert!(!performance.channels[0].deck.transport.is_playing());
         assert_eq!(performance.crossfader, 0.5);
         performance.start_automix(vec![12]).unwrap();
         let current = performance

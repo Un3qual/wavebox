@@ -321,6 +321,7 @@ impl PreviewDeck {
             },
             move |deck, saved, refreshed, cx| {
                 let previewing = deck
+                    .preview
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id));

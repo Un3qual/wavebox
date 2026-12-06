@@ -236,10 +236,11 @@ impl PreviewDeck {
                 .filter(|(id, _, _)| *id == track.id)
                 .map(|(_, audio, transport)| (audio, transport))
         } else {
-            self.loaded
+            self.preview
+                .loaded
                 .as_ref()
                 .filter(|loaded| loaded.track.id == track.id)
-                .map(|loaded| (&loaded.audio, &self.transport))
+                .map(|loaded| (&loaded.audio, &self.preview.transport))
         };
         let playing = playback.is_some_and(|(_, transport)| transport.is_playing());
         let progress =
@@ -393,11 +394,12 @@ impl PreviewDeck {
             return;
         }
         if self
+            .preview
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.track.id == track.id)
         {
-            self.load = None;
+            self.preview.load = None;
             if let Some(fraction) = fraction {
                 self.launch_inline_preview(fraction, cx);
             } else {

@@ -213,10 +213,9 @@ impl PreviewDeck {
             let entry = if self.performance.active {
                 self.performance_cue_bank_entry()
             } else {
-                self.loaded
-                    .as_ref()
-                    .filter(|_| self.load.is_none())
-                    .and_then(|loaded| capture_bank_entry(loaded, &self.transport))
+                self.preview
+                    .ready_track()
+                    .and_then(|loaded| capture_bank_entry(loaded, &self.preview.transport))
             };
             let Some(entry) = entry else {
                 self.cue_banks.notice =
@@ -257,16 +256,17 @@ impl PreviewDeck {
         };
         if self.performance.active {
             self.recall_performance_bank_point(track, entry.point, cx);
-        } else if self.load.is_some() || self.editor.saving {
+        } else if self.preview.load.is_some() || self.editor.saving {
             self.cue_banks.notice =
                 Some("Wait for the current preparation action to finish".into());
         } else if self
+            .preview
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.track.id == track.id)
         {
             self.launch_preview_bank_point(entry.point);
-        } else if self.transport.is_playing() {
+        } else if self.preview.transport.is_playing() {
             self.cue_banks.notice = Some("Pause the deck before loading another track".into());
         } else {
             self.load_preview_track_at(track, Some(entry.point), cx);
@@ -276,11 +276,15 @@ impl PreviewDeck {
 
     pub(super) fn launch_preview_bank_point(&mut self, point: CueBankPoint) {
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(loaded) = self.loaded.as_ref() {
-            self.error =
-                play_bank_point(&mut self.transport, &loaded.audio, &mut self.output, point)
-                    .err()
-                    .map(|error| format!("Could not play cue bank point: {error}"));
+        if let Some(loaded) = self.preview.loaded.as_ref() {
+            self.preview.error = play_bank_point(
+                &mut self.preview.transport,
+                &loaded.audio,
+                &mut self.output,
+                point,
+            )
+            .err()
+            .map(|error| format!("Could not play cue bank point: {error}"));
         }
     }
 

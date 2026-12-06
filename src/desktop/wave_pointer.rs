@@ -4,7 +4,7 @@ use gpui::{
 };
 
 use super::{
-    LoadedTrack, PreviewDeck, Side,
+    DeckState, PreviewDeck, Side,
     audio::{AudioOutput, PreviewAudio, Transport, WaveMotion},
     waveform::{WaveArea, WaveRange},
 };
@@ -110,17 +110,20 @@ pub(super) fn bind_wave_pointer(
     });
 }
 
+impl DeckState {
+    pub(super) fn wave_audio(&mut self) -> Option<WaveDeckAudio<'_>> {
+        Some(WaveDeckAudio {
+            audio: &self.loaded.as_ref()?.audio,
+            transport: &mut self.transport,
+            error: &mut self.error,
+        })
+    }
+}
+
 impl PreviewDeck {
     fn wave_audio(&mut self, deck: WaveDeck) -> Option<(WaveDeckAudio<'_>, &mut AudioOutput)> {
         let state = match deck {
-            WaveDeck::Preview if !self.performance.active => {
-                let LoadedTrack { audio, .. } = self.loaded.as_ref()?;
-                WaveDeckAudio {
-                    audio,
-                    transport: &mut self.transport,
-                    error: &mut self.error,
-                }
-            }
+            WaveDeck::Preview if !self.performance.active => self.preview.wave_audio()?,
             WaveDeck::Performance(side) if self.performance.active => {
                 self.performance.wave_audio(side)?
             }
@@ -140,9 +143,11 @@ impl PreviewDeck {
         }
         match deck {
             WaveDeck::Preview if !self.performance.active => {
-                let Some(loaded) = &self.loaded else { return };
+                let Some(loaded) = &self.preview.loaded else {
+                    return;
+                };
                 let audio = &loaded.audio;
-                let playhead = self.transport.frame() as f64 / audio.frames as f64;
+                let playhead = self.preview.transport.frame() as f64 / audio.frames as f64;
                 let duration = audio.duration_at(audio.frames).as_secs_f64();
                 let min_span = (0.5 / duration).min(1.0);
                 self.preview_wave = self

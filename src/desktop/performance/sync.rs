@@ -10,9 +10,9 @@ use crate::desktop::{
 use super::{Channel, Performance, Side};
 
 pub(super) fn grid_bpm(channel: &Channel) -> Option<f64> {
-    let loaded = channel.loaded.as_ref()?;
+    let loaded = channel.deck.loaded.as_ref()?;
     let grid = &loaded.preparation.as_ref()?.grid;
-    let time = loaded.audio.duration_at(channel.transport.frame());
+    let time = loaded.audio.duration_at(channel.deck.transport.frame());
     bpm_at(grid, time.as_micros() as i64).filter(|bpm| bpm.is_finite() && *bpm > 0.0)
 }
 
@@ -31,12 +31,12 @@ impl Performance {
     }
 
     pub(super) fn following(&self, side: Side) -> bool {
-        self.channels[side as usize].transport.is_synced()
+        self.channels[side as usize].deck.transport.is_synced()
     }
 
     pub(super) fn speed(&self, side: Side) -> f32 {
         let channel = &self.channels[side as usize];
-        let transport = &channel.transport;
+        let transport = &channel.deck.transport;
         let limits = channel.sync_rate.limits();
         if transport.is_synced() {
             return transport
@@ -57,7 +57,7 @@ impl Performance {
         let speed = self.speed(side);
         let channel = &mut self.channels[side as usize];
         channel.tempo = speed - 1.0;
-        channel.transport.set_beat_sync(None, speed);
+        channel.deck.transport.set_beat_sync(None, speed);
         true
     }
 
@@ -69,12 +69,13 @@ impl Performance {
 
     pub(super) fn release_stopped_master(&mut self) -> bool {
         self.sync_master.is_some_and(|master| {
-            let leader = &self.channels[master as usize].transport;
+            let leader = &self.channels[master as usize].deck.transport;
             let release = Side::ALL.map(|side| {
                 side != master
                     && self.following(side)
                     && (!leader.is_playing()
                         || !self.channels[side as usize]
+                            .deck
                             .transport
                             .follows_source(leader))
             });
@@ -101,19 +102,20 @@ impl Performance {
 
     fn sync_link(&self, side: Side) -> Option<BeatLink> {
         let channel = &self.channels[side as usize];
-        if channel.load.is_some() || channel.transport.reversing() {
+        if channel.deck.load.is_some() || channel.deck.transport.reversing() {
             return None;
         }
-        let follower_grid = channel.loaded.as_ref()?.preparation.clone()?;
+        let follower_grid = channel.deck.loaded.as_ref()?.preparation.clone()?;
         #[cfg(target_os = "macos")]
         if self.link.is_some() {
             return Some(BeatLink::output_link(follower_grid).with_rate(channel.sync_rate));
         }
         let master = self.sync_master.filter(|&master| master != side)?;
         let leader = &self.channels[master as usize];
-        let master = leader.loaded.as_ref()?;
+        let master = leader.deck.loaded.as_ref()?;
         let master_grid = master.preparation.clone()?;
         leader
+            .deck
             .transport
             .beat_link(&master.audio, master_grid, follower_grid)
             .map(|link| link.with_rate(channel.sync_rate))
@@ -129,7 +131,7 @@ impl Performance {
             return false;
         }
         let channel = &self.channels[side as usize];
-        !channel.transport.reversing() && grid_bpm(channel).is_some()
+        !channel.deck.transport.reversing() && grid_bpm(channel).is_some()
     }
 
     pub(super) fn select_master(&mut self, side: Side) {
@@ -163,6 +165,7 @@ impl Performance {
         let channel = &mut self.channels[side as usize];
         let limits = channel.sync_rate.limits();
         channel
+            .deck
             .transport
             .set_beat_sync(Some(link), speed.clamp(*limits.start(), *limits.end()));
     }
@@ -196,6 +199,7 @@ impl PreviewDeck {
         let rate = self.performance.channels[side as usize].sync_rate;
         let limited = following
             && self.performance.channels[side as usize]
+                .deck
                 .transport
                 .sync_limited()
                 .unwrap_or_else(|| {
@@ -293,7 +297,7 @@ mod tests {
             ..TrackPreparation::default()
         });
         for side in [Side::A, Side::B, Side::C] {
-            performance.channels[side as usize].loaded = Some(LoadedTrack {
+            performance.channels[side as usize].deck.loaded = Some(LoadedTrack {
                 track: TrackRow::fixture(FIXTURE_TRACKS[0]),
                 audio: PreviewAudio::fixture(110),
                 preparation: Some(grid.clone()),
@@ -310,15 +314,16 @@ mod tests {
             }
             let channel = &mut performance.channels[side as usize];
             channel
+                .deck
                 .transport
-                .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+                .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
                 .unwrap();
         }
         samples.by_ref().take(512).for_each(drop);
         assert!(performance.following(Side::B) && performance.following(Side::C));
         assert_eq!(performance.speed(Side::B), 2.0);
         assert_eq!(performance.speed(Side::C), 0.5);
-        performance.channels[0].transport.park();
+        performance.channels[0].deck.transport.park();
         assert!(performance.release_stopped_master());
         assert!(!performance.following(Side::B) && !performance.following(Side::C));
     }
@@ -327,7 +332,7 @@ mod tests {
     fn sync_survives_a_cue_refresh_and_releases_when_the_master_stops() {
         let mut performance = Performance::default();
         for (index, bpm) in [120.0, 124.0].into_iter().enumerate() {
-            performance.channels[index].loaded = Some(LoadedTrack {
+            performance.channels[index].deck.loaded = Some(LoadedTrack {
                 track: TrackRow::fixture(FIXTURE_TRACKS[index]),
                 audio: PreviewAudio::fixture(110),
                 preparation: Some(Arc::new(TrackPreparation {
@@ -346,22 +351,24 @@ mod tests {
         performance.select_master(Side::A);
         assert!(!performance.can_follow(Side::B));
         let a = &mut performance.channels[0];
-        a.transport
-            .toggle(&a.loaded.as_ref().unwrap().audio, &mut output)
+        a.deck
+            .transport
+            .toggle(&a.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         performance.toggle_sync(Side::B);
         assert!(performance.following(Side::B));
-        assert!(!performance.channels[1].transport.is_playing());
+        assert!(!performance.channels[1].deck.transport.is_playing());
         let b = &mut performance.channels[1];
-        b.transport
-            .toggle(&b.loaded.as_ref().unwrap().audio, &mut output)
+        b.deck
+            .transport
+            .toggle(&b.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         samples.by_ref().take(512).for_each(drop);
         let speed = performance.speed(Side::B);
         assert!((speed * 124.0 - 120.0).abs() < 0.001);
 
         for index in [0, 1] {
-            let loaded = performance.channels[index].loaded.as_ref().unwrap();
+            let loaded = performance.channels[index].deck.loaded.as_ref().unwrap();
             let id = loaded.track.id;
             let mut preparation = loaded.preparation.as_deref().unwrap().clone();
             preparation
@@ -371,10 +378,10 @@ mod tests {
             assert!(performance.following(Side::B));
         }
 
-        performance.channels[0].transport.park();
+        performance.channels[0].deck.transport.park();
         performance.tick(0.0);
         assert!(!performance.following(Side::B));
         assert!((performance.speed(Side::B) - speed).abs() < f32::EPSILON);
-        assert!(performance.channels[1].transport.is_playing());
+        assert!(performance.channels[1].deck.transport.is_playing());
     }
 }

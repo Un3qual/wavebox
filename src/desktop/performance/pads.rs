@@ -48,7 +48,7 @@ impl SlicerHold {
 impl Channel {
     pub(super) fn release_slice(&mut self) -> bool {
         self.slice_hold = None;
-        self.transport.stop_slice()
+        self.deck.transport.stop_slice()
     }
 }
 
@@ -70,7 +70,7 @@ impl Performance {
 
     fn pad_action(&self, side: Side, slot: usize) -> Option<PadAction> {
         let channel = &self.channels[side as usize];
-        let loaded = channel.loaded.as_ref()?;
+        let loaded = channel.deck.loaded.as_ref()?;
         channel
             .pad_mode
             .configured_assignment(&self.pad_orders, slot)
@@ -80,11 +80,11 @@ impl Performance {
 
     fn can_slice(&self, side: Side) -> bool {
         let channel = &self.channels[side as usize];
-        channel.transport.can_slice()
+        channel.deck.transport.can_slice()
             && !self
                 .channels
                 .iter()
-                .any(|other| other.transport.follows_source(&channel.transport))
+                .any(|other| other.deck.transport.follows_source(&channel.deck.transport))
     }
 
     fn release_slices(&mut self, matches: impl Fn(SlicerHold) -> bool) -> bool {
@@ -142,11 +142,11 @@ struct Assignment {
 
 impl Assignment {
     fn enabled(self, channel: &Channel, loaded: &LoadedTrack) -> bool {
-        channel.load.is_none()
+        channel.deck.load.is_none()
             && match self.action {
                 PadAction::Beat(_) => !grid(loaded).is_empty(),
-                PadAction::Reloop => channel.transport.can_reloop(),
-                PadAction::Exit => channel.transport.loop_frames().is_some(),
+                PadAction::Reloop => channel.deck.transport.can_reloop(),
+                PadAction::Exit => channel.deck.transport.loop_frames().is_some(),
                 PadAction::KeyShift(_) => true,
                 PadAction::Keyboard(_) => channel.keyboard_hot_cue(loaded).is_some(),
             }
@@ -154,8 +154,8 @@ impl Assignment {
 
     fn key_shift_selected(self, channel: &Channel) -> bool {
         match self.action {
-            PadAction::KeyShift(shift) => channel.transport.key_shift() == shift,
-            PadAction::Keyboard(shift) => channel.transport.key_shift() == Some(shift),
+            PadAction::KeyShift(shift) => channel.deck.transport.key_shift() == shift,
+            PadAction::Keyboard(shift) => channel.deck.transport.key_shift() == Some(shift),
             _ => false,
         }
     }
@@ -258,7 +258,7 @@ impl PreviewDeck {
     pub(in crate::desktop) fn restore_performance_pad_orders(&mut self) {
         match performance_pads::read(&self.library.path) {
             Ok(orders) => self.performance.pad_orders = orders,
-            Err(error) => self.error = Some(format!("Could not read pad order: {error}")),
+            Err(error) => self.preview.error = Some(format!("Could not read pad order: {error}")),
         }
     }
 
@@ -277,9 +277,11 @@ impl PreviewDeck {
                         Ok(orders) => {
                             self.performance.pad_orders = orders;
                             self.performance.pad_edit = None;
-                            self.error = None;
+                            self.preview.error = None;
                         }
-                        Err(error) => self.error = Some(format!("Could not reorder pads: {error}")),
+                        Err(error) => {
+                            self.preview.error = Some(format!("Could not reorder pads: {error}"))
+                        }
                     }
                 }
             }
@@ -332,15 +334,15 @@ impl PreviewDeck {
         }
         let channel = &self.performance.channels[side as usize];
         if channel.pad_mode != PadMode::Slicer
-            || channel.load.is_some()
+            || channel.deck.load.is_some()
             || !self.performance.can_slice(side)
         {
             return;
         }
-        let Some(loaded) = channel.loaded.as_ref() else {
+        let Some(loaded) = channel.deck.loaded.as_ref() else {
             return;
         };
-        let Some(range) = slicer_ranges(loaded, channel.transport.slicer_frame())
+        let Some(range) = slicer_ranges(loaded, channel.deck.transport.slicer_frame())
             .get(hold.slot())
             .copied()
             .flatten()
@@ -350,7 +352,7 @@ impl PreviewDeck {
         self.performance.handoff_automix();
         self.performance.select_deck(side);
         let channel = &mut self.performance.channels[side as usize];
-        if channel.transport.start_slice(range) {
+        if channel.deck.transport.start_slice(range) {
             channel.slice_hold = Some(hold);
             cx.notify();
         }
@@ -469,7 +471,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> Div {
         let channel = &self.performance.channels[side as usize];
-        let transport = &channel.transport;
+        let transport = &channel.deck.transport;
         let position = transport.slicer_frame();
         let can_slice = self.performance.can_slice(side);
         let ranges = slicer_ranges(loaded, position);
@@ -482,7 +484,7 @@ impl PreviewDeck {
             .flex()
             .gap_1()
             .children(ranges.into_iter().enumerate().map(|(slot, range)| {
-                let enabled = channel.load.is_none() && can_slice && range.is_some();
+                let enabled = channel.deck.load.is_none() && can_slice && range.is_some();
                 let current =
                     range.is_some_and(|range| (range.start..range.end).contains(&position));
                 let hint = if grid(loaded).is_empty() {
@@ -513,6 +515,7 @@ impl PreviewDeck {
                             MouseButton::Left,
                             cx.listener(move |deck, _, window, cx| {
                                 if deck.performance.channels[side as usize]
+                                    .deck
                                     .loaded
                                     .as_ref()
                                     .is_some_and(|loaded| loaded.track.id == track)
@@ -545,7 +548,7 @@ impl PreviewDeck {
                     .configured_assignment(&self.performance.pad_orders, slot)?;
                 let enabled = edit.is_some() || pad.enabled(channel, loaded);
                 let queued_exit =
-                    pad.action == PadAction::Exit && channel.transport.loop_exit_pending();
+                    pad.action == PadAction::Exit && channel.deck.transport.loop_exit_pending();
                 let selected = pad.key_shift_selected(channel)
                     || edit.is_some_and(|(_, first)| first == Some(slot));
                 let hint = if edit.is_some() {
@@ -585,6 +588,7 @@ impl PreviewDeck {
                                 .hover(|pad| pad.border_color(rgb(ACCENT)))
                                 .on_click(cx.listener(move |deck, _, window, cx| {
                                     if deck.performance.channels[side as usize]
+                                        .deck
                                         .loaded
                                         .as_ref()
                                         .is_some_and(|loaded| loaded.track.id == track_id)
@@ -657,7 +661,7 @@ mod tests {
             Some(PadAction::Keyboard(-3))
         );
         let channel = &mut performance.channels[0];
-        let loaded = channel.loaded.as_ref().unwrap();
+        let loaded = channel.deck.loaded.as_ref().unwrap();
         assert_eq!(channel.keyboard_hot_cue(loaded), Some(1));
         channel.keyboard_cue = Some(5);
         assert_eq!(channel.keyboard_hot_cue(loaded), Some(5));
@@ -709,7 +713,7 @@ mod tests {
             assert_eq!(value, shift);
             performance.set_key_shift(Side::A, value);
             let channel = &performance.channels[Side::A as usize];
-            assert_eq!(channel.transport.key_shift(), shift);
+            assert_eq!(channel.deck.transport.key_shift(), shift);
             let selected = (0..presets.len()).find(|&slot| {
                 PadMode::KeyShift
                     .configured_assignment(&performance.pad_orders, slot)
@@ -724,7 +728,7 @@ mod tests {
         assert!(performance.set_pad_mode(Side::A, PadMode::HotCues));
         assert_eq!(performance.pad_action(Side::A, 0), None);
         assert_eq!(
-            performance.channels[0].transport.key_shift(),
+            performance.channels[0].deck.transport.key_shift(),
             Some(MAX_KEY_SHIFT)
         );
         assert!(performance.set_pad_mode(Side::A, PadMode::KeyShift));

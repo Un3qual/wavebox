@@ -681,8 +681,6 @@ impl PreviewDeck {
             }
             None => "All Tracks".into(),
         };
-        self.library.busy = true;
-        self.library.message = Some("Adding audio…".into());
         self.library.exported = None;
         self.library.sync_plan = None;
         self.library.usb_check_issues.clear();
@@ -692,75 +690,66 @@ impl PreviewDeck {
             .library
             .active_playlist()
             .is_some_and(|entry| entry.smart_rules.is_some());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    prepare_catalog(&catalog)?;
-                    let (ids, skipped) = if let Some(playlist) = playlist {
-                        let (report, ids) = add_local_audio_with_ids(&catalog, playlist, &paths)?;
-                        (ids, report.skipped)
+        self.library_work(
+            "Adding audio…",
+            move || {
+                prepare_catalog(&catalog)?;
+                let (ids, skipped) = if let Some(playlist) = playlist {
+                    let (report, ids) = add_local_audio_with_ids(&catalog, playlist, &paths)?;
+                    (ids, report.skipped)
+                } else {
+                    import_audio_sources(&catalog, &paths)?
+                };
+                let rows = (!ids.is_empty()
+                    && (source.playlist_id().is_none()
+                        || source.playlist_id() == playlist
+                        || smart))
+                    .then(|| source.read_rows(&catalog))
+                    .transpose();
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ids, skipped, rows))
+            },
+            move |deck, result, cx| match result {
+                Ok((ids, skipped, rows)) => {
+                    let count = if playlist.is_some() {
+                        ids.len()
                     } else {
-                        import_audio_sources(&catalog, &paths)?
+                        ids.iter().collect::<HashSet<_>>().len()
                     };
-                    let rows = (!ids.is_empty()
-                        && (source.playlist_id().is_none()
-                            || source.playlist_id() == playlist
-                            || smart))
-                        .then(|| source.read_rows(&catalog))
-                        .transpose();
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ids, skipped, rows))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok((ids, skipped, rows)) => {
-                        let count = if playlist.is_some() {
-                            ids.len()
-                        } else {
-                            ids.iter().collect::<HashSet<_>>().len()
-                        };
-                        let verb = if playlist.is_some() {
-                            "Added"
-                        } else {
-                            "Indexed"
-                        };
-                        let unit = if count == 1 { "track" } else { "tracks" };
-                        let mut message = format!("{verb} {count} {unit} · {destination}");
-                        if skipped > 0 {
-                            message.push_str(&format!(" · {skipped} skipped"));
-                        }
-                        match rows {
-                            Ok(Some(rows)) if deck.library.source == source => {
-                                if source == TrackSource::Fixture {
-                                    deck.library.open(TrackSource::AllTracks);
-                                    deck.replace_tracks("All Tracks".into(), rows, cx);
-                                } else {
-                                    deck.browser.reload_rows(rows);
-                                    deck.refresh_collection_categories();
-                                }
-                            }
-                            Ok(_) => {}
-                            Err(error) => {
-                                message.push_str(&format!(" · Could not refresh tracks: {error}"))
+                    let verb = if playlist.is_some() {
+                        "Added"
+                    } else {
+                        "Indexed"
+                    };
+                    let unit = if count == 1 { "track" } else { "tracks" };
+                    let mut message = format!("{verb} {count} {unit} · {destination}");
+                    if skipped > 0 {
+                        message.push_str(&format!(" · {skipped} skipped"));
+                    }
+                    match rows {
+                        Ok(Some(rows)) if deck.library.source == source => {
+                            if source == TrackSource::Fixture {
+                                deck.library.open(TrackSource::AllTracks);
+                                deck.replace_tracks("All Tracks".into(), rows, cx);
+                            } else {
+                                deck.browser.reload_rows(rows);
+                                deck.refresh_collection_categories();
                             }
                         }
-                        deck.library.message = Some(message);
-                        if !ids.is_empty() {
-                            deck.refresh_split_browser(cx);
-                            deck.analyze_imported(AnalysisScope::imported(ids), cx);
+                        Ok(_) => {}
+                        Err(error) => {
+                            message.push_str(&format!(" · Could not refresh tracks: {error}"))
                         }
                     }
-                    Err(error) => {
-                        deck.library.message = Some(format!("Audio import failed: {error}"))
+                    deck.library.message = Some(message);
+                    if !ids.is_empty() {
+                        deck.refresh_split_browser(cx);
+                        deck.analyze_imported(AnalysisScope::imported(ids), cx);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Err(error) => deck.library.message = Some(format!("Audio import failed: {error}")),
+            },
+            cx,
+        );
     }
 
     pub(super) fn change_playlist(
@@ -793,32 +782,31 @@ impl PreviewDeck {
             }
             PlaylistWrite::Setlist => (None, "Could not make playlist"),
         };
-        self.library.busy = true;
         if kind != PlaylistWrite::Setlist {
             self.library.message = progress.map(str::to_owned);
         }
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result: Result<_> = cx
-                .background_executor()
-                .spawn(async move {
-                    let mut change = edit(catalog.clone())?;
-                    let reopened = catalog_playlists(&catalog).map(|playlists| {
-                        let details = (|| -> Result<_> {
-                            change.resolve_target(&playlists)?;
-                            let rows = change
-                                .active
-                                .map(|id| TrackSource::Playlist(id).read_rows(&catalog))
-                                .transpose()?;
-                            Ok((rows, catalog_native_folders(&catalog)?))
-                        })();
-                        (playlists, details)
-                    });
-                    Ok((change, reopened))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_task(
+            async move |_, cx| -> Result<_> {
+                cx.background_executor()
+                    .spawn(async move {
+                        let mut change = edit(catalog.clone())?;
+                        let reopened = catalog_playlists(&catalog).map(|playlists| {
+                            let details = (|| -> Result<_> {
+                                change.resolve_target(&playlists)?;
+                                let rows = change
+                                    .active
+                                    .map(|id| TrackSource::Playlist(id).read_rows(&catalog))
+                                    .transpose()?;
+                                Ok((rows, catalog_native_folders(&catalog)?))
+                            })();
+                            (playlists, details)
+                        });
+                        Ok((change, reopened))
+                    })
+                    .await
+            },
+            move |deck, result, cx| {
                 let (saved, message) = match result {
                     Ok((change, reopened)) => {
                         let collection_refreshed =
@@ -881,11 +869,9 @@ impl PreviewDeck {
                 } else {
                     deck.library.message = message;
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 }
 

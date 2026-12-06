@@ -51,7 +51,7 @@ impl FxPad {
                         .bpm
                         .is_some_and(|bpm| bpm.is_finite() && bpm > 0.0)
             }
-            Self::Release => channel.transport.is_playing(),
+            Self::Release => channel.deck.transport.is_playing(),
         }
     }
 }
@@ -123,7 +123,7 @@ impl Channel {
         }
         if end_release
             && let Some(id) = self.fx.release.take()
-            && let Some(rack) = self.transport.rack_control()
+            && let Some(rack) = self.deck.transport.rack_control()
         {
             rack.end_release(id);
         }
@@ -132,7 +132,8 @@ impl Channel {
     }
 
     fn apply_fx_pads(&self) {
-        self.transport
+        self.deck
+            .transport
             .set_pad_fx(self.fx.held.iter().filter_map(|(_, pad)| match pad {
                 FxPad::Effect(effect) => Some(*effect),
                 FxPad::Release => None,
@@ -140,7 +141,7 @@ impl Channel {
     }
 
     fn press_fx_pad(&mut self, hold: SlicerHold, pad: FxPad) -> bool {
-        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+        let Some(loaded) = self.deck.ready_track() else {
             return false;
         };
         if self.fx.editor.is_some()
@@ -150,11 +151,11 @@ impl Channel {
             return false;
         }
         if matches!(pad, FxPad::Release) {
-            let Some(rack) = self.transport.rack_control() else {
+            let Some(rack) = self.deck.transport.rack_control() else {
                 return false;
             };
             self.fx.held.clear();
-            self.transport.set_effect_enabled(false);
+            self.deck.transport.set_effect_enabled(false);
             self.fx.release = Some(rack.start_release(ReleaseFx::ECHO_OUT, ReleaseMode::Hold));
         } else if self
             .fx
@@ -269,7 +270,7 @@ impl PreviewDeck {
                     .flex()
                     .gap_1()
                     .children(pads.into_iter().enumerate().map(|(slot, pad)| {
-                        let enabled = channel.load.is_none() && pad.available(channel, loaded);
+                        let enabled = channel.deck.load.is_none() && pad.available(channel, loaded);
                         let held = channel.fx.held.iter().any(|(hold, _)| hold.slot() == slot);
                         let label = match pad {
                             FxPad::Effect(effect) if effect.kind == EffectKind::PingPong => "Ping",

@@ -37,8 +37,8 @@ use crate::catalog::{
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 
 use super::{
-    ACCENT, FOREGROUND, Icon, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED,
-    ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
+    ACCENT, DeckState, FOREGROUND, Icon, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck,
+    SELECTED, ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
@@ -48,7 +48,7 @@ use super::{
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
     track_update::{PendingLoad, TrackUpdate, decode_local_track, sorted_preparation},
-    wave_colors::{WaveColors, paint_playhead},
+    wave_colors::paint_playhead,
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
     waveform::{WaveArea, WaveAxis},
 };
@@ -124,9 +124,7 @@ enum Bend {
 }
 
 struct Channel {
-    loaded: Option<LoadedTrack>,
-    load: Option<PendingLoad>,
-    transport: Transport,
+    deck: DeckState,
     level: Level,
     recorded_peak: f32,
     cue: cue::Cue,
@@ -137,7 +135,6 @@ struct Channel {
     sync_rate: SyncRate,
     vinyl: bool,
     wave_scale: f64,
-    wave_colors: WaveColors,
     selected_loop: usize,
     pad_mode: pads::PadMode,
     keyboard_cue: Option<usize>,
@@ -146,7 +143,6 @@ struct Channel {
     recalled_memory_cue: Option<usize>,
     beat_count: i32,
     quantize: bool,
-    error: Option<String>,
 }
 
 #[cfg(test)]
@@ -159,9 +155,10 @@ impl Default for Channel {
 impl Channel {
     fn new(side: Side) -> Self {
         Self {
-            loaded: None,
-            load: None,
-            transport: Transport::for_performance(side),
+            deck: DeckState {
+                transport: Transport::for_performance(side),
+                ..Default::default()
+            },
             level: Level::default(),
             recorded_peak: 0.0,
             cue: cue::Cue::default(),
@@ -172,7 +169,6 @@ impl Channel {
             sync_rate: SyncRate::default(),
             vinyl: false,
             wave_scale: 1.0,
-            wave_colors: WaveColors::default(),
             selected_loop: 0,
             pad_mode: pads::PadMode::default(),
             keyboard_cue: None,
@@ -181,23 +177,24 @@ impl Channel {
             recalled_memory_cue: None,
             beat_count: 4,
             quantize: true,
-            error: None,
         }
     }
 
     fn apply_auto_gain(&self, enabled: bool) {
         let gain = self
+            .deck
             .loaded
             .as_ref()
             .filter(|_| enabled)
             .map_or(1.0, |loaded| loaded.audio.auto_gain());
-        self.transport
+        self.deck
+            .transport
             .set_auto_gain(gain * 10.0_f32.powf(self.trim_db / 20.0));
     }
 
     fn allow_load(&mut self) -> bool {
-        if self.transport.is_playing() {
-            self.error = Some("Pause deck before loading".into());
+        if self.deck.transport.is_playing() {
+            self.deck.error = Some("Pause deck before loading".into());
             false
         } else {
             true
@@ -287,16 +284,6 @@ fn midi_jog_frame(frame: usize, frames: usize, rate: u32, steps: isize, playing:
 }
 
 impl Performance {
-    pub(in crate::desktop) fn wave_color_source(
-        &mut self,
-        side: Side,
-    ) -> Option<(&mut WaveColors, &PreviewAudio)> {
-        let channel = &mut self.channels[side as usize];
-        channel
-            .loaded
-            .as_ref()
-            .map(|loaded| (&mut channel.wave_colors, &loaded.audio))
-    }
     pub(super) fn headphone_controls(&self) -> Arc<HeadphoneMix> {
         self.headphones.clone()
     }
@@ -314,11 +301,7 @@ impl Performance {
         self.cancel_rehearsal();
         let channel = &mut self.channels[side as usize];
         channel.cancel_cue_preview();
-        Some(WaveDeckAudio {
-            audio: &channel.loaded.as_ref()?.audio,
-            transport: &mut channel.transport,
-            error: &mut channel.error,
-        })
+        channel.deck.wave_audio()
     }
 
     fn manual_speed(&self, side: Side) -> f32 {
@@ -332,11 +315,11 @@ impl Performance {
 
     fn update_speed(&mut self, side: Side) {
         let speed = self.speed(side);
-        self.channels[side as usize].transport.set_speed(speed);
+        self.channels[side as usize].deck.transport.set_speed(speed);
     }
 
     fn bend(&mut self, side: Side, direction: Bend) {
-        if !self.following(side) && self.channels[side as usize].transport.is_playing() {
+        if !self.following(side) && self.channels[side as usize].deck.transport.is_playing() {
             self.release_bend();
             self.bending = Some((side, direction));
             self.update_speed(side);
@@ -371,7 +354,7 @@ impl Performance {
     fn update_volumes(&mut self) {
         for side in Side::ALL {
             let gain = self.channel_gain(side);
-            self.channels[side as usize].transport.set_volume(gain);
+            self.channels[side as usize].deck.transport.set_volume(gain);
         }
     }
 
@@ -403,9 +386,9 @@ impl Performance {
         self.release_all_sync();
         self.master = Level::default();
         for channel in &mut self.channels {
-            channel.transport.set_metronome(0, &[]);
-            channel.transport.park();
-            channel.transport.reset_peak();
+            channel.deck.transport.set_metronome(0, &[]);
+            channel.deck.transport.park();
+            channel.deck.transport.reset_peak();
             channel.level = Level::default();
         }
     }
@@ -413,7 +396,7 @@ impl Performance {
     pub(super) fn audio_in_use(&self) -> bool {
         self.channels
             .iter()
-            .any(|channel| channel.transport.is_playing())
+            .any(|channel| channel.deck.transport.is_playing())
             || self.automix.active()
             || self.rehearsal.active()
             || self.sampler.uses_output()
@@ -432,11 +415,9 @@ impl Performance {
         let now = Instant::now();
         let mut changed = self.master.tick(master_peak, now);
         for channel in &mut self.channels {
-            channel.recorded_peak = channel.transport.take_peak();
+            channel.recorded_peak = channel.deck.transport.take_peak();
             changed |= channel.level.tick(channel.recorded_peak, now);
-            if let Some(loaded) = &channel.loaded {
-                changed |= channel.transport.tick(loaded.audio.frames);
-            }
+            changed |= channel.deck.tick();
         }
         let released = self.release_stopped_master();
         let tempo = self.live_sampler_bpm();
@@ -452,10 +433,13 @@ impl Performance {
                 channel.recorded_peak * self.channel_gain(side)
             };
             channel
+                .deck
                 .loaded
                 .as_ref()
                 .filter(|_| {
-                    self.layout.enables(side) && channel.transport.is_playing() && peak > 0.0001
+                    self.layout.enables(side)
+                        && channel.deck.transport.is_playing()
+                        && peak > 0.0001
                 })
                 .map(|loaded| &loaded.track)
         })
@@ -486,8 +470,6 @@ impl Performance {
             self.release_bend();
         }
         let channel = &mut self.channels[side as usize];
-        channel.transport.reset();
-        channel.wave_colors.reset_track();
         channel.cue = cue::Cue::default();
         channel.fx = pad_fx::FxDeck::default();
         channel.vinyl |= matches!(track.id, TrackId::Sample(_));
@@ -497,15 +479,12 @@ impl Performance {
         channel.keyboard_cue = None;
         channel.manual_loop_in = None;
         channel.recalled_memory_cue = None;
-        let mut loaded = LoadedTrack {
+        channel.deck.install(LoadedTrack {
             track,
             audio,
             preparation,
-        };
-        loaded.install_preparation(&mut channel.transport);
-        channel.loaded = Some(loaded);
+        });
         channel.apply_auto_gain(self.auto_gain);
-        channel.error = None;
         self.update_sync_preparation(side);
         true
     }
@@ -517,6 +496,7 @@ impl Performance {
             .copied()
             .filter(|&side| {
                 self.channels[side as usize]
+                    .deck
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == track)
@@ -539,6 +519,7 @@ impl Performance {
 
     pub(super) fn selected_deck_track(&self) -> Option<&TrackRow> {
         self.channels[self.target as usize]
+            .deck
             .loaded
             .as_ref()
             .map(|loaded| &loaded.track)
@@ -550,8 +531,8 @@ impl Performance {
         }
         let [a, b] = self.shown_decks();
         match (
-            self.channels[a as usize].loaded.as_ref()?.track.id,
-            self.channels[b as usize].loaded.as_ref()?.track.id,
+            self.channels[a as usize].deck.loaded.as_ref()?.track.id,
+            self.channels[b as usize].deck.loaded.as_ref()?.track.id,
         ) {
             (TrackId::Catalog(a), TrackId::Catalog(b)) if a != b => Some([a, b]),
             _ => None,
@@ -560,10 +541,10 @@ impl Performance {
 
     fn toggle_reverse(&mut self, side: Side) {
         let channel = &self.channels[side as usize];
-        if channel.loaded.is_none() || channel.load.is_some() {
+        if channel.deck.ready_track().is_none() {
             return;
         }
-        let reverse = !channel.transport.reversing();
+        let reverse = !channel.deck.transport.reversing();
         if reverse {
             self.release_sync(side);
             if self.sync_master == Some(side) {
@@ -572,14 +553,17 @@ impl Performance {
             }
         }
         self.target = side;
-        self.channels[side as usize].transport.set_reverse(reverse);
+        self.channels[side as usize]
+            .deck
+            .transport
+            .set_reverse(reverse);
     }
 
     pub(super) fn show_track_artwork(&mut self, id: TrackId, cover: Option<Cover>) {
         for loaded in self
             .channels
             .iter_mut()
-            .filter_map(|channel| channel.loaded.as_mut())
+            .filter_map(|channel| channel.deck.loaded.as_mut())
         {
             if loaded.track.id == id {
                 loaded.track.show_artwork(cover.clone());
@@ -597,7 +581,7 @@ impl Performance {
     pub(super) fn loaded_preparation(&self, id: TrackId) -> Option<&TrackPreparation> {
         self.channels
             .iter()
-            .filter_map(|channel| channel.loaded.as_ref())
+            .filter_map(|channel| channel.deck.loaded.as_ref())
             .filter(|loaded| loaded.track.id == id)
             .find_map(|loaded| loaded.preparation.as_deref())
     }
@@ -606,12 +590,7 @@ impl Performance {
         self.automix.apply_track_update(update);
         let mut updated = [false; Side::ALL.len()];
         for (side, channel) in self.channels.iter_mut().enumerate() {
-            if let Some(loaded) = &mut channel.loaded {
-                updated[side] = loaded.apply_update(update, &mut channel.transport);
-            }
-            if let Some(pending) = &mut channel.load {
-                pending.apply_update(update);
-            }
+            updated[side] = channel.deck.apply_update(update);
         }
         for side in Side::ALL {
             if updated[side as usize] {
@@ -633,7 +612,7 @@ impl Performance {
             Fader::HeadphoneLevel => return self.headphones.set_level(value),
             Fader::EffectMix => {
                 for channel in &self.channels {
-                    channel.transport.set_effect_mix(value);
+                    channel.deck.transport.set_effect_mix(value);
                 }
                 return;
             }
@@ -654,36 +633,42 @@ impl Performance {
 }
 
 impl PreviewDeck {
-    pub(super) fn grid_deck(&self, target: WaveDeck) -> Option<(&LoadedTrack, &Transport)> {
+    pub(super) fn deck_state(&self, target: WaveDeck) -> &DeckState {
         match target {
-            WaveDeck::Preview if !self.performance.active && self.load.is_none() => {
-                Some((self.loaded.as_ref()?, &self.transport))
-            }
-            WaveDeck::Performance(side)
-                if self.performance.active && self.performance.layout.enables(side) =>
-            {
-                let channel = &self.performance.channels[side as usize];
-                if channel.load.is_some() {
-                    return None;
-                }
-                Some((channel.loaded.as_ref()?, &channel.transport))
-            }
-            _ => None,
+            WaveDeck::Preview => &self.preview,
+            WaveDeck::Performance(side) => &self.performance.channels[side as usize].deck,
         }
     }
 
-    pub(super) fn set_grid_metronome(&mut self, target: WaveDeck, level: u8) {
-        let (loaded, transport) = match target {
-            WaveDeck::Preview => (self.loaded.as_ref(), &mut self.transport),
-            WaveDeck::Performance(side) => {
-                let channel = &mut self.performance.channels[side as usize];
-                (channel.loaded.as_ref(), &mut channel.transport)
+    pub(super) fn deck_state_mut(&mut self, target: WaveDeck) -> &mut DeckState {
+        match target {
+            WaveDeck::Preview => &mut self.preview,
+            WaveDeck::Performance(side) => &mut self.performance.channels[side as usize].deck,
+        }
+    }
+
+    pub(super) fn grid_deck(&self, target: WaveDeck) -> Option<(&LoadedTrack, &Transport)> {
+        match target {
+            WaveDeck::Preview if self.performance.active => return None,
+            WaveDeck::Performance(side)
+                if !self.performance.active || !self.performance.layout.enables(side) =>
+            {
+                return None;
             }
-        };
-        let grid = loaded
+            _ => {}
+        }
+        let deck = self.deck_state(target);
+        Some((deck.ready_track()?, &deck.transport))
+    }
+
+    pub(super) fn set_grid_metronome(&mut self, target: WaveDeck, level: u8) {
+        let deck = self.deck_state_mut(target);
+        let grid = deck
+            .loaded
+            .as_ref()
             .and_then(|loaded| loaded.preparation.as_ref())
             .map_or(&[][..], |prep| prep.grid.as_slice());
-        transport.set_metronome(level, grid);
+        deck.transport.set_metronome(level, grid);
     }
 
     pub(super) fn adjust_performance_tempo(&mut self, delta: f32, cx: &mut Context<Self>) {
@@ -697,7 +682,7 @@ impl PreviewDeck {
         }
         let range = self.performance.tempo_limit(side);
         let channel = &mut self.performance.channels[side as usize];
-        if channel.loaded.is_some() {
+        if channel.deck.loaded.is_some() {
             channel.tempo = (channel.tempo + delta).clamp(-range, range);
             self.performance.update_speed(side);
             cx.notify();
@@ -722,7 +707,7 @@ impl PreviewDeck {
                 self.performance.park();
                 self.performance.pad_edit = None;
             } else {
-                self.transport.park();
+                self.preview.transport.park();
             }
             self.performance.cancel_interaction();
             self.performance.active = enabled;
@@ -786,16 +771,6 @@ impl PreviewDeck {
         );
     }
 
-    fn deck_load(&mut self, target: WaveDeck) -> (&mut Option<PendingLoad>, &mut Option<String>) {
-        match target {
-            WaveDeck::Preview => (&mut self.load, &mut self.error),
-            WaveDeck::Performance(side) => {
-                let channel = &mut self.performance.channels[side as usize];
-                (&mut channel.load, &mut channel.error)
-            }
-        }
-    }
-
     pub(super) fn load_track_on(
         &mut self,
         target: WaveDeck,
@@ -803,9 +778,9 @@ impl PreviewDeck {
         start: Option<LoadStart>,
         cx: &mut Context<Self>,
     ) {
-        let (load, error) = self.deck_load(target);
-        *load = None;
-        *error = None;
+        let state = self.deck_state_mut(target);
+        state.load = None;
+        state.error = None;
         match &track.media {
             Media::Fixture(tone) => {
                 let loaded = LoadedTrack {
@@ -823,11 +798,11 @@ impl PreviewDeck {
             Media::Local(_) => {
                 let catalog = self.library.path.clone();
                 let generation = self.cue_banks.playback_generation;
-                *self.deck_load(target).0 = Some(PendingLoad::spawn(
+                self.deck_state_mut(target).load = Some(PendingLoad::spawn(
                     cx,
                     track.id,
                     move || decode_local_track(&catalog, track),
-                    move |deck| Some(deck.deck_load(target).0),
+                    move |deck| Some(&mut deck.deck_state_mut(target).load),
                     move |deck, pending, decoded, cx| {
                         if start.is_some()
                             && (deck.cue_banks.playback_generation != generation
@@ -837,21 +812,22 @@ impl PreviewDeck {
                         }
                         if target == WaveDeck::Preview
                             && matches!(start, Some(LoadStart::CueBank(_)))
-                            && deck.transport.is_playing()
+                            && deck.preview.transport.is_playing()
                         {
-                            deck.error = Some("Pause the deck before loading another track".into());
+                            deck.preview.error =
+                                Some("Pause the deck before loading another track".into());
                             return;
                         }
                         match pending.finish(decoded) {
                             Ok(loaded) => deck.finish_deck_load(target, loaded, start, cx),
-                            Err(error) => *deck.deck_load(target).1 = Some(error),
+                            Err(error) => deck.deck_state_mut(target).error = Some(error),
                         }
                     },
                 ));
             }
-            Media::Sample => *error = Some("Load samples from the sampler".into()),
+            Media::Sample => state.error = Some("Load samples from the sampler".into()),
             Media::Unavailable { reason, location } => {
-                *error = Some(if target == WaveDeck::Preview && location.is_empty() {
+                state.error = Some(if target == WaveDeck::Preview && location.is_empty() {
                     (*reason).to_owned()
                 } else {
                     format!("{reason} · {location}")
@@ -887,8 +863,8 @@ impl PreviewDeck {
 
     pub(super) fn performance_cue_bank_entry(&self) -> Option<CueBankEntry> {
         let channel = &self.performance.channels[self.performance.target as usize];
-        let loaded = channel.loaded.as_ref().filter(|_| channel.load.is_none())?;
-        capture_bank_entry(loaded, &channel.transport)
+        let loaded = channel.deck.ready_track()?;
+        capture_bank_entry(loaded, &channel.deck.transport)
     }
 
     pub(super) fn recall_performance_bank_point(
@@ -900,9 +876,10 @@ impl PreviewDeck {
         self.performance.handoff_automix();
         let side = self.performance.target;
         let channel = &mut self.performance.channels[side as usize];
-        if channel.load.is_some() {
-            channel.error = Some("Wait for the deck to finish loading".into());
+        if channel.deck.load.is_some() {
+            channel.deck.error = Some("Wait for the deck to finish loading".into());
         } else if channel
+            .deck
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.track.id == track.id)
@@ -917,9 +894,9 @@ impl PreviewDeck {
     fn launch_performance_bank_point(&mut self, side: Side, point: CueBankPoint) {
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
-        if let Some(loaded) = channel.loaded.as_ref() {
+        if let Some(loaded) = channel.deck.loaded.as_ref() {
             let result = play_bank_point(
-                &mut channel.transport,
+                &mut channel.deck.transport,
                 &loaded.audio,
                 &mut self.output,
                 point,
@@ -927,7 +904,7 @@ impl PreviewDeck {
             if result.is_ok() {
                 self.performance.output_error = None;
             }
-            channel.error = result
+            channel.deck.error = result
                 .err()
                 .map(|error| format!("Could not play cue bank point: {error}"));
         }
@@ -948,12 +925,8 @@ impl PreviewDeck {
             WaveDeck::Preview => {
                 self.clear_wave(target);
                 self.preview_wave = Default::default();
-                self.wave_colors.reset_track();
-                self.transport.reset();
-                self.transport.park_at_cue(cue_frame);
-                loaded.install_preparation(&mut self.transport);
-                self.loaded = Some(loaded);
-                self.error = None;
+                self.preview.install(loaded);
+                self.preview.transport.park_at_cue(cue_frame);
                 self.reset_editor(None, cx);
             }
             WaveDeck::Performance(side) => {
@@ -968,7 +941,7 @@ impl PreviewDeck {
                 let channel = &mut self.performance.channels[side as usize];
                 channel.quantize = self.preferences.quantize_on_load();
                 channel.cue.point = cue_frame;
-                channel.transport.park_at_cue(cue_frame);
+                channel.deck.transport.park_at_cue(cue_frame);
                 self.recording.track_loaded(side as usize);
                 self.clear_wave(target);
             }
@@ -985,7 +958,7 @@ impl PreviewDeck {
         self.performance.select_deck(side);
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
-        if channel.load.is_some() && !channel.transport.is_playing() {
+        if channel.deck.load.is_some() && !channel.deck.transport.is_playing() {
             cx.notify();
             return;
         }
@@ -993,12 +966,15 @@ impl PreviewDeck {
             cx.notify();
             return;
         }
-        if let Some(loaded) = &channel.loaded {
-            let result = channel.transport.toggle(&loaded.audio, &mut self.output);
+        if let Some(loaded) = &channel.deck.loaded {
+            let result = channel
+                .deck
+                .transport
+                .toggle(&loaded.audio, &mut self.output);
             if result.is_ok() {
                 self.performance.output_error = None;
             }
-            channel.error = result
+            channel.deck.error = result
                 .err()
                 .map(|error| format!("Playback failed: {error}"));
             self.performance.release_stopped_master();
@@ -1054,26 +1030,29 @@ impl PreviewDeck {
             Action::JogPlatter(side, _) => {
                 let channel = &mut self.performance.channels[side as usize];
                 if self.midi.jogging[side as usize]
-                    && channel.load.is_none()
-                    && let Some(loaded) = &channel.loaded
+                    && channel.deck.load.is_none()
+                    && let Some(loaded) = &channel.deck.loaded
                 {
                     let frame = midi_jog_frame(
-                        channel.transport.frame(),
+                        channel.deck.transport.frame(),
                         loaded.audio.frames,
                         loaded.audio.sample_rate.get(),
                         value as isize,
-                        channel.transport.is_playing(),
+                        channel.deck.transport.is_playing(),
                     );
-                    channel.transport.move_wave(WaveMotion::Scratch, frame);
+                    channel.deck.transport.move_wave(WaveMotion::Scratch, frame);
                     cx.notify();
                 }
                 return;
             }
             Action::Jog(side, _) => {
                 if !self.midi.jogging[side as usize]
-                    && self.performance.channels[side as usize].load.is_none()
+                    && self.performance.channels[side as usize].deck.load.is_none()
                     && !self.waveform_grabbed(WaveDeck::Performance(side))
-                    && self.performance.channels[side as usize].loaded.is_some()
+                    && self.performance.channels[side as usize]
+                        .deck
+                        .loaded
+                        .is_some()
                 {
                     self.seek_performance_with(side, cx, |transport, audio| {
                         midi_jog_frame(
@@ -1122,8 +1101,11 @@ impl PreviewDeck {
         if !self.performance.active
             || !self.performance.layout.enables(side)
             || self.waveform_grabbed(WaveDeck::Performance(side))
-            || self.performance.channels[side as usize].load.is_some()
-            || self.performance.channels[side as usize].loaded.is_none()
+            || self.performance.channels[side as usize].deck.load.is_some()
+            || self.performance.channels[side as usize]
+                .deck
+                .loaded
+                .is_none()
         {
             return;
         }
@@ -1151,6 +1133,7 @@ impl PreviewDeck {
             return false;
         }
         self.performance.channels[side as usize]
+            .deck
             .transport
             .finish_wave();
         true
@@ -1176,13 +1159,7 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         let channel = &mut self.performance.channels[side as usize];
         channel.cancel_cue_preview();
-        if let Some(loaded) = &channel.loaded {
-            let target = frame(&channel.transport, &loaded.audio);
-            channel.error = channel
-                .transport
-                .seek_frame(target, &loaded.audio, &mut self.output)
-                .err()
-                .map(|error| format!("Seek failed: {error}"));
+        if channel.deck.seek(&mut self.output, frame) {
             self.performance.release_stopped_master();
         }
         cx.notify();
@@ -1402,8 +1379,9 @@ impl PreviewDeck {
                 .copied()
                 .map(|side| {
                     let channel = &self.performance.channels[side as usize];
-                    let playing = channel.transport.is_playing();
+                    let playing = channel.deck.transport.is_playing();
                     let title = channel
+                        .deck
                         .loaded
                         .as_ref()
                         .map_or("Empty", |loaded| &loaded.track.title);
@@ -1438,7 +1416,7 @@ impl PreviewDeck {
                                 )))
                                 .child(self.deck_cue_button(
                                     side,
-                                    channel.loaded.is_some() && channel.load.is_none(),
+                                    channel.deck.ready_track().is_some(),
                                     cx,
                                 ))
                                 .child(
@@ -1468,11 +1446,11 @@ impl PreviewDeck {
     fn render_compact_deck_status(&self, side: Side) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
         let row = div().h_4().truncate().text_xs().text_color(rgb(MUTED));
-        if let Some(error) = channel.error.as_deref() {
+        if let Some(error) = channel.deck.error.as_deref() {
             return row.text_color(rgb(WARNING)).child(error.to_owned());
         }
-        row.when_some(channel.loaded.as_ref(), |status, loaded| {
-            let frame = channel.transport.frame();
+        row.when_some(channel.deck.loaded.as_ref(), |status, loaded| {
+            let frame = channel.deck.transport.frame();
             let time = loaded.audio.duration_at(frame);
             let left = loaded
                 .audio
@@ -1496,7 +1474,7 @@ impl PreviewDeck {
                         .map(|key| key.to_string()),
                 )
                 .children(self.performance.hot_cue_countdown(side))
-                .when(channel.transport.loop_frames().is_some(), |status| {
+                .when(channel.deck.transport.loop_frames().is_some(), |status| {
                     status.child(div().text_color(rgb(ACCENT)).child("LOOP"))
                 })
         })
@@ -1637,14 +1615,7 @@ impl PreviewDeck {
     }
 
     fn render_deck_overview(&self, side: Side, cx: &Context<Self>) -> impl IntoElement {
-        let channel = &self.performance.channels[side as usize];
-        self.full_track_waveform(
-            WaveDeck::Performance(side),
-            channel.loaded.as_ref(),
-            &channel.transport,
-            &channel.wave_colors,
-            cx,
-        )
+        self.full_track_waveform(WaveDeck::Performance(side), cx)
     }
 
     fn render_wave_lane(
@@ -1655,6 +1626,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let channel = &self.performance.channels[side as usize];
+        let state = &channel.deck;
         let mut lane = div()
             .flex()
             .items_center()
@@ -1685,9 +1657,9 @@ impl PreviewDeck {
             .rounded_sm()
             .overflow_hidden()
             .bg(rgb(0x17171a));
-        if let Some(loaded) = &channel.loaded {
+        if let Some(loaded) = &state.loaded {
             let audio = &loaded.audio;
-            let center = audio.duration_at(channel.transport.frame()).as_secs_f64() * 1_000_000.0;
+            let center = audio.duration_at(state.transport.frame()).as_secs_f64() * 1_000_000.0;
             let duration = audio.duration_at(audio.frames);
             let timeline = Timeline::new(
                 center,
@@ -1701,12 +1673,12 @@ impl PreviewDeck {
                 WaveMotion::Scrub
             };
             let peaks = audio.waveform.clone();
-            let appearance = channel
+            let appearance = state
                 .wave_colors
                 .appearance(self.performance.wave_color_mode());
             let preparation = loaded.preparation.clone();
             let cue_point = channel.cue.point as f64 / audio.frames as f64;
-            let active_loop = channel.transport.loop_frames().map(|range| {
+            let active_loop = state.transport.loop_frames().map(|range| {
                 (
                     range.start as f64 / audio.frames as f64,
                     range.end as f64 / audio.frames as f64,
@@ -1787,8 +1759,9 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
+        let state = &channel.deck;
         let target = self.performance.target == side;
-        let loaded = channel.loaded.as_ref();
+        let loaded = state.loaded.as_ref();
         let title = loaded.map_or("No track loaded", |loaded| &loaded.track.title);
         let artist = loaded
             .and_then(|loaded| loaded.track.artist.as_deref())
@@ -1868,13 +1841,13 @@ impl PreviewDeck {
             .when(compact, |panel| panel.gap(px(2.0)).py_1())
             .px_3()
             .when(!compact, |panel| panel.py_2());
-        let panel = self.deck_drop_target(panel, side, channel.transport.is_playing(), cx);
+        let panel = self.deck_drop_target(panel, side, state.transport.is_playing(), cx);
         let Some(loaded) = loaded else {
             return panel
                 .child(title.h(px(36.0)))
                 .when(
                     !self.performance.layout.four()
-                        && channel.load.is_none()
+                        && state.load.is_none()
                         && self.browser.selected.is_some(),
                     |panel| {
                         panel.child(
@@ -1897,37 +1870,31 @@ impl PreviewDeck {
                         )
                     },
                 )
-                .when_some(
-                    channel
-                        .error
-                        .as_deref()
-                        .or(channel.load.is_some().then_some("Loading track…")),
-                    |panel, status| {
-                        panel.child(
-                            div()
-                                .truncate()
-                                .text_xs()
-                                .text_color(rgb(MUTED))
-                                .child(status.to_owned()),
-                        )
-                    },
-                );
+                .when_some(state.status("Loading track…"), |panel, status| {
+                    panel.child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(status.to_owned()),
+                    )
+                });
         };
-        let playing = channel.transport.is_playing();
+        let playing = state.transport.is_playing();
         let following = self.performance.following(side);
         let editing_grid =
             !self.performance.layout.four() && self.editor.grid_tools.live_side == Some(side);
-        let key_locked = channel.transport.key_locked();
-        let reverse = channel.transport.reversing();
+        let key_locked = state.transport.key_locked();
+        let reverse = state.transport.reversing();
         let speed = self.performance.speed(side);
         let tempo = if following {
             speed - 1.0
         } else {
             channel.tempo
         };
-        let can_play = channel.load.is_none() || playing;
+        let can_play = state.load.is_none() || playing;
         let audio = &loaded.audio;
-        let position = audio.duration_at(channel.transport.frame());
+        let position = audio.duration_at(state.transport.frame());
         let bpm = loaded
             .preparation
             .as_ref()
@@ -2076,8 +2043,9 @@ impl PreviewDeck {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
                                     deck.table_focus.focus(window);
                                     deck.performance.target = side;
-                                    let transport =
-                                        &mut deck.performance.channels[side as usize].transport;
+                                    let transport = &mut deck.performance.channels[side as usize]
+                                        .deck
+                                        .transport;
                                     transport.set_key_lock(!transport.key_locked());
                                     cx.notify();
                                 }))
@@ -2108,26 +2076,20 @@ impl PreviewDeck {
                     })
                     .child(self.render_performance_marks(side, loaded, cx)),
             )
-            .when_some(
-                channel
-                    .error
-                    .as_deref()
-                    .or(channel.load.is_some().then_some("Loading new track…")),
-                |panel, status| {
-                    panel.child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(WARNING))
-                            .child(status.to_owned()),
-                    )
-                },
-            )
+            .when_some(state.status("Loading new track…"), |panel, status| {
+                panel.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(WARNING))
+                        .child(status.to_owned()),
+                )
+            })
     }
 
     fn render_motion_controls(&self, side: Side, cx: &mut Context<Self>) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let enabled = channel.load.is_none();
+        let enabled = channel.deck.load.is_none();
         div()
             .flex()
             .items_center()
@@ -2138,7 +2100,7 @@ impl PreviewDeck {
                     .h_6()
                     .px_1()
                     .text_xs()
-                    .when(channel.transport.slip_enabled(), |button| {
+                    .when(channel.deck.transport.slip_enabled(), |button| {
                         button.bg(rgb(SELECTED))
                     })
                     .when(!enabled, |button| button.opacity(0.45).cursor_default())
@@ -2155,7 +2117,8 @@ impl PreviewDeck {
                             deck.finish_wave_for(WaveDeck::Performance(side));
                             deck.table_focus.focus(window);
                             deck.performance.target = side;
-                            let transport = &mut deck.performance.channels[side as usize].transport;
+                            let transport =
+                                &mut deck.performance.channels[side as usize].deck.transport;
                             transport.set_slip(!transport.slip_enabled());
                             cx.notify();
                         }))
@@ -2166,7 +2129,7 @@ impl PreviewDeck {
                     .h_6()
                     .px_1()
                     .text_xs()
-                    .when(channel.transport.reversing(), |button| {
+                    .when(channel.deck.transport.reversing(), |button| {
                         button.bg(rgb(SELECTED))
                     })
                     .when(!enabled, |button| button.opacity(0.45).cursor_default())
@@ -2354,11 +2317,12 @@ mod tests {
         let audio = PreviewAudio::fixture(220);
         assert!(!performance.audio_in_use());
         performance.channels[0]
+            .deck
             .transport
             .toggle(&audio, &mut output)
             .unwrap();
         assert!(performance.audio_in_use());
-        performance.channels[0].transport.park();
+        performance.channels[0].deck.transport.park();
         assert!(!performance.audio_in_use());
     }
 
@@ -2386,8 +2350,9 @@ mod tests {
         let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
         let mut output = super::super::audio::AudioOutput::with_test_mixer(mixer);
         let channel = &mut performance.channels[0];
-        let loaded = channel.loaded.as_ref().unwrap();
+        let loaded = channel.deck.loaded.as_ref().unwrap();
         channel
+            .deck
             .transport
             .toggle(&loaded.audio, &mut output)
             .unwrap();
@@ -2408,10 +2373,10 @@ mod tests {
             None
         ));
         let channel = &mut performance.channels[0];
-        assert!(channel.loaded.as_ref().unwrap().track.id == TrackId::Fixture(a.id));
-        assert!(channel.transport.is_playing());
-        assert_eq!(channel.transport.frame(), 10);
-        channel.transport.park();
+        assert!(channel.deck.loaded.as_ref().unwrap().track.id == TrackId::Fixture(a.id));
+        assert!(channel.deck.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 10);
+        channel.deck.transport.park();
         assert!(channel.allow_load());
         assert!(performance.replace_track(
             Side::A,
@@ -2440,12 +2405,12 @@ mod tests {
         let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
         track.id = id;
         track.source_bpm = Some(118.25);
-        performance.channels[0].loaded = Some(LoadedTrack {
+        performance.channels[0].deck.loaded = Some(LoadedTrack {
             track,
             audio: PreviewAudio::fixture(110),
             preparation: None,
         });
-        performance.channels[1].load = Some(PendingLoad::new(gpui::Task::ready(()), id));
+        performance.channels[1].deck.load = Some(PendingLoad::new(gpui::Task::ready(()), id));
         let saved = TrackPreparation {
             grid: vec![
                 crate::GridAnchor {
@@ -2464,9 +2429,10 @@ mod tests {
             ..TrackPreparation::default()
         };
         performance.refresh_preparation(id, &saved);
-        let loaded = performance.channels[0].loaded.as_ref().unwrap();
+        let loaded = performance.channels[0].deck.loaded.as_ref().unwrap();
         assert_eq!(loaded.track.bpm, Some(120.0));
         let pending = performance.channels[1]
+            .deck
             .load
             .take()
             .unwrap()
@@ -2478,7 +2444,7 @@ mod tests {
             .unwrap();
         assert_eq!(loaded.preparation, pending.preparation);
         performance.refresh_preparation(id, &TrackPreparation::default());
-        let loaded = performance.channels[0].loaded.as_ref().unwrap();
+        let loaded = performance.channels[0].deck.loaded.as_ref().unwrap();
         assert_eq!(loaded.track.bpm, Some(118.25));
     }
 
@@ -2560,8 +2526,9 @@ mod tests {
         ));
         let channel = &mut performance.channels[0];
         channel
+            .deck
             .transport
-            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         expected(rendered(1), 0.02);
 
@@ -2569,7 +2536,7 @@ mod tests {
         let [left, right] = rendered(300);
         assert!(left > 0.03 && left < 0.06 && (left + right).abs() < 1e-6);
         expected(rendered(400), 0.06294627);
-        assert_eq!(performance.channels[0].transport.frame(), 701);
+        assert_eq!(performance.channels[0].deck.transport.frame(), 701);
         performance.set_auto_gain(false);
         expected(rendered(700), 0.02);
 
@@ -2584,8 +2551,9 @@ mod tests {
         ));
         let channel = &mut performance.channels[1];
         channel
+            .deck
             .transport
-            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         expected(rendered(1), 0.12589254);
         performance.set_auto_gain(false);

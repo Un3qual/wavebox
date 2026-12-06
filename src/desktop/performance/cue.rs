@@ -29,20 +29,30 @@ impl Cue {
 
 impl Channel {
     fn press_cue(&mut self, input: CueInput, output: &mut AudioOutput) -> Result<(), String> {
-        let Some(loaded) = self.loaded.as_ref().filter(|_| self.load.is_none()) else {
+        let Some(loaded) = self
+            .deck
+            .loaded
+            .as_ref()
+            .filter(|_| self.deck.load.is_none())
+        else {
             return Ok(());
         };
         if self.cue.held.is_some() {
             return Ok(());
         }
         let audio = &loaded.audio;
-        if self.transport.is_playing() {
-            self.transport.park_at_cue(self.cue.point);
-        } else if self.transport.frame() != self.cue.point {
-            self.cue.point = self.transport.frame().min(audio.frames.saturating_sub(1));
-            self.transport.park_at_cue(self.cue.point);
+        if self.deck.transport.is_playing() {
+            self.deck.transport.park_at_cue(self.cue.point);
+        } else if self.deck.transport.frame() != self.cue.point {
+            self.cue.point = self
+                .deck
+                .transport
+                .frame()
+                .min(audio.frames.saturating_sub(1));
+            self.deck.transport.park_at_cue(self.cue.point);
         } else {
-            self.transport
+            self.deck
+                .transport
                 .launch(self.cue.point, audio, output)
                 .map_err(|error| format!("Could not preview cue: {error}"))?;
             self.cue.held = Some(input);
@@ -59,7 +69,7 @@ impl Channel {
 
     pub(super) fn cancel_cue_preview(&mut self) -> bool {
         if self.cue.held.take().is_some() {
-            self.transport.park_at_cue(self.cue.point);
+            self.deck.transport.park_at_cue(self.cue.point);
             true
         } else {
             false
@@ -67,7 +77,7 @@ impl Channel {
     }
 
     pub(super) fn continue_cue_playback(&mut self) -> bool {
-        self.cue.held.take().is_some() && self.transport.is_playing()
+        self.cue.held.take().is_some() && self.deck.transport.is_playing()
     }
 }
 
@@ -77,11 +87,10 @@ impl Performance {
         let channel = &self.channels[side as usize];
         self.active
             && self.layout.enables(side)
-            && channel.loaded.is_some()
-            && channel.load.is_none()
+            && channel.deck.ready_track().is_some()
             && (channel.cue.held.is_some()
-                || (!channel.transport.is_playing()
-                    && channel.transport.frame() == channel.cue.point))
+                || (!channel.deck.transport.is_playing()
+                    && channel.deck.transport.frame() == channel.cue.point))
     }
 
     pub(in crate::desktop) fn release_pointer_cues(&mut self) -> bool {
@@ -112,7 +121,7 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         self.performance.release_sync(side);
         let channel = &mut self.performance.channels[side as usize];
-        channel.error = channel.press_cue(input, &mut self.output).err();
+        channel.deck.error = channel.press_cue(input, &mut self.output).err();
         self.performance.release_stopped_master();
         cx.notify();
     }
@@ -182,35 +191,36 @@ mod tests {
         let (mixer, mut samples) = mixer(nz!(1), audio.sample_rate);
         let mut output = AudioOutput::with_test_mixer(mixer);
         let mut channel = Channel::new(Side::A);
-        channel.loaded = Some(LoadedTrack {
+        channel.deck.loaded = Some(LoadedTrack {
             track: TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]),
             audio,
             preparation: None,
         });
-        let audio = &channel.loaded.as_ref().unwrap().audio;
+        let audio = &channel.deck.loaded.as_ref().unwrap().audio;
         channel
+            .deck
             .transport
             .seek_frame(500, audio, &mut output)
             .unwrap();
 
         channel.press_cue(CueInput::Pointer, &mut output).unwrap();
-        assert!(!channel.transport.is_playing());
+        assert!(!channel.deck.transport.is_playing());
         assert_eq!(channel.cue.point, 500);
         channel.press_cue(CueInput::Midi, &mut output).unwrap();
         samples.by_ref().take(256).for_each(drop);
-        assert!(channel.transport.frame() > 500);
+        assert!(channel.deck.transport.frame() > 500);
         assert!(!channel.release_cue(CueInput::Pointer));
-        assert!(channel.transport.is_playing());
+        assert!(channel.deck.transport.is_playing());
         assert!(channel.release_cue(CueInput::Midi));
-        assert_eq!(channel.transport.frame(), 500);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 500);
+        assert!(!channel.deck.transport.is_playing());
 
         channel.press_cue(CueInput::Pointer, &mut output).unwrap();
         assert!(channel.continue_cue_playback());
         assert!(!channel.release_cue(CueInput::Pointer));
-        assert!(channel.transport.is_playing());
+        assert!(channel.deck.transport.is_playing());
         channel.press_cue(CueInput::Pointer, &mut output).unwrap();
-        assert_eq!(channel.transport.frame(), 500);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 500);
+        assert!(!channel.deck.transport.is_playing());
     }
 }

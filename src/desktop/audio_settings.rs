@@ -53,7 +53,7 @@ impl PreviewDeck {
     fn audio_settings_lock(&self) -> Option<&'static str> {
         if self.recording.in_use() {
             Some("Finish recording before applying audio settings.")
-        } else if self.transport.is_playing()
+        } else if self.preview.transport.is_playing()
             || self.wave_pointer.is_some()
             || self.performance.audio_in_use()
         {

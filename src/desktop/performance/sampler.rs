@@ -644,7 +644,7 @@ impl Performance {
             && self
                 .channels
                 .iter()
-                .any(|channel| channel.transport.is_playing()))
+                .any(|channel| channel.deck.transport.is_playing()))
         .then(|| self.sampler_clock().bpm)
     }
 
@@ -655,16 +655,16 @@ impl Performance {
                 [self.target]
                     .into_iter()
                     .chain(Side::ALL)
-                    .find(|&side| self.channels[side as usize].transport.is_playing())
+                    .find(|&side| self.channels[side as usize].deck.transport.is_playing())
             })
             .unwrap_or(self.target);
         let channel = &self.channels[side as usize];
-        let Some(loaded) = &channel.loaded else {
+        let Some(loaded) = &channel.deck.loaded else {
             return SampleClock::default();
         };
         let time_us = loaded
             .audio
-            .duration_at(channel.transport.frame())
+            .duration_at(channel.deck.transport.frame())
             .as_secs_f64()
             * 1_000_000.0;
         let grid = super::beats::grid(loaded);
@@ -677,8 +677,8 @@ impl Performance {
         {
             clock.bpm = bpm;
         }
-        if channel.transport.is_playing()
-            && !channel.transport.reversing()
+        if channel.deck.transport.is_playing()
+            && !channel.deck.transport.reversing()
             && let Some(next) = BeatGrid(grid).next(time_us)
         {
             clock.delay =
@@ -695,8 +695,8 @@ impl Performance {
         let channel = &self.channels[side as usize];
         if !self.active
             || !self.layout.enables(side)
-            || channel.load.is_some()
-            || channel.transport.is_playing()
+            || channel.deck.load.is_some()
+            || channel.deck.transport.is_playing()
         {
             return None;
         }
@@ -716,10 +716,12 @@ impl Performance {
         self.sampler.scratch_origins.retain(|(id, _)| {
             self.channels.iter().any(|channel| {
                 channel
+                    .deck
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == *id)
                     || channel
+                        .deck
                         .load
                         .as_ref()
                         .is_some_and(|pending| pending.id == *id)
@@ -745,23 +747,25 @@ impl Performance {
         std::array::from_fn(|side| {
             let channel = &mut self.channels[side];
             let loaded = channel
+                .deck
                 .loaded
                 .as_ref()
                 .is_some_and(|loaded| stale.contains(&loaded.track.id));
             let loading = channel
+                .deck
                 .load
                 .as_ref()
                 .is_some_and(|pending| stale.contains(&pending.id));
             if loading {
-                channel.load = None;
+                channel.deck.load = None;
             }
             if loaded {
-                channel.transport.reset();
-                channel.loaded = None;
+                channel.deck.transport.reset();
+                channel.deck.loaded = None;
                 channel.slice_hold = None;
             }
             if loaded || loading {
-                channel.error =
+                channel.deck.error =
                     Some("Active Censor changed. Load the sample from its pad again.".into());
             }
             loaded
@@ -840,7 +844,7 @@ impl PreviewDeck {
             cx,
             id,
             move || scratch_audio(clip, origin.region, &origin.censor_regions),
-            move |deck| Some(&mut deck.performance.channels[side as usize].load),
+            move |deck| Some(&mut deck.performance.channels[side as usize].deck.load),
             move |deck, _, audio, cx| {
                 if deck.performance.active && deck.performance.layout.enables(side) {
                     match audio {
@@ -856,7 +860,7 @@ impl PreviewDeck {
                             );
                         }
                         Err(error) => {
-                            deck.performance.channels[side as usize].error =
+                            deck.performance.channels[side as usize].deck.error =
                                 Some(format!("Could not prepare sample for Scratch: {error}"))
                         }
                     }
@@ -864,8 +868,8 @@ impl PreviewDeck {
             },
         );
         let channel = &mut self.performance.channels[side as usize];
-        channel.error = None;
-        channel.load = Some(pending);
+        channel.deck.error = None;
+        channel.deck.load = Some(pending);
         cx.notify();
     }
 
@@ -1092,12 +1096,12 @@ impl PreviewDeck {
 
     fn sampler_loop_selection(&self) -> Option<PadAssignment> {
         let channel = &self.performance.channels[self.performance.target as usize];
-        let loaded = channel.loaded.as_ref().filter(|_| channel.load.is_none())?;
+        let loaded = channel.deck.ready_track()?;
         let (TrackId::Catalog(track_id), Media::Local(_)) = (loaded.track.id, &loaded.track.media)
         else {
             return None;
         };
-        let range = channel.transport.loop_frames()?;
+        let range = channel.deck.transport.loop_frames()?;
         let time_at = |frame| i64::try_from(loaded.audio.duration_at(frame).as_micros()).ok();
         Some(PadAssignment {
             track_id,
@@ -1803,7 +1807,7 @@ mod tests {
             None
         ));
         performance.remember_scratch_source(pending_id, origin);
-        performance.channels[1].load = Some(PendingLoad::new(Task::ready(()), pending_id));
+        performance.channels[1].deck.load = Some(PendingLoad::new(Task::ready(()), pending_id));
         performance.sampler.invalidate_censor(7, Some(&[]));
         assert!(performance.sampler.pads[0].playing());
         let current = [CensorRegion {
@@ -1821,8 +1825,8 @@ mod tests {
             performance.discard_stale_scratch(7, Some(&current)),
             [true, false, false, false]
         );
-        assert!(performance.channels[0].loaded.is_none());
-        assert!(performance.channels[1].load.is_none());
+        assert!(performance.channels[0].deck.loaded.is_none());
+        assert!(performance.channels[1].deck.load.is_none());
         performance.sampler.censor_edit = false;
         assert!(performance.sampler.begin_bank_load(0).is_some());
     }
@@ -1884,9 +1888,9 @@ mod tests {
         assert!(performance.replace_track(side, track, audio, None));
 
         assert!(performance.sampler.begin_bank_load(1).is_some());
-        assert!(performance.channels[0].loaded.is_none());
+        assert!(performance.channels[0].deck.loaded.is_none());
         let channel = &mut performance.channels[side as usize];
-        let loaded = channel.loaded.as_ref().unwrap();
+        let loaded = channel.deck.loaded.as_ref().unwrap();
         assert_eq!(loaded.audio.frames, 4_000);
         assert_eq!(
             loaded.audio.duration_at(loaded.audio.frames).as_millis(),
@@ -1895,12 +1899,13 @@ mod tests {
         assert!(matches!(loaded.track.id, TrackId::Sample(1)));
         assert!(loaded.preparation.is_none());
         assert!(channel.vinyl);
-        assert_eq!(channel.transport.frame(), 0);
-        assert!(!channel.transport.is_playing());
+        assert_eq!(channel.deck.transport.frame(), 0);
+        assert!(!channel.deck.transport.is_playing());
 
         let (mut output, mut master) =
             AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
         channel
+            .deck
             .transport
             .toggle(&loaded.audio, &mut output)
             .unwrap();
@@ -1909,16 +1914,17 @@ mod tests {
 
         master.by_ref().take(3_998).for_each(drop);
         channel
+            .deck
             .transport
             .begin_wave(&loaded.audio, &mut output, WaveMotion::Scratch, 2_000)
             .unwrap();
-        channel.transport.move_wave(WaveMotion::Scratch, 800);
+        channel.deck.transport.move_wave(WaveMotion::Scratch, 800);
         let motion: Vec<_> = master.by_ref().take(420).collect();
         assert!(motion[100] > motion[300] && motion[300] > 0.0);
-        channel.transport.finish_wave();
-        assert!(channel.transport.is_playing());
+        channel.deck.transport.finish_wave();
+        assert!(channel.deck.transport.is_playing());
 
-        channel.transport.park();
+        channel.deck.transport.park();
         let (mut output, routed) = AudioOutput::with_test_external(
             crate::desktop::audio::OutputRoute::ExternalTwo,
             rodio::nz!(6),
@@ -1926,6 +1932,7 @@ mod tests {
         )
         .unwrap();
         channel
+            .deck
             .transport
             .launch(0, &loaded.audio, &mut output)
             .unwrap();
@@ -1967,9 +1974,10 @@ mod tests {
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         performance.sampler.pads[0].busy = false;
         assert!(performance.scratch_clip(Side::A, 0).is_some());
-        performance.channels[0].load = Some(PendingLoad::new(Task::ready(()), TrackId::Fixture(7)));
+        performance.channels[0].deck.load =
+            Some(PendingLoad::new(Task::ready(()), TrackId::Fixture(7)));
         assert!(performance.scratch_clip(Side::A, 0).is_none());
-        performance.channels[0].load = None;
+        performance.channels[0].deck.load = None;
 
         let track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
         let id = track.id;
@@ -1983,13 +1991,14 @@ mod tests {
             AudioOutput::with_test_recording(rodio::nz!(2), rodio::nz!(8_000));
         let channel = &mut performance.channels[0];
         channel
+            .deck
             .transport
-            .toggle(&channel.loaded.as_ref().unwrap().audio, &mut output)
+            .toggle(&channel.deck.loaded.as_ref().unwrap().audio, &mut output)
             .unwrap();
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         let channel = &performance.channels[0];
-        assert!(channel.transport.is_playing());
-        assert!(channel.loaded.as_ref().unwrap().track.id == id);
+        assert!(channel.deck.transport.is_playing());
+        assert!(channel.deck.loaded.as_ref().unwrap().track.id == id);
     }
 
     #[test]

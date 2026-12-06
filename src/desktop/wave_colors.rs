@@ -13,9 +13,8 @@ use gpui::{
 };
 
 use super::{
-    LINE, LoadedTrack, PreviewDeck, SELECTED, WELL, WaveRange, Waveform, audio::Transport,
-    header_button, preparation::paint_marks, style::ControlHint, wave_pointer::WaveDeck,
-    waveform::WaveArea,
+    LINE, PreviewDeck, SELECTED, WELL, WaveRange, Waveform, header_button,
+    preparation::paint_marks, style::ControlHint, wave_pointer::WaveDeck, waveform::WaveArea,
 };
 
 const BLUE: u32 = 0x579ff5;
@@ -212,14 +211,7 @@ impl SpectralWave {
 }
 
 impl PreviewDeck {
-    pub(super) fn full_track_waveform(
-        &self,
-        deck: WaveDeck,
-        loaded: Option<&LoadedTrack>,
-        transport: &Transport,
-        colors: &WaveColors,
-        cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    pub(super) fn full_track_waveform(&self, deck: WaveDeck, cx: &Context<Self>) -> Stateful<Div> {
         let id = match deck {
             WaveDeck::Preview => 0,
             WaveDeck::Performance(side) => side as usize + 1,
@@ -232,20 +224,27 @@ impl PreviewDeck {
             .rounded_sm()
             .overflow_hidden()
             .bg(rgb(WELL));
-        let Some(loaded) = loaded.filter(|loaded| loaded.audio.frames > 0) else {
+        let state = self.deck_state(deck);
+        let Some(loaded) = state
+            .loaded
+            .as_ref()
+            .filter(|loaded| loaded.audio.frames > 0)
+        else {
             return bar;
         };
         let waveform = loaded.audio.waveform.clone();
         let duration = loaded.audio.duration_at(loaded.audio.frames).as_micros();
-        let position = transport.frame() as f64 / loaded.audio.frames as f64;
+        let position = state.transport.frame() as f64 / loaded.audio.frames as f64;
         let preparation = loaded.preparation.clone();
-        let active_loop = transport.loop_frames().map(|frames| {
+        let active_loop = state.transport.loop_frames().map(|frames| {
             (
                 frames.start as f64 / loaded.audio.frames as f64,
                 frames.end as f64 / loaded.audio.frames as f64,
             )
         });
-        let appearance = colors.appearance(self.performance.wave_color_mode());
+        let appearance = state
+            .wave_colors
+            .appearance(self.performance.wave_color_mode());
         let hit_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let paint_bounds = hit_bounds.clone();
         bar.cursor_pointer()
@@ -287,24 +286,14 @@ impl PreviewDeck {
             )
     }
 
-    pub(super) fn prepare_wave_colors(&mut self, cx: &mut Context<Self>) {
-        self.prepare_wave_colors_for(WaveDeck::Preview, cx);
-    }
-
     pub(super) fn prepare_wave_colors_for(&mut self, deck: WaveDeck, cx: &mut Context<Self>) {
         if !self.performance.wave_color_mode().spectral() {
             return;
         }
-        let source = match deck {
-            WaveDeck::Preview => self
-                .loaded
-                .as_ref()
-                .map(|loaded| (&mut self.wave_colors, &loaded.audio)),
-            WaveDeck::Performance(side) => self.performance.wave_color_source(side),
-        };
-        let Some((colors, audio)) = source else {
-            return;
-        };
+        let state = self.deck_state_mut(deck);
+        let Some(loaded) = &state.loaded else { return };
+        let audio = &loaded.audio;
+        let colors = &mut state.wave_colors;
         if colors.spectrum.is_some() || colors.pending.is_some() {
             return;
         }
@@ -318,15 +307,11 @@ impl PreviewDeck {
                 .spawn(async move { SpectralWave::analyze(&samples, channels, rate, &work) })
                 .await;
             let _ = view.update(cx, |view, cx| {
-                let colors = match deck {
-                    WaveDeck::Preview => &mut view.wave_colors,
-                    WaveDeck::Performance(side) => {
-                        let Some((colors, _)) = view.performance.wave_color_source(side) else {
-                            return;
-                        };
-                        colors
-                    }
-                };
+                let state = view.deck_state_mut(deck);
+                if state.loaded.is_none() {
+                    return;
+                }
+                let colors = &mut state.wave_colors;
                 if colors
                     .pending
                     .as_ref()
@@ -362,7 +347,7 @@ impl PreviewDeck {
                             return;
                         }
                         deck.set_wave_color_mode(mode);
-                        deck.prepare_wave_colors(cx);
+                        deck.prepare_wave_colors_for(WaveDeck::Preview, cx);
                         for side in crate::desktop::performance::Side::ALL {
                             deck.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
                         }

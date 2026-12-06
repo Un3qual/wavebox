@@ -248,6 +248,7 @@ impl PreviewDeck {
         if self.performance.active {
             self.audition_on_headphones(track.id, &track.media, None, cx);
         } else if self
+            .preview
             .loaded
             .as_ref()
             .is_some_and(|loaded| loaded.track.id == track.id)

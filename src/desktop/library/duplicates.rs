@@ -69,7 +69,7 @@ impl PreviewDeck {
     }
 
     fn merge_reviewed_duplicates(&mut self, cx: &mut Context<Self>) {
-        if self.library.busy || self.editor.saving || self.load.is_some() {
+        if self.library.busy || self.editor.saving || self.preview.load.is_some() {
             return;
         }
         let Some(review) = &self.library.duplicates else {
@@ -95,31 +95,26 @@ impl PreviewDeck {
             .collect::<Vec<_>>();
         let catalog = self.library.path.clone();
         let source = self.library.source;
-        self.library.busy = true;
-        self.library.message = Some("Rechecking audio and merging catalog tracks…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let report = merge_catalog_duplicates(&catalog, &group, keep)?;
-                    let rows = (source != TrackSource::Fixture)
-                        .then(|| source.read_rows(&catalog))
-                        .transpose();
-                    let current = catalog_metadata_rows(&catalog, &[keep]).and_then(|tracks| {
-                        let row = tracks
-                            .into_iter()
-                            .next()
-                            .ok_or("The kept track is missing")?;
-                        Ok((
-                            TrackRow::from(row),
-                            catalog_track_preparation(&catalog, keep)?,
-                        ))
-                    });
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((report, rows, current))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_work(
+            "Rechecking audio and merging catalog tracks…",
+            move || {
+                let report = merge_catalog_duplicates(&catalog, &group, keep)?;
+                let rows = (source != TrackSource::Fixture)
+                    .then(|| source.read_rows(&catalog))
+                    .transpose();
+                let current = catalog_metadata_rows(&catalog, &[keep]).and_then(|tracks| {
+                    let row = tracks
+                        .into_iter()
+                        .next()
+                        .ok_or("The kept track is missing")?;
+                    Ok((
+                        TrackRow::from(row),
+                        catalog_track_preparation(&catalog, keep)?,
+                    ))
+                });
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((report, rows, current))
+            },
+            move |deck, result, cx| {
                 deck.library.message = None;
                 match result {
                     Ok((report, rows, current)) => {
@@ -155,6 +150,7 @@ impl PreviewDeck {
                             }
                         }
                         if let Some(loaded) = deck
+                            .preview
                             .loaded
                             .as_mut()
                             .filter(|loaded| ids.contains(&loaded.track.id))
@@ -180,11 +176,9 @@ impl PreviewDeck {
                         }
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn duplicate_review_panel(
@@ -251,7 +245,7 @@ impl PreviewDeck {
             && review.error.is_none()
             && !busy
             && !self.editor.saving
-            && self.load.is_none();
+            && self.preview.load.is_none();
         let message = review.error.as_deref().or(group.conflict());
         let group_bar = div()
             .flex()

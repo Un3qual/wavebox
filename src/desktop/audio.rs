@@ -1847,15 +1847,6 @@ impl Transport {
         self.play(audio, output)
     }
 
-    pub fn seek(
-        &mut self,
-        fraction: f32,
-        audio: &PreviewAudio,
-        output: &mut AudioOutput,
-    ) -> AudioResult<()> {
-        self.seek_frame(frame_at(fraction, audio.frames), audio, output)
-    }
-
     pub fn seek_frame(
         &mut self,
         frame: usize,

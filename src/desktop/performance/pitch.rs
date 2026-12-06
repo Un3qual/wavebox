@@ -13,9 +13,9 @@ use super::{Performance, Side};
 impl Performance {
     pub(super) fn sounding_key(&self, side: Side) -> Option<MusicalKey> {
         let channel = &self.channels[side as usize];
-        let key = channel.loaded.as_ref()?.track.key?;
-        let shift = channel.transport.key_shift().unwrap_or_else(|| {
-            if channel.transport.key_locked() || self.speed(side) == 0.0 {
+        let key = channel.deck.loaded.as_ref()?.track.key?;
+        let shift = channel.deck.transport.key_shift().unwrap_or_else(|| {
+            if channel.deck.transport.key_locked() || self.speed(side) == 0.0 {
                 0
             } else {
                 (12.0 * self.speed(side).log2()).round() as i8
@@ -26,8 +26,8 @@ impl Performance {
 
     pub(super) fn set_key_shift(&mut self, side: Side, shift: Option<i8>) {
         let channel = &mut self.channels[side as usize];
-        if channel.loaded.is_some() && channel.load.is_none() {
-            channel.transport.set_key_shift(shift);
+        if channel.deck.ready_track().is_some() {
+            channel.deck.transport.set_key_shift(shift);
             self.target = side;
         }
     }
@@ -35,15 +35,15 @@ impl Performance {
     fn key_sync_shift(&self, side: Side) -> Option<i8> {
         let channel = &self.channels[side as usize];
         let partner = &self.channels[side.other() as usize];
-        if channel.load.is_some() || partner.load.is_some() {
+        if channel.deck.load.is_some() || partner.deck.load.is_some() {
             return None;
         }
-        let own_key = channel.loaded.as_ref()?.track.key?;
+        let own_key = channel.deck.loaded.as_ref()?.track.key?;
         let partner_key = self.sounding_key(side.other())?;
         let shift = own_key.shift_to_match(partner_key);
         // The two tritone shifts reach the same key. Keep the nearer octave.
         Some(
-            if shift == -MAX_KEY_SHIFT && channel.transport.key_shift().unwrap_or(0) > 0 {
+            if shift == -MAX_KEY_SHIFT && channel.deck.transport.key_shift().unwrap_or(0) > 0 {
                 MAX_KEY_SHIFT
             } else {
                 shift
@@ -65,9 +65,9 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let channel = &self.performance.channels[side as usize];
-        let active = channel.transport.key_shift();
+        let active = channel.deck.transport.key_shift();
         let shift = active.unwrap_or(0);
-        let enabled = channel.load.is_none();
+        let enabled = channel.deck.load.is_none();
         let can_sync = self.performance.key_sync_shift(side).is_some();
         let key_button = |id, glyph, label, enabled: bool, change: fn(i8) -> i8| {
             icon_button(id, glyph, label)
@@ -77,6 +77,7 @@ impl PreviewDeck {
                 .when(enabled, |button| {
                     button.on_click(cx.listener(move |deck, _, window, cx| {
                         let shift = deck.performance.channels[side as usize]
+                            .deck
                             .transport
                             .key_shift()
                             .unwrap_or(0);
@@ -173,7 +174,7 @@ mod tests {
 
         performance.set_key_shift(Side::A, Some(-1));
         performance.sync_key(Side::A);
-        assert_eq!(performance.channels[0].transport.key_shift(), Some(-1));
+        assert_eq!(performance.channels[0].deck.transport.key_shift(), Some(-1));
 
         performance.apply_track_update(&crate::desktop::track_update::TrackUpdate::Key(
             b.id,
@@ -181,7 +182,7 @@ mod tests {
         ));
         performance.set_key_shift(Side::B, Some(2));
         performance.sync_key(Side::A);
-        assert_eq!(performance.channels[0].transport.key_shift(), Some(2));
+        assert_eq!(performance.channels[0].deck.transport.key_shift(), Some(2));
         assert_eq!(performance.harmonic_reference().unwrap().to_string(), "10A");
         assert_eq!(
             performance.sounding_key(Side::B).unwrap().to_string(),
@@ -191,14 +192,14 @@ mod tests {
         performance.set_key_shift(Side::B, None);
         performance.channels[1].tempo = 0.08;
         performance.sync_key(Side::A);
-        assert_eq!(performance.channels[0].transport.key_shift(), Some(1));
+        assert_eq!(performance.channels[0].deck.transport.key_shift(), Some(1));
 
         performance.set_key_shift(Side::B, Some(0));
         performance.sync_key(Side::A);
-        assert_eq!(performance.channels[0].transport.key_shift(), Some(0));
-        assert!(!performance.channels[0].transport.key_locked());
+        assert_eq!(performance.channels[0].deck.transport.key_shift(), Some(0));
+        assert!(!performance.channels[0].deck.transport.key_locked());
 
         assert!(performance.replace_track(Side::A, b, PreviewAudio::fixture(110), None));
-        assert_eq!(performance.channels[0].transport.key_shift(), None);
+        assert_eq!(performance.channels[0].deck.transport.key_shift(), None);
     }
 }

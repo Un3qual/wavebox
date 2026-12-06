@@ -215,8 +215,11 @@ impl PreviewDeck {
                     Ok(Some(cover)) => {
                         deck.metadata.artwork.cover = Some(Arc::new(OnceLock::from(cover.clone())));
                         let id = TrackId::Catalog(id);
-                        if let Some(loaded) =
-                            deck.loaded.as_mut().filter(|loaded| loaded.track.id == id)
+                        if let Some(loaded) = deck
+                            .preview
+                            .loaded
+                            .as_mut()
+                            .filter(|loaded| loaded.track.id == id)
                         {
                             loaded.track.show_artwork(cover.clone());
                         }

@@ -68,19 +68,19 @@ impl Performance {
 
     pub(super) fn hot_cue_countdown(&self, side: Side) -> Option<String> {
         let channel = &self.channels[side as usize];
-        if channel.transport.loop_frames().is_some() {
+        if channel.deck.transport.loop_frames().is_some() {
             return None;
         }
-        let loaded = channel.loaded.as_ref()?;
+        let loaded = channel.deck.loaded.as_ref()?;
         let preparation = loaded.preparation.as_ref()?;
         cue_countdown(
             &preparation.marks,
             &preparation.grid,
             loaded
                 .audio
-                .duration_at(channel.transport.frame())
+                .duration_at(channel.deck.transport.frame())
                 .as_micros() as i64,
-            channel.transport.reversing(),
+            channel.deck.transport.reversing(),
             self.speed(side),
         )
     }

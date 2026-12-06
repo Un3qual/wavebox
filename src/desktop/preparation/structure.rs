@@ -270,7 +270,8 @@ impl PreviewDeck {
         if self.editor.structure.ready || self.editor.structure.busy {
             return;
         }
-        let Some(TrackId::Catalog(id)) = self.loaded.as_ref().map(|loaded| loaded.track.id) else {
+        let Some(TrackId::Catalog(id)) = self.preview.loaded.as_ref().map(|loaded| loaded.track.id)
+        else {
             return;
         };
         self.editor.structure.busy = true;
@@ -302,10 +303,11 @@ impl PreviewDeck {
     }
 
     fn import_structure(&mut self, cx: &mut Context<Self>) {
-        if !self.editor.structure.ready || self.editor.structure.busy || self.load.is_some() {
+        if !self.editor.structure.ready || self.editor.structure.busy || self.preview.load.is_some()
+        {
             return;
         }
-        let Some(loaded) = self.loaded.as_ref() else {
+        let Some(loaded) = self.preview.loaded.as_ref() else {
             return;
         };
         let TrackId::Catalog(id) = loaded.track.id else {
@@ -329,7 +331,7 @@ impl PreviewDeck {
                 };
                 let active = view
                     .update(cx, |deck, _| {
-                        generation == deck.editor.generation && deck.load.is_none()
+                        generation == deck.editor.generation && deck.preview.load.is_none()
                     })
                     .unwrap_or(false);
                 if !active {
@@ -368,10 +370,10 @@ impl PreviewDeck {
     }
 
     fn find_audio_changes(&mut self, cx: &mut Context<Self>) {
-        if self.editor.structure.analyzing || self.load.is_some() {
+        if self.editor.structure.analyzing || self.preview.load.is_some() {
             return;
         }
-        let Some(loaded) = self.loaded.as_ref() else {
+        let Some(loaded) = self.preview.loaded.as_ref() else {
             return;
         };
         let Some(prep) = loaded
@@ -445,13 +447,14 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let panel = div().flex().flex_col().gap_1();
-        let Some(loaded) = self.loaded.as_ref() else {
+        let Some(loaded) = self.preview.loaded.as_ref() else {
             return panel;
         };
         let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros() as i64;
-        let played = self.transport.frame() as f64 / loaded.audio.frames as f64;
+        let played = self.preview.transport.frame() as f64 / loaded.audio.frames as f64;
         let waveform = loaded.audio.waveform.clone();
         let appearance = self
+            .preview
             .wave_colors
             .appearance(self.performance.wave_color_mode());
         let editor = &self.editor.structure;
@@ -469,9 +472,9 @@ impl PreviewDeck {
         } else {
             "Replace labels…"
         };
-        let can_import = editor.ready && !editor.busy && self.load.is_none();
-        let can_save = !self.editor.saving && self.load.is_none();
-        let can_analyze = !prep.grid.is_empty() && !editor.analyzing && self.load.is_none();
+        let can_import = editor.ready && !editor.busy && self.preview.load.is_none();
+        let can_save = !self.editor.saving && self.preview.load.is_none();
+        let can_analyze = !prep.grid.is_empty() && !editor.analyzing && self.preview.load.is_none();
         let header = div()
             .flex()
             .items_center()
@@ -627,10 +630,10 @@ impl PreviewDeck {
                                             header_button(("structure-preview", index), "Preview")
                                                 .h_6()
                                                 .on_click(cx.listener(move |deck, _, _, cx| {
-                                                    if deck.load.is_none() {
+                                                    if deck.preview.load.is_none() {
                                                         deck.jump_to(start, cx);
-                                                        if deck.error.is_none()
-                                                            && !deck.transport.is_playing()
+                                                        if deck.preview.error.is_none()
+                                                            && !deck.preview.transport.is_playing()
                                                         {
                                                             deck.toggle(cx);
                                                         }

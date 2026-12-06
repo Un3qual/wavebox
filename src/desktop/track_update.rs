@@ -227,14 +227,20 @@ impl LoadedTrack {
     }
 }
 
+impl super::DeckState {
+    pub(super) fn apply_update(&mut self, update: &TrackUpdate<'_>) -> bool {
+        if let Some(pending) = &mut self.load {
+            pending.apply_update(update);
+        }
+        self.loaded
+            .as_mut()
+            .is_some_and(|loaded| loaded.apply_update(update, &mut self.transport))
+    }
+}
+
 impl PreviewDeck {
     pub(super) fn publish_track_update(&mut self, update: TrackUpdate<'_>, cx: &mut Context<Self>) {
-        if let Some(loaded) = &mut self.loaded {
-            loaded.apply_update(&update, &mut self.transport);
-        }
-        if let Some(pending) = &mut self.load {
-            pending.apply_update(&update);
-        }
+        self.preview.apply_update(&update);
         self.performance.apply_track_update(&update);
         self.apply_split_track_update(&update, cx);
         if self.browser.apply_track_update(&update) && matches!(update, TrackUpdate::Metadata(_)) {

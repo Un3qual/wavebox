@@ -327,6 +327,58 @@ struct LoadedTrack {
     preparation: Option<Arc<TrackPreparation>>,
 }
 
+#[derive(Default)]
+struct DeckState {
+    loaded: Option<LoadedTrack>,
+    load: Option<PendingLoad>,
+    transport: Transport,
+    wave_colors: WaveColors,
+    error: Option<String>,
+}
+
+impl DeckState {
+    fn ready_track(&self) -> Option<&LoadedTrack> {
+        self.loaded.as_ref().filter(|_| self.load.is_none())
+    }
+
+    fn status(&self, loading: &'static str) -> Option<&str> {
+        self.error
+            .as_deref()
+            .or(self.load.is_some().then_some(loading))
+    }
+
+    fn tick(&mut self) -> bool {
+        self.loaded
+            .as_ref()
+            .is_some_and(|loaded| self.transport.tick(loaded.audio.frames))
+    }
+
+    fn seek(
+        &mut self,
+        output: &mut AudioOutput,
+        frame: impl FnOnce(&Transport, &PreviewAudio) -> usize,
+    ) -> bool {
+        let Some(loaded) = &self.loaded else {
+            return false;
+        };
+        let target = frame(&self.transport, &loaded.audio);
+        self.error = self
+            .transport
+            .seek_frame(target, &loaded.audio, output)
+            .err()
+            .map(|error| format!("Seek failed: {error}"));
+        true
+    }
+
+    fn install(&mut self, mut loaded: LoadedTrack) {
+        self.transport.reset();
+        self.wave_colors.reset_track();
+        loaded.install_preparation(&mut self.transport);
+        self.loaded = Some(loaded);
+        self.error = None;
+    }
+}
+
 struct FilterFields {
     min_bpm: Entity<TextField>,
     max_bpm: Entity<TextField>,
@@ -558,12 +610,9 @@ struct PreviewDeck {
     harmonic_enabled: bool,
     filters: TrackFilters,
     metadata: metadata::MetadataEditor,
-    loaded: Option<LoadedTrack>,
-    load: Option<PendingLoad>,
-    transport: Transport,
+    preview: DeckState,
     wave_pointer: Option<WavePointer>,
     preview_wave: WaveRange,
-    wave_colors: WaveColors,
     output: AudioOutput,
     audio_settings: audio_settings::AudioSettings,
     performance: Performance,
@@ -577,7 +626,6 @@ struct PreviewDeck {
     search: Entity<TextField>,
     editor: Editor,
     scroll: UniformListScrollHandle,
-    error: Option<String>,
 }
 
 const TRACK_NUMBER_WIDTH: f32 = 36.0;
@@ -625,12 +673,9 @@ impl PreviewDeck {
             harmonic_enabled: false,
             filters: TrackFilters::new(cx),
             metadata: metadata::MetadataEditor::new(cx),
-            loaded: None,
-            load: None,
-            transport: Transport::default(),
+            preview: DeckState::default(),
             wave_pointer: None,
             preview_wave: WaveRange::default(),
-            wave_colors: WaveColors::default(),
             output,
             audio_settings,
             performance,
@@ -642,7 +687,6 @@ impl PreviewDeck {
             search,
             editor: Editor::new(cx),
             scroll: UniformListScrollHandle::new(),
-            error: None,
         };
         if deck.library.path.exists() {
             deck.restore_library_pins();
@@ -709,9 +753,7 @@ impl PreviewDeck {
                 );
                 changed || self.played.len() != before
             } else {
-                self.loaded
-                    .as_ref()
-                    .is_some_and(|loaded| self.transport.tick(loaded.audio.frames))
+                self.preview.tick()
             };
         };
         self.wave_pointer = None;
@@ -719,9 +761,9 @@ impl PreviewDeck {
             self.stop_library_audition();
             self.stop_recording();
             self.performance.output_failed(&error);
-        } else if self.loaded.is_some() {
-            self.transport.park();
-            self.error = Some(format!("Audio output unavailable: {error}"));
+        } else if self.preview.loaded.is_some() {
+            self.preview.transport.park();
+            self.preview.error = Some(format!("Audio output unavailable: {error}"));
         }
         true
     }
@@ -732,8 +774,9 @@ impl PreviewDeck {
             return;
         }
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
-            self.error = self
+        if let Some(LoadedTrack { audio, .. }) = &self.preview.loaded {
+            self.preview.error = self
+                .preview
                 .transport
                 .toggle(audio, &mut self.output)
                 .err()
@@ -744,12 +787,9 @@ impl PreviewDeck {
 
     fn seek(&mut self, fraction: f32, cx: &mut Context<Self>) {
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(LoadedTrack { audio, .. }) = &self.loaded {
-            self.error = self
-                .transport
-                .seek(fraction, audio, &mut self.output)
-                .err()
-                .map(|error| format!("Seek failed: {error}"));
+        if self.preview.seek(&mut self.output, |_, audio| {
+            audio::frame_at(fraction, audio.frames)
+        }) {
             cx.notify();
         }
     }
@@ -890,10 +930,11 @@ impl PreviewDeck {
 
     fn launch_inline_preview(&mut self, fraction: f32, cx: &mut Context<Self>) {
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(loaded) = &self.loaded {
+        if let Some(loaded) = &self.preview.loaded {
             let frames = loaded.audio.frames;
             let frame = audio::frame_at(fraction, frames).min(frames.saturating_sub(1));
-            self.error = self
+            self.preview.error = self
+                .preview
                 .transport
                 .launch(frame, &loaded.audio, &mut self.output)
                 .err()
@@ -914,6 +955,7 @@ impl PreviewDeck {
         let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
         let preparation = loaded.preparation.clone();
         let appearance = self
+            .preview
             .wave_colors
             .appearance(self.performance.wave_color_mode());
         div()
@@ -953,7 +995,8 @@ impl PreviewDeck {
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let loaded = self.loaded.as_ref();
+        let preview = &self.preview;
+        let loaded = preview.loaded.as_ref();
         let title = loaded.map_or("Preview", |loaded| &loaded.track.title);
         let key = loaded
             .and_then(|loaded| loaded.track.key)
@@ -1011,22 +1054,24 @@ impl PreviewDeck {
             .py_2()
             .gap_1();
         let Some(loaded) = loaded else {
-            let message = self.error.as_deref().unwrap_or(if self.load.is_some() {
-                "Loading track…"
-            } else {
-                "Double-click a track to preview it."
-            });
+            let message = preview
+                .status("Loading track…")
+                .unwrap_or("Double-click a track to preview it.");
             return deck.h(px(92.0)).child(header.h_7()).child(
                 div()
-                    .text_color(rgb(if self.error.is_some() { WARNING } else { MUTED }))
+                    .text_color(rgb(if preview.error.is_some() {
+                        WARNING
+                    } else {
+                        MUTED
+                    }))
                     .text_sm()
                     .truncate()
                     .child(message.to_owned()),
             );
         };
         let audio = &loaded.audio;
-        let frame = self.transport.frame();
-        let playing = self.transport.is_playing();
+        let frame = preview.transport.frame();
+        let playing = preview.transport.is_playing();
         let played = frame as f64 / audio.frames as f64;
         let range = self.preview_wave.follow(played);
         let duration = audio.duration_at(audio.frames).as_secs_f64();
@@ -1051,7 +1096,7 @@ impl PreviewDeck {
                 icon_button("to-start", Icon::Start, "Go to start")
                     .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
             )
-            .when(self.transport.loop_frames().is_some(), |bar| {
+            .when(preview.transport.loop_frames().is_some(), |bar| {
                 bar.child(
                     icon_button("stop-preview-loop", Icon::ExitLoop, "Exit loop")
                         .text_color(rgb(ACCENT))
@@ -1101,34 +1146,26 @@ impl PreviewDeck {
                         }))
                     })),
             )
-            .child(self.full_track_waveform(
-                WaveDeck::Preview,
-                Some(loaded),
-                &self.transport,
-                &self.wave_colors,
-                cx,
-            ))
-            .when_some(
-                self.error
-                    .as_deref()
-                    .or(self.load.is_some().then_some("Loading track…")),
-                |panel, message| {
-                    panel.child(
-                        div()
-                            .truncate()
-                            .text_xs()
-                            .text_color(rgb(WARNING))
-                            .child(message.to_owned()),
-                    )
-                },
-            )
+            .child(self.full_track_waveform(WaveDeck::Preview, cx))
+            .when_some(preview.status("Loading track…"), |panel, message| {
+                panel.child(
+                    div()
+                        .truncate()
+                        .text_xs()
+                        .text_color(rgb(WARNING))
+                        .child(message.to_owned()),
+                )
+            })
     }
 
     fn key_reference(&self) -> Option<MusicalKey> {
         if self.performance.active {
             self.performance.harmonic_reference()
         } else {
-            self.loaded.as_ref().and_then(|loaded| loaded.track.key)
+            self.preview
+                .loaded
+                .as_ref()
+                .and_then(|loaded| loaded.track.key)
         }
     }
 
@@ -1824,6 +1861,7 @@ impl PreviewDeck {
                 let assignment = if self.performance.active {
                     self.performance.row_status(track.id)
                 } else if self
+                    .preview
                     .loaded
                     .as_ref()
                     .is_some_and(|loaded| loaded.track.id == track.id)
