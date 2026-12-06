@@ -50,6 +50,30 @@ enum TrackSource {
     Related,
 }
 
+impl TrackSource {
+    fn playlist_id(self) -> Option<i64> {
+        match self {
+            Self::Playlist(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn read_rows(self, catalog: &Path) -> crate::catalog::Result<BrowseRows> {
+        let (tracks, rules) = if let Some(id) = self.playlist_id() {
+            // Keep all candidates so metadata and preparation edits can change membership.
+            catalog_playlist_candidates(catalog, id)?
+        } else if catalog.try_exists()? {
+            (catalog_tracks(catalog)?, None)
+        } else {
+            return Ok(Vec::new().into());
+        };
+        Ok(BrowseRows {
+            rows: tracks.into_iter().map(TrackRow::from).collect(),
+            rules,
+        })
+    }
+}
+
 pub(super) struct Library {
     pub path: PathBuf,
     pub playlists: Vec<CatalogPlaylist>,
@@ -324,25 +348,6 @@ impl From<Vec<TrackRow>> for BrowseRows {
     }
 }
 
-fn load_playlist_rows(catalog: &Path, id: i64) -> crate::catalog::Result<BrowseRows> {
-    let (tracks, rules) = catalog_playlist_candidates(catalog, id)?;
-    // Keep all candidates available so metadata and preparation edits can change membership.
-    Ok(BrowseRows {
-        rows: tracks.into_iter().map(TrackRow::from).collect(),
-        rules,
-    })
-}
-
-fn load_collection_rows(catalog: &Path) -> crate::catalog::Result<Vec<TrackRow>> {
-    if !catalog.try_exists()? {
-        return Ok(Vec::new());
-    }
-    Ok(catalog_tracks(catalog)?
-        .into_iter()
-        .map(TrackRow::from)
-        .collect())
-}
-
 fn playlist_label(path: &[String]) -> String {
     if path.is_empty() {
         "Collection".to_owned()
@@ -461,83 +466,64 @@ impl PreviewDeck {
     }
 
     pub(super) fn open_all_tracks(&mut self, cx: &mut Context<Self>) {
-        if self.library.busy {
-            return;
-        }
-        self.library.busy = true;
-        self.library.message = Some("Reading library…".into());
-        let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { load_collection_rows(&catalog) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(tracks) => {
-                        deck.library.open(TrackSource::AllTracks);
-                        deck.replace_tracks("All Tracks".into(), tracks.into(), cx);
-                    }
-                    Err(error) => {
-                        deck.library.message = Some(format!("Could not read tracks: {error}"));
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.open_track_source(TrackSource::AllTracks, cx);
     }
 
     pub(super) fn open_playlist(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.open_track_source(TrackSource::Playlist(id), cx);
+    }
+
+    fn open_track_source(&mut self, source: TrackSource, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        let Some(playlist) = self
-            .library
-            .playlists
-            .iter()
-            .find(|playlist| playlist.id == id)
-        else {
-            return;
-        };
-        if playlist.smart_rules.is_some() {
-            let catalog = self.library.path.clone();
-            self.library.busy = true;
-            self.library.message = Some("Reading smart playlist…".into());
-            cx.spawn(async move |view, cx| {
-                let tracks = cx
-                    .background_executor()
-                    .spawn(async move { load_playlist_rows(&catalog, id) })
-                    .await;
-                let _ = view.update(cx, |deck, cx| {
-                    deck.library.busy = false;
-                    deck.show_playlist(id, tracks, cx);
-                });
-            })
-            .detach();
+        let progress = if let Some(id) = source.playlist_id() {
+            let Some(playlist) = self
+                .library
+                .playlists
+                .iter()
+                .find(|playlist| playlist.id == id)
+            else {
+                return;
+            };
+            playlist
+                .smart_rules
+                .as_ref()
+                .map(|_| "Reading smart playlist…")
         } else {
-            let tracks = load_playlist_rows(&self.library.path, id);
-            self.show_playlist(id, tracks, cx);
-        }
-        cx.notify();
-    }
-
-    fn show_playlist(
-        &mut self,
-        id: i64,
-        tracks: crate::catalog::Result<BrowseRows>,
-        cx: &mut Context<Self>,
-    ) {
-        match tracks {
-            Ok(tracks) => {
-                let label = self.select_playlist(Some(id), None, false);
-                self.replace_tracks(label, tracks, cx);
+            Some("Reading library…")
+        };
+        let show = move |deck: &mut Self,
+                         result: crate::catalog::Result<BrowseRows>,
+                         cx: &mut Context<Self>| {
+            match result {
+                Ok(rows) => {
+                    let label = if let Some(id) = source.playlist_id() {
+                        deck.select_playlist(Some(id), None, false)
+                    } else {
+                        deck.library.open(source);
+                        "All Tracks".into()
+                    };
+                    deck.replace_tracks(label, rows, cx);
+                }
+                Err(error) => {
+                    let target = if source.playlist_id().is_some() {
+                        "playlist"
+                    } else {
+                        "tracks"
+                    };
+                    deck.library.message = Some(format!("Could not read {target}: {error}"));
+                    cx.notify();
+                }
             }
-            Err(error) => self.library.message = Some(format!("Could not read playlist: {error}")),
+        };
+        let catalog = &self.library.path;
+        if let Some(progress) = progress {
+            let catalog = catalog.clone();
+            self.library_work(progress, move || source.read_rows(&catalog), show, cx);
+        } else {
+            show(self, source.read_rows(catalog), cx);
         }
-        cx.notify();
     }
 
     fn select_playlist(
@@ -1160,7 +1146,7 @@ mod tests {
                 original.collection_id
             ))?;
         }
-        let candidates = load_playlist_rows(&catalog, id)?;
+        let candidates = TrackSource::Playlist(id).read_rows(&catalog)?;
         assert_eq!(
             candidates
                 .rows

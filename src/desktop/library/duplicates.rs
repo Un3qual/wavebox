@@ -2,10 +2,10 @@ use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
 
 use crate::{
     CatalogDuplicateReview, DuplicateTrack, catalog::catalog_metadata_rows,
-    catalog_duplicate_tracks, catalog_track_preparation, catalog_tracks, merge_catalog_duplicates,
+    catalog_duplicate_tracks, catalog_track_preparation, merge_catalog_duplicates,
 };
 
-use super::{PreviewDeck, TrackRow, TrackSource, load_playlist_rows};
+use super::{PreviewDeck, TrackRow, TrackSource};
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, WARNING, header_button};
 
 pub(in crate::desktop) struct DuplicateReview {
@@ -102,20 +102,9 @@ impl PreviewDeck {
                 .background_executor()
                 .spawn(async move {
                     let report = merge_catalog_duplicates(&catalog, &group, keep)?;
-                    let rows = match source {
-                        TrackSource::Fixture => Ok(None),
-                        TrackSource::AllTracks | TrackSource::Related => catalog_tracks(&catalog)
-                            .map(|tracks| {
-                                Some(
-                                    tracks
-                                        .into_iter()
-                                        .map(TrackRow::from)
-                                        .collect::<Vec<_>>()
-                                        .into(),
-                                )
-                            }),
-                        TrackSource::Playlist(id) => load_playlist_rows(&catalog, id).map(Some),
-                    };
+                    let rows = (source != TrackSource::Fixture)
+                        .then(|| source.read_rows(&catalog))
+                        .transpose();
                     let current = catalog_metadata_rows(&catalog, &[keep]).and_then(|tracks| {
                         let row = tracks
                             .into_iter()

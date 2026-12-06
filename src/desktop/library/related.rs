@@ -8,9 +8,7 @@ use crate::{
     catalog_playlist_tracks,
 };
 
-use super::{
-    PreviewDeck, TrackRow, TrackSource, library_row, load_collection_rows, playlist_label,
-};
+use super::{PreviewDeck, TrackRow, TrackSource, library_row, playlist_label};
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, header_button, preferences};
 
 const CRITERIA_FILE: &str = "related-criteria.json";
@@ -384,7 +382,7 @@ impl PreviewDeck {
                     }
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                         related,
-                        load_collection_rows(&catalog)?,
+                        TrackSource::Related.read_rows(&catalog)?,
                     ))
                 })
                 .await;
@@ -397,7 +395,7 @@ impl PreviewDeck {
                         }
                         deck.library.open(TrackSource::Related);
                         deck.library.related = Some(related);
-                        deck.replace_tracks("Related Tracks".into(), tracks.into(), cx);
+                        deck.replace_tracks("Related Tracks".into(), tracks, cx);
                     }
                     Err(error) => {
                         deck.library.message =

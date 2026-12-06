@@ -14,8 +14,7 @@ use crate::catalog::{
 };
 
 use super::{
-    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, load_collection_rows,
-    load_playlist_rows, playlist_label, prepare_catalog,
+    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, playlist_label, prepare_catalog,
 };
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
@@ -704,17 +703,12 @@ impl PreviewDeck {
                     } else {
                         import_audio_sources(&catalog, &paths)?
                     };
-                    let rows = if ids.is_empty() {
-                        Ok(None)
-                    } else {
-                        match source {
-                            TrackSource::Playlist(id) if Some(id) == playlist || smart => {
-                                load_playlist_rows(&catalog, id).map(Some)
-                            }
-                            TrackSource::Playlist(_) => Ok(None),
-                            _ => load_collection_rows(&catalog).map(|rows| Some(rows.into())),
-                        }
-                    };
+                    let rows = (!ids.is_empty()
+                        && (source.playlist_id().is_none()
+                            || source.playlist_id() == playlist
+                            || smart))
+                        .then(|| source.read_rows(&catalog))
+                        .transpose();
                     Ok::<_, Box<dyn std::error::Error + Send + Sync>>((ids, skipped, rows))
                 })
                 .await;
@@ -743,11 +737,7 @@ impl PreviewDeck {
                                     deck.library.open(TrackSource::AllTracks);
                                     deck.replace_tracks("All Tracks".into(), rows, cx);
                                 } else {
-                                    if matches!(source, TrackSource::Playlist(_)) {
-                                        deck.browser.refresh_playlist_rows(rows);
-                                    } else {
-                                        deck.browser.replace_rows(rows.rows);
-                                    }
+                                    deck.browser.reload_rows(rows);
                                     deck.refresh_collection_categories();
                                 }
                             }
@@ -818,7 +808,7 @@ impl PreviewDeck {
                             change.resolve_target(&playlists)?;
                             let rows = change
                                 .active
-                                .map(|id| load_playlist_rows(&catalog, id))
+                                .map(|id| TrackSource::Playlist(id).read_rows(&catalog))
                                 .transpose()?;
                             Ok((rows, catalog_native_folders(&catalog)?))
                         })();

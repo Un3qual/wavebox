@@ -115,9 +115,57 @@ impl Browser {
         changed
     }
 
-    pub(super) fn refresh_playlist_rows(&mut self, rows: super::BrowseRows) {
-        self.smart_rules = rows.rules;
+    pub(super) fn open_rows(&mut self, rows: super::BrowseRows) {
+        if let Some(rules) = rows.rules {
+            self.replace_smart(rows.rows, rules);
+        } else {
+            self.replace(rows.rows);
+        }
+    }
+
+    pub(super) fn reload_rows(&mut self, rows: super::BrowseRows) {
+        let previous = self.selected;
+        let selected: Vec<_> = self
+            .selected_positions()
+            .map(|index| (index, self.tracks[index].id))
+            .collect();
+        if self.related_reference.is_none() {
+            self.smart_rules = rows.rules;
+        }
         self.replace_rows(rows.rows);
+        if selected.is_empty() {
+            return;
+        }
+        // Reserve entries at their old row before looking for another occurrence of a repeated track.
+        let unchanged =
+            |index, id| self.visible_position(index).is_some() && self.tracks[index].id == id;
+        let mut restored: BTreeSet<_> = selected
+            .iter()
+            .filter_map(|&(index, id)| unchanged(index, id).then_some(index))
+            .collect();
+        let mut primary = None;
+        for (index, id) in selected {
+            let row = if unchanged(index, id) {
+                Some(index)
+            } else {
+                self.matches
+                    .iter()
+                    .copied()
+                    .find(|row| !restored.contains(row) && self.tracks[*row].id == id)
+            };
+            if let Some(row) = row {
+                restored.insert(row);
+                if Some(index) == previous {
+                    primary = Some(row);
+                }
+            }
+        }
+        if !restored.is_empty() {
+            self.select_positions(&restored.into_iter().collect::<Vec<_>>());
+            if let Some(primary) = primary {
+                self.select_for_command(primary, self.generation);
+            }
+        }
     }
 
     pub fn replace(&mut self, tracks: Vec<TrackRow>) {
@@ -574,6 +622,17 @@ pub(super) fn parse_bpm_bound(value: &str) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reloading_a_playlist_preserves_selected_occurrences_and_primary_row() {
+        let [track, other, _] = crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture);
+        let mut browser = Browser::default();
+        browser.replace(vec![track.clone(), other.clone(), track.clone()]);
+        browser.select_positions(&[0, 2]);
+        browser.reload_rows(vec![other, track.clone(), track].into());
+        assert_eq!(browser.selected_positions().collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(browser.selected, Some(1));
+    }
 
     #[test]
     fn collection_category_intersects_search_in_original_order_and_resets_on_playlist_change() {

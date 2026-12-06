@@ -4,26 +4,18 @@ use gpui::{
 };
 
 use super::{
-    BrowseRows, PlaylistItem, PlaylistTree, PreviewDeck, TextField, library_row,
-    load_collection_rows, load_playlist_rows, playlist_label,
+    PlaylistItem, PlaylistTree, PreviewDeck, TextField, TrackSource, library_row, playlist_label,
 };
 use crate::desktop::{
     Browser, LINE, MUTED, SELECTED, TableDensity, header_button, track_update::TrackUpdate,
 };
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum Source {
-    #[default]
-    AllTracks,
-    Playlist(i64),
-}
 
 pub(in crate::desktop) struct SplitBrowser {
     open: bool,
     picker: bool,
     folder: Vec<String>,
     folder_source: Option<String>,
-    source: Source,
+    source: TrackSource,
     pub(in crate::desktop) browser: Browser,
     search: Entity<TextField>,
     pub(in crate::desktop) focus: FocusHandle,
@@ -49,7 +41,7 @@ impl SplitBrowser {
             picker: false,
             folder: Vec::new(),
             folder_source: None,
-            source: Source::default(),
+            source: TrackSource::AllTracks,
             browser: Browser::default(),
             search,
             focus: cx.focus_handle(),
@@ -70,10 +62,7 @@ impl SplitBrowser {
     }
 
     pub(super) fn playlist_id(&self) -> Option<i64> {
-        match self.source {
-            Source::Playlist(id) => Some(id),
-            Source::AllTracks => None,
-        }
+        self.source.playlist_id()
     }
 
     pub(in crate::desktop) fn search_focused(&self, window: &Window, cx: &gpui::App) -> bool {
@@ -112,16 +101,6 @@ impl SplitBrowser {
         if let Some(row) = self.browser.selected_visible() {
             self.scroll.scroll_to_item(row, strategy);
         }
-    }
-
-    fn replace(&mut self, BrowseRows { rows, rules }: BrowseRows, query: &str) {
-        if let Some(rules) = rules {
-            self.browser.replace_smart(rows, rules);
-        } else {
-            self.browser.replace(rows);
-        }
-        self.browser.filter(query);
-        self.reveal_selection(ScrollStrategy::Top);
     }
 }
 
@@ -181,22 +160,22 @@ impl PreviewDeck {
         }
         let source = self.library.split.source;
         let source = match source {
-            Source::Playlist(id)
+            TrackSource::Playlist(id)
                 if !self
                     .library
                     .playlists
                     .iter()
                     .any(|playlist| playlist.id == id) =>
             {
-                Source::AllTracks
+                TrackSource::AllTracks
             }
             source => source,
         };
         self.read_split_source(source, true, cx);
     }
 
-    fn read_split_source(&mut self, source: Source, refresh: bool, cx: &mut Context<Self>) {
-        if let Source::Playlist(id) = source
+    fn read_split_source(&mut self, source: TrackSource, refresh: bool, cx: &mut Context<Self>) {
+        if let TrackSource::Playlist(id) = source
             && !self
                 .library
                 .playlists
@@ -217,61 +196,20 @@ impl PreviewDeck {
         split.load = Some(cx.spawn(async move |view, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    match source {
-                        Source::AllTracks => load_collection_rows(&catalog).map(BrowseRows::from),
-                        Source::Playlist(id) => load_playlist_rows(&catalog, id),
-                    }
-                })
+                .spawn(async move { source.read_rows(&catalog) })
                 .await;
             let _ = view.update(cx, |deck, cx| {
                 let split = &mut deck.library.split;
                 split.load = None;
                 match result {
                     Ok(rows) => {
-                        let browser = &split.browser;
-                        let selection = if refresh {
-                            browser
-                                .selected_positions()
-                                .map(|row| (row, browser.tracks[row].id))
-                                .collect::<Vec<_>>()
-                        } else {
-                            Vec::new()
-                        };
-                        let previous_primary = browser.selected;
-                        let query = split.search.read(cx).text.clone();
-                        split.replace(rows, &query);
-                        let browser = &mut split.browser;
-                        let mut restored = std::collections::BTreeSet::new();
-                        let mut primary = None;
-                        for (old, id) in selection {
-                            let position = browser
-                                .matches
-                                .iter()
-                                .copied()
-                                .find(|&row| {
-                                    row == old
-                                        && browser.tracks[row].id == id
-                                        && !restored.contains(&row)
-                                })
-                                .or_else(|| {
-                                    browser.matches.iter().copied().find(|&row| {
-                                        browser.tracks[row].id == id && !restored.contains(&row)
-                                    })
-                                });
-                            if let Some(position) = position {
-                                restored.insert(position);
-                                if Some(old) == previous_primary {
-                                    primary = Some(position);
-                                }
-                            }
-                        }
-                        if !restored.is_empty() {
-                            browser.select_positions(&restored.into_iter().collect::<Vec<_>>());
-                            if let Some(primary) = primary {
-                                browser.select_for_command(primary, browser.generation);
-                            }
+                        if refresh {
+                            split.browser.reload_rows(rows);
                             split.reveal_selection(ScrollStrategy::Center);
+                        } else {
+                            split.browser.open_rows(rows);
+                            split.browser.filter(&split.search.read(cx).text);
+                            split.reveal_selection(ScrollStrategy::Top);
                         }
                     }
                     Err(error) => split.error = Some(format!("Could not read tracks: {error}")),
@@ -327,8 +265,7 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let split = &self.library.split;
         let title = match split.source {
-            Source::AllTracks => "All Tracks".to_owned(),
-            Source::Playlist(id) => self
+            TrackSource::Playlist(id) => self
                 .library
                 .playlists
                 .iter()
@@ -337,6 +274,7 @@ impl PreviewDeck {
                     || "Playlists".to_owned(),
                     |playlist| playlist_label(&playlist.path),
                 ),
+            _ => "All Tracks".into(),
         };
         let target = split.playlist_id().filter(|&id| {
             !self.performance.active
@@ -387,9 +325,10 @@ impl PreviewDeck {
             .when_some(target.filter(|_| !split.picker), |pane, target| {
                 self.playlist_track_drop_target(pane, target, cx)
             })
-            .when(!split.picker && split.source == Source::AllTracks, |pane| {
-                self.external_audio_drop_target(pane, None, cx)
-            })
+            .when(
+                !split.picker && split.source == TrackSource::AllTracks,
+                |pane| self.external_audio_drop_target(pane, None, cx),
+            )
             .when(!split.picker, |pane| {
                 pane.child(self.render_track_heading(TableDensity::Split, cx))
                     .child(self.render_track_list(
@@ -435,7 +374,7 @@ impl PreviewDeck {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .child(self.split_source_row(Source::AllTracks, 0, "All Tracks".into(), false, cx))
+            .child(self.split_source_row(TrackSource::AllTracks, 0, "All Tracks".into(), false, cx))
             .child(
                 div()
                     .flex()
@@ -514,7 +453,7 @@ impl PreviewDeck {
                                     title.push_str(source);
                                 }
                                 self.split_source_row(
-                                    Source::Playlist(playlist.id),
+                                    TrackSource::Playlist(playlist.id),
                                     playlist.id as usize,
                                     title,
                                     playlist.is_native() && playlist.smart_rules.is_none(),
@@ -527,7 +466,7 @@ impl PreviewDeck {
 
     fn split_source_row(
         &self,
-        source: Source,
+        source: TrackSource,
         index: usize,
         title: String,
         accepts_copy: bool,
@@ -542,8 +481,10 @@ impl PreviewDeck {
                 deck.library.split.focus.focus(window);
             }));
         match source {
-            Source::Playlist(id) if accepts_copy => self.playlist_track_drop_target(row, id, cx),
-            Source::AllTracks => self.external_audio_drop_target(row, None, cx),
+            TrackSource::Playlist(id) if accepts_copy => {
+                self.playlist_track_drop_target(row, id, cx)
+            }
+            TrackSource::AllTracks => self.external_audio_drop_target(row, None, cx),
             _ => row,
         }
     }

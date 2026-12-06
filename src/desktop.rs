@@ -769,15 +769,15 @@ impl PreviewDeck {
                 related.scope_filter(),
                 related.ranking(),
             );
-        } else if let Some(rules) = rules {
-            self.harmonic_enabled = false;
-            self.search
-                .update(cx, |input, cx| input.set_text(String::new(), cx));
-            self.filters.fields.set(&SmartPlaylistRules::default(), cx);
-            self.filters.open = true;
-            self.browser.replace_smart(rows, rules);
         } else {
-            self.browser.replace(rows);
+            if rules.is_some() {
+                self.harmonic_enabled = false;
+                self.search
+                    .update(cx, |input, cx| input.set_text(String::new(), cx));
+                self.filters.fields.set(&SmartPlaylistRules::default(), cx);
+                self.filters.open = true;
+            }
+            self.browser.open_rows(BrowseRows { rows, rules });
         }
         self.refresh_collection_categories();
         if let Some(id) = self.library.take_related_selection()
