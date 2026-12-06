@@ -963,7 +963,9 @@ impl PreviewDeck {
             Action::Play(side) => return self.toggle_performance(side, cx),
             Action::DeckCue(_) | Action::JogTouch(_) => return,
             Action::Load(side) => return self.load_performance(side, cx),
-            Action::Browse(_) => return self.move_selection(value as isize, false, cx),
+            Action::Browse(_) => {
+                return self.move_selection(super::TrackPane::Main, value as isize, false, cx);
+            }
             Action::HotCue(side, slot) => {
                 return self.trigger_performance_hot_pad(side, usize::from(slot), false, cx);
             }

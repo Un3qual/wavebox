@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use gpui::{Context, Div, Stateful, div, prelude::*, rgb, uniform_list};
 use serde::{Deserialize, Serialize};
 
-use super::{PreviewDeck, TrackRow, TrackSource, library_row};
+use super::{PlaylistItem, PlaylistTree, PreviewDeck, TrackRow, TrackSource, library_row};
 use crate::desktop::{ACCENT, MUTED, SELECTED, header_button, preferences};
 
 const FILE: &str = "library-pins.json";
@@ -244,7 +244,11 @@ impl PreviewDeck {
             }))
     }
 
-    pub(super) fn pinned_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn pinned_rows(
+        &self,
+        tree: &PlaylistTree<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let nav = &self.library.navigation;
         let mut panel = div().flex().flex_col();
         if nav.pins.is_empty() {
@@ -266,35 +270,17 @@ impl PreviewDeck {
                         cx.notify();
                     })),
             );
-            let mut children = BTreeSet::new();
-            for playlist in self.library.playlists.iter().filter(|item| {
-                source
-                    .as_ref()
-                    .map_or_else(|| item.is_native(), |source| &item.source == source)
-                    && item.path.starts_with(path)
-            }) {
-                if playlist.path.len() == path.len() + 1 {
-                    children.insert(Pin::Playlist(playlist.id));
-                } else if playlist.path.len() > path.len() + 1 {
-                    children.insert(Pin::Folder {
+            let children: BTreeSet<_> = tree
+                .children(path)
+                .filter(|(item_source, _)| *item_source == source.as_deref())
+                .map(|(_, item)| match item {
+                    PlaylistItem::Playlist(playlist) => Pin::Playlist(playlist.id),
+                    PlaylistItem::Folder(path) => Pin::Folder {
                         source: source.clone(),
-                        path: playlist.path[..path.len() + 1].to_vec(),
-                    });
-                }
-            }
-            if source.is_none() {
-                children.extend(
-                    self.library
-                        .organizer
-                        .folders
-                        .iter()
-                        .filter(|folder| folder.starts_with(path) && folder.len() == path.len() + 1)
-                        .map(|path| Pin::Folder {
-                            source: None,
-                            path: path.clone(),
-                        }),
-                );
-            }
+                        path: path.to_vec(),
+                    },
+                })
+                .collect();
             if children.is_empty() {
                 panel = panel.child(
                     div()

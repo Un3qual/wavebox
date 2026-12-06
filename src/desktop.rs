@@ -47,7 +47,7 @@ use crate::{
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
 use browser::{Browser, SelectGesture, SortColumn, TableColumns, TableDensity, parse_bpm_bound};
-use library::{BrowseRows, Library};
+use library::{BrowseRows, Library, PlaylistTree};
 use performance::{Performance, Side};
 use preparation::{Editor, paint_preparation};
 use smart_rules::SmartRuleEditor;
@@ -548,6 +548,30 @@ impl TrackFilters {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrackPane {
+    Main,
+    Split,
+}
+
+impl TableDensity {
+    fn pane(self) -> TrackPane {
+        if self == Self::Split {
+            TrackPane::Split
+        } else {
+            TrackPane::Main
+        }
+    }
+
+    fn number_width(self) -> Pixels {
+        px(match self {
+            Self::Full => TRACK_NUMBER_WIDTH,
+            Self::Split => 24.0,
+            Self::Compact | Self::Title => 23.0,
+        })
+    }
+}
+
 struct PreviewDeck {
     library: Library,
     toolbar_menu: Option<OpenMenu>,
@@ -796,15 +820,39 @@ impl PreviewDeck {
         cx.notify();
     }
 
-    fn move_selection(&mut self, direction: isize, extend: bool, cx: &mut Context<Self>) {
-        self.use_split_track_inspector(false);
+    fn track_pane(&self, pane: TrackPane) -> (&Browser, &FocusHandle, &UniformListScrollHandle) {
+        match pane {
+            TrackPane::Main => (&self.browser, &self.table_focus, &self.scroll),
+            TrackPane::Split => {
+                let split = &self.library.split;
+                (&split.browser, &split.focus, &split.scroll)
+            }
+        }
+    }
+
+    fn pane_browser_mut(&mut self, pane: TrackPane) -> &mut Browser {
+        match pane {
+            TrackPane::Main => &mut self.browser,
+            TrackPane::Split => &mut self.library.split.browser,
+        }
+    }
+
+    fn move_selection(
+        &mut self,
+        pane: TrackPane,
+        direction: isize,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.use_split_track_inspector(pane == TrackPane::Split);
+        let browser = self.pane_browser_mut(pane);
         let row = if extend {
-            self.browser.extend_selection(direction)
+            browser.extend_selection(direction)
         } else {
-            self.browser.move_selection(direction)
+            browser.move_selection(direction)
         };
         if let Some(row) = row {
-            self.scroll.scroll_to_item(
+            self.track_pane(pane).2.scroll_to_item(
                 row,
                 if direction < 0 {
                     ScrollStrategy::Top
@@ -812,7 +860,14 @@ impl PreviewDeck {
                     ScrollStrategy::Bottom
                 },
             );
-            cx.notify();
+        }
+        cx.notify();
+    }
+
+    fn load_track_from(&mut self, pane: TrackPane, cx: &mut Context<Self>) {
+        match pane {
+            TrackPane::Main => self.load_selected(cx),
+            TrackPane::Split => self.load_split_track(cx),
         }
     }
 
@@ -1335,11 +1390,12 @@ impl PreviewDeck {
 
     fn sort_heading(
         &self,
+        pane: TrackPane,
         column: Option<SortColumn>,
         label: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let direction = column.map_or("", |column| self.browser.sort_arrow(column));
+        let direction = column.map_or("", |column| self.track_pane(pane).0.sort_arrow(column));
         div()
             .id(gpui::SharedString::from(format!("sort-{label}")))
             .h_6()
@@ -1353,11 +1409,12 @@ impl PreviewDeck {
             .hover(|heading| heading.text_color(rgb(FOREGROUND)))
             .child(format!("{label}{direction}"))
             .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.browser.sort(column);
-                if let Some(row) = deck.browser.selected_visible() {
-                    deck.scroll.scroll_to_item(row, ScrollStrategy::Center);
+                deck.pane_browser_mut(pane).sort(column);
+                let (browser, focus, scroll) = deck.track_pane(pane);
+                if let Some(row) = browser.selected_visible() {
+                    scroll.scroll_to_item(row, ScrollStrategy::Center);
                 }
-                deck.table_focus.focus(window);
+                focus.focus(window);
                 cx.notify();
             }))
     }
@@ -1501,8 +1558,12 @@ impl PreviewDeck {
         }
     }
 
-    fn render_tracks(&self, viewport_width: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        let matches = self.browser.matches.len();
+    fn render_tracks(
+        &self,
+        viewport_width: Pixels,
+        tree: &PlaylistTree<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let tracks = self.browser.track_count();
         let secondary = self.library.split.open() || self.local_files_visible();
         let inspector = self.track_inspector_visible();
@@ -1516,8 +1577,6 @@ impl PreviewDeck {
             table_width -= px(TRACK_INFO_WIDTH);
         }
         let density = TableDensity::for_width(table_width);
-        let compact = density != TableDensity::Full;
-        let number_width = px(if compact { 23.0 } else { TRACK_NUMBER_WIDTH });
         let smart = self
             .library
             .active_playlist()
@@ -1532,7 +1591,7 @@ impl PreviewDeck {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(self.playlist.clone())
         };
-        let mut table = div()
+        div()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1606,7 +1665,7 @@ impl PreviewDeck {
                     }),
             )
             .when(self.folder_columns_visible(), |table| {
-                table.child(self.render_folder_columns(cx))
+                table.child(self.render_folder_columns(tree, cx))
             })
             .when(self.my_tags_visible(), |table| {
                 table.child(self.render_my_tags(cx))
@@ -1630,85 +1689,11 @@ impl PreviewDeck {
                     && !self.performance.active,
                 |table| table.child(self.playlist_organizer(cx)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .h_6()
-                    .px_3()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .bg(rgb(SURFACE))
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .relative()
-                    .child(self.track_column_resize_events(cx))
-                    .child(self.sort_heading(None, "#", cx).w(number_width).flex_none())
-                    .when(!compact && self.inline_preview_visible(), |row| {
-                        row.child(div().w_6().flex_none())
-                    })
-                    .when(density == TableDensity::Title, |row| {
-                        row.child(
-                            self.sort_heading(Some(SortColumn::Title), "Title", cx)
-                                .flex_1()
-                                .min_w_0(),
-                        )
-                    })
-                    .when(density != TableDensity::Title, |row| {
-                        row.children(
-                            self.columns
-                                .table_columns(density)
-                                .map(|column| self.resizable_track_heading(column, cx)),
-                        )
-                    })
-                    .when(!compact && self.inline_preview_visible(), |row| {
-                        row.child(
-                            div()
-                                .w(px(library::STRIP_WIDTH))
-                                .flex_none()
-                                .child("Preview"),
-                        )
-                    })
-                    .when(!compact, |row| row.child(div().w(px(78.0)).child("Status")))
-                    .child(div().w_6().flex_none()),
-            );
-        let mut rows = div()
-            .id("track-table-focus")
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .key_context("TrackTable")
-            .track_focus(&self.table_focus)
-            .focus(|style| style.border_color(rgb(ACCENT)))
-            .border_l_1()
-            .border_color(rgb(LINE))
-            .on_action(cx.listener(|deck, _: &LoadTrack, _, cx| deck.load_selected(cx)))
-            .on_action(
-                cx.listener(|deck, _: &AuditionTrack, _, cx| deck.audition_selected_track(cx)),
-            )
-            .on_action(
-                cx.listener(|deck, _: &PreviousTrack, _, cx| deck.move_selection(-1, false, cx)),
-            )
-            .on_action(cx.listener(|deck, _: &NextTrack, _, cx| deck.move_selection(1, false, cx)))
-            .on_action(
-                cx.listener(|deck, _: &ExtendPreviousTrack, _, cx| {
-                    deck.move_selection(-1, true, cx)
-                }),
-            )
-            .on_action(
-                cx.listener(|deck, _: &ExtendNextTrack, _, cx| deck.move_selection(1, true, cx)),
-            );
-        if matches == 0 {
-            rows = rows.child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_color(rgb(MUTED))
-                    .text_sm()
-                    .child(if tracks == 0 && related {
+            .child(self.render_track_heading(density, cx))
+            .child(self.primary_audio_drop_target(
+                self.render_track_list(
+                    density,
+                    if tracks == 0 && related {
                         "No tracks meet the related criteria"
                     } else if tracks == 0 && smart {
                         "No tracks match these rules"
@@ -1718,50 +1703,16 @@ impl PreviewDeck {
                         "No tracks in the library"
                     } else {
                         "No matching tracks"
-                    }),
-            );
-        } else {
-            rows = rows.child(
-                uniform_list(
-                    "tracks",
-                    matches,
-                    cx.processor(move |deck, range: std::ops::Range<usize>, _, cx| {
-                        if !compact {
-                            deck.request_inline_previews(range.clone(), cx);
-                        }
-                        range
-                            .filter_map(|visible| deck.browser.matches.get(visible).copied())
-                            .map(|index| deck.render_track_row(index, density, number_width, cx))
-                            .collect()
-                    }),
-                )
-                .track_scroll(self.scroll.clone())
-                .w_full()
-                .flex_1()
-                .min_h_0(),
-            );
-        }
-        table = table.child(self.primary_audio_drop_target(rows, cx));
-        table
+                    },
+                    cx,
+                ),
+                cx,
+            ))
             .child(
                 self.track_list_footer(
-                    div()
+                    Self::track_footer(&self.browser, None)
                         .id("track-list-footer")
-                        .flex_none()
-                        .h_6()
-                        .px_3()
-                        .flex()
-                        .items_center()
                         .gap_2()
-                        .border_t_1()
-                        .border_color(rgb(LINE))
-                        .text_xs()
-                        .text_color(rgb(MUTED))
-                        .child(if tracks == matches {
-                            format!("{tracks} tracks")
-                        } else {
-                            format!("{matches} of {tracks} tracks")
-                        })
                         .when_some(self.library_audition_error(), |row, error| {
                             row.child(
                                 div()
@@ -1778,42 +1729,190 @@ impl PreviewDeck {
             })
     }
 
+    fn track_footer(browser: &Browser, error: Option<&str>) -> gpui::Div {
+        let text = error.map_or_else(
+            || {
+                let matches = browser.matches.len();
+                let total = browser.track_count();
+                if matches == total {
+                    format!("{total} tracks")
+                } else {
+                    format!("{matches} of {total} tracks")
+                }
+            },
+            str::to_owned,
+        );
+        div()
+            .h_6()
+            .flex_none()
+            .px_3()
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .child(text)
+    }
+
+    fn render_track_heading(&self, density: TableDensity, cx: &mut Context<Self>) -> gpui::Div {
+        let pane = density.pane();
+        let split = pane == TrackPane::Split;
+        let preview = density == TableDensity::Full && self.inline_preview_visible();
+        let number = |cx: &mut Context<Self>| {
+            self.sort_heading(pane, None, "#", cx)
+                .w(density.number_width())
+                .flex_none()
+        };
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .h_6()
+            .px_3()
+            .text_xs()
+            .text_color(rgb(MUTED))
+            .bg(rgb(SURFACE))
+            .when(!split, |row| {
+                row.border_b_1()
+                    .border_color(rgb(LINE))
+                    .relative()
+                    .child(self.track_column_resize_events(cx))
+            })
+            .when(!split, |row| row.child(number(cx)))
+            .when(preview, |row| row.child(div().w_6().flex_none()))
+            .children(self.columns.table_columns(density).map(|column| {
+                if matches!(density, TableDensity::Title | TableDensity::Split) {
+                    self.columns
+                        .table_cell(column, density)
+                        .id(("track-column", column as usize))
+                        .child(self.sort_heading(pane, Some(column), column.label(), cx))
+                } else {
+                    self.resizable_track_heading(column, cx)
+                }
+            }))
+            .when(preview, |row| {
+                row.child(
+                    div()
+                        .w(px(library::STRIP_WIDTH))
+                        .flex_none()
+                        .child("Preview"),
+                )
+            })
+            .when(density == TableDensity::Full, |row| {
+                row.child(div().w(px(78.0)).child("Status"))
+            })
+            .when(split, |row| row.child(number(cx)))
+            .when(!split, |row| row.child(div().w_6().flex_none()))
+    }
+
+    fn render_track_list(
+        &self,
+        density: TableDensity,
+        empty: &'static str,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let pane = density.pane();
+        let (browser, focus, scroll) = self.track_pane(pane);
+        let count = browser.matches.len();
+        let rows = div()
+            .id(match pane {
+                TrackPane::Main => "track-table-focus",
+                TrackPane::Split => "split-table-focus",
+            })
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .key_context("TrackTable")
+            .track_focus(focus)
+            .focus(|style| style.border_color(rgb(ACCENT)))
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .on_action(
+                cx.listener(move |deck, _: &LoadTrack, _, cx| deck.load_track_from(pane, cx)),
+            )
+            .on_action(
+                cx.listener(move |deck, _: &AuditionTrack, _, cx| match pane {
+                    TrackPane::Main => deck.audition_selected_track(cx),
+                    TrackPane::Split => deck.audition_split_track(cx),
+                }),
+            )
+            .on_action(cx.listener(move |deck, _: &PreviousTrack, _, cx| {
+                deck.move_selection(pane, -1, false, cx)
+            }))
+            .on_action(cx.listener(move |deck, _: &NextTrack, _, cx| {
+                deck.move_selection(pane, 1, false, cx)
+            }))
+            .on_action(cx.listener(move |deck, _: &ExtendPreviousTrack, _, cx| {
+                deck.move_selection(pane, -1, true, cx)
+            }))
+            .on_action(cx.listener(move |deck, _: &ExtendNextTrack, _, cx| {
+                deck.move_selection(pane, 1, true, cx)
+            }));
+        if count == 0 {
+            return rows.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(rgb(MUTED))
+                    .text_sm()
+                    .child(empty),
+            );
+        }
+        rows.child(
+            uniform_list(
+                match pane {
+                    TrackPane::Main => "tracks",
+                    TrackPane::Split => "split-tracks",
+                },
+                count,
+                cx.processor(move |deck, range: std::ops::Range<usize>, _, cx| {
+                    if density == TableDensity::Full {
+                        deck.request_inline_previews(range.clone(), cx);
+                    }
+                    let browser = deck.track_pane(pane).0;
+                    range
+                        .filter_map(|visible| browser.matches.get(visible).copied())
+                        .map(|index| deck.render_track_row(index, density, cx))
+                        .collect()
+                }),
+            )
+            .track_scroll(scroll.clone())
+            .w_full()
+            .flex_1()
+            .min_h_0(),
+        )
+    }
+
     fn render_track_row(
         &self,
         index: usize,
         density: TableDensity,
-        number_width: Pixels,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let track = &self.browser.tracks[index];
+        let pane = density.pane();
+        let split = pane == TrackPane::Split;
+        let (browser, _, _) = self.track_pane(pane);
+        let track = &browser.tracks[index];
         let compact = density != TableDensity::Full;
-        let selected = self.browser.is_selected(index);
-        let generation = self.browser.generation;
-        let assignment = if self.performance.active {
-            self.performance.row_status(track.id)
-        } else if self
-            .loaded
-            .as_ref()
-            .is_some_and(|loaded| loaded.track.id == track.id)
-        {
-            "Loaded".into()
-        } else {
-            String::new()
-        };
-        let loaded = !assignment.is_empty();
-        let played = self.performance.active && self.played.contains(&track.id);
-        let status = match (&track.media, loaded) {
-            (_, true) => assignment,
-            (
-                Media::Unavailable {
-                    reason: "Missing file",
-                    ..
-                },
-                _,
-            ) => "Missing file".into(),
-            (Media::Unavailable { .. }, _) => "Unavailable".into(),
-            (_, false) if played => "Played".into(),
-            _ => String::new(),
+        let selected = browser.is_selected(index);
+        let generation = browser.generation;
+        let played = !split && self.performance.active && self.played.contains(&track.id);
+        let number = || {
+            div()
+                .w(density.number_width())
+                .flex_none()
+                .truncate()
+                .text_xs()
+                .text_color(rgb(if split {
+                    MUTED
+                } else {
+                    track.color.map_or(MUTED, TrackColor::display_rgb)
+                }))
+                .child(browser.row_number(index).to_string())
         };
         let row = div()
             .id(gpui::SharedString::from(format!(
@@ -1831,25 +1930,14 @@ impl PreviewDeck {
             .cursor_pointer()
             .when(selected, |row| row.bg(rgb(SELECTED)))
             .hover(|row| row.bg(rgb(if selected { SELECTED } else { HOVER })))
-            .child(
-                div()
-                    .w(number_width)
-                    .flex_none()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(track.color.map_or(MUTED, TrackColor::display_rgb)))
-                    .child(self.browser.row_number(index).to_string()),
-            )
+            .when(!split, |row| row.child(number()))
             .when(!compact && self.inline_preview_visible(), |row| {
                 row.child(self.render_library_cover(track.id))
             })
             .children(self.columns.table_columns(density).map(|column| {
                 self.columns
-                    .cell(column)
-                    .when(density == TableDensity::Title, |cell| {
-                        cell.flex_1().min_w_0()
-                    })
-                    .pr_2()
+                    .table_cell(column, density)
+                    .when(!split || column == SortColumn::Title, |cell| cell.pr_2())
                     .overflow_hidden()
                     .truncate()
                     .when(column != SortColumn::Title, |cell| {
@@ -1864,6 +1952,31 @@ impl PreviewDeck {
                 row.child(self.render_inline_preview(index, cx))
             })
             .when(!compact, |row| {
+                let assignment = if self.performance.active {
+                    self.performance.row_status(track.id)
+                } else if self
+                    .loaded
+                    .as_ref()
+                    .is_some_and(|loaded| loaded.track.id == track.id)
+                {
+                    "Loaded".into()
+                } else {
+                    String::new()
+                };
+                let loaded = !assignment.is_empty();
+                let status = match (&track.media, loaded) {
+                    (_, true) => assignment,
+                    (
+                        Media::Unavailable {
+                            reason: "Missing file",
+                            ..
+                        },
+                        _,
+                    ) => "Missing file".into(),
+                    (Media::Unavailable { .. }, _) => "Unavailable".into(),
+                    (_, false) if played => "Played".into(),
+                    _ => String::new(),
+                };
                 row.child(
                     div()
                         .w(px(78.0))
@@ -1878,6 +1991,7 @@ impl PreviewDeck {
                         .child(status),
                 )
             })
+            .when(split, |row| row.child(number()))
             .on_click(
                 cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
                     let modifiers = event.modifiers();
@@ -1888,22 +2002,23 @@ impl PreviewDeck {
                     } else {
                         SelectGesture::Single
                     };
-                    let Some(load) =
-                        deck.browser
-                            .click(index, generation, event.click_count(), gesture)
-                    else {
+                    let Some(load) = deck.pane_browser_mut(pane).click(
+                        index,
+                        generation,
+                        event.click_count(),
+                        gesture,
+                    ) else {
                         return;
                     };
-                    deck.table_focus.focus(window);
-                    deck.use_split_track_inspector(false);
+                    deck.track_pane(pane).1.focus(window);
+                    deck.use_split_track_inspector(split);
                     if load {
-                        deck.load_selected(cx);
-                    } else {
-                        cx.notify();
+                        deck.load_track_from(pane, cx);
                     }
+                    cx.notify();
                 }),
             );
-        self.render_track_actions(row, index, cx)
+        self.render_track_actions(pane, row, index, cx)
     }
 }
 
@@ -2067,6 +2182,7 @@ impl Render for PreviewDeck {
         if self.preferences.open {
             return view.child(self.render_preferences(cx));
         }
+        let tree = self.library.playlist_tree();
         view.when(self.performance.active, |view| {
             let height = window.viewport_size().height;
             let performance = div()
@@ -2151,7 +2267,7 @@ impl Render for PreviewDeck {
                 .border_t_1()
                 .border_color(rgb(LINE))
                 .flex()
-                .child(self.library_panel(cx))
+                .child(self.library_panel(&tree, cx))
                 .when(
                     !self.performance.active && self.library.duplicates.is_some(),
                     |library| library.child(self.duplicate_review_panel(cx)),
@@ -2177,9 +2293,9 @@ impl Render for PreviewDeck {
                         || self.performance.active,
                     |library| {
                         library
-                            .child(self.render_tracks(window.viewport_size().width, cx))
+                            .child(self.render_tracks(window.viewport_size().width, &tree, cx))
                             .when(self.library.split.open(), |browser| {
-                                browser.child(self.render_split_browser(cx))
+                                browser.child(self.render_split_browser(&tree, cx))
                             })
                             .when(self.local_files_visible(), |browser| {
                                 browser.child(self.render_local_files(cx))

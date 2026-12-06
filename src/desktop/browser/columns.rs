@@ -7,12 +7,12 @@ use std::{
 use gpui::{
     Context, DispatchPhase, Div, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Pixels, Render, ScrollStrategy, Stateful, Window, canvas, div, prelude::*, px,
-    rgb,
+    relative, rgb,
 };
 use serde::{Deserialize, Serialize};
 
 use super::{
-    super::{LINE, PreviewDeck, SELECTED, WARNING, WELL, header_button},
+    super::{LINE, PreviewDeck, SELECTED, TrackPane, WARNING, WELL, header_button},
     SortColumn,
 };
 
@@ -33,6 +33,7 @@ pub(in crate::desktop) enum TableDensity {
     Full,
     Compact,
     Title,
+    Split,
 }
 
 impl TableDensity {
@@ -157,25 +158,29 @@ impl TableColumns {
         self.layout.larger_rows
     }
 
-    pub(in crate::desktop) fn ordered_visible(&self) -> impl Iterator<Item = SortColumn> + '_ {
-        self.layout
-            .order
-            .iter()
-            .copied()
-            .filter(|&column| self.visible(column))
-    }
-
     pub(in crate::desktop) fn table_columns(
         &self,
         density: TableDensity,
     ) -> impl Iterator<Item = SortColumn> + '_ {
-        self.ordered_visible().filter(move |column| match density {
-            TableDensity::Full => true,
-            TableDensity::Compact => matches!(
-                column,
-                SortColumn::Title | SortColumn::Artist | SortColumn::Key | SortColumn::Bpm
-            ),
-            TableDensity::Title => *column == SortColumn::Title,
+        const COMPACT: &[SortColumn] = &[
+            SortColumn::Title,
+            SortColumn::Artist,
+            SortColumn::Key,
+            SortColumn::Bpm,
+        ];
+        let order = if density == TableDensity::Split {
+            COMPACT
+        } else {
+            &self.layout.order
+        };
+        order.iter().copied().filter(move |&column| {
+            density == TableDensity::Split
+                || self.visible(column)
+                    && match density {
+                        TableDensity::Compact => COMPACT.contains(&column),
+                        TableDensity::Title => column == SortColumn::Title,
+                        _ => true,
+                    }
         })
     }
 
@@ -203,6 +208,19 @@ impl TableColumns {
         self.layout.widths.insert(column, width);
         self.resize_dirty = true;
         true
+    }
+
+    pub(in crate::desktop) fn table_cell(&self, column: SortColumn, density: TableDensity) -> Div {
+        match density {
+            TableDensity::Split => match column {
+                SortColumn::Artist => div().w(relative(0.26)).min_w_0().pr_1(),
+                SortColumn::Key => div().w_9().flex_none(),
+                SortColumn::Bpm => div().w_12().flex_none(),
+                _ => div().flex_1().min_w_0(),
+            },
+            TableDensity::Title => div().flex_1().min_w_0(),
+            _ => self.cell(column),
+        }
     }
 
     pub(in crate::desktop) fn cell(&self, column: SortColumn) -> Div {
@@ -271,7 +289,7 @@ impl PreviewDeck {
             .flex()
             .items_center()
             .child(
-                self.sort_heading(Some(column), column.label(), cx)
+                self.sort_heading(TrackPane::Main, Some(column), column.label(), cx)
                     .flex_1()
                     .min_w_0()
                     .on_drag(ColumnDrag(column), |drag, _, _, cx| cx.new(|_| *drag)),
@@ -498,6 +516,17 @@ mod tests {
             at(395.0),
             vec![SortColumn::Title, SortColumn::Artist, SortColumn::Bpm]
         );
+        assert_eq!(
+            columns
+                .table_columns(TableDensity::Split)
+                .collect::<Vec<_>>(),
+            [
+                SortColumn::Title,
+                SortColumn::Artist,
+                SortColumn::Key,
+                SortColumn::Bpm
+            ],
+        );
         let full = at(900.0);
         assert!(full.contains(&SortColumn::Album));
         assert!(!full.contains(&SortColumn::Key));
@@ -514,7 +543,10 @@ mod tests {
         columns.resize(SortColumn::Artist, 167.0);
         columns.save(&catalog)?;
         let columns = TableColumns::load(&catalog)?;
-        assert_eq!(columns.ordered_visible().next(), Some(SortColumn::Bpm));
+        assert_eq!(
+            columns.table_columns(TableDensity::Full).next(),
+            Some(SortColumn::Bpm)
+        );
         assert_eq!(columns.width(SortColumn::Artist), Some(167.0));
         assert!(!columns.visible(SortColumn::Album));
         assert!(columns.visible(SortColumn::Title));

@@ -6,7 +6,9 @@ use gpui::{
 use crate::catalog::{PlaylistEntrySelection, PlaylistMove, append_catalog_tracks};
 
 use super::{PreviewDeck, library_row, playlist_label};
-use crate::desktop::{LINE, Media, SELECTED, SURFACE, TrackId, browser::Browser, header_button};
+use crate::desktop::{
+    LINE, Media, SELECTED, SURFACE, TrackId, TrackPane, browser::Browser, header_button,
+};
 
 #[derive(Clone, Copy)]
 pub(in crate::desktop) struct TrackMenu {
@@ -15,15 +17,9 @@ pub(in crate::desktop) struct TrackMenu {
     position: Point<Pixels>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum DragPane {
-    Main,
-    Split,
-}
-
 #[derive(Clone)]
 pub(super) struct TrackDrag {
-    pane: DragPane,
+    pane: TrackPane,
     index: usize,
     generation: u64,
     source: Option<i64>,
@@ -32,7 +28,7 @@ pub(super) struct TrackDrag {
 
 impl TrackDrag {
     pub(super) fn for_row(
-        pane: DragPane,
+        pane: TrackPane,
         browser: &Browser,
         source: Option<i64>,
         index: usize,
@@ -64,8 +60,8 @@ impl TrackDrag {
         split_id: Option<i64>,
     ) -> Vec<i64> {
         let (browser, playlist) = match self.pane {
-            DragPane::Main => (main, main_id),
-            DragPane::Split => (split, split_id),
+            TrackPane::Main => (main, main_id),
+            TrackPane::Split => (split, split_id),
         };
         if !self.is_current_source(browser, playlist) {
             return Vec::new();
@@ -123,13 +119,34 @@ impl Browser {
 impl PreviewDeck {
     pub(in crate::desktop) fn render_track_actions(
         &self,
+        pane: TrackPane,
         row: Stateful<Div>,
         index: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let generation = self.browser.generation;
-        let track = &self.browser.tracks[index];
+        let browser = self.track_pane(pane).0;
+        let track = &browser.tracks[index];
+        let generation = browser.generation;
         let track_id = track.id;
+        let row = row.when(
+            matches!(track_id, TrackId::Catalog(_))
+                || (pane == TrackPane::Main
+                    && self.performance.active
+                    && matches!(track.media, Media::Fixture(_))),
+            |row| {
+                let source = match pane {
+                    TrackPane::Main => self.library.playlist_id(),
+                    TrackPane::Split => self.library.split.playlist_id(),
+                };
+                row.on_drag(
+                    TrackDrag::for_row(pane, browser, source, index),
+                    |drag, _, _, cx| cx.new(|_| drag.clone()),
+                )
+            },
+        );
+        if pane == TrackPane::Split {
+            return row;
+        }
         let row = row
             .on_mouse_down(
                 MouseButton::Right,
@@ -155,21 +172,6 @@ impl PreviewDeck {
                         }),
                     ),
             );
-        let row = if matches!(track.id, TrackId::Catalog(_))
-            || (self.performance.active && matches!(track.media, Media::Fixture(_)))
-        {
-            row.on_drag(
-                TrackDrag::for_row(
-                    DragPane::Main,
-                    &self.browser,
-                    self.library.playlist_id(),
-                    index,
-                ),
-                |drag, _, _, cx| cx.new(|_| drag.clone()),
-            )
-        } else {
-            row
-        };
         let TrackId::Catalog(track_id) = track_id else {
             return row;
         };
@@ -220,13 +222,13 @@ impl PreviewDeck {
                 })
                 .on_drop(
                     cx.listener(move |deck, drag: &TrackDrag, _, cx| match drag.pane {
-                        DragPane::Main => {
+                        TrackPane::Main => {
                             let entries = deck.browser.command_entries(drag.index, drag.generation);
                             if !entries.is_empty() {
                                 deck.reorder_tracks(target, entries, before, cx);
                             }
                         }
-                        DragPane::Split => deck.copy_dragged_tracks(drag, target, cx),
+                        TrackPane::Split => deck.copy_dragged_tracks(drag, target, cx),
                     }),
                 )
             },
@@ -245,24 +247,24 @@ impl PreviewDeck {
             return false;
         }
         match drag.pane {
-            DragPane::Main => {
+            TrackPane::Main => {
                 drag.source == Some(target)
                     && self.browser.sort_column().is_none()
                     && self.browser.matches.len() == self.browser.tracks.len()
             }
-            DragPane::Split => drag.source != Some(target),
+            TrackPane::Split => drag.source != Some(target),
         }
     }
 
     /// A deck takes the row under the pointer, even when that row is part of a selection.
     fn track_from_drag(&self, drag: &TrackDrag) -> Option<&crate::desktop::TrackRow> {
         let (browser, playlist) = match drag.pane {
-            DragPane::Main => (&self.browser, self.library.playlist_id()),
-            DragPane::Split if self.library.split.open() => (
-                self.library.split.tracks(),
+            TrackPane::Main => (&self.browser, self.library.playlist_id()),
+            TrackPane::Split if self.library.split.open() => (
+                &self.library.split.browser,
                 self.library.split.playlist_id(),
             ),
-            DragPane::Split => return None,
+            TrackPane::Split => return None,
         };
         if !drag.is_current_source(browser, playlist) {
             return None;
@@ -321,12 +323,12 @@ impl PreviewDeck {
             return;
         }
         let split = &self.library.split;
-        if drag.pane == DragPane::Split && !split.open() {
+        if drag.pane == TrackPane::Split && !split.open() {
             return;
         }
         let tracks = drag.resolve(
             &self.browser,
-            split.tracks(),
+            &split.browser,
             self.library.playlist_id(),
             split.playlist_id(),
         );
@@ -488,7 +490,7 @@ mod tests {
         let mut track = TrackRow::fixture(crate::fixture::FIXTURE_TRACKS[0]);
         track.id = TrackId::Catalog(12);
         browser.replace(vec![track.clone()]);
-        let drag = TrackDrag::for_row(DragPane::Split, &browser, Some(4), 0);
+        let drag = TrackDrag::for_row(TrackPane::Split, &browser, Some(4), 0);
         assert!(drag.is_current_source(&browser, Some(4)));
         assert!(!drag.is_current_source(&browser, Some(5)));
         browser.replace(vec![track]);
@@ -507,7 +509,7 @@ mod tests {
         right.replace(vec![right_track.clone(), right_track.clone()]);
         let generation = right.generation;
         right.click(1, generation, 1, SelectGesture::Range);
-        let drag = TrackDrag::for_row(DragPane::Split, &right, Some(4), 0);
+        let drag = TrackDrag::for_row(TrackPane::Split, &right, Some(4), 0);
         assert_eq!(drag.resolve(&left, &right, Some(3), Some(4)), [38, 38]);
         assert!(drag.resolve(&left, &right, Some(3), Some(5)).is_empty());
         right.replace(vec![right_track]);

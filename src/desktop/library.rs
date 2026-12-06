@@ -20,7 +20,7 @@ mod usb;
 mod volumes;
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -33,7 +33,9 @@ use crate::{
     catalog_tracks, import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
-use super::{ACCENT, LINE, MUTED, PreviewDeck, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow};
+use super::{
+    ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow,
+};
 pub(super) use navigation::Category;
 pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
@@ -106,7 +108,7 @@ pub(super) struct Library {
     pub(super) split: split::SplitBrowser,
     pub(super) strips: strips::PreviewStrips,
     pub(super) track_menu: Option<track_actions::TrackMenu>,
-    collapsed_folders: HashSet<(String, Vec<String>)>,
+    collapsed_folders: HashMap<String, HashSet<Vec<String>>>,
 }
 
 struct ImportPicker {
@@ -114,7 +116,110 @@ struct ImportPicker {
     paths: Vec<Vec<String>>,
 }
 
+#[derive(Clone, Copy)]
+enum PlaylistItem<'a> {
+    Folder(&'a [String]),
+    Playlist(&'a CatalogPlaylist),
+}
+
+impl<'a> PlaylistItem<'a> {
+    fn path(self) -> &'a [String] {
+        match self {
+            Self::Folder(path) => path,
+            Self::Playlist(playlist) => &playlist.path,
+        }
+    }
+}
+
+pub(super) struct PlaylistTree<'a> {
+    entries: Vec<(Option<&'a str>, PlaylistItem<'a>)>,
+    sources: BTreeSet<&'a str>,
+    path_counts: HashMap<&'a [String], usize>,
+}
+
+impl<'a> PlaylistTree<'a> {
+    fn new(native_folders: &'a [Vec<String>], playlists: &'a [CatalogPlaylist]) -> Self {
+        let mut entries = Vec::new();
+        let mut paths = HashSet::new();
+        let mut sources = BTreeSet::new();
+        let mut path_counts = HashMap::new();
+        for playlist in playlists {
+            let source = (!playlist.is_native()).then_some(playlist.source.as_str());
+            if let Some(source) = source.filter(|_| !playlist.is_collection()) {
+                sources.insert(source);
+            }
+            for depth in 1..playlist.path.len() {
+                let folder = &playlist.path[..depth];
+                if paths.insert((source, folder)) {
+                    entries.push((source, PlaylistItem::Folder(folder)));
+                }
+            }
+            entries.push((source, PlaylistItem::Playlist(playlist)));
+            *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
+        }
+        for path in native_folders {
+            for depth in 1..=path.len() {
+                let folder = &path[..depth];
+                if paths.insert((None, folder)) {
+                    entries.push((None, PlaylistItem::Folder(folder)));
+                }
+            }
+        }
+        Self {
+            entries,
+            sources,
+            path_counts,
+        }
+    }
+
+    fn children<'b>(
+        &'b self,
+        parent: &'b [String],
+    ) -> impl Iterator<Item = (Option<&'a str>, PlaylistItem<'a>)> + Clone + 'b {
+        self.entries.iter().copied().filter(move |(_, item)| {
+            item.path()
+                .split_last()
+                .is_some_and(|(_, path)| path == parent)
+        })
+    }
+
+    fn source_label<'b>(&self, source: &'b str) -> &'b str {
+        source
+            .match_indices(std::path::is_separator)
+            .rev()
+            .map(|(index, _)| &source[index + 1..])
+            .find(|suffix| {
+                !suffix.is_empty()
+                    && !self
+                        .sources
+                        .iter()
+                        .any(|&other| other != source && Path::new(other).ends_with(suffix))
+            })
+            .unwrap_or(source)
+    }
+
+    fn source_caption<'b>(&self, playlist: &'b CatalogPlaylist) -> Option<&'b str> {
+        (self
+            .path_counts
+            .get(playlist.path.as_slice())
+            .copied()
+            .unwrap_or(0)
+            > 1)
+        .then(|| {
+            if playlist.is_native() {
+                "Wavebox"
+            } else {
+                self.source_label(&playlist.source)
+            }
+        })
+    }
+}
+
 impl Library {
+    pub(super) fn playlist_tree(&self) -> PlaylistTree<'_> {
+        PlaylistTree::new(&self.organizer.folders, &self.playlists)
+    }
+
     pub fn new(path: PathBuf, cx: &mut Context<PreviewDeck>) -> Self {
         let playlist_search =
             cx.new(|cx| TextField::new("playlist-search", "TrackFilter", "Find playlists", cx));
@@ -161,7 +266,7 @@ impl Library {
             strips: strips::PreviewStrips::default(),
             navigation: navigation::Navigation::default(),
             track_menu: None,
-            collapsed_folders: HashSet::new(),
+            collapsed_folders: HashMap::new(),
         }
     }
 
@@ -533,7 +638,162 @@ impl PreviewDeck {
             })
     }
 
-    pub(super) fn library_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn catalog_playlist_row(
+        &self,
+        kind: &'static str,
+        playlist: &CatalogPlaylist,
+        title: impl gpui::IntoElement,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let id = playlist.id;
+        let row = library_row_frame((kind, id as usize))
+            .child(title)
+            .when(self.library.playlist_id() == Some(id), |row| {
+                row.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
+            })
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                deck.open_playlist(id, cx);
+                deck.table_focus.focus(window);
+            }));
+        if playlist.is_native() && playlist.smart_rules.is_none() {
+            self.playlist_track_drop_target(row, id, cx)
+        } else {
+            row
+        }
+    }
+
+    fn sidebar_playlist_rows(
+        &self,
+        tree: &PlaylistTree<'_>,
+        cx: &mut Context<Self>,
+    ) -> Vec<gpui::Stateful<gpui::Div>> {
+        use navigation::Pin;
+        let mut entries = tree.entries.clone();
+        // Imported order follows the catalog. Match the organizer's path order for native lists.
+        entries.sort_by(|(left, a), (right, b)| match (left, right) {
+            (None, None) => a.path().cmp(b.path()),
+            _ => right.is_some().cmp(&left.is_some()),
+        });
+        let mut rows = Vec::new();
+        let mut native_root = false;
+        for (index, (source, item)) in entries.into_iter().enumerate() {
+            if source.is_none() && !native_root {
+                native_root = true;
+                rows.push(
+                    library_row(("native-root", 0), "Wavebox root".into())
+                        .text_color(rgb(MUTED))
+                        .on_click(cx.listener(|deck, _, _, cx| {
+                            if !deck.library.busy {
+                                deck.library.organizer.selected_folder.clear();
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            let path = item.path();
+            let collapsed = self
+                .library
+                .collapsed_folders
+                .get(source.unwrap_or_default());
+            if (1..path.len())
+                .any(|depth| collapsed.is_some_and(|set| set.contains(&path[..depth])))
+            {
+                continue;
+            }
+            let name = path.last().map_or("Collection", String::as_str);
+            let indent = px(8.0 + path.len().saturating_sub(1).min(5) as f32 * 9.0);
+            rows.push(match item {
+                PlaylistItem::Folder(path) => {
+                    let native = source.is_none();
+                    let selected = native && self.library.organizer.selected_folder == path;
+                    let path = path.to_vec();
+                    let pin = Pin::Folder {
+                        source: source.map(str::to_owned),
+                        path: path.clone(),
+                    };
+                    let source = source.unwrap_or_default().to_owned();
+                    let toggle_path = path.clone();
+                    let toggle = cx.listener(move |deck, _, _, cx| {
+                        if native {
+                            cx.stop_propagation();
+                        }
+                        let folders = deck
+                            .library
+                            .collapsed_folders
+                            .entry(source.clone())
+                            .or_default();
+                        if !folders.remove(&toggle_path) {
+                            folders.insert(toggle_path.clone());
+                        }
+                        cx.notify();
+                    });
+                    let marker = if collapsed.is_some_and(|set| set.contains(path.as_slice())) {
+                        "▸"
+                    } else {
+                        "▾"
+                    };
+                    let chevron = div()
+                        .id("folder-chevron")
+                        .w_4()
+                        .flex_none()
+                        .text_center()
+                        .child(marker);
+                    let row = library_row_frame(("sidebar-folder", index))
+                        .pl(indent)
+                        .gap_1()
+                        .text_color(rgb(if selected { ACCENT } else { MUTED }))
+                        .when(selected, |row| row.bg(rgb(SURFACE)));
+                    let (row, chevron) = if native {
+                        (
+                            row.on_click(cx.listener(move |deck, _, _, cx| {
+                                if !deck.library.busy {
+                                    deck.library.organizer.selected_folder.clone_from(&path);
+                                    cx.notify();
+                                }
+                            })),
+                            chevron.on_click(toggle),
+                        )
+                    } else {
+                        (row.on_click(toggle), chevron)
+                    };
+                    row.child(chevron)
+                        .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
+                        .child(self.pin_button(pin, cx))
+                }
+                PlaylistItem::Playlist(playlist) => {
+                    let caption = tree.source_caption(playlist).filter(|_| source.is_some());
+                    let title = div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().truncate().child(name.to_owned()))
+                        .when_some(caption, |title, label| {
+                            title.child(
+                                div()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(rgb(MUTED))
+                                    .child(label.to_owned()),
+                            )
+                        });
+                    self.catalog_playlist_row("sidebar-playlist", playlist, title, cx)
+                        .pl(indent)
+                        .when(caption.is_some(), |row| row.h_11())
+                        .child(self.pin_button(Pin::Playlist(playlist.id), cx))
+                        .when(
+                            playlist.is_native() && playlist.smart_rules.is_some(),
+                            |row| row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart")),
+                        )
+                }
+            });
+        }
+        rows
+    }
+
+    pub(super) fn library_panel(
+        &self,
+        tree: &PlaylistTree<'_>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         if self.library.usb_options && !self.performance.active && self.library.import.is_none() {
             return Self::sidebar_frame()
                 .child(
@@ -636,33 +896,17 @@ impl PreviewDeck {
                         .child("No matching playlists"),
                 );
             }
-            let mut path_counts = HashMap::new();
-            for (playlist, _) in &matches {
-                *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
-            }
             content = content.children(matches.into_iter().map(|(playlist, mut title)| {
-                let id = playlist.id;
-                if path_counts[playlist.path.as_slice()] > 1 {
+                if let Some(source) = tree.source_caption(playlist) {
                     title.push_str(" · ");
-                    if playlist.is_native() {
-                        title.push_str("Wavebox");
-                    } else if let Some(source) = Path::new(&playlist.source).file_name() {
-                        title.push_str(&source.to_string_lossy());
-                    }
+                    title.push_str(source);
                 }
-                let row = library_row(("playlist-search-result", id as usize), title.into())
-                    .when(self.library.playlist_id() == Some(id), |row| {
-                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                    })
-                    .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.open_playlist(id, cx);
-                        deck.table_focus.focus(window);
-                    }));
-                if playlist.is_native() && playlist.smart_rules.is_none() {
-                    self.playlist_track_drop_target(row, id, cx)
-                } else {
-                    row
-                }
+                self.catalog_playlist_row(
+                    "playlist-search-result",
+                    playlist,
+                    div().flex_1().min_w_0().truncate().child(title),
+                    cx,
+                )
             }));
             "Library"
         } else {
@@ -682,7 +926,7 @@ impl PreviewDeck {
                         cx,
                     ),
                 )
-                .child(self.pinned_rows(cx))
+                .child(self.pinned_rows(tree, cx))
                 .child(self.category_panel(cx))
                 .child(self.related_tracks_row(cx))
                 .when(!self.performance.active, |sidebar| {
@@ -701,90 +945,7 @@ impl PreviewDeck {
                         .child("Playlists"),
                 )
                 .child(self.playlist_palette_panel(cx));
-            let mut path_counts = HashMap::new();
-            for playlist in &self.library.playlists {
-                *path_counts.entry(playlist.path.as_slice()).or_insert(0) += 1;
-            }
-            let mut shown_folders = HashSet::new();
-            for playlist in self
-                .library
-                .playlists
-                .iter()
-                .filter(|playlist| !playlist.is_native())
-            {
-                let mut hidden = false;
-                for depth in 1..playlist.path.len() {
-                    let key = (playlist.source.clone(), playlist.path[..depth].to_vec());
-                    let collapsed = self.library.collapsed_folders.contains(&key);
-                    if shown_folders.insert(key.clone()) {
-                        let marker = if collapsed { "▸" } else { "▾" };
-                        let title = format!("{marker} {}", playlist.path[depth - 1]);
-                        let pin = navigation::Pin::Folder {
-                            source: Some(key.0.clone()),
-                            path: key.1.clone(),
-                        };
-                        content = content.child(
-                            library_row(("playlist-folder", shown_folders.len()), title.into())
-                                .pl(px(8.0 + (depth - 1).min(5) as f32 * 9.0))
-                                .text_color(rgb(MUTED))
-                                .child(self.pin_button(pin, cx))
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    if !deck.library.collapsed_folders.remove(&key) {
-                                        deck.library.collapsed_folders.insert(key.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        );
-                    }
-                    if collapsed {
-                        hidden = true;
-                        break;
-                    }
-                }
-                if hidden {
-                    continue;
-                }
-                let id = playlist.id;
-                let active = self.library.playlist_id() == Some(id);
-                let source = (path_counts[playlist.path.as_slice()] > 1).then(|| {
-                    Path::new(&playlist.source)
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-                let title = playlist.path.last().map_or("Collection", String::as_str);
-                let row = library_row(("saved-playlist", id as usize), title.to_owned().into())
-                    .pl(px(
-                        8.0 + playlist.path.len().saturating_sub(1).min(5) as f32 * 9.0
-                    ))
-                    .child(self.pin_button(navigation::Pin::Playlist(id), cx));
-                content = content.child(
-                    row.when_some(source, |row, source| {
-                        row.h_11()
-                            .flex_col()
-                            .items_start()
-                            .justify_center()
-                            .gap_0()
-                            .child(
-                                div()
-                                    .w_full()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(source),
-                            )
-                    })
-                    .when(active, |row| {
-                        row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                    })
-                    .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.open_playlist(id, cx);
-                        deck.table_focus.focus(window);
-                    })),
-                );
-            }
-            content = content.children(self.native_folder_rows(cx));
+            content = content.children(self.sidebar_playlist_rows(tree, cx));
             if self.library.playlists.is_empty() && self.library.organizer.folders.is_empty() {
                 content = content.child(
                     div()
@@ -947,6 +1108,10 @@ impl PreviewDeck {
 }
 
 fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful<gpui::Div> {
+    library_row_frame(id).child(div().w_full().min_w_0().truncate().child(title))
+}
+
+fn library_row_frame(id: (&'static str, usize)) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .flex()
@@ -959,7 +1124,6 @@ fn library_row(id: (&'static str, usize), title: SharedString) -> gpui::Stateful
         .rounded_sm()
         .cursor_pointer()
         .hover(|row| row.bg(rgb(SURFACE)))
-        .child(div().w_full().min_w_0().truncate().child(title))
 }
 
 #[cfg(test)]

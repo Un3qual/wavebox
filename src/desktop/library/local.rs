@@ -2,7 +2,7 @@ use std::{collections::HashSet, path::PathBuf};
 
 use gpui::{
     Context, Div, ExternalPaths, IntoElement, PathPromptOptions, ScrollStrategy, Stateful, Window,
-    div, prelude::*, px, rgb,
+    div, prelude::*, rgb,
 };
 
 use crate::catalog::{
@@ -25,7 +25,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 pub(in crate::desktop) struct Organizer {
     pub(in crate::desktop) folders: Vec<Vec<String>>,
     pub(super) selected_folder: Vec<String>,
-    collapsed: HashSet<Vec<String>>,
     pub(in crate::desktop) open: bool,
     name_edit: Option<NameEdit>,
     pub(super) destination: Option<Destination>,
@@ -516,127 +515,6 @@ impl PreviewDeck {
         }
     }
 
-    pub(super) fn native_folder_rows(&self, cx: &mut Context<Self>) -> Vec<gpui::AnyElement> {
-        enum Item<'a> {
-            Folder(&'a [String]),
-            Playlist(&'a crate::CatalogPlaylist),
-        }
-        let organizer = &self.library.organizer;
-        let mut items = Vec::new();
-        items.extend(
-            organizer
-                .folders
-                .iter()
-                .map(|path| (path.as_slice(), Item::Folder(path))),
-        );
-        items.extend(
-            self.library
-                .playlists
-                .iter()
-                .filter(|playlist| playlist.is_native())
-                .map(|playlist| (playlist.path.as_slice(), Item::Playlist(playlist))),
-        );
-        if items.is_empty() {
-            return Vec::new();
-        }
-        items.sort_by_key(|(path, _)| *path);
-        let mut rows = vec![
-            library_row(("native-root", 0), "Wavebox root".into())
-                .text_color(rgb(MUTED))
-                .on_click(cx.listener(|deck, _, _, cx| {
-                    if !deck.library.busy {
-                        deck.library.organizer.selected_folder.clear();
-                        cx.notify();
-                    }
-                }))
-                .into_any_element(),
-        ];
-        for (index, (path, item)) in items.into_iter().enumerate() {
-            if (1..path.len()).any(|depth| organizer.collapsed.contains(&path[..depth])) {
-                continue;
-            }
-            let Some(name) = path.last() else {
-                continue;
-            };
-            let indent = px(8.0 + path.len().saturating_sub(1).min(5) as f32 * 9.0);
-            let row = match item {
-                Item::Folder(folder) => {
-                    let collapsed = organizer.collapsed.contains(folder);
-                    let selected = organizer.selected_folder == folder;
-                    let folder = folder.to_vec();
-                    let toggle = folder.clone();
-                    div()
-                        .id(("native-folder", index))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h_7()
-                        .pl(indent)
-                        .pr_2()
-                        .text_sm()
-                        .rounded_sm()
-                        .border_b_1()
-                        .border_color(rgb(LINE))
-                        .text_color(rgb(if selected { super::ACCENT } else { MUTED }))
-                        .when(selected, |row| row.bg(rgb(super::SURFACE)))
-                        .cursor_pointer()
-                        .child(
-                            div()
-                                .id("folder-chevron")
-                                .w_4()
-                                .flex_none()
-                                .text_center()
-                                .child(if collapsed { "▸" } else { "▾" })
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !deck.library.organizer.collapsed.remove(&toggle) {
-                                        deck.library.organizer.collapsed.insert(toggle.clone());
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                        .child(self.pin_button(
-                            super::navigation::Pin::Folder {
-                                source: None,
-                                path: folder.clone(),
-                            },
-                            cx,
-                        ))
-                        .on_click(cx.listener(move |deck, _, _, cx| {
-                            if !deck.library.busy {
-                                deck.library.organizer.selected_folder = folder.clone();
-                                cx.notify();
-                            }
-                        }))
-                }
-                Item::Playlist(playlist) => {
-                    let id = playlist.id;
-                    let row = library_row(("native-playlist", id as usize), name.clone().into())
-                        .pl(indent)
-                        .child(self.pin_button(super::navigation::Pin::Playlist(id), cx))
-                        .when(playlist.smart_rules.is_some(), |row| {
-                            row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart"))
-                        })
-                        .when(self.library.playlist_id() == Some(id), |row| {
-                            row.bg(rgb(SELECTED)).text_color(rgb(super::ACCENT))
-                        })
-                        .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.open_playlist(id, cx);
-                            deck.table_focus.focus(window);
-                        }));
-                    if playlist.smart_rules.is_none() {
-                        self.playlist_track_drop_target(row, id, cx)
-                    } else {
-                        row
-                    }
-                }
-            };
-            rows.push(row.into_any_element());
-        }
-        rows
-    }
-
     fn selected_entries(&self) -> Vec<PlaylistEntrySelection> {
         self.browser
             .selected_positions()
@@ -939,8 +817,10 @@ impl PreviewDeck {
                             Some(playlist.path.split_last()?.1.to_vec())
                         });
                         if let Some(folder) = folder {
-                            for depth in 1..=folder.len() {
-                                deck.library.organizer.collapsed.remove(&folder[..depth]);
+                            if let Some(collapsed) = deck.library.collapsed_folders.get_mut("") {
+                                for depth in 1..=folder.len() {
+                                    collapsed.remove(&folder[..depth]);
+                                }
                             }
                             deck.library.organizer.selected_folder = folder;
                         }

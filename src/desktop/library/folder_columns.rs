@@ -1,8 +1,8 @@
-use std::{collections::BTreeSet, path::Path};
+use std::collections::BTreeSet;
 
 use gpui::{Context, ScrollHandle, SharedString, div, prelude::*, px, rgb};
 
-use super::{PreviewDeck, library_row};
+use super::{PlaylistItem, PlaylistTree, PreviewDeck, library_row};
 use crate::{
     CatalogPlaylist,
     desktop::{ACCENT, LINE, MUTED, SELECTED, WELL, header_button},
@@ -25,45 +25,6 @@ impl FolderColumns {
             .map_or_else(Vec::new, |(_, parent)| parent.to_vec());
         self.scroll.scroll_to_item(self.path.len() + 1);
     }
-}
-
-struct FolderItems<'a> {
-    folders: BTreeSet<&'a str>,
-    playlists: Vec<(&'a CatalogPlaylist, &'a str)>,
-}
-
-fn folder_items<'a>(
-    native_folders: &'a [Vec<String>],
-    playlists: &'a [CatalogPlaylist],
-    source: Option<&str>,
-    parent: &[String],
-) -> FolderItems<'a> {
-    let mut children = FolderItems {
-        folders: BTreeSet::new(),
-        playlists: Vec::new(),
-    };
-    if source.is_none() {
-        children.folders.extend(
-            native_folders
-                .iter()
-                .filter_map(|folder| folder.strip_prefix(parent)?.first().map(String::as_str)),
-        );
-    }
-    for playlist in playlists {
-        if playlist.is_collection()
-            || !source.map_or_else(|| playlist.is_native(), |source| playlist.source == source)
-        {
-            continue;
-        }
-        match playlist.path.strip_prefix(parent) {
-            Some([title]) => children.playlists.push((playlist, title)),
-            Some([folder, _, ..]) => {
-                children.folders.insert(folder);
-            }
-            _ => {}
-        }
-    }
-    children
 }
 
 impl PreviewDeck {
@@ -101,6 +62,7 @@ impl PreviewDeck {
 
     pub(in crate::desktop) fn render_folder_columns(
         &self,
+        tree: &PlaylistTree<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let state = &self.library.folder_columns;
@@ -110,13 +72,6 @@ impl PreviewDeck {
         } else {
             &state.path
         };
-        let sources: BTreeSet<_> = self
-            .library
-            .playlists
-            .iter()
-            .filter(|list| !list.is_native() && !list.is_collection())
-            .map(|list| list.source.as_str())
-            .collect();
         div()
             .id("playlist-folder-columns")
             .w_full()
@@ -131,16 +86,11 @@ impl PreviewDeck {
             .child(
                 column("playlist-folder-sources").children(
                     std::iter::once(None)
-                        .chain(sources.into_iter().map(Some))
+                        .chain(tree.sources.iter().copied().map(Some))
                         .enumerate()
                         .map(|(index, item)| {
                             let active = source == item;
-                            let label = item.map_or("Wavebox", |path| {
-                                Path::new(path)
-                                    .file_name()
-                                    .and_then(|name| name.to_str())
-                                    .unwrap_or(path)
-                            });
+                            let label = item.map_or("Wavebox", |source| tree.source_label(source));
                             let choice = item.map(str::to_owned);
                             library_row(("folder-column-source", index), label.to_owned().into())
                                 .child(div().flex_none().text_color(rgb(MUTED)).child("›"))
@@ -159,13 +109,21 @@ impl PreviewDeck {
                 ),
             )
             .children((0..=path.len()).map(|depth| {
-                let items = folder_items(
-                    &self.library.organizer.folders,
-                    &self.library.playlists,
-                    source,
-                    &path[..depth],
-                );
-                let empty = items.folders.is_empty() && items.playlists.is_empty();
+                let children = tree
+                    .children(&path[..depth])
+                    .filter(|(item_source, _)| *item_source == source);
+                let folders: BTreeSet<_> = children
+                    .clone()
+                    .filter_map(|(_, item)| match item {
+                        PlaylistItem::Folder(folder) => folder.last().map(String::as_str),
+                        _ => None,
+                    })
+                    .collect();
+                let playlists = children.filter_map(|(_, item)| match item {
+                    PlaylistItem::Playlist(playlist) if !playlist.is_collection() => Some(playlist),
+                    _ => None,
+                });
+                let empty = folders.is_empty() && playlists.clone().next().is_none();
                 column(SharedString::from(format!(
                     "playlist-folder-column:{source:?}:{:?}",
                     &path[..depth]
@@ -179,7 +137,7 @@ impl PreviewDeck {
                             .child("Empty folder"),
                     )
                 })
-                .children(items.folders.into_iter().enumerate().map(|(index, name)| {
+                .children(folders.into_iter().enumerate().map(|(index, name)| {
                     let active = path.get(depth).is_some_and(|part| part == name);
                     let child: Vec<_> = path[..depth]
                         .iter()
@@ -200,24 +158,17 @@ impl PreviewDeck {
                             cx.notify();
                         }))
                 }))
-                .children(items.playlists.into_iter().map(|(playlist, title)| {
-                    let id = playlist.id;
-                    let row = library_row(
-                        ("folder-column-playlist", id as usize),
-                        title.to_owned().into(),
+                .children(playlists.map(|playlist| {
+                    self.catalog_playlist_row(
+                        "folder-column-playlist",
+                        playlist,
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(playlist.path.last().cloned().unwrap_or_default()),
+                        cx,
                     )
-                    .when(self.library.playlist_id() == Some(id), |row| {
-                        row.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
-                    })
-                    .on_click(cx.listener(move |deck, _, window, cx| {
-                        deck.open_playlist(id, cx);
-                        deck.table_focus.focus(window);
-                    }));
-                    if playlist.is_native() && playlist.smart_rules.is_none() {
-                        self.playlist_track_drop_target(row, id, cx)
-                    } else {
-                        row
-                    }
                 }))
             }))
     }
@@ -255,28 +206,34 @@ mod tests {
         ];
         let native = [vec!["Mixes".into(), "Empty".into()]];
         let path = ["Mixes".into()];
-        let root = folder_items(&native, &playlists, None, &[]);
-        assert_eq!(root.folders, BTreeSet::from(["Mixes"]));
-        assert!(root.playlists.is_empty());
-        let mixes = folder_items(&native, &playlists, None, &path);
-        assert_eq!(mixes.folders, BTreeSet::from(["Archive", "Empty"]));
+        let tree = PlaylistTree::new(&native, &playlists);
         assert_eq!(
-            mixes
-                .playlists
-                .iter()
-                .map(|(list, _)| list.id)
-                .collect::<Vec<_>>(),
-            [1]
+            tree.source_label("/one/collection.xml"),
+            "one/collection.xml"
         );
-        let imported = folder_items(&native, &playlists, Some("/one/collection.xml"), &path);
-        assert!(imported.folders.is_empty());
         assert_eq!(
-            imported
-                .playlists
-                .iter()
-                .map(|(list, _)| list.id)
-                .collect::<Vec<_>>(),
-            [3]
+            tree.source_label("/two/collection.xml"),
+            "two/collection.xml"
+        );
+
+        let children = |source, path| {
+            tree.children(path)
+                .filter(move |(item_source, _)| *item_source == source)
+                .map(|(_, item)| item.path().last().unwrap().as_str())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(children(None, &[]), BTreeSet::from(["Mixes"]));
+        assert_eq!(
+            children(None, &path),
+            BTreeSet::from(["Archive", "Empty", "Tonight"])
+        );
+        assert_eq!(
+            children(Some("/one/collection.xml"), &path),
+            BTreeSet::from(["Other set"])
+        );
+        assert_eq!(
+            children(Some("/two/collection.xml"), &path),
+            BTreeSet::from(["Different source"])
         );
     }
 }
