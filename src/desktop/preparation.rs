@@ -6,7 +6,7 @@ use censor::CensorEditor;
 pub(super) use censor::paint_censor_regions;
 use structure::StructureEditor;
 
-use std::{sync::atomic::AtomicBool, time::Duration};
+use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
 use gpui::{
     App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, prelude::*,
@@ -657,6 +657,44 @@ impl PreviewDeck {
         cx.notify();
     }
 
+    pub(super) fn save_preparation_job(
+        &mut self,
+        id: i64,
+        read_back_on_error: bool,
+        cx: &mut Context<Self>,
+        save: impl FnOnce(&Path) -> crate::catalog::Result<TrackPreparation> + Send + 'static,
+        finish: impl FnOnce(
+            &mut Self,
+            crate::catalog::Result<TrackPreparation>,
+            Option<TrackPreparation>,
+            &mut Context<Self>,
+        ) + 'static,
+    ) {
+        self.editor.saving = true;
+        let catalog = self.library.path.clone();
+        let path = catalog.clone();
+        self.run_task(
+            async move |_, cx| {
+                cx.background_executor()
+                    .spawn(async move {
+                        let saved = save(&path);
+                        let refreshed = (read_back_on_error && saved.is_err())
+                            .then(|| catalog_track_preparation(&path, id).ok())
+                            .flatten();
+                        (saved, refreshed)
+                    })
+                    .await
+            },
+            move |deck, (saved, refreshed), cx| {
+                if deck.library.path == catalog {
+                    deck.editor.saving = false;
+                    finish(deck, saved, refreshed, cx);
+                }
+            },
+            cx,
+        );
+    }
+
     pub(super) fn save_preparation(
         &mut self,
         edited: TrackPreparation,
@@ -673,44 +711,35 @@ impl PreviewDeck {
         else {
             return;
         };
-        self.editor.saving = true;
         self.editor.notice = None;
         let censor_edit = matches!(selection, SelectAfterSave::Censor(_));
         if censor_edit {
             self.begin_sampler_censor_edit(id, &edited.censor_regions);
         }
-        let path = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let (result, refreshed) = cx
-                .background_executor()
-                .spawn(async move {
-                    let edit = match selection {
-                        SelectAfterSave::Cue(_)
-                        | SelectAfterSave::Loop(_)
-                        | SelectAfterSave::Details => PreparationEdit::Marks {
-                            before: &before.marks,
-                            after: &edited.marks,
-                        },
-                        SelectAfterSave::Censor(_) => PreparationEdit::Censor {
-                            before: &before.censor_regions,
-                            after: &edited.censor_regions,
-                        },
-                        SelectAfterSave::AnalysisLock => PreparationEdit::AnalysisLock {
-                            before: before.analysis_locked,
-                            after: edited.analysis_locked,
-                        },
-                    };
-                    let result = save_track_preparation(&path, id, edit);
-                    let refreshed = if result.is_err() {
-                        catalog_track_preparation(&path, id).ok()
-                    } else {
-                        None
-                    };
-                    (result, refreshed)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.editor.saving = false;
+        self.save_preparation_job(
+            id,
+            true,
+            cx,
+            move |path| {
+                let edit = match selection {
+                    SelectAfterSave::Cue(_)
+                    | SelectAfterSave::Loop(_)
+                    | SelectAfterSave::Details => PreparationEdit::Marks {
+                        before: &before.marks,
+                        after: &edited.marks,
+                    },
+                    SelectAfterSave::Censor(_) => PreparationEdit::Censor {
+                        before: &before.censor_regions,
+                        after: &edited.censor_regions,
+                    },
+                    SelectAfterSave::AnalysisLock => PreparationEdit::AnalysisLock {
+                        before: before.analysis_locked,
+                        after: edited.analysis_locked,
+                    },
+                };
+                save_track_preparation(path, id, edit)
+            },
+            move |deck, result, refreshed, cx| {
                 if censor_edit {
                     deck.finish_sampler_censor_edit();
                 }
@@ -735,9 +764,6 @@ impl PreviewDeck {
                                         deck.reset_loops();
                                     }
                                     deck.sync_mark_details(cx);
-                                    if grid_changed {
-                                        deck.reset_anchor(cx);
-                                    }
                                 }
                                 SelectAfterSave::Loop(index) => {
                                     deck.editor.cue = CueTarget::Hot(0);
@@ -746,16 +772,8 @@ impl PreviewDeck {
                                     if !same || deck.editor.tab != Tab::Loops {
                                         deck.sync_mark_details(cx);
                                     }
-                                    if grid_changed {
-                                        deck.reset_anchor(cx);
-                                    }
                                 }
-                                SelectAfterSave::Details => {
-                                    deck.sync_mark_details(cx);
-                                    if grid_changed {
-                                        deck.reset_anchor(cx);
-                                    }
-                                }
+                                SelectAfterSave::Details => deck.sync_mark_details(cx),
                                 SelectAfterSave::Censor(region) => {
                                     let index = region.and_then(|region| {
                                         deck.preparation()?
@@ -767,15 +785,15 @@ impl PreviewDeck {
                                     if marks_changed {
                                         deck.reset_loops();
                                     }
-                                    if grid_changed {
-                                        deck.reset_anchor(cx);
-                                    }
                                 }
                                 SelectAfterSave::AnalysisLock => {
                                     if marks_changed || grid_changed {
                                         deck.reset_editor(None, cx);
                                     }
                                 }
+                            }
+                            if grid_changed && !matches!(selection, SelectAfterSave::AnalysisLock) {
+                                deck.reset_anchor(cx);
                             }
                             deck.editor.notice = Some("Saved".into());
                         }
@@ -791,11 +809,8 @@ impl PreviewDeck {
                 if censor_edit {
                     deck.reload_censored_sampler(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     pub(in crate::desktop) fn show_analyzed_grid(

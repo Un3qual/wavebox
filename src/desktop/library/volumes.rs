@@ -207,7 +207,7 @@ impl PreviewDeck {
         }
         self.library.sync_plan = None;
         self.library.usb_adoption = None;
-        self.usb_work(
+        self.library_work(
             "Ejecting volume…",
             move || id.eject(),
             |deck, result, cx| {

@@ -305,39 +305,27 @@ impl PreviewDeck {
             cx.notify();
             return;
         };
-        let catalog = self.library.path.clone();
-        self.editor.saving = true;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    save_track_preparation(
-                        &catalog,
-                        id,
-                        PreparationEdit::AddHotCue { slot, position_us },
-                    )
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.editor.saving = false;
-                match result {
-                    Ok(preparation) => deck.show_saved_preparation(id, preparation, cx),
-                    Err(error) => {
-                        let channel = &mut deck.performance.channels[side as usize];
-                        if channel
-                            .loaded
-                            .as_ref()
-                            .is_some_and(|loaded| loaded.track.id == track_id)
-                        {
-                            channel.error = Some(format!("Could not save hot cue: {error}"));
-                        }
+        self.save_preparation_job(
+            id,
+            false,
+            cx,
+            move |path| {
+                save_track_preparation(path, id, PreparationEdit::AddHotCue { slot, position_us })
+            },
+            move |deck, result, _, cx| match result {
+                Ok(preparation) => deck.show_saved_preparation(id, preparation, cx),
+                Err(error) => {
+                    let channel = &mut deck.performance.channels[side as usize];
+                    if channel
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|loaded| loaded.track.id == track_id)
+                    {
+                        channel.error = Some(format!("Could not save hot cue: {error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+        );
     }
 
     fn step_saved_loop(&mut self, side: Side, step: isize, cx: &mut Context<Self>) {

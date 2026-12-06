@@ -5,7 +5,7 @@ use std::{
 
 use gpui::{Context, Div, div, prelude::*, rgb};
 
-use crate::{GridAnchor, PreparationEdit, catalog_track_preparation, save_track_preparation};
+use crate::{GridAnchor, PreparationEdit, save_track_preparation};
 
 use super::{Tab, place_anchor};
 use crate::desktop::{
@@ -303,36 +303,23 @@ impl PreviewDeck {
             return;
         }
         let before = prep.grid.clone();
-        self.editor.saving = true;
+        let expected = prep.clone();
         self.editor.notice = None;
-        let catalog = self.library.path.clone();
-        let destination = catalog.clone();
-        cx.notify();
-        cx.spawn(async move |view, cx| {
-            let (before, saved, refreshed) = cx
-                .background_executor()
-                .spawn(async move {
-                    let saved = save_track_preparation(
-                        &destination,
-                        id,
-                        PreparationEdit::Grid {
-                            before: &before,
-                            after: &after,
-                        },
-                    );
-                    let refreshed = if saved.is_err() {
-                        catalog_track_preparation(&destination, id).ok()
-                    } else {
-                        None
-                    };
-                    (before, saved, refreshed)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                if deck.library.path != catalog {
-                    return;
-                }
-                deck.editor.saving = false;
+        self.save_preparation_job(
+            id,
+            true,
+            cx,
+            move |path| {
+                save_track_preparation(
+                    path,
+                    id,
+                    PreparationEdit::Grid {
+                        before: &expected.grid,
+                        after: &after,
+                    },
+                )
+            },
+            move |deck, saved, refreshed, cx| {
                 let previewing = deck
                     .loaded
                     .as_ref()
@@ -367,10 +354,8 @@ impl PreviewDeck {
                         deck.preparation_notice(&message, cx);
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(in crate::desktop) fn render_grid_tools(

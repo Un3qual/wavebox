@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
     performance::{ManualLoopAction, MemoryStep, PadMode, Side},
+    preferences,
     preparation::HOT_SLOTS,
 };
 
@@ -222,12 +223,7 @@ impl Default for Bindings {
 
 impl Bindings {
     pub(super) fn load(catalog: &Path) -> io::Result<Self> {
-        let data = match fs::read(catalog.with_added_extension("midi.json")) {
-            Ok(data) => data,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(error) => return Err(error),
-        };
-        let saved: Self = serde_json::from_slice(&data).map_err(io::Error::other)?;
+        let saved: Self = preferences::read(catalog, "midi.json")?;
         if saved.version != Self::default().version {
             return Err(io::Error::other("Unknown MIDI mapping version"));
         }
@@ -241,7 +237,7 @@ impl Bindings {
     }
 
     pub(super) fn save(&self, catalog: &Path) -> io::Result<()> {
-        write_json(&catalog.with_added_extension("midi.json"), self)
+        preferences::write_json(&catalog.with_added_extension("midi.json"), self, true)
     }
 
     fn for_control(&self, control: Control) -> Option<Binding> {
@@ -405,7 +401,7 @@ impl Profile {
                 ));
             }
         }
-        write_json(path, self)
+        preferences::write_json(path, self, true)
     }
 
     pub(super) fn merge(
@@ -428,19 +424,6 @@ impl Profile {
         }
         Ok(merged)
     }
-}
-
-fn write_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(file.as_file_mut(), value).map_err(io::Error::other)?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    Ok(())
 }
 
 #[derive(Debug, PartialEq)]

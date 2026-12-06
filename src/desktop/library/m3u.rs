@@ -1,83 +1,62 @@
-use std::path::Path;
-
-use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
+use gpui::{Context, div, prelude::*, rgb};
 
 use crate::{M3uIssueKind, export_m3u_playlist, import_m3u_playlist, import_pls_playlist};
 
-use super::{LINE, MUTED, PreviewDeck, analysis::AnalysisScope, local::Change, prepare_catalog};
+use super::{
+    LINE, MUTED, PreviewDeck, analysis::AnalysisScope, dialog, local::Change, prepare_catalog,
+};
 
 impl PreviewDeck {
     pub(super) fn choose_import_playlist_file(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
         self.library.m3u_issues.clear();
         let catalog = self.library.path.clone();
         let folder = self.library.organizer.selected_folder.clone();
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose an M3U, M3U8, or PLS playlist".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let result: crate::catalog::Result<_> = match chooser.await {
-                Ok(Ok(Some(mut paths))) => match paths.pop() {
-                    Some(source) => cx
-                        .background_executor()
-                        .spawn(async move {
-                            prepare_catalog(&catalog)?;
-                            if source
-                                .extension()
-                                .is_some_and(|ext| ext.eq_ignore_ascii_case("pls"))
-                            {
-                                import_pls_playlist(&source, &catalog, &folder)
-                            } else {
-                                import_m3u_playlist(&source, &catalog, &folder)
-                            }
-                        })
-                        .await
-                        .map(Some),
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some(report)) => {
-                        let skipped = report.issues.len();
-                        deck.library.m3u_issues = report.issues;
-                        if let Some(id) = report.playlist_id {
-                            let mut change = Change::open(id);
-                            change.import_analysis = Some(AnalysisScope::playlists([id]));
-                            let mut message =
-                                format!("Imported {} playlist entries", report.entries);
-                            if skipped != 0 {
-                                message.push_str(&format!(" · {skipped} skipped"));
-                            }
-                            change.message = Some(message);
-                            deck.change_playlist(cx, move |_| Ok(change));
-                        } else {
-                            deck.library.message =
-                                Some("The playlist has no playable local entries".into());
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::File,
+            "Choose an M3U, M3U8, or PLS playlist",
+        );
+        self.library_task(
+            dialog::work(chooser, move |source| {
+                prepare_catalog(&catalog)?;
+                if source
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pls"))
+                {
+                    import_pls_playlist(&source, &catalog, &folder)
+                } else {
+                    import_m3u_playlist(&source, &catalog, &folder)
+                }
+            }),
+            |deck, result, cx| match result {
+                Ok(Some(report)) => {
+                    let skipped = report.issues.len();
+                    deck.library.m3u_issues = report.issues;
+                    if let Some(id) = report.playlist_id {
+                        let mut change = Change::open(id);
+                        change.import_analysis = Some(AnalysisScope::playlists([id]));
+                        let mut message = format!("Imported {} playlist entries", report.entries);
+                        if skipped != 0 {
+                            message.push_str(&format!(" · {skipped} skipped"));
                         }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
+                        change.message = Some(message);
+                        deck.change_playlist(cx, move |_| Ok(change));
+                    } else {
                         deck.library.message =
-                            Some(format!("Could not import playlist file: {error}"))
+                            Some("The playlist has no playable local entries".into());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not import playlist file: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn choose_export_m3u(&mut self, cx: &mut Context<Self>) {
@@ -98,58 +77,34 @@ impl PreviewDeck {
             .collect::<String>();
         let suggested = format!("{name}.m3u8");
         let catalog = self.library.path.clone();
-        let folder = catalog
-            .parent()
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| Path::new("."));
-        let chooser = cx.prompt_for_new_path(folder, Some(&suggested));
-        self.library.busy = true;
+        let chooser = dialog::save(cx, &catalog, &suggested);
         self.library.message = None;
         self.library.m3u_issues.clear();
         self.library.exported = None;
-        cx.spawn(async move |view, cx| {
-            let result: crate::catalog::Result<_> = match chooser.await {
-                Ok(Ok(Some(mut destination))) => {
-                    if destination.extension().is_none() {
-                        destination.set_extension("m3u8");
-                    }
-                    cx.background_executor()
-                        .spawn(async move {
-                            let report = export_m3u_playlist(&catalog, id, &destination)?;
-                            Ok(Some((destination, report)))
-                        })
-                        .await
-                }
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((destination, report))) => {
-                        deck.library.m3u_issues = report.issues;
-                        if report.written {
-                            deck.library.exported = Some(destination);
-                            deck.library.message =
-                                Some(format!("Exported {} playlist entries", report.entries));
-                        } else {
-                            deck.library.message = Some(
-                                "Resolve the listed media issues to export this playlist".into(),
-                            );
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
+        self.library_task(
+            dialog::work(chooser, move |destination| {
+                let report = export_m3u_playlist(&catalog, id, &destination)?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((destination, report))
+            }),
+            |deck, result, _| match result {
+                Ok(Some((destination, report))) => {
+                    deck.library.m3u_issues = report.issues;
+                    if report.written {
+                        deck.library.exported = Some(destination);
                         deck.library.message =
-                            Some(format!("Could not export playlist file: {error}"))
+                            Some(format!("Exported {} playlist entries", report.entries));
+                    } else {
+                        deck.library.message =
+                            Some("Resolve the listed media issues to export this playlist".into());
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not export playlist file: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn m3u_issue_rows(&self) -> impl Iterator<Item = gpui::Div> + '_ {

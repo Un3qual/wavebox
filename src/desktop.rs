@@ -4,6 +4,7 @@ mod audio_settings;
 mod beatgrid;
 mod browser;
 mod cue_banks;
+mod dialog;
 mod library;
 mod loops;
 mod metadata;

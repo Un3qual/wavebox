@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui::{Context, IntoElement, MouseButton, PathPromptOptions, Task, div, prelude::*, px, rgb};
+use gpui::{Context, IntoElement, MouseButton, Task, div, prelude::*, px, rgb};
 use rodio::{Player, buffer::SamplesBuffer};
 
 use crate::catalog::{
@@ -18,6 +18,8 @@ use crate::catalog::{
     },
 };
 use crate::{CensorRegion, catalog_track_preparation};
+
+use crate::desktop::dialog;
 
 use super::{
     super::{
@@ -968,14 +970,7 @@ impl PreviewDeck {
         if !import && ids.is_empty() {
             return;
         }
-        let chooser = import.then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: true,
-                multiple: true,
-                prompt: Some("Import audio into the sampler".into()),
-            })
-        });
+        let chooser = import.then(|| dialog::multiple(cx, "Import audio into the sampler"));
         if import {
             self.library.busy = true;
         }
@@ -988,7 +983,7 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result: Result<Option<BulkLoad>> = async {
                 let files = if let Some(chooser) = chooser {
-                    match chooser.await?? {
+                    match chooser.await? {
                         Some(paths) => Some(paths),
                         None => return Ok(None),
                     }
@@ -1069,35 +1064,20 @@ impl PreviewDeck {
         let clip = clip.clone();
         let title = assignment.title.replace(['/', ':', '\\'], "-");
         let suggested = format!("{title} Loop.wav");
-        let folder = self
-            .library
-            .path
-            .parent()
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| Path::new("."));
-        let chooser = cx.prompt_for_new_path(folder, Some(&suggested));
+        let chooser = dialog::save(cx, &self.library.path, &suggested);
         sampler.exporting_loop = true;
-        cx.spawn(async move |view, cx| {
-            let result: Result<Option<PathBuf>> = async {
-                let Some(mut destination) = chooser.await?? else {
-                    return Ok(None);
-                };
+        self.run_task(
+            dialog::work(chooser, move |mut destination| {
                 if !destination
                     .extension()
-                    .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
                 {
                     destination = destination.with_added_extension("wav");
                 }
-                cx.background_executor()
-                    .spawn(async move {
-                        export_loop_wav(clip, &destination)?;
-                        Ok(Some(destination))
-                    })
-                    .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
+                export_loop_wav(clip, &destination)?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(destination)
+            }),
+            |deck, result, _| {
                 let sampler = &mut deck.performance.sampler;
                 sampler.exporting_loop = false;
                 sampler.message = match result {
@@ -1105,11 +1085,9 @@ impl PreviewDeck {
                     Ok(None) => None,
                     Err(error) => Some(format!("Could not export loop WAV: {error}")),
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn sampler_loop_selection(&self) -> Option<PadAssignment> {

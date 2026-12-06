@@ -4,8 +4,7 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Image, ImageFormat, ObjectFit, PathPromptOptions, RenderImage, div, img,
-    prelude::*, px, rgb,
+    App, Context, Image, ImageFormat, ObjectFit, RenderImage, div, img, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -177,12 +176,7 @@ impl PreviewDeck {
         self.metadata.artwork.busy = true;
         self.metadata.artwork.error = None;
         let chooser = matches!(command, CoverCommand::Choose).then(|| {
-            cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Choose a PNG or JPEG cover".into()),
-            })
+            super::dialog::open(cx, super::dialog::Open::File, "Choose a PNG or JPEG cover")
         });
         let hide = matches!(command, CoverCommand::Hide);
         let catalog = self.library.path.clone();
@@ -190,20 +184,10 @@ impl PreviewDeck {
         cx.spawn(async move |view, cx| {
             let result: Result<Option<Option<Cover>>> = async {
                 let image_path = if let Some(chooser) = chooser {
-                    match chooser
-                        .await
-                        .map_err(|error| error.to_string())?
-                        .map_err(|error| error.to_string())?
-                    {
-                        Some(paths) => {
-                            if let Some(path) = paths.into_iter().next() {
-                                Some(path)
-                            } else {
-                                return Ok(None);
-                            }
-                        }
-                        None => return Ok(None),
-                    }
+                    let Some(path) = chooser.await? else {
+                        return Ok(None);
+                    };
+                    Some(path)
                 } else {
                     None
                 };

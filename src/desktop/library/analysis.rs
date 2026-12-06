@@ -8,7 +8,7 @@ use std::{
 };
 
 use beat_grid::neural::BeatModel;
-use gpui::{Context, PathPromptOptions, div, prelude::*, rgb};
+use gpui::{Context, div, prelude::*, rgb};
 
 use crate::catalog::{AnalysisLocked, catalog_metadata_rows, check_analysis_lock};
 use crate::{
@@ -16,7 +16,7 @@ use crate::{
     detect_audio_key, save_detected_key,
 };
 
-use super::PreviewDeck;
+use super::{PreviewDeck, dialog};
 use crate::desktop::{
     LINE, MUTED, TrackId, header_button, track_analysis::analyze_track, track_update::TrackUpdate,
 };
@@ -190,38 +190,22 @@ impl PreviewDeck {
         if self.library.busy || self.library.analysis.cancel.is_some() {
             return;
         }
-        self.library.busy = true;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose the Beat This model folder".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let selected = chooser.await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match selected {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            deck.analyze_playlist(Analysis::Grid(Some(path)), cx);
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        deck.library.analysis.status =
-                            Some(format!("Could not choose models: {error}"))
-                    }
-                    Err(error) => {
-                        deck.library.analysis.status =
-                            Some(format!("Could not choose models: {error}"))
-                    }
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::Folder,
+            "Choose the Beat This model folder",
+        );
+        self.library_task(
+            async move |_, _| chooser.await,
+            |deck, result, cx| match result {
+                Ok(Some(path)) => deck.analyze_playlist(Analysis::Grid(Some(path)), cx),
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.analysis.status = Some(format!("Could not choose models: {error}"))
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn analyze_imported(&mut self, scope: AnalysisScope, cx: &mut Context<Self>) {

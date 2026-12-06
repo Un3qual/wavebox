@@ -1,4 +1,6 @@
-use std::{fs, io, path::Path};
+#[cfg(test)]
+use std::fs;
+use std::{io, path::Path};
 
 #[cfg(not(target_os = "macos"))]
 use std::sync::mpsc::SyncSender;
@@ -10,6 +12,8 @@ use rodio::cpal::{
 #[cfg(not(target_os = "macos"))]
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink, supported_output_configs};
 use serde::{Deserialize, Serialize};
+
+use crate::desktop::preferences;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(in crate::desktop) struct AudioDevice {
@@ -162,25 +166,11 @@ impl From<SavedOutputPreferences> for OutputPreferences {
 
 impl OutputPreferences {
     pub fn load(catalog: &Path) -> io::Result<Self> {
-        match fs::read(catalog.with_added_extension("audio.json")) {
-            Ok(data) => serde_json::from_slice(&data).map_err(io::Error::other),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        preferences::read(catalog, "audio.json")
     }
 
     pub fn save(&self, catalog: &Path) -> io::Result<()> {
-        let path = catalog.with_added_extension("audio.json");
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        serde_json::to_writer(file.as_file_mut(), self).map_err(io::Error::other)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
+        preferences::write_json(&catalog.with_added_extension("audio.json"), self, true)
     }
 
     fn resolve<T>(

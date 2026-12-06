@@ -1,8 +1,8 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui::{
-    Context, Div, ExternalPaths, IntoElement, PathPromptOptions, ScrollStrategy, Stateful, Window,
-    div, prelude::*, rgb,
+    Context, Div, ExternalPaths, IntoElement, ScrollStrategy, Stateful, Window, div, prelude::*,
+    rgb,
 };
 
 use crate::catalog::{
@@ -602,40 +602,19 @@ impl PreviewDeck {
         let Some(id) = self.manual_playlist() else {
             return;
         };
-        self.library.busy = true;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: true,
-            prompt: Some("Add audio files or folders".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let chosen = chooser.await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                let paths = match chosen {
-                    Ok(Ok(Some(paths))) => paths,
-                    Ok(Ok(None)) => {
-                        cx.notify();
-                        return;
-                    }
-                    Ok(Err(error)) => {
-                        deck.library.message = Some(format!("Could not choose audio: {error}"));
-                        cx.notify();
-                        return;
-                    }
-                    Err(error) => {
-                        deck.library.message = Some(format!("Could not choose audio: {error}"));
-                        cx.notify();
-                        return;
-                    }
-                };
-                deck.import_local_audio(id, paths, cx);
-            });
-        })
-        .detach();
-        cx.notify();
+        let chooser = super::dialog::multiple(cx, "Add audio files or folders");
+        self.library_task(
+            async move |_, _| chooser.await,
+            move |deck, result, cx| match result {
+                Ok(Some(paths)) => deck.import_local_audio(id, paths, cx),
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not choose audio: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     pub(super) fn import_local_audio(

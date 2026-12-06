@@ -15,7 +15,7 @@ mod app {
         time::{Duration, Instant},
     };
 
-    use gpui::{Context, IntoElement, PathPromptOptions, div, prelude::*, px, rgb};
+    use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
 
     use super::{
         model::{
@@ -25,7 +25,7 @@ mod app {
         native::{Destination, DestinationId, Input, SourceInfo},
     };
     use crate::desktop::{
-        LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL, header_button,
+        LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL, dialog, header_button,
         performance::{ManualLoopAction, MemoryStep, PadMode, Side},
         preparation::HOT_SLOTS,
     };
@@ -343,28 +343,10 @@ mod app {
             self.midi.profile_busy = true;
             self.midi.mapper.learning = None;
             self.midi.message = None;
-            let chooser = cx.prompt_for_paths(PathPromptOptions {
-                files: true,
-                directories: false,
-                multiple: false,
-                prompt: Some("Import a Wavebox MIDI profile".into()),
-            });
-            cx.spawn(async move |view, cx| {
-                let result = match chooser.await {
-                    Ok(Ok(Some(mut paths))) => match paths.pop() {
-                        Some(path) => cx
-                            .background_executor()
-                            .spawn(async move { Profile::load(&path) })
-                            .await
-                            .map(Some)
-                            .map_err(|error| error.to_string()),
-                        None => Ok(None),
-                    },
-                    Ok(Ok(None)) => Ok(None),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = view.update(cx, |deck, cx| {
+            let chooser = dialog::open(cx, dialog::Open::File, "Import a Wavebox MIDI profile");
+            self.run_task(
+                dialog::work(chooser, |path| Profile::load(&path)),
+                |deck, result, _| {
                     deck.midi.profile_busy = false;
                     match result {
                         Ok(Some(profile)) => {
@@ -379,11 +361,9 @@ mod app {
                                 Some(format!("Could not import MIDI profile: {error}"));
                         }
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-            cx.notify();
+                },
+                cx,
+            );
         }
 
         fn export_midi_profile(&mut self, cx: &mut Context<Self>) {
@@ -398,41 +378,21 @@ mod app {
                     .map(|source| source.name.clone())
             });
             let catalog = self.library.path.clone();
-            let folder = catalog
-                .parent()
-                .filter(|path| path.is_dir())
-                .unwrap_or_else(|| Path::new("."));
-            let chooser = cx.prompt_for_new_path(folder, Some("wavebox-midi-profile.json"));
+            let chooser = dialog::save(cx, &catalog, "wavebox-midi-profile.json");
             midi.profile_busy = true;
             midi.message = None;
-            cx.spawn(async move |view, cx| {
-                let result = match chooser.await {
-                    Ok(Ok(Some(mut path))) => {
-                        if path.extension().is_none() {
-                            path.set_extension("json");
-                        }
-                        cx.background_executor()
-                            .spawn(async move { profile.export(&path, &catalog) })
-                            .await
-                            .map(|()| true)
-                            .map_err(|error| error.to_string())
-                    }
-                    Ok(Ok(None)) => Ok(false),
-                    Ok(Err(error)) => Err(error.to_string()),
-                    Err(error) => Err(error.to_string()),
-                };
-                let _ = view.update(cx, |deck, cx| {
+            self.run_task(
+                dialog::work(chooser, move |path| profile.export(&path, &catalog)),
+                |deck, result, _| {
                     deck.midi.profile_busy = false;
                     deck.midi.message = match result {
-                        Ok(true) => Some("Exported MIDI profile".into()),
-                        Ok(false) => None,
+                        Ok(Some(())) => Some("Exported MIDI profile".into()),
+                        Ok(None) => None,
                         Err(error) => Some(format!("Could not export MIDI profile: {error}")),
                     };
-                    cx.notify();
-                });
-            })
-            .detach();
-            cx.notify();
+                },
+                cx,
+            );
         }
 
         fn apply_midi_profile(&mut self, cx: &mut Context<Self>) {

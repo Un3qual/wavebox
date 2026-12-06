@@ -25,7 +25,7 @@ use std::{
 };
 
 use gpui::{
-    App, Context, Entity, FocusHandle, PathPromptOptions, SharedString, div, prelude::*, px, rgb,
+    AsyncApp, Context, Entity, FocusHandle, SharedString, WeakEntity, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -35,30 +35,12 @@ use crate::{
 
 use super::{
     ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow,
+    dialog,
 };
 pub(super) use local::{Change, PlaylistWrite};
 pub(super) use navigation::Category;
 pub(super) use related::RelatedRank;
 pub(super) use strips::STRIP_WIDTH;
-
-fn prompt_folder(
-    cx: &App,
-    prompt: &'static str,
-) -> impl Future<Output = Result<Option<PathBuf>, String>> + use<> {
-    let chooser = cx.prompt_for_paths(PathPromptOptions {
-        files: false,
-        directories: true,
-        multiple: false,
-        prompt: Some(prompt.into()),
-    });
-    async move {
-        Ok(chooser
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?
-            .and_then(|paths| paths.into_iter().next()))
-    }
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSource {
@@ -380,57 +362,67 @@ pub(super) fn prepare_catalog(path: &Path) -> std::io::Result<()> {
 }
 
 impl PreviewDeck {
+    pub(super) fn library_task<T: 'static>(
+        &mut self,
+        work: impl AsyncFnOnce(&WeakEntity<Self>, &mut AsyncApp) -> T + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.busy = true;
+        self.run_task(
+            work,
+            move |deck, result, cx| {
+                deck.library.busy = false;
+                finish(deck, result, cx);
+            },
+            cx,
+        );
+    }
+
+    pub(super) fn library_work<T: Send + 'static>(
+        &mut self,
+        progress: impl Into<String>,
+        work: impl FnOnce() -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.library.message = Some(progress.into());
+        self.library_task(
+            async move |_, cx| cx.background_executor().spawn(async move { work() }).await,
+            finish,
+            cx,
+        );
+    }
+
     pub(super) fn choose_rekordbox(&mut self, cx: &mut Context<Self>) {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: true,
-            multiple: false,
-            prompt: Some(
-                "Choose Rekordbox XML, master.db, or a library backup ZIP or folder".into(),
-            ),
-        });
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Ok(Some(mut paths))) => match paths.pop() {
-                    Some(source) => cx
-                        .background_executor()
-                        .spawn(async move {
-                            if migration::is_rekordbox_database(&source) {
-                                return Ok((source, None));
-                            }
-                            rekordbox_playlist_paths(&source).map(|paths| (source, Some(paths)))
-                        })
-                        .await
-                        .map(Some),
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((source, None))) => deck.import_collection(source, cx),
-                    Ok(Some((source, Some(paths)))) => {
-                        deck.library.import = Some(ImportPicker { source, paths });
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        deck.library.message =
-                            Some(format!("Could not open Rekordbox source: {error}"))
-                    }
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::Either,
+            "Choose Rekordbox XML, master.db, or a library backup ZIP or folder",
+        );
+        self.library_task(
+            dialog::work(chooser, |source| {
+                if migration::is_rekordbox_database(&source) {
+                    return Ok((source, None));
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                rekordbox_playlist_paths(&source).map(|paths| (source, Some(paths)))
+            }),
+            |deck, result, cx| match result {
+                Ok(Some((source, None))) => deck.import_collection(source, cx),
+                Ok(Some((source, Some(paths)))) => {
+                    deck.library.import = Some(ImportPicker { source, paths });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not open Rekordbox source: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     fn import_selected(&mut self, source: PathBuf, path: Vec<String>, cx: &mut Context<Self>) {

@@ -4,7 +4,7 @@ use transitions::{AudioChange, audio_changes};
 
 use std::{collections::HashSet, fs::File, io::Read, path::Path, sync::Arc};
 
-use gpui::{Context, PathPromptOptions, canvas, div, fill, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, canvas, div, fill, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     GridAnchor, MarkKind, PositionMark, TrackPreparation,
@@ -317,20 +317,14 @@ impl PreviewDeck {
         let before = self.editor.structure.labels.clone();
         self.editor.structure.busy = true;
         self.editor.notice = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose phrase or vocal labels in a TSV text file".into()),
-        });
+        let chooser = crate::desktop::dialog::open(
+            cx,
+            crate::desktop::dialog::Open::File,
+            "Choose phrase or vocal labels in a TSV text file",
+        );
         cx.spawn(async move |view, cx| {
             let result: Result<_> = async {
-                let Some(path) = chooser
-                    .await
-                    .map_err(|error| error.to_string())?
-                    .map_err(|error| error.to_string())?
-                    .and_then(|paths| paths.into_iter().next())
-                else {
+                let Some(path) = chooser.await? else {
                     return Ok(None);
                 };
                 let active = view

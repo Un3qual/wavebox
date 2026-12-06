@@ -3,7 +3,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{AsyncApp, Context, WeakEntity, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     BackedUpUsbAdoption, CatalogExportSelection, CatalogSyncChangeKind, UsbAdoptionPreview,
@@ -12,7 +12,7 @@ use crate::{
     preview_usb_adoption, recover_managed_export, sync_catalog_playlist,
 };
 
-use super::{PreviewDeck, prompt_folder, volumes::DriveId};
+use super::{PreviewDeck, dialog, volumes::DriveId};
 use crate::desktop::{LINE, MUTED, SELECTED, header_button};
 
 pub(in crate::desktop) enum AdoptionReview {
@@ -35,40 +35,6 @@ enum UsbCheck {
 }
 
 impl PreviewDeck {
-    pub(super) fn usb_task<T: 'static>(
-        &mut self,
-        work: impl AsyncFnOnce(&WeakEntity<Self>, &mut AsyncApp) -> T + 'static,
-        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        self.library.busy = true;
-        cx.spawn(async move |view, cx| {
-            let result = work(&view, cx).await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                finish(deck, result, cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    pub(super) fn usb_work<T: Send + 'static>(
-        &mut self,
-        progress: impl Into<String>,
-        work: impl FnOnce() -> T + Send + 'static,
-        finish: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        self.library.message = Some(progress.into());
-        self.usb_task(
-            async move |_, cx| cx.background_executor().spawn(async move { work() }).await,
-            finish,
-            cx,
-        );
-    }
-
     pub(super) fn choose_usb_path<T: Send + 'static, E: std::fmt::Display + 'static>(
         &mut self,
         (selected, prompt): (Option<DriveId>, &'static str),
@@ -77,8 +43,10 @@ impl PreviewDeck {
         finish: impl FnOnce(&mut Self, Result<Option<T>, String>, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) {
-        let chooser = selected.is_none().then(|| prompt_folder(cx, prompt));
-        self.usb_task(
+        let chooser = selected
+            .is_none()
+            .then(|| dialog::open(cx, dialog::Open::Folder, prompt));
+        self.library_task(
             async move |view, cx| {
                 let path = match chooser {
                     Some(chooser) => chooser.await?,
@@ -119,15 +87,19 @@ impl PreviewDeck {
         }
         self.library.message = None;
         self.library.exported = None;
-        let chooser = prompt_folder(cx, "Choose a Wavebox USB backup");
-        self.usb_task(
+        let chooser = dialog::open(cx, dialog::Open::Folder, "Choose a Wavebox USB backup");
+        self.library_task(
             async move |view, cx| {
                 let Some(backup) = chooser.await? else {
                     return Ok(false);
                 };
                 let drive_chooser = view
                     .update(cx, |_, cx| {
-                        prompt_folder(cx, "Restore backup to a spare USB drive")
+                        dialog::open(
+                            cx,
+                            dialog::Open::Folder,
+                            "Restore backup to a spare USB drive",
+                        )
                     })
                     .map_err(|error| error.to_string())?;
                 let Some(drive) = drive_chooser.await? else {
@@ -827,7 +799,7 @@ impl PreviewDeck {
             return;
         };
         let target = plan.destination().to_owned();
-        self.usb_work(
+        self.library_work(
             "Syncing both USB libraries…",
             move || sync_catalog_playlist(plan),
             move |deck, result, cx| {
@@ -1044,8 +1016,12 @@ impl PreviewDeck {
             return;
         }
         self.library.message = None;
-        let chooser = prompt_folder(cx, "Choose a backup folder outside the Rekordbox USB");
-        self.usb_task(
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::Folder,
+            "Choose a backup folder outside the Rekordbox USB",
+        );
+        self.library_task(
             async move |view, cx| {
                 let Some(parent) = chooser.await? else {
                     return Ok(None);
@@ -1096,7 +1072,7 @@ impl PreviewDeck {
         };
         let target = review.destination().to_owned();
         let backup = review.backup_path().to_owned();
-        self.usb_work(
+        self.library_work(
             "Verifying backup and adopting the USB…",
             move || review.apply(),
             move |deck, result, _| {

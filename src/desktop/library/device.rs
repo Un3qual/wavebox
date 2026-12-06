@@ -11,7 +11,7 @@ use crate::{
     preview_usb_reconciliation,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, prompt_folder, usb::AdoptionReview};
+use super::{PreviewDeck, analysis::AnalysisScope, dialog, usb::AdoptionReview};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
@@ -487,7 +487,7 @@ impl PreviewDeck {
         };
         let root = review.root.clone();
         let catalog = self.library.path.clone();
-        self.usb_work(
+        self.library_work(
             format!("Reading {} history and cues…", format.label()),
             move || inspect_usb_device_format(&root, &catalog, format),
             |deck, result, _| match result {
@@ -515,7 +515,7 @@ impl PreviewDeck {
         };
         let browse = browse.clone();
         let catalog = self.library.path.clone();
-        self.usb_work(
+        self.library_work(
             if matches!(selection, UsbSelection::Cleanup) {
                 "Checking managed playlist copies…"
             } else {
@@ -567,7 +567,7 @@ impl PreviewDeck {
         else {
             return;
         };
-        self.usb_work(
+        self.library_work(
             "Publishing duplicate playlist cleanup…",
             move || {
                 let result = review.apply();
@@ -606,12 +606,13 @@ impl PreviewDeck {
             DeviceMode::Browse(_) | DeviceMode::Cleanup(..) => return,
         };
         let playlist = matches!(review, DeviceMode::Playlist(..));
-        let chooser = match &review {
-            DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0 => {
-                Some(prompt_folder(cx, "Copy USB audio into this folder"))
-            }
-            _ => None,
-        };
+        let chooser =
+            match &review {
+                DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0 => Some(
+                    dialog::open(cx, dialog::Open::Folder, "Copy USB audio into this folder"),
+                ),
+                _ => None,
+            };
 
         self.library.message = Some(
             if playlist {
@@ -623,7 +624,7 @@ impl PreviewDeck {
         );
         let replacements = device.replacements;
         let catalog = self.library.path.clone();
-        self.usb_task(
+        self.library_task(
             async move |_, cx| {
                 let folder = if let Some(chooser) = chooser {
                     let Some(folder) = chooser.await? else {

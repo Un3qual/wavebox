@@ -4,7 +4,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use gpui::{Context, IntoElement, PathPromptOptions, Task, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, IntoElement, Task, div, prelude::*, px, rgb, uniform_list};
+
+use crate::desktop::dialog;
 
 use super::{PreviewDeck, library_row};
 use crate::{
@@ -83,40 +85,24 @@ impl PreviewDeck {
             return;
         }
         self.library.files.choosing = true;
-        let picker = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Browse a folder for audio".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let result = picker.await;
-            let _ = view.update(cx, |deck, cx| {
+        let chooser = dialog::open(cx, dialog::Open::Folder, "Browse a folder for audio");
+        self.run_task(
+            async move |_, _| chooser.await,
+            |deck, result, cx| {
                 deck.library.files.choosing = false;
                 if !deck.library.files.open {
                     return;
                 }
                 match result {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            deck.open_local_directory(path, cx);
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        deck.library.files.error =
-                            Some(format!("Could not choose folder: {error}"));
-                    }
+                    Ok(Some(path)) => deck.open_local_directory(path, cx),
+                    Ok(None) => {}
                     Err(error) => {
-                        deck.library.files.error =
-                            Some(format!("Could not choose folder: {error}"));
+                        deck.library.files.error = Some(format!("Could not choose folder: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn open_local_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use gpui::{Context, PathPromptOptions, div, prelude::*, px, rgb, uniform_list};
+use gpui::{Context, div, prelude::*, px, rgb, uniform_list};
 
 use crate::{
     MissingMediaTrack, RekordboxMigrationAction, catalog_missing_media,
@@ -8,9 +8,7 @@ use crate::{
     import_rekordbox_database, relink_missing_media,
 };
 
-use super::{
-    Change, PlaylistWrite, PreviewDeck, analysis::AnalysisScope, prepare_catalog, prompt_folder,
-};
+use super::{Change, PlaylistWrite, PreviewDeck, analysis::AnalysisScope, dialog, prepare_catalog};
 use crate::desktop::{LINE, MUTED, header_button};
 
 pub(super) fn is_rekordbox_database(path: &Path) -> bool {
@@ -36,39 +34,23 @@ impl PreviewDeck {
         if self.library.busy || !self.can_import_apple_music() {
             return;
         }
-        self.library.busy = true;
         self.library.message = None;
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Choose an exported Apple Music or iTunes XML file".into()),
-        });
-        cx.spawn(async move |view, cx| {
-            let result = chooser.await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Ok(Some(mut paths))) => {
-                        if let Some(path) = paths.pop() {
-                            deck.import_collection_as(path, ImportKind::AppleMusic, cx);
-                        }
-                    }
-                    Ok(Ok(None)) => {}
-                    Ok(Err(error)) => {
-                        deck.library.message =
-                            Some(format!("Could not open Apple Music XML: {error}"));
-                    }
-                    Err(error) => {
-                        deck.library.message =
-                            Some(format!("Could not open Apple Music XML: {error}"));
-                    }
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::File,
+            "Choose an exported Apple Music or iTunes XML file",
+        );
+        self.library_task(
+            async move |_, _| chooser.await,
+            |deck, result, cx| match result {
+                Ok(Some(path)) => deck.import_collection_as(path, ImportKind::AppleMusic, cx),
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not open Apple Music XML: {error}"))
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn import_collection(&mut self, source: PathBuf, cx: &mut Context<Self>) {
@@ -226,74 +208,60 @@ impl PreviewDeck {
             return;
         }
         let catalog = self.library.path.clone();
-        let folder = catalog
-            .parent()
-            .filter(|path| path.is_dir())
-            .unwrap_or_else(|| Path::new("."));
-        let chooser = cx.prompt_for_new_path(folder, Some("Wavebox Collection.xml"));
-        self.library.busy = true;
+        let chooser = dialog::save(cx, &catalog, "Wavebox Collection.xml");
         self.library.message = None;
         self.library.exported = None;
-        cx.spawn(async move |view, cx| {
-            let result: crate::catalog::Result<_> = match chooser.await {
-                Ok(Ok(Some(mut destination))) => {
-                    if destination.extension().is_none() {
-                        destination.set_extension("xml");
-                    }
-                    let _ = view.update(cx, |deck, cx| {
-                        deck.library.message = Some("Exporting collection…".into());
-                        cx.notify();
-                    });
-                    cx.background_executor()
-                        .spawn(async move {
-                            let report = export_rekordbox_collection(&catalog, &destination)?;
-                            Ok(Some((destination, report)))
-                        })
-                        .await
-                }
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((destination, report))) => {
-                        deck.library.exported = Some(destination);
-                        let mut message = format!(
-                            "Exported {} tracks · {} playlists",
-                            report.tracks, report.playlists
-                        );
-                        for (count, label) in [
-                            (report.missing_media, "missing files"),
-                            (report.unavailable_media, "tracks without local links"),
-                            (report.smart_playlists, "smart playlists saved as static"),
-                            (report.renamed_playlists, "name conflicts resolved"),
-                            (report.omitted_marks, "marks omitted"),
-                            (report.omitted_grid_anchors, "grid anchors omitted"),
-                            (report.omitted_cue_colors, "cue colors omitted"),
-                            (
-                                report.omitted_censor_regions,
-                                "Active Censor regions omitted",
-                            ),
-                            (report.replaced_text_fields, "text values normalized"),
-                        ] {
-                            if count > 0 {
-                                message.push_str(&format!(" · {count} {label}"));
-                            }
+        self.library_task(
+            async move |view, cx| {
+                let Some(destination) = chooser.await? else {
+                    return Ok(None);
+                };
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.message = Some("Exporting collection…".into());
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        export_rekordbox_collection(&catalog, &destination)
+                            .map(|report| Some((destination, report)))
+                            .map_err(|error| error.to_string())
+                    })
+                    .await
+            },
+            |deck, result, _| match result {
+                Ok(Some((destination, report))) => {
+                    deck.library.exported = Some(destination);
+                    let mut message = format!(
+                        "Exported {} tracks · {} playlists",
+                        report.tracks, report.playlists
+                    );
+                    for (count, label) in [
+                        (report.missing_media, "missing files"),
+                        (report.unavailable_media, "tracks without local links"),
+                        (report.smart_playlists, "smart playlists saved as static"),
+                        (report.renamed_playlists, "name conflicts resolved"),
+                        (report.omitted_marks, "marks omitted"),
+                        (report.omitted_grid_anchors, "grid anchors omitted"),
+                        (report.omitted_cue_colors, "cue colors omitted"),
+                        (
+                            report.omitted_censor_regions,
+                            "Active Censor regions omitted",
+                        ),
+                        (report.replaced_text_fields, "text values normalized"),
+                    ] {
+                        if count > 0 {
+                            message.push_str(&format!(" · {count} {label}"));
                         }
-                        deck.library.message = Some(message);
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        deck.library.message = Some(format!("Collection export failed: {error}"));
-                    }
+                    deck.library.message = Some(message);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Collection export failed: {error}"));
+                }
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn show_missing_media(&mut self, cx: &mut Context<Self>) {
@@ -328,48 +296,43 @@ impl PreviewDeck {
         let Some(playlist) = self.library.playlist_id().filter(|_| !self.library.busy) else {
             return;
         };
-        self.library.busy = true;
         let catalog = self.library.path.clone();
-        let chooser = prompt_folder(cx, "Choose the root folder containing your moved audio");
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Some(directory)) => {
-                    let _ = view.update(cx, |deck, cx| {
-                        deck.library.message = Some("Finding missing audio…".into());
-                        cx.notify();
-                    });
-                    cx.background_executor()
-                        .spawn(async move {
-                            let report = relink_missing_media(&catalog, playlist, &directory)?;
-                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(Some((
-                                report,
-                                catalog_missing_media(&catalog, playlist)?,
-                            )))
-                        })
-                        .await
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::Folder,
+            "Choose the root folder containing your moved audio",
+        );
+        self.library_task(
+            async move |view, cx| -> crate::catalog::Result<_> {
+                let Some(directory) = chooser.await? else {
+                    return Ok(None);
+                };
+                let _ = view.update(cx, |deck, cx| {
+                    deck.library.message = Some("Finding missing audio…".into());
+                    cx.notify();
+                });
+                cx.background_executor()
+                    .spawn(async move {
+                        let report = relink_missing_media(&catalog, playlist, &directory)?;
+                        let remaining = catalog_missing_media(&catalog, playlist)?;
+                        Ok(Some((report, remaining)))
+                    })
+                    .await
+            },
+            move |deck, result, cx| match result {
+                Ok(Some((report, remaining))) => {
+                    deck.open_playlist(playlist, cx);
+                    deck.library.missing = Some(remaining);
+                    deck.library.message = Some(format!(
+                        "Relinked {} · {} ambiguous · {} unmatched",
+                        report.relinked, report.ambiguous, report.unmatched
+                    ));
                 }
-                Ok(None) => Ok(None),
-                Err(error) => Err(error.into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((report, remaining))) => {
-                        deck.open_playlist(playlist, cx);
-                        deck.library.missing = Some(remaining);
-                        deck.library.message = Some(format!(
-                            "Relinked {} · {} ambiguous · {} unmatched",
-                            report.relinked, report.ambiguous, report.unmatched
-                        ));
-                    }
-                    Ok(None) => {}
-                    Err(error) => deck.library.message = Some(format!("Relink failed: {error}")),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => deck.library.message = Some(format!("Relink failed: {error}")),
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn missing_media_panel(

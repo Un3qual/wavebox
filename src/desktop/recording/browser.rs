@@ -2,15 +2,16 @@ use std::{
     cmp::Reverse,
     collections::BTreeSet,
     fs,
-    io::ErrorKind,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
-use gpui::{Context, IntoElement, PathPromptOptions, Task, div, prelude::*, px, rgb};
+use gpui::{Context, IntoElement, Task, div, prelude::*, px, rgb};
 
 use super::{Result, SETLIST_FILE, SavedSet, catalog_location, open_setlist, read_setlist};
-use crate::desktop::{LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL, clock, header_button};
+use crate::desktop::{
+    LINE, MUTED, PreviewDeck, SELECTED, WARNING, WELL, clock, dialog, header_button, preferences,
+};
 
 struct RecordingSummary {
     folder: PathBuf,
@@ -38,11 +39,7 @@ pub(super) struct RecordingBrowser {
 }
 
 fn known_folders(catalog: &Path) -> Result<BTreeSet<PathBuf>> {
-    match fs::read(catalog.with_added_extension("recordings.json")) {
-        Ok(content) => Ok(serde_json::from_slice(&content)?),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeSet::new()),
-        Err(error) => Err(error.into()),
-    }
+    Ok(preferences::read(catalog, "recordings.json")?)
 }
 
 fn remember_folder(catalog: &Path, folder: &Path) -> Result<()> {
@@ -50,16 +47,11 @@ fn remember_folder(catalog: &Path, folder: &Path) -> Result<()> {
     if !folders.insert(folder.canonicalize()?) {
         return Ok(());
     }
-    let path = catalog.with_added_extension("recordings.json");
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(staged.as_file_mut(), &folders)?;
-    staged.as_file().sync_all()?;
-    staged.persist(path)?;
+    preferences::write_json(
+        &catalog.with_added_extension("recordings.json"),
+        &folders,
+        true,
+    )?;
     Ok(())
 }
 
@@ -177,22 +169,17 @@ impl PreviewDeck {
         if self.recording.pending {
             return;
         }
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose a recording or a folder of set recordings".into()),
-        });
+        let chooser = dialog::open(
+            cx,
+            dialog::Open::Folder,
+            "Choose a recording or a folder of set recordings",
+        );
         self.recording.pending = true;
-        cx.spawn(async move |view, cx| {
-            let selection = match chooser.await {
-                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            async move |_, _| chooser.await,
+            |deck, result, cx| {
                 deck.recording.pending = false;
-                match selection {
+                match result {
                     Ok(Some(folder)) => deck.remember_recording_folder(&folder, cx),
                     Ok(None) => {}
                     Err(error) => {
@@ -200,11 +187,9 @@ impl PreviewDeck {
                             Some(format!("Could not choose recording folder: {error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn browse_open_setlist(&mut self, folder: PathBuf, cx: &mut Context<Self>) {

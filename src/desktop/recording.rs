@@ -11,8 +11,10 @@ use std::{
     time::Duration,
 };
 
-use gpui::{Context, IntoElement, PathPromptOptions, div, prelude::*, rgb};
+use gpui::{Context, IntoElement, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
+
+use crate::desktop::dialog;
 
 use super::{
     LINE, MUTED, PreviewDeck, Side, TrackId, TrackRow,
@@ -236,22 +238,13 @@ impl PreviewDeck {
         {
             return;
         }
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choose where to save the set".into()),
-        });
+        let chooser = dialog::open(cx, dialog::Open::Folder, "Choose where to save the set");
         self.recording.pending = true;
-        cx.spawn(async move |view, cx| {
-            let chosen = match chooser.await {
-                Ok(Ok(paths)) => Ok(paths.and_then(|paths| paths.into_iter().next())),
-                Ok(Err(error)) => Err(error.to_string()),
-                Err(error) => Err(error.to_string()),
-            };
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            async move |_, _| chooser.await,
+            |deck, result, _| {
                 deck.recording.pending = false;
-                match chosen {
+                match result {
                     Ok(Some(folder)) if deck.performance.active => {
                         if let Err(error) = deck.begin_recording(folder) {
                             deck.recording.message = Some(format!("Could not record: {error}"));
@@ -259,14 +252,13 @@ impl PreviewDeck {
                     }
                     Ok(_) => {}
                     Err(error) => {
-                        deck.recording.message = Some(format!("Could not choose a folder: {error}"))
+                        deck.recording.message =
+                            Some(format!("Could not choose a folder: {error}"));
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn begin_recording(&mut self, parent: PathBuf) -> Result<()> {
@@ -390,29 +382,12 @@ impl PreviewDeck {
         if self.recording.pending || self.recording.active.is_some() {
             return;
         }
-        let chooser = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Open a Wavebox Setlist.json".into()),
-        });
+        let chooser = dialog::open(cx, dialog::Open::File, "Open a Wavebox Setlist.json");
         self.recording.pending = true;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = match chooser.await {
-                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
-                    Some(path) => {
-                        cx.background_executor()
-                            .spawn(async move { open_setlist(&path, &catalog).map(Some) })
-                            .await
-                    }
-                    None => Ok(None),
-                },
-                Ok(Ok(None)) => Ok(None),
-                Ok(Err(error)) => Err(error.to_string().into()),
-                Err(error) => Err(error.to_string().into()),
-            };
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            dialog::work(chooser, move |path| open_setlist(&path, &catalog)),
+            |deck, result, _| {
                 deck.recording.pending = false;
                 match result {
                     Ok(Some(saved)) => deck.show_saved_recording(saved),
@@ -421,11 +396,9 @@ impl PreviewDeck {
                         deck.recording.message = Some(format!("Could not open setlist: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn make_setlist_playlist(&mut self, cx: &mut Context<Self>) {

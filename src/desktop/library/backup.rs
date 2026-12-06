@@ -1,10 +1,8 @@
-use std::path::Path;
-
-use gpui::{Context, PathPromptOptions, PromptLevel, Window};
+use gpui::{Context, PromptLevel, Window};
 
 use crate::{backup_catalog_with_audio, copy_catalog, restore_catalog_with_audio};
 
-use super::PreviewDeck;
+use super::{PreviewDeck, dialog};
 
 impl PreviewDeck {
     pub(super) fn choose_catalog_backup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -19,28 +17,22 @@ impl PreviewDeck {
             &["Back up…", "Back up with audio…", "Restore…", "Cancel"],
             cx,
         );
-        self.library.busy = true;
         self.library.message = None;
         self.library.exported = None;
-        cx.spawn(async move |view, cx| {
-            let result: crate::catalog::Result<_> = async {
+        self.library_task(
+            async move |_, cx| -> crate::catalog::Result<_> {
                 let (source, restoring, with_audio) = match action.await? {
                     0 => (catalog.clone(), false, false),
                     1 => (catalog.clone(), false, true),
                     2 => {
                         let chooser = cx.update(|cx| {
-                            cx.prompt_for_paths(PathPromptOptions {
-                                files: true,
-                                directories: true,
-                                multiple: false,
-                                prompt: Some(
-                                    "Choose a Wavebox catalog file or backup folder".into(),
-                                ),
-                            })
+                            dialog::open(
+                                cx,
+                                dialog::Open::Either,
+                                "Choose a Wavebox catalog file or backup folder",
+                            )
                         })?;
-                        let Some(source) =
-                            chooser.await??.and_then(|paths| paths.into_iter().next())
-                        else {
+                        let Some(source) = chooser.await? else {
                             return Ok(None);
                         };
                         let with_audio = source.is_dir();
@@ -50,31 +42,21 @@ impl PreviewDeck {
                 };
                 let destination = if with_audio {
                     let chooser = cx.update(|cx| {
-                        cx.prompt_for_paths(PathPromptOptions {
-                            files: false,
-                            directories: true,
-                            multiple: false,
-                            prompt: Some("Choose a parent folder for the catalog and audio".into()),
-                        })
+                        dialog::open(
+                            cx,
+                            dialog::Open::Folder,
+                            "Choose a parent folder for the catalog and audio",
+                        )
                     })?;
-                    chooser.await??.and_then(|paths| paths.into_iter().next())
+                    chooser.await?
                 } else {
-                    let folder = catalog
-                        .parent()
-                        .filter(|path| path.is_dir())
-                        .unwrap_or_else(|| Path::new("."));
                     let name = if restoring {
                         "Wavebox Restored.sqlite"
                     } else {
                         "Wavebox Backup.sqlite"
                     };
-                    let chooser = cx.update(|cx| cx.prompt_for_new_path(folder, Some(name)))?;
-                    chooser.await??.map(|mut path| {
-                        if path.extension().is_none() {
-                            path.set_extension("sqlite");
-                        }
-                        path
-                    })
+                    let chooser = cx.update(|cx| dialog::save(cx, &catalog, name))?;
+                    chooser.await?
                 };
                 let Some(destination) = destination else {
                     return Ok(None);
@@ -89,31 +71,25 @@ impl PreviewDeck {
                         Ok(Some((copied, restoring)))
                     })
                     .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(Some((path, restoring))) => {
-                        deck.library.message = Some(if restoring {
-                            format!(
-                                "Catalog restored to {}. Open it with --catalog.",
-                                path.display()
-                            )
-                        } else {
-                            format!("Catalog backed up to {}", path.display())
-                        });
-                        deck.library.exported = Some(path);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        deck.library.message = Some(format!("Catalog copy failed: {error}"));
-                    }
+            },
+            |deck, result, _| match result {
+                Ok(Some((path, restoring))) => {
+                    deck.library.message = Some(if restoring {
+                        format!(
+                            "Catalog restored to {}. Open it with --catalog.",
+                            path.display()
+                        )
+                    } else {
+                        format!("Catalog backed up to {}", path.display())
+                    });
+                    deck.library.exported = Some(path);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok(None) => {}
+                Err(error) => {
+                    deck.library.message = Some(format!("Catalog copy failed: {error}"));
+                }
+            },
+            cx,
+        );
     }
 }

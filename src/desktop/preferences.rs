@@ -543,11 +543,21 @@ pub(super) fn write<T: Serialize>(catalog: &Path, name: &str, value: &T) -> io::
     if !catalog.try_exists()? {
         return Ok(());
     }
-    let path = catalog.with_added_extension(name);
+    write_json(&catalog.with_added_extension(name), value, false)
+}
+
+pub(super) fn write_json(
+    path: &Path,
+    value: &impl Serialize,
+    create_parent: bool,
+) -> io::Result<()> {
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    if create_parent {
+        fs::create_dir_all(parent)?;
+    }
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     serde_json::to_writer(file.as_file_mut(), value).map_err(io::Error::other)?;
     file.as_file().sync_all()?;
