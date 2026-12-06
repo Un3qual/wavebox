@@ -133,19 +133,14 @@ impl PreviewDeck {
         if self.library.busy || self.library.tags.read.is_some() {
             return;
         }
-        self.library.busy = true;
         self.library.tags.status = None;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    prepare_catalog(&catalog)?;
-                    edit_catalog_my_tags(&catalog, &edit)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                prepare_catalog(&catalog)?;
+                edit_catalog_my_tags(&catalog, &edit)
+            }),
+            move |deck, result, _| {
                 let state = &mut deck.library.tags;
                 match result {
                     Ok(library) => {
@@ -157,11 +152,9 @@ impl PreviewDeck {
                     }
                     Err(error) => state.status = Some(format!("Could not update My Tag: {error}")),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn change_selected_my_tag(&mut self, assign: bool, tag: String, cx: &mut Context<Self>) {
@@ -173,7 +166,7 @@ impl PreviewDeck {
             .selected_positions()
             .filter_map(|index| match self.browser.tracks[index].id {
                 TrackId::Catalog(id) => Some(id),
-                TrackId::Fixture(_) | TrackId::Sample(_) => None,
+                TrackId::Sample(_) => None,
             })
             .collect();
         if ids.is_empty() {
@@ -187,16 +180,13 @@ impl PreviewDeck {
             }),
             ..Default::default()
         };
-        self.library.busy = true;
         self.library.tags.status = None;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { edit_metadata_and_read_rows(&catalog, &ids, &edit) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                edit_metadata_and_read_rows(&catalog, &ids, &edit)
+            }),
+            move |deck, result, cx| {
                 deck.library.tags.status = Some(match result {
                     Ok(MetadataChange {
                         count,
@@ -213,11 +203,9 @@ impl PreviewDeck {
                     }
                     Err(error) => format!("Could not save My Tag: {error}"),
                 });
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn my_tag_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {

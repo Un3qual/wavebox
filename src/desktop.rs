@@ -32,26 +32,24 @@ use std::{
 use gpui::{
     App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
     KeyUpEvent, MouseButton, Pixels, ScrollStrategy, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, canvas, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, point,
+    prelude::*, px, relative, rgb, rgba, size, uniform_list,
 };
 
 use crate::{
     CatalogTrack, CueBankPoint, MusicalKey, SmartPlaylistRules, TrackColor, TrackPreparation,
-    catalog_playlists,
-    fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
-use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
+use audio::{AudioOutput, PreviewAudio, Transport};
 use browser::{Browser, SelectGesture, SortColumn, TableColumns, TableDensity, parse_bpm_bound};
 use library::{BrowseRows, Library, PlaylistTree};
-use performance::{Performance, Side};
-use preparation::{Editor, paint_preparation};
+use performance::{DetailWave, Performance, Side};
+use preparation::Editor;
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
 use toolbar_menu::{OpenMenu, ToolbarMenu};
 use track_update::PendingLoad;
-use wave_colors::{WaveColors, WaveView, paint_playhead};
-use wave_pointer::{WaveDeck, WavePointer, bind_wave_pointer};
+use wave_colors::WaveColors;
+use wave_pointer::{WaveDeck, WavePointer};
 use waveform::{WaveRange, Waveform};
 
 use style::{
@@ -230,7 +228,6 @@ struct TrackRow {
     rating: Option<i32>,
     color: Option<TrackColor>,
     my_tags: Vec<String>,
-    artwork: Option<artwork::CoverSlot>,
     bpm: Option<f64>,
     source_bpm: Option<f64>,
     key: Option<MusicalKey>,
@@ -240,14 +237,12 @@ struct TrackRow {
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum TrackId {
-    Fixture(i64),
     Catalog(i64),
     Sample(u64),
 }
 
 #[derive(Clone)]
 enum Media {
-    Fixture(u16),
     Local(PathBuf),
     Sample,
     Unavailable {
@@ -283,7 +278,6 @@ impl From<CatalogTrack> for TrackRow {
             rating: track.rating,
             color,
             my_tags,
-            artwork: None,
             bpm: track.bpm,
             source_bpm: track.source_bpm,
             key: track.key_code.and_then(MusicalKey::from_code),
@@ -294,9 +288,10 @@ impl From<CatalogTrack> for TrackRow {
 }
 
 impl TrackRow {
-    fn fixture(track: FixtureTrack) -> Self {
+    #[cfg(test)]
+    fn fixture(track: crate::fixture::FixtureTrack) -> Self {
         Self {
-            id: TrackId::Fixture(track.id),
+            id: TrackId::Sample(track.id as u64),
             title: track.title.into(),
             artist: None,
             album: None,
@@ -305,12 +300,11 @@ impl TrackRow {
             rating: None,
             color: None,
             my_tags: Vec::new(),
-            artwork: None,
             bpm: Some(120.0),
             source_bpm: Some(120.0),
             key: None,
             date_added: None,
-            media: Media::Fixture(track.tone_hz),
+            media: Media::Sample,
         }
     }
 }
@@ -367,6 +361,22 @@ impl DeckState {
             .seek_frame(target, &loaded.audio, output)
             .err()
             .map(|error| format!("Seek failed: {error}"));
+        true
+    }
+
+    fn play(&mut self, output: &mut AudioOutput, fraction: Option<f32>, action: &str) -> bool {
+        let Some(LoadedTrack { audio, .. }) = &self.loaded else {
+            return false;
+        };
+        let result = if let Some(fraction) = fraction {
+            let frame = audio::frame_at(fraction, audio.frames).min(audio.frames.saturating_sub(1));
+            self.transport.launch(frame, audio, output)
+        } else {
+            self.transport.toggle(audio, output)
+        };
+        self.error = result
+            .err()
+            .map(|error| format!("{action} failed: {error}"));
         true
     }
 
@@ -610,7 +620,9 @@ struct PreviewDeck {
     harmonic_enabled: bool,
     filters: TrackFilters,
     metadata: metadata::MetadataEditor,
+    artwork: artwork::ArtworkCache,
     preview: DeckState,
+    library_audition: DeckState,
     wave_pointer: Option<WavePointer>,
     preview_wave: WaveRange,
     output: AudioOutput,
@@ -650,8 +662,6 @@ impl PreviewDeck {
         })
         .detach();
 
-        let mut browser = Browser::default();
-        browser.replace(FIXTURE_TRACKS.map(TrackRow::fixture).into());
         let performance = Performance::default();
         let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
         let output = output.with_headphone_controls(performance.headphone_controls());
@@ -667,13 +677,18 @@ impl PreviewDeck {
             library: Library::new(catalog, cx),
             toolbar_menu: None,
             cue_banks: cue_banks::CueBanks::new(cx),
-            playlist: "Fixture tracks".into(),
-            browser,
+            playlist: "All Tracks".into(),
+            browser: Browser::default(),
             columns,
             harmonic_enabled: false,
             filters: TrackFilters::new(cx),
             metadata: metadata::MetadataEditor::new(cx),
+            artwork: Default::default(),
             preview: DeckState::default(),
+            library_audition: DeckState {
+                transport: Transport::for_library_audition(),
+                ..Default::default()
+            },
             wave_pointer: None,
             preview_wave: WaveRange::default(),
             output,
@@ -695,25 +710,7 @@ impl PreviewDeck {
             deck.restore_fx_units(cx);
             deck.restore_crossfader_settings();
             deck.restore_performance_workspace();
-            match crate::catalog::catalog_native_folders(&deck.library.path) {
-                Ok(folders) => deck.library.organizer.folders = folders,
-                Err(error) => {
-                    deck.library.message = Some(format!("Could not read Wavebox folders: {error}"))
-                }
-            }
-            match catalog_playlists(&deck.library.path) {
-                Ok(playlists) => {
-                    deck.library.playlists = playlists;
-                    if let Some(playlist) = deck.library.playlists.first() {
-                        deck.open_playlist(playlist.id, cx);
-                    } else {
-                        deck.open_all_tracks(cx);
-                    }
-                }
-                Err(error) => {
-                    deck.library.message = Some(format!("Could not open catalog: {error}"))
-                }
-            }
+            deck.restore_catalog(cx);
         }
         cx.spawn(async move |view, cx| {
             loop {
@@ -745,7 +742,7 @@ impl PreviewDeck {
             return if self.performance.active {
                 let changed = self.tick_automix(cx)
                     | self.tick_performance(master_peak)
-                    | self.tick_library_audition();
+                    | self.library_audition.tick();
                 let before = self.played.len();
                 self.played.extend(
                     self.performance
@@ -774,13 +771,7 @@ impl PreviewDeck {
             return;
         }
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(LoadedTrack { audio, .. }) = &self.preview.loaded {
-            self.preview.error = self
-                .preview
-                .transport
-                .toggle(audio, &mut self.output)
-                .err()
-                .map(|error| format!("Playback failed: {error}"));
+        if self.preview.play(&mut self.output, None, "Playback") {
             cx.notify();
         }
     }
@@ -930,68 +921,12 @@ impl PreviewDeck {
 
     fn launch_inline_preview(&mut self, fraction: f32, cx: &mut Context<Self>) {
         self.finish_wave_for(WaveDeck::Preview);
-        if let Some(loaded) = &self.preview.loaded {
-            let frames = loaded.audio.frames;
-            let frame = audio::frame_at(fraction, frames).min(frames.saturating_sub(1));
-            self.preview.error = self
-                .preview
-                .transport
-                .launch(frame, &loaded.audio, &mut self.output)
-                .err()
-                .map(|error| format!("Preview failed: {error}"));
+        if self
+            .preview
+            .play(&mut self.output, Some(fraction), "Preview")
+        {
             cx.notify();
         }
-    }
-
-    fn waveform(
-        &self,
-        loaded: &LoadedTrack,
-        range: WaveRange,
-        played: f64,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let entity = cx.weak_entity();
-        let waveform = loaded.audio.waveform.clone();
-        let duration_us = loaded.audio.duration_at(loaded.audio.frames).as_micros();
-        let preparation = loaded.preparation.clone();
-        let appearance = self
-            .preview
-            .wave_colors
-            .appearance(self.performance.wave_color_mode());
-        div()
-            .flex_1()
-            .min_h(px(98.0))
-            .w_full()
-            .bg(rgb(WELL))
-            .rounded_md()
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(LINE))
-            .cursor_grab()
-            .when(self.waveform_grabbed(WaveDeck::Preview), |surface| {
-                surface.cursor_grabbing()
-            })
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        paint_waveform(bounds, &waveform, range, &appearance, window);
-                        if let Some(preparation) = preparation.as_deref() {
-                            paint_preparation(bounds, preparation, duration_us, range, window);
-                        }
-                        paint_playhead(window, bounds.into(), range.screen_fraction(played));
-                        bind_wave_pointer(
-                            window,
-                            entity,
-                            bounds,
-                            WaveDeck::Preview,
-                            range,
-                            WaveMotion::Scrub,
-                        );
-                    },
-                )
-                .size_full(),
-            )
     }
 
     fn render_deck(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1019,7 +954,7 @@ impl PreviewDeck {
             .items_center()
             .gap_2()
             .when_some(
-                loaded.and_then(|loaded| loaded.track.artwork()),
+                loaded.and_then(|loaded| self.track_artwork(loaded.track.id)),
                 |header, cover| header.child(artwork::artwork_thumbnail(cover, 30.0)),
             )
             .child(
@@ -1117,7 +1052,21 @@ impl PreviewDeck {
             );
 
         deck.child(header)
-            .child(self.waveform(loaded, range, played, cx))
+            .child(
+                self.detail_waveform(
+                    div()
+                        .flex_1()
+                        .min_h(px(98.0))
+                        .w_full()
+                        .bg(rgb(WELL))
+                        .rounded_md()
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(rgb(LINE)),
+                    DetailWave::Preview(range, played),
+                    cx,
+                ),
+            )
             .child(
                 div()
                     .relative()
@@ -1619,7 +1568,7 @@ impl PreviewDeck {
                     Self::track_footer(&self.browser, None)
                         .id("track-list-footer")
                         .gap_2()
-                        .when_some(self.library_audition_error(), |row, error| {
+                        .when_some(self.library_audition.error.as_deref(), |row, error| {
                             row.child(
                                 div()
                                     .truncate()
@@ -1738,12 +1687,9 @@ impl PreviewDeck {
             .on_action(
                 cx.listener(move |deck, _: &LoadTrack, _, cx| deck.load_track_from(pane, cx)),
             )
-            .on_action(
-                cx.listener(move |deck, _: &AuditionTrack, _, cx| match pane {
-                    TrackPane::Main => deck.audition_selected_track(cx),
-                    TrackPane::Split => deck.audition_split_track(cx),
-                }),
-            )
+            .on_action(cx.listener(move |deck, _: &AuditionTrack, _, cx| {
+                deck.audition_selected_track(pane, cx)
+            }))
             .on_action(cx.listener(move |deck, _: &PreviousTrack, _, cx| {
                 deck.move_selection(pane, -1, false, cx)
             }))
@@ -2089,6 +2035,11 @@ impl Render for PreviewDeck {
         if self.preferences.open {
             return view.child(self.render_preferences(cx));
         }
+        if self.track_inspector_visible()
+            && let Some(id) = self.inspected_track().map(|track| track.id)
+        {
+            self.request_track_artwork(id, cx);
+        }
         let tree = self.library.playlist_tree();
         view.when(self.performance.active, |view| {
             let height = window.viewport_size().height;
@@ -2127,21 +2078,7 @@ impl Render for PreviewDeck {
         .when(self.cue_banks.open, |view| {
             view.child(self.render_cue_banks(cx))
         })
-        .when_some(
-            self.library
-                .sync_plan
-                .as_ref()
-                .filter(|_| !self.performance.active),
-            |workspace, plan| workspace.child(self.sync_preview(plan, cx)),
-        )
-        .when(
-            !self.performance.active && !self.library.usb_check_issues.is_empty(),
-            |workspace| workspace.child(self.usb_check_issues(cx)),
-        )
-        .when(
-            !self.performance.active && self.library.usb_adoption.is_some(),
-            |workspace| workspace.child(self.usb_adoption_panel(cx)),
-        )
+        .children(self.usb_review_panel(cx))
         .when(
             !self.performance.active && self.library.rekordbox_report.is_some(),
             |workspace| workspace.child(self.rekordbox_migration_panel(cx)),
@@ -2213,25 +2150,6 @@ impl Render for PreviewDeck {
                     },
                 ),
         )
-    }
-}
-
-fn paint_waveform(
-    bounds: Bounds<Pixels>,
-    waveform: &Waveform,
-    range: WaveRange,
-    appearance: &wave_colors::Appearance,
-    window: &mut Window,
-) {
-    let width = bounds.size.width;
-    let height = bounds.size.height;
-    appearance.paint(window, bounds.into(), waveform, range, WaveView::Detail);
-    for index in 1..8 {
-        let x = bounds.left() + width * (index as f32 / 8.0);
-        window.paint_quad(fill(
-            Bounds::new(point(x, bounds.top()), size(px(1.0), height)),
-            rgba(0xa0a0ab35),
-        ));
     }
 }
 

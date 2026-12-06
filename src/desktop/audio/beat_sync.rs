@@ -1,7 +1,4 @@
-use std::sync::{
-    Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Weak, atomic::Ordering};
 
 use crate::TrackPreparation;
 
@@ -66,35 +63,6 @@ fn half_and_double_sync_keep_the_leaders_beat_boundaries() {
     assert_eq!(SyncRate::Half.phase(0.5, 1), 0.75);
     assert_eq!(SyncRate::Double.phase(0.75, 7), 0.5);
     assert_eq!(SyncRate::One.phase(0.75, 7), 0.75);
-}
-
-// The GUI replaces the pending configuration. The audio thread only tries
-// the lock when a new configuration is waiting, and retries on a later frame
-// if the GUI still owns it.
-#[derive(Default)]
-pub(super) struct SyncInbox {
-    ready: AtomicBool,
-    pending: Mutex<Option<Option<BeatLink>>>,
-}
-
-impl SyncInbox {
-    pub fn send(&self, link: Option<BeatLink>) {
-        let mut pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        *pending = Some(link);
-        self.ready.store(true, Ordering::Release);
-    }
-
-    fn receive(&self) -> Option<Option<BeatLink>> {
-        if !self.ready.load(Ordering::Acquire) {
-            return None;
-        }
-        let mut pending = self.pending.try_lock().ok()?;
-        self.ready.store(false, Ordering::Relaxed);
-        pending.take()
-    }
 }
 
 #[derive(Clone)]
@@ -227,7 +195,7 @@ impl BeatPosition {
     }
 }
 
-struct Follower {
+pub(super) struct Follower {
     link: BeatLink,
     speed: Option<f64>,
     realign: bool,
@@ -235,6 +203,15 @@ struct Follower {
 }
 
 impl Follower {
+    pub(super) fn new(link: BeatLink) -> Self {
+        Self {
+            link,
+            speed: None,
+            realign: true,
+            master_epoch: 0,
+        }
+    }
+
     fn update(
         &mut self,
         phase: f64,
@@ -337,14 +314,7 @@ impl BeatFollower {
             return None;
         }
         self.frames_until_update = 63;
-        if let Some(link) = control.sync_inbox.receive() {
-            self.follower = link.map(|link| Follower {
-                link,
-                speed: None,
-                realign: true,
-                master_epoch: 0,
-            });
-        }
+        control.sync_inbox.receive(&mut self.follower);
         let follower = self.follower.as_mut()?;
         let frame_us = 1_000_000.0 / f64::from(rate);
         if let Some((nominal, target)) = follower.update(phase, frame_us, frames, looping) {
@@ -395,7 +365,9 @@ mod tests {
             ..TrackPreparation::default()
         });
         let control = PlaybackControl::new(0, 1.0);
-        control.sync_inbox.send(Some(BeatLink::output_link(grid)));
+        control
+            .sync_inbox
+            .send(Some(Follower::new(BeatLink::output_link(grid))));
         let mut follower = BeatFollower::default();
         let position = with_link_frame(
             LinkFrame {

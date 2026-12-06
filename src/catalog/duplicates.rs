@@ -538,17 +538,7 @@ mod tests {
     };
 
     fn audio(path: &Path, sample: i16) -> Result<()> {
-        let mut wav = hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
-        wav.write_sample(sample)?;
-        wav.finalize()?;
+        crate::test_audio::write_wav(path, 1, 44_100, [sample])?;
         Ok(())
     }
 

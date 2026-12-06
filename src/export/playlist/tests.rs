@@ -142,19 +142,8 @@ fn exported_catalog_uses_saved_preparation_and_preserves_repeated_entries() -> R
 }
 
 fn sync_wave(path: &Path, sample: i16) -> Result<()> {
-    let mut wave = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for index in 0..22_050 {
-        wave.write_sample(if index % 100 < 50 { sample } else { -sample })?;
-    }
-    wave.finalize()?;
+    let samples = (0..22_050).map(|index| if index % 100 < 50 { sample } else { -sample });
+    crate::test_audio::write_wav(path, 1, 44_100, samples)?;
     Ok(())
 }
 

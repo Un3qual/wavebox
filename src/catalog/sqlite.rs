@@ -16,6 +16,7 @@ use super::{
     ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
     duplicates::check_duplicate_source,
     invalid,
+    metadata::{SourceTrack, write_source_metadata},
     my_tags::MyTagNames,
     preparation::save_source_cue_colors,
     smart::{parse_rules, read_rules},
@@ -134,6 +135,57 @@ pub struct CatalogPlaylist {
     pub source: String,
     /// The defining catalog filters for a Smart Playlist.
     pub smart_rules: Option<SmartPlaylistRules>,
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) struct CatalogNavigation {
+    pub folders: Vec<Vec<String>>,
+    pub playlists: Vec<CatalogPlaylist>,
+    pub rows: Result<Option<CatalogPageRows>>,
+}
+
+#[cfg(feature = "desktop")]
+#[derive(Clone, Copy)]
+pub(crate) enum CatalogPage {
+    AllTracks,
+    Playlist(i64),
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) struct CatalogPageRows {
+    pub page: CatalogPage,
+    pub tracks: Vec<CatalogTrack>,
+    pub rules: Option<SmartPlaylistRules>,
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn catalog_navigation(
+    path: &Path,
+    select: impl FnOnce(&[CatalogPlaylist]) -> Result<Option<CatalogPage>>,
+) -> Result<CatalogNavigation> {
+    open_read_only(path)?.transaction(|connection| {
+        let folders = super::native::native_folders_in(connection)?;
+        let playlists = catalog_playlists_in(connection)?;
+        let rows = select(&playlists).and_then(|page| {
+            page.map(|page| {
+                let (tracks, rules) = match page {
+                    CatalogPage::Playlist(id) => playlist_candidates_in(connection, id)?,
+                    CatalogPage::AllTracks => (catalog_tracks_in(connection)?, None),
+                };
+                Ok(CatalogPageRows {
+                    page,
+                    tracks,
+                    rules,
+                })
+            })
+            .transpose()
+        });
+        Ok(CatalogNavigation {
+            folders,
+            playlists,
+            rows,
+        })
+    })
 }
 
 /// Open an existing catalog read-only and list the imported playlists.
@@ -310,11 +362,16 @@ pub(crate) fn catalog_metadata_rows(path: &Path, ids: &[i64]) -> Result<Vec<Cata
 
 #[cfg(feature = "desktop")]
 pub(crate) fn catalog_track_by_id(path: &Path, id: i64) -> Result<Option<CatalogTrack>> {
-    let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let id = super::duplicates::resolve_duplicate_id(connection, id)?;
-        Ok(catalog_rows_in(connection, &[id])?.pop())
-    })
+    open_read_only(path)?.transaction(|connection| catalog_track_by_id_in(connection, id))
+}
+
+#[cfg(feature = "desktop")]
+pub(super) fn catalog_track_by_id_in(
+    connection: &mut SqliteConnection,
+    id: i64,
+) -> Result<Option<CatalogTrack>> {
+    let id = super::duplicates::resolve_duplicate_id(connection, id)?;
+    Ok(catalog_rows_in(connection, &[id])?.pop())
 }
 
 pub(super) fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
@@ -491,31 +548,22 @@ pub(super) fn refresh_track(
     let local_path = track.local_path.as_deref().and_then(Path::to_str);
     let canonical =
         check_duplicate_source(connection, source_id, key, &track.location, local_path)?;
-    let track_id = sql_query(
-        "INSERT INTO tracks (source_id, external_key, title, artist, album, location, local_path)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT (source_id, external_key) DO UPDATE SET title = excluded.title,
-         artist = excluded.artist, album = excluded.album,
-         local_path = CASE WHEN tracks.location = excluded.location
-                           THEN coalesce(tracks.local_path, excluded.local_path)
-                           ELSE excluded.local_path END,
-         location = excluded.location RETURNING id",
-    )
-    .bind::<BigInt, _>(source_id)
-    .bind::<Text, _>(key)
-    .bind::<Nullable<Text>, _>(track.title.as_deref())
-    .bind::<Nullable<Text>, _>(track.artist.as_deref())
-    .bind::<Nullable<Text>, _>(track.album.as_deref())
-    .bind::<Text, _>(&track.location)
-    .bind::<Nullable<Text>, _>(local_path)
-    .get_result::<Id>(connection)?
-    .id;
-
-    super::metadata::refresh_source_metadata(
+    let track_id = write_source_metadata(
         connection,
-        track_id,
-        track.genre.as_deref(),
-        track.comment.as_deref(),
+        SourceTrack::Index {
+            source: source_id,
+            key,
+            location: &track.location,
+            local_path,
+            refresh: true,
+        },
+        [
+            track.title.as_deref(),
+            track.artist.as_deref(),
+            track.album.as_deref(),
+            track.genre.as_deref(),
+            track.comment.as_deref(),
+        ],
         track.rating,
     )?;
     super::track_color::refresh_track_color(connection, track_id, track.color)?;

@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::{fs, path::Path};
 
 use rbox::{
@@ -15,19 +18,8 @@ use wavebox::{
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn audio_fixture(audio: &Path) -> Result {
-    let mut writer = hound::WavWriter::create(
-        audio,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for sample in 0..44_100 {
-        writer.write_sample(if sample % 80 < 40 { 1_000_i16 } else { -1_000 })?;
-    }
-    writer.finalize()?;
+    let samples = (0..44_100).map(|sample| if sample % 80 < 40 { 1_000_i16 } else { -1_000 });
+    test_audio::write_wav(audio, 1, 44_100, samples)?;
     Ok(())
 }
 

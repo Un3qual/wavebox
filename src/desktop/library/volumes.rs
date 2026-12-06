@@ -179,10 +179,8 @@ impl PreviewDeck {
     }
 
     fn clear_device_preview(&mut self) {
-        self.library.sync_plan = None;
+        self.library.usb_review = None;
         self.library.device_review = None;
-        self.library.usb_adoption = None;
-        self.library.usb_check_issues.clear();
         self.library.message = None;
     }
 
@@ -205,8 +203,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.sync_plan = None;
-        self.library.usb_adoption = None;
+        self.library.usb_review = None;
         self.library_work(
             "Ejecting volume…",
             move || id.eject(),

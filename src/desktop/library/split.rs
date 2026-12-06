@@ -236,29 +236,6 @@ impl PreviewDeck {
         }
     }
 
-    pub(in crate::desktop) fn audition_split_track(&mut self, cx: &mut Context<Self>) {
-        let browser = &self.library.split.browser;
-        let Some(track) = browser
-            .selected
-            .and_then(|index| browser.tracks.get(index))
-            .cloned()
-        else {
-            return;
-        };
-        if self.performance.active {
-            self.audition_on_headphones(track.id, &track.media, None, cx);
-        } else if self
-            .preview
-            .loaded
-            .as_ref()
-            .is_some_and(|loaded| loaded.track.id == track.id)
-        {
-            self.toggle(cx);
-        } else {
-            self.load_inline_preview(track, 0.0, cx);
-        }
-    }
-
     pub(in crate::desktop) fn render_split_browser(
         &self,
         tree: &PlaylistTree<'_>,

@@ -305,15 +305,12 @@ mod app {
             self.release_midi_controls(releases, cx);
             self.midi.saving = true;
             self.midi.message = None;
-            cx.spawn(async move |view, cx| {
-                let (bindings, result) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let result = bindings.save(&path);
-                        (bindings, result)
-                    })
-                    .await;
-                let _ = view.update(cx, |deck, cx| {
+            self.run_task(
+                crate::desktop::dialog::background(move || {
+                    let result = bindings.save(&path);
+                    (bindings, result)
+                }),
+                move |deck, (bindings, result), _| {
                     deck.midi.saving = false;
                     match result {
                         Ok(()) => {
@@ -329,11 +326,9 @@ mod app {
                                 Some(format!("Could not save MIDI mapping: {error}"));
                         }
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
-            cx.notify();
+                },
+                cx,
+            );
         }
 
         fn import_midi_profile(&mut self, cx: &mut Context<Self>) {

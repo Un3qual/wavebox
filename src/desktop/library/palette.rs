@@ -22,16 +22,14 @@ impl PreviewDeck {
         if self.library.palette.open && !self.library.palette.busy {
             let path = self.library.path.clone();
             self.library.palette.busy = true;
-            cx.spawn(async move |view, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { playlist_palettes(&path) })
-                    .await;
-                let _ = view.update(cx, |deck, cx| deck.apply_palette_result(result, cx));
-            })
-            .detach();
+            self.run_task(
+                crate::desktop::dialog::background(move || playlist_palettes(&path)),
+                Self::apply_palette_result,
+                cx,
+            );
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn save_palette_slot(&mut self, slot: usize, playlist: Option<i64>, cx: &mut Context<Self>) {
@@ -41,21 +39,19 @@ impl PreviewDeck {
         let bank = self.library.palette.bank;
         let path = self.library.path.clone();
         self.library.palette.busy = true;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { set_playlist_palette_slot(&path, bank, slot, playlist) })
-                .await;
-            let _ = view.update(cx, |deck, cx| deck.apply_palette_result(result, cx));
-        })
-        .detach();
-        cx.notify();
+        self.run_task(
+            crate::desktop::dialog::background(move || {
+                set_playlist_palette_slot(&path, bank, slot, playlist)
+            }),
+            Self::apply_palette_result,
+            cx,
+        );
     }
 
     fn apply_palette_result(
         &mut self,
         result: crate::catalog::Result<PlaylistPalettes>,
-        cx: &mut Context<Self>,
+        _: &mut Context<Self>,
     ) {
         let palette = &mut self.library.palette;
         palette.busy = false;
@@ -66,7 +62,6 @@ impl PreviewDeck {
             }
             Err(error) => Some(format!("Palette update failed: {error}")),
         };
-        cx.notify();
     }
 
     pub(super) fn playlist_palette_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -27,7 +27,7 @@ use std::{sync::Arc, time::Instant};
 
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window, canvas, div, fill, point, prelude::*, px, rgb, size,
+    Pixels, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::catalog::{
@@ -39,19 +39,24 @@ use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 use super::{
     ACCENT, DeckState, FOREGROUND, Icon, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck,
     SELECTED, ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
-    artwork::{Cover, artwork_thumbnail},
+    artwork::artwork_thumbnail,
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
-    beatgrid::{Timeline, bpm_at, paint_timeline},
+    beatgrid::{Timeline, bpm_at, paint_timeline_grid},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
     glass, header_button, icon, icon_button, icon_label, play_button,
-    preparation::{paint_censor_regions, paint_marks},
+    preparation::{paint_censor_regions, paint_grid_anchors, paint_marks},
     style::ControlHint,
     track_update::{PendingLoad, TrackUpdate, decode_local_track, sorted_preparation},
-    wave_colors::paint_playhead,
+    wave_colors::{WaveView, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
-    waveform::{WaveArea, WaveAxis},
+    waveform::{WaveArea, WaveAxis, WaveRange},
 };
+
+pub(super) enum DetailWave {
+    Preview(WaveRange, f64),
+    Performance(Side, WaveAxis),
+}
 
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
@@ -559,18 +564,6 @@ impl Performance {
             .set_reverse(reverse);
     }
 
-    pub(super) fn show_track_artwork(&mut self, id: TrackId, cover: Option<Cover>) {
-        for loaded in self
-            .channels
-            .iter_mut()
-            .filter_map(|channel| channel.deck.loaded.as_mut())
-        {
-            if loaded.track.id == id {
-                loaded.track.show_artwork(cover.clone());
-            }
-        }
-    }
-
     pub fn refresh_preparation(&mut self, id: TrackId, preparation: &TrackPreparation) {
         self.apply_track_update(&TrackUpdate::Preparation(
             id,
@@ -782,19 +775,6 @@ impl PreviewDeck {
         state.load = None;
         state.error = None;
         match &track.media {
-            Media::Fixture(tone) => {
-                let loaded = LoadedTrack {
-                    audio: PreviewAudio::fixture(*tone),
-                    track,
-                    preparation: None,
-                };
-                self.finish_deck_load(
-                    target,
-                    loaded,
-                    start.filter(|start| matches!(start, LoadStart::Inline(_))),
-                    cx,
-                );
-            }
             Media::Local(_) => {
                 let catalog = self.library.path.clone();
                 let generation = self.cue_banks.playback_generation;
@@ -913,10 +893,10 @@ impl PreviewDeck {
     fn accept_deck_track(
         &mut self,
         target: WaveDeck,
-        mut loaded: LoadedTrack,
+        loaded: LoadedTrack,
         cx: &mut Context<Self>,
     ) -> bool {
-        loaded.track.artwork = self.request_track_artwork(loaded.track.id, cx);
+        let id = loaded.track.id;
         let cue_frame = self
             .preferences
             .auto_cue()
@@ -946,6 +926,7 @@ impl PreviewDeck {
                 self.clear_wave(target);
             }
         }
+        self.request_track_artwork(id, cx);
         self.prepare_wave_colors_for(target, cx);
         true
     }
@@ -1625,9 +1606,7 @@ impl PreviewDeck {
         axis: WaveAxis,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let channel = &self.performance.channels[side as usize];
-        let state = &channel.deck;
-        let mut lane = div()
+        let lane = div()
             .flex()
             .items_center()
             .gap_1()
@@ -1657,99 +1636,122 @@ impl PreviewDeck {
             .rounded_sm()
             .overflow_hidden()
             .bg(rgb(0x17171a));
-        if let Some(loaded) = &state.loaded {
-            let audio = &loaded.audio;
-            let center = audio.duration_at(state.transport.frame()).as_secs_f64() * 1_000_000.0;
-            let duration = audio.duration_at(audio.frames);
-            let timeline = Timeline::new(
-                center,
-                duration.as_secs_f64() * 1_000_000.0,
-                self.performance.speed(side),
-                channel.wave_scale,
-            );
-            let motion = if channel.vinyl {
-                WaveMotion::Scratch
-            } else {
-                WaveMotion::Scrub
-            };
-            let peaks = audio.waveform.clone();
-            let appearance = state
-                .wave_colors
-                .appearance(self.performance.wave_color_mode());
-            let preparation = loaded.preparation.clone();
-            let cue_point = channel.cue.point as f64 / audio.frames as f64;
-            let active_loop = state.transport.loop_frames().map(|range| {
+        lane.child(self.detail_waveform(surface, DetailWave::Performance(side, axis), cx))
+    }
+
+    pub(super) fn detail_waveform(
+        &self,
+        surface: gpui::Div,
+        view: DetailWave,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let target = match view {
+            DetailWave::Preview(..) => WaveDeck::Preview,
+            DetailWave::Performance(side, _) => WaveDeck::Performance(side),
+        };
+        let state = self.deck_state(target);
+        let Some(loaded) = &state.loaded else {
+            return surface;
+        };
+        let audio = &loaded.audio;
+        let duration = audio.duration_at(audio.frames);
+        let (axis, range, timeline, playhead, channel) = match view {
+            DetailWave::Preview(range, played) => (
+                WaveAxis::Horizontal,
+                range,
+                None,
+                range.screen_fraction(played),
+                None,
+            ),
+            DetailWave::Performance(side, axis) => {
+                let channel = &self.performance.channels[side as usize];
+                let timeline = Timeline::new(
+                    audio.duration_at(state.transport.frame()).as_secs_f64() * 1_000_000.0,
+                    duration.as_secs_f64() * 1_000_000.0,
+                    self.performance.speed(side),
+                    channel.wave_scale,
+                );
                 (
-                    range.start as f64 / audio.frames as f64,
-                    range.end as f64 / audio.frames as f64,
+                    axis,
+                    timeline.track_range(),
+                    Some(timeline),
+                    0.5,
+                    Some(channel),
                 )
-            });
-            let entity = cx.weak_entity();
-            lane = lane.child(
-                surface
-                    .cursor_grab()
-                    .when(
-                        self.waveform_grabbed(WaveDeck::Performance(side)),
-                        |surface| surface.cursor_grabbing(),
-                    )
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            move |bounds, _, window, _| {
-                                let (grid, marks) =
-                                    preparation.as_ref().map_or((&[][..], &[][..]), |prep| {
-                                        (prep.grid.as_slice(), prep.marks.as_slice())
-                                    });
-                                let area = WaveArea::new(bounds, axis);
-                                paint_timeline(window, area, timeline, &peaks, grid, &appearance);
-                                if let Some(preparation) = &preparation {
-                                    paint_censor_regions(
-                                        area,
-                                        &preparation.censor_regions,
-                                        duration.as_micros(),
-                                        timeline.track_range(),
-                                        window,
-                                    );
-                                }
-                                paint_marks(
-                                    area,
-                                    marks,
-                                    duration.as_micros(),
-                                    timeline.track_range(),
-                                    active_loop,
-                                    window,
-                                );
-                                let cue = timeline.track_range().screen_fraction(cue_point);
-                                if (0.0..=1.0).contains(&cue) {
-                                    let depth = area.cross_extent().min(px(7.0));
-                                    window.paint_quad(fill(
-                                        area.region(
-                                            area.mark(cue),
-                                            area.cross_extent() - depth,
-                                            px(2.0),
-                                            depth,
-                                        ),
-                                        rgb(ACCENT),
-                                    ));
-                                }
-                                paint_playhead(window, area, 0.5);
-                                bind_wave_pointer(
-                                    window,
-                                    entity,
-                                    area,
-                                    WaveDeck::Performance(side),
-                                    timeline.track_range(),
-                                    motion,
-                                );
-                            },
-                        )
-                        .size_full(),
-                    ),
-            );
+            }
+        };
+        let motion = if channel.is_some_and(|channel| channel.vinyl) {
+            WaveMotion::Scratch
         } else {
-            lane = lane.child(surface);
-        }
-        lane
+            WaveMotion::Scrub
+        };
+        let track_fraction = |frame| frame as f64 / audio.frames as f64;
+        let cue = channel.map(|channel| range.screen_fraction(track_fraction(channel.cue.point)));
+        let active_loop = channel
+            .and_then(|_| state.transport.loop_frames())
+            .map(|frames| (track_fraction(frames.start), track_fraction(frames.end)));
+        let peaks = audio.waveform.clone();
+        let appearance = state
+            .wave_colors
+            .appearance(self.performance.wave_color_mode());
+        let preparation = loaded.preparation.clone();
+        let entity = cx.weak_entity();
+        surface
+            .cursor_grab()
+            .when(self.waveform_grabbed(target), |surface| {
+                surface.cursor_grabbing()
+            })
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, _, window, _| {
+                        let area = WaveArea::new(bounds, axis);
+                        let duration_us = duration.as_micros();
+                        let grid = preparation
+                            .as_ref()
+                            .map_or(&[][..], |prep| prep.grid.as_slice());
+                        appearance.paint(window, area, &peaks, range, WaveView::Detail);
+                        if let Some(timeline) = timeline {
+                            paint_timeline_grid(window, area, timeline, grid);
+                        } else {
+                            for index in 1..8 {
+                                let time = area.time_extent() * (index as f32 / 8.0);
+                                window.paint_quad(fill(
+                                    area.region(time, px(0.0), px(1.0), area.cross_extent()),
+                                    rgba(0xa0a0ab35),
+                                ));
+                            }
+                            paint_grid_anchors(area, grid, duration_us, range, window);
+                        }
+                        let marks = preparation.as_ref().map_or(&[][..], |prep| {
+                            paint_censor_regions(
+                                area,
+                                &prep.censor_regions,
+                                duration_us,
+                                range,
+                                window,
+                            );
+                            prep.marks.as_slice()
+                        });
+                        paint_marks(area, marks, duration_us, range, active_loop, window);
+                        if let Some(cue) = cue.filter(|cue| (0.0..=1.0).contains(cue)) {
+                            let depth = area.cross_extent().min(px(7.0));
+                            window.paint_quad(fill(
+                                area.region(
+                                    area.mark(cue),
+                                    area.cross_extent() - depth,
+                                    px(2.0),
+                                    depth,
+                                ),
+                                rgb(ACCENT),
+                            ));
+                        }
+                        paint_playhead(window, area, playhead);
+                        bind_wave_pointer(window, entity, area, target, range, motion);
+                    },
+                )
+                .size_full(),
+            )
     }
 
     fn render_channel(
@@ -1787,7 +1789,7 @@ impl PreviewDeck {
                     })),
             )
             .when_some(
-                loaded.and_then(|loaded| loaded.track.artwork()),
+                loaded.and_then(|loaded| self.track_artwork(loaded.track.id)),
                 |title, cover| title.child(artwork_thumbnail(cover, 24.0)),
             )
             .child(
@@ -2373,7 +2375,7 @@ mod tests {
             None
         ));
         let channel = &mut performance.channels[0];
-        assert!(channel.deck.loaded.as_ref().unwrap().track.id == TrackId::Fixture(a.id));
+        assert!(channel.deck.loaded.as_ref().unwrap().track.id == TrackId::Sample(a.id as u64));
         assert!(channel.deck.transport.is_playing());
         assert_eq!(channel.deck.transport.frame(), 10);
         channel.deck.transport.park();
@@ -2486,21 +2488,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let audio = |name: &str, sample: f32| {
             let path = dir.path().join(name);
-            let mut writer = hound::WavWriter::create(
+            crate::test_audio::write_wav(
                 &path,
-                hound::WavSpec {
-                    channels: 2,
-                    sample_rate: 48_000,
-                    bits_per_sample: 32,
-                    sample_format: hound::SampleFormat::Float,
-                },
+                2,
+                48_000,
+                std::iter::repeat_n([sample, -sample], 4_800).flatten(),
             )
             .unwrap();
-            for _ in 0..4_800 {
-                writer.write_sample(sample).unwrap();
-                writer.write_sample(-sample).unwrap();
-            }
-            writer.finalize().unwrap();
             PreviewAudio::from_file(&path).unwrap()
         };
         let mut performance = Performance::default();

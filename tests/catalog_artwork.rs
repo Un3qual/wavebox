@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::fs;
 
 use wavebox::{
@@ -17,17 +20,7 @@ const PNG: &[u8] = &[
 fn embedded_art_and_catalog_overrides_follow_the_track_without_editing_audio() -> Result {
     let dir = tempfile::tempdir()?;
     let audio = dir.path().join("Album Track.wav");
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: 44_100,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(&audio, spec)?;
-    for _ in 0..22_050 {
-        writer.write_sample(256_i16)?;
-    }
-    writer.finalize()?;
+    test_audio::write_wav(&audio, 1, 44_100, std::iter::repeat_n(256_i16, 22_050))?;
     let pcm = fs::read(&audio)?;
     let mut apic = b"\0image/png\0\x03\0".to_vec();
     apic.extend_from_slice(PNG);

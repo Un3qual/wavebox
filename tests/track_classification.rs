@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::{fs, path::Path};
 
 use rbox::{DeviceLibrary, OneLibrary};
@@ -11,23 +14,14 @@ use wavebox::{
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 fn audio(path: &Path, amplitude: i16) -> Result {
-    let mut writer = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for frame in 0..22_050 {
-        writer.write_sample(if frame % 80 < 40 {
+    let samples = (0..22_050).map(|frame| {
+        if frame % 80 < 40 {
             amplitude
         } else {
             -amplitude
-        })?;
-    }
-    writer.finalize()?;
+        }
+    });
+    test_audio::write_wav(path, 1, 44_100, samples)?;
     Ok(())
 }
 

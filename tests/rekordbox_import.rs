@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -28,18 +31,7 @@ impl Fixture {
         let location = url::Url::from_directory_path(root).unwrap();
         let original = XML.replace("@MEDIA@", location.path().trim_matches('/'));
         fs::write(&xml, &original).unwrap();
-        let mut writer = hound::WavWriter::create(
-            &audio,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )
-        .unwrap();
-        writer.write_sample(1_i16).unwrap();
-        writer.finalize().unwrap();
+        test_audio::write_wav(&audio, 1, 44_100, [1_i16]).unwrap();
         Self {
             directory,
             xml,

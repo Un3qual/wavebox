@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::{
     error::Error,
     fs,
@@ -208,20 +211,11 @@ impl Fixture {
 }
 
 fn write_audio(path: &Path, frequency: f64) -> Result<()> {
-    let mut writer = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for frame in 0..44_100 {
+    let samples = (0..44_100).map(|frame| {
         let phase = frame as f64 * std::f64::consts::TAU * frequency / 44_100.0;
-        writer.write_sample((phase.sin() * 4_000.0) as i16)?;
-    }
-    writer.finalize()?;
+        (phase.sin() * 4_000.0) as i16
+    });
+    test_audio::write_wav(path, 1, 44_100, samples)?;
     Ok(())
 }
 

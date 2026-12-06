@@ -30,18 +30,11 @@ impl PreviewDeck {
             return;
         }
         self.library.rx3_usb = Rx3Usb::Checking;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async { link::rx3_usb_connected() })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.rx3_usb = Rx3Usb::Checked(result);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+        self.run_task(
+            crate::desktop::dialog::background(link::rx3_usb_connected),
+            |deck, result, _| deck.library.rx3_usb = Rx3Usb::Checked(result),
+            cx,
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -77,12 +70,9 @@ impl PreviewDeck {
             return;
         }
         self.library.link = LinkDiscovery::Listening;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async { link::discover() })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            crate::desktop::dialog::background(link::discover),
+            |deck, result, _| {
                 deck.library.link = match result {
                     Ok(found) => LinkDiscovery::Seen(found),
                     Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
@@ -94,11 +84,9 @@ impl PreviewDeck {
                         LinkDiscovery::Unavailable(format!("DJ Link discovery failed: {error}"))
                     }
                 };
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn link_discovery_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {

@@ -370,43 +370,33 @@ impl PreviewDeck {
             self.selected_track().map(|track| track.id),
         );
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        self.library.message = Some("Reading related tracks…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    related.pairs = matching::pairs(&catalog)?;
-                    if let Ok(Some(criteria)) = preferences::read(&catalog, CRITERIA_FILE) {
-                        related.use_saved_criteria(criteria);
-                    }
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
-                        related,
-                        TrackSource::Related.read_rows(&catalog)?,
-                    ))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok((related, tracks)) => {
-                        if related.ranked {
-                            deck.browser.sort(None);
-                        }
-                        deck.library.open(TrackSource::Related);
-                        deck.library.related = Some(related);
-                        deck.replace_tracks("Related Tracks".into(), tracks, cx);
-                    }
-                    Err(error) => {
-                        deck.library.message =
-                            Some(format!("Could not read related tracks: {error}"))
-                    }
+        self.library_work(
+            "Reading related tracks…",
+            move || {
+                related.pairs = matching::pairs(&catalog)?;
+                if let Ok(Some(criteria)) = preferences::read(&catalog, CRITERIA_FILE) {
+                    related.use_saved_criteria(criteria);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
+                    related,
+                    TrackSource::Related.read_rows(&catalog)?,
+                ))
+            },
+            move |deck, result, cx| match result {
+                Ok((related, tracks)) => {
+                    if related.ranked {
+                        deck.browser.sort(None);
+                    }
+                    deck.library.open(TrackSource::Related);
+                    deck.library.related = Some(related);
+                    deck.replace_tracks("Related Tracks".into(), tracks, cx);
+                }
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not read related tracks: {error}"))
+                }
+            },
+            cx,
+        );
     }
 
     fn return_from_related_tracks(&mut self, cx: &mut Context<Self>) {
@@ -427,14 +417,6 @@ impl PreviewDeck {
                     .any(|playlist| playlist.id == id) =>
             {
                 self.open_playlist(id, cx)
-            }
-            TrackSource::Fixture => {
-                self.library.open(TrackSource::Fixture);
-                self.replace_tracks(
-                    "Fixture tracks".into(),
-                    Vec::from(crate::fixture::FIXTURE_TRACKS.map(TrackRow::fixture)).into(),
-                    cx,
-                );
             }
             _ => self.open_all_tracks(cx),
         }
@@ -480,21 +462,16 @@ impl PreviewDeck {
             return;
         };
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    catalog_playlist_tracks(&catalog, id).map(|tracks| {
-                        tracks
-                            .into_iter()
-                            .map(|track| TrackId::Catalog(track.id))
-                            .collect()
-                    })
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                catalog_playlist_tracks(&catalog, id).map(|tracks| {
+                    tracks
+                        .into_iter()
+                        .map(|track| TrackId::Catalog(track.id))
+                        .collect()
                 })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+            }),
+            move |deck, result, cx| {
                 match result {
                     Ok(tracks) => {
                         if let Some(related) = &mut deck.library.related {
@@ -506,10 +483,9 @@ impl PreviewDeck {
                     }
                 }
                 deck.refresh_related_tracks(cx);
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn save_related_pair(&mut self, pair: [i64; 2], save: bool, cx: &mut Context<Self>) {
@@ -517,42 +493,33 @@ impl PreviewDeck {
             return;
         }
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    matching::set_pair(&catalog, pair, save)?;
-                    matching::pairs(&catalog)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
-                match result {
-                    Ok(pairs) => {
-                        if let Some(related) = &mut deck.library.related {
-                            related.pairs = pairs;
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                matching::set_pair(&catalog, pair, save)?;
+                matching::pairs(&catalog)
+            }),
+            move |deck, result, cx| match result {
+                Ok(pairs) => {
+                    if let Some(related) = &mut deck.library.related {
+                        related.pairs = pairs;
+                    }
+                    deck.library.message = Some(
+                        if save {
+                            "Track match saved"
+                        } else {
+                            "Track match removed"
                         }
-                        deck.library.message = Some(
-                            if save {
-                                "Track match saved"
-                            } else {
-                                "Track match removed"
-                            }
-                            .into(),
-                        );
-                        deck.refresh_related_tracks(cx);
-                    }
-                    Err(error) => {
-                        deck.library.message =
-                            Some(format!("Could not update track match: {error}"));
-                        cx.notify();
-                    }
+                        .into(),
+                    );
+                    deck.refresh_related_tracks(cx);
                 }
-            });
-        })
-        .detach();
-        cx.notify();
+                Err(error) => {
+                    deck.library.message = Some(format!("Could not update track match: {error}"));
+                    cx.notify();
+                }
+            },
+            cx,
+        );
     }
 
     pub(in crate::desktop) fn related_track_controls(

@@ -269,15 +269,10 @@ impl PreviewDeck {
             return;
         };
         let catalog = self.library.path.clone();
-        self.library.busy = true;
-        self.library.message = Some("Checking media locations…".into());
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { catalog_missing_media(&catalog, playlist) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_work(
+            "Checking media locations…",
+            move || catalog_missing_media(&catalog, playlist),
+            |deck, result, _| {
                 deck.library.message = None;
                 match result {
                     Ok(tracks) => deck.library.missing = Some(tracks),
@@ -285,11 +280,9 @@ impl PreviewDeck {
                         deck.library.message = Some(format!("Could not check media: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn choose_relink_folder(&mut self, cx: &mut Context<Self>) {

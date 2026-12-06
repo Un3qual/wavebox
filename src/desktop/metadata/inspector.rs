@@ -25,7 +25,7 @@ impl PreviewDeck {
         !self.performance.active && self.columns.inspector_open()
     }
 
-    fn inspected_track(&self) -> Option<&TrackRow> {
+    pub(in crate::desktop) fn inspected_track(&self) -> Option<&TrackRow> {
         let browser = if self.metadata.inspector.split && self.library.split.open() {
             self.split_browser_tracks()
         } else {
@@ -85,7 +85,7 @@ impl PreviewDeck {
             .when(track.is_none(), |pane| pane.child(div().p_3().text_xs().text_color(rgb(MUTED)).child("Select a track")))
             .when_some(track, |pane, track| pane.child(
                 div().id("track-inspector-details").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3()
-                    .when_some(track.artwork(), |detail, cover| detail.child(crate::desktop::artwork::artwork_thumbnail(cover, 56.0)))
+                    .when_some(self.track_artwork(track.id), |detail, cover| detail.child(crate::desktop::artwork::artwork_thumbnail(cover, 56.0)))
                     .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(track.title.clone()))
                     .children([SortColumn::Artist, SortColumn::Album, SortColumn::Bpm, SortColumn::Key,
                         SortColumn::Genre, SortColumn::Rating, SortColumn::DateAdded, SortColumn::Comment]
@@ -113,20 +113,15 @@ impl PreviewDeck {
         {
             return;
         }
-        self.library.busy = true;
         self.metadata.inspector.pending = Some(id);
         self.metadata.inspector.message = None;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    reload_file_tags(&catalog, id)?;
-                    read_metadata_rows(&catalog, &[id])
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                reload_file_tags(&catalog, id)?;
+                read_metadata_rows(&catalog, &[id])
+            }),
+            move |deck, result, cx| {
                 deck.metadata.inspector.pending = None;
                 let message = match result {
                     Ok(rows) => {
@@ -136,11 +131,9 @@ impl PreviewDeck {
                     Err(error) => format!("Could not reload tags: {error}"),
                 };
                 deck.metadata.inspector.message = Some((id, message));
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 }
 

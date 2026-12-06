@@ -380,17 +380,7 @@ mod tests {
         let folder = directory.path().join("drop");
         std::fs::create_dir_all(folder.join("nested"))?;
         let file = folder.join("nested/Track.wav");
-        let mut writer = hound::WavWriter::create(
-            &file,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
-        writer.write_sample(1_i16)?;
-        writer.finalize()?;
+        crate::test_audio::write_wav(&file, 1, 44_100, [1_i16])?;
         std::fs::write(folder.join("ignore.txt"), "not audio")?;
         let (ids, skipped) = crate::catalog::import_audio_sources(&catalog, &[folder])?;
         assert_eq!((ids.len(), skipped), (1, 1));
@@ -409,17 +399,7 @@ mod tests {
         let mut paths = Vec::new();
         for name in ["existing", "new", "locked"] {
             let path = directory.path().join(format!("{name}.wav"));
-            let mut writer = hound::WavWriter::create(
-                &path,
-                hound::WavSpec {
-                    channels: 1,
-                    sample_rate: 44_100,
-                    bits_per_sample: 16,
-                    sample_format: hound::SampleFormat::Int,
-                },
-            )?;
-            writer.write_sample(1_i16)?;
-            writer.finalize()?;
+            crate::test_audio::write_wav(&path, 1, 44_100, [1_i16])?;
             paths.push(path);
         }
         add_local_audio(&catalog, playlist, &paths)?;

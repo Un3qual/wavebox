@@ -5,7 +5,7 @@ use std::{
 
 use diesel::{
     OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
-    sql_types::{BigInt, Bool, Nullable, Text},
+    sql_types::{BigInt, Bool, Text},
 };
 use symphonia::{
     core::{
@@ -22,6 +22,7 @@ use super::{
     Result,
     duplicates::{lookup_merged_local_path, resolve_duplicate_id},
     invalid,
+    metadata::{SourceTrack, write_source_metadata},
     sqlite::{
         CatalogPlaylist, Id, insert_playlist_entry, open_read_only, replace_playlist_entries,
         update_catalog, write_catalog,
@@ -294,6 +295,17 @@ struct TrackTags {
 }
 
 impl TrackTags {
+    fn fields(&self) -> [Option<&str>; 5] {
+        [
+            &self.title,
+            &self.artist,
+            &self.album,
+            &self.genre,
+            &self.comment,
+        ]
+        .map(|field| field.as_deref())
+    }
+
     fn capture(&mut self, mut metadata: Metadata<'_>) {
         let Some(revision) = metadata.skip_to_latest() else {
             return;
@@ -416,26 +428,18 @@ impl LocalTrack {
         {
             return Ok(track.id);
         }
-        let track = sql_query(
-            "INSERT INTO tracks (source_id, external_key, title, artist, album, location, local_path)
-             VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING id",
-        )
-        .bind::<BigInt, _>(source)
-        .bind::<Text, _>(self.location.as_str())
-        .bind::<Nullable<Text>, _>(self.tags.title.as_deref())
-        .bind::<Nullable<Text>, _>(self.tags.artist.as_deref())
-        .bind::<Nullable<Text>, _>(self.tags.album.as_deref())
-        .bind::<Text, _>(self.location.as_str())
-        .bind::<Text, _>(path)
-        .get_result::<Id>(connection)?;
-        super::metadata::refresh_source_metadata(
+        write_source_metadata(
             connection,
-            track.id,
-            self.tags.genre.as_deref(),
-            self.tags.comment.as_deref(),
+            SourceTrack::Index {
+                source,
+                key: self.location.as_str(),
+                location: self.location.as_str(),
+                local_path: Some(path),
+                refresh: false,
+            },
+            self.tags.fields(),
             None,
-        )?;
-        Ok(track.id)
+        )
     }
 }
 
@@ -482,26 +486,12 @@ pub(crate) fn reload_file_tags(catalog: &Path, id: i64) -> Result<()> {
     let audio = LocalTrack::probe(PathBuf::from(&path))
         .ok_or_else(|| invalid("Could not read tags from the track's audio file"))?;
     update_catalog(catalog, |connection| {
-        super::duplicates::ensure_active_track(connection, id)?;
-        let changed = sql_query(
-            "UPDATE tracks SET title = ?, artist = ?, album = ? WHERE id = ? AND local_path = ?",
-        )
-        .bind::<Nullable<Text>, _>(audio.tags.title.as_deref())
-        .bind::<Nullable<Text>, _>(audio.tags.artist.as_deref())
-        .bind::<Nullable<Text>, _>(audio.tags.album.as_deref())
-        .bind::<BigInt, _>(id)
-        .bind::<Text, _>(&path)
-        .execute(connection)?;
-        if changed != 1 {
-            return Err(invalid("Track location changed before tags were reloaded").into());
-        }
-
-        sql_query("INSERT INTO track_source_metadata (track_id, genre, comment) VALUES (?, ?, ?)
-                   ON CONFLICT (track_id) DO UPDATE SET genre = excluded.genre, comment = excluded.comment")
-            .bind::<BigInt, _>(id)
-            .bind::<Nullable<Text>, _>(audio.tags.genre.as_deref())
-            .bind::<Nullable<Text>, _>(audio.tags.comment.as_deref())
-            .execute(connection)?;
+        write_source_metadata(
+            connection,
+            SourceTrack::Reload { id, path: &path },
+            audio.tags.fields(),
+            None,
+        )?;
         sql_query(
             "UPDATE track_metadata_edits SET title = NULL, artist = NULL, album = NULL,
                    genre = NULL, comment = NULL WHERE track_id = ?",
@@ -825,17 +815,7 @@ mod tests {
     };
 
     fn write_wav(path: &Path) -> Result<()> {
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
-        let mut wav = hound::WavWriter::create(path, spec)?;
-        for _ in 0..64 {
-            wav.write_sample(1_i16)?;
-        }
-        wav.finalize()?;
+        crate::test_audio::write_wav(path, 1, 44_100, [1_i16; 64])?;
         Ok(())
     }
 
@@ -850,6 +830,12 @@ mod tests {
         let playlist = create_native_playlist(&catalog, "Set")?;
         add_local_audio(&catalog, playlist, std::slice::from_ref(&path))?;
         let id = catalog_playlist_tracks(&catalog, playlist)?[0].id;
+        update_catalog(&catalog, |connection| {
+            sql_query("UPDATE track_source_metadata SET rating = 3 WHERE track_id = ?")
+                .bind::<BigInt, _>(id)
+                .execute(connection)?;
+            Ok(())
+        })?;
         crate::edit_catalog_metadata(
             &catalog,
             &[id],
@@ -866,6 +852,11 @@ mod tests {
         assert_eq!(tracks[0].display_title(), "File title");
         assert!(tracks[0].artist.is_none());
         assert_eq!(tracks[0].rating, Some(4));
+        let source_rating =
+            sql_query("SELECT rating AS id FROM track_source_metadata WHERE track_id = ?")
+                .bind::<BigInt, _>(id)
+                .get_result::<Id>(&mut *open_read_only(&catalog)?)?;
+        assert_eq!(source_rating.id, 3);
         assert_eq!(tracks[0].my_tags(), ["Peak Time"]);
         assert_eq!(fs::read(path)?, audio);
         Ok(())

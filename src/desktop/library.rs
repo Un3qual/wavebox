@@ -29,8 +29,9 @@ use gpui::{
 };
 
 use crate::{
-    CatalogPlaylist, SmartPlaylistRules, catalog::catalog_playlist_candidates, catalog_tracks,
-    import_rekordbox_playlist, rekordbox_playlist_paths,
+    CatalogPlaylist, CatalogTrack, SmartPlaylistRules,
+    catalog::{CatalogPage, catalog_navigation, catalog_playlist_candidates},
+    catalog_tracks, import_rekordbox_playlist, rekordbox_playlist_paths,
 };
 
 use super::{
@@ -44,7 +45,6 @@ pub(super) use strips::STRIP_WIDTH;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TrackSource {
-    Fixture,
     AllTracks,
     Playlist(i64),
     Related,
@@ -67,10 +67,7 @@ impl TrackSource {
         } else {
             return Ok(Vec::new().into());
         };
-        Ok(BrowseRows {
-            rows: tracks.into_iter().map(TrackRow::from).collect(),
-            rules,
-        })
+        Ok(BrowseRows::catalog(tracks, rules))
     }
 }
 
@@ -104,9 +101,7 @@ pub(super) struct Library {
     usb_edit_settings: bool,
     usb_selected: HashSet<i64>,
     devices: volumes::DeviceWorkspace,
-    pub sync_plan: Option<crate::CatalogSyncPlan>,
-    pub(super) usb_check_issues: Vec<String>,
-    pub(super) usb_adoption: Option<usb::AdoptionReview>,
+    usb_review: Option<usb::UsbReview>,
     pub exported: Option<PathBuf>,
     pub missing: Option<Vec<crate::MissingMediaTrack>>,
     pub device_review: Option<device::DeviceView>,
@@ -238,7 +233,7 @@ impl Library {
             message: None,
             busy: false,
             rekordbox_report: None,
-            source: TrackSource::Fixture,
+            source: TrackSource::AllTracks,
             files: files::FileBrowser::default(),
             folder_columns: folder_columns::FolderColumns::default(),
             tags: tags::Tags::new(cx),
@@ -261,9 +256,7 @@ impl Library {
             usb_edit_settings: false,
             usb_selected: HashSet::new(),
             devices: volumes::DeviceWorkspace::default(),
-            sync_plan: None,
-            usb_check_issues: Vec::new(),
-            usb_adoption: None,
+            usb_review: None,
             exported: None,
             missing: None,
             device_review: None,
@@ -303,9 +296,7 @@ impl Library {
         self.device_review = None;
         self.duplicates = None;
         self.usb_options = false;
-        self.sync_plan = None;
-        self.usb_check_issues.clear();
-        self.usb_adoption = None;
+        self.usb_review = None;
         self.exported = None;
         self.message = None;
     }
@@ -342,6 +333,15 @@ pub(super) struct BrowseRows {
     pub rules: Option<SmartPlaylistRules>,
 }
 
+impl BrowseRows {
+    fn catalog(tracks: Vec<CatalogTrack>, rules: Option<SmartPlaylistRules>) -> Self {
+        Self {
+            rows: tracks.into_iter().map(TrackRow::from).collect(),
+            rules,
+        }
+    }
+}
+
 impl From<Vec<TrackRow>> for BrowseRows {
     fn from(rows: Vec<TrackRow>) -> Self {
         Self { rows, rules: None }
@@ -367,6 +367,44 @@ pub(super) fn prepare_catalog(path: &Path) -> std::io::Result<()> {
 }
 
 impl PreviewDeck {
+    pub(super) fn restore_catalog(&mut self, cx: &mut Context<Self>) {
+        let catalog = self.library.path.clone();
+        self.library_work(
+            "Reading library…",
+            move || {
+                catalog_navigation(&catalog, |playlists| {
+                    Ok(Some(
+                        playlists.first().map_or(CatalogPage::AllTracks, |entry| {
+                            CatalogPage::Playlist(entry.id)
+                        }),
+                    ))
+                })
+            },
+            |deck, result, cx| {
+                let rows = result.and_then(|navigation| {
+                    deck.library.organizer.folders = navigation.folders;
+                    deck.library.playlists = navigation.playlists;
+                    navigation.rows
+                });
+                match rows {
+                    Ok(Some(rows)) => deck.show_track_source(
+                        match rows.page {
+                            CatalogPage::AllTracks => TrackSource::AllTracks,
+                            CatalogPage::Playlist(id) => TrackSource::Playlist(id),
+                        },
+                        BrowseRows::catalog(rows.tracks, rows.rules),
+                        cx,
+                    ),
+                    Ok(None) => deck.library.message = None,
+                    Err(error) => {
+                        deck.library.message = Some(format!("Could not open catalog: {error}"))
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
     pub(super) fn library_task<T: 'static>(
         &mut self,
         work: impl AsyncFnOnce(&WeakEntity<Self>, &mut AsyncApp) -> T + 'static,
@@ -392,11 +430,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         self.library.message = Some(progress.into());
-        self.library_task(
-            async move |_, cx| cx.background_executor().spawn(async move { work() }).await,
-            finish,
-            cx,
-        );
+        self.library_task(dialog::background(work), finish, cx);
     }
 
     pub(super) fn choose_rekordbox(&mut self, cx: &mut Context<Self>) {
@@ -456,10 +490,7 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn refresh_sampler_import(&mut self, cx: &mut Context<Self>) {
-        if matches!(
-            self.library.source,
-            TrackSource::AllTracks | TrackSource::Fixture
-        ) {
+        if self.library.source == TrackSource::AllTracks {
             self.open_all_tracks(cx);
         }
         self.refresh_split_browser(cx);
@@ -497,15 +528,7 @@ impl PreviewDeck {
                          result: crate::catalog::Result<BrowseRows>,
                          cx: &mut Context<Self>| {
             match result {
-                Ok(rows) => {
-                    let label = if let Some(id) = source.playlist_id() {
-                        deck.select_playlist(Some(id), None, false)
-                    } else {
-                        deck.library.open(source);
-                        "All Tracks".into()
-                    };
-                    deck.replace_tracks(label, rows, cx);
-                }
+                Ok(rows) => deck.show_track_source(source, rows, cx),
                 Err(error) => {
                     let target = if source.playlist_id().is_some() {
                         "playlist"
@@ -524,6 +547,16 @@ impl PreviewDeck {
         } else {
             show(self, source.read_rows(catalog), cx);
         }
+    }
+
+    fn show_track_source(&mut self, source: TrackSource, rows: BrowseRows, cx: &mut Context<Self>) {
+        let label = if let Some(id) = source.playlist_id() {
+            self.select_playlist(Some(id), None, false)
+        } else {
+            self.library.open(source);
+            "All Tracks".into()
+        };
+        self.replace_tracks(label, rows, cx);
     }
 
     fn select_playlist(

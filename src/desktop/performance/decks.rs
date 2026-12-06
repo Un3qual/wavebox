@@ -196,22 +196,8 @@ mod tests {
 
     fn stereo_track(directory: &std::path::Path, side: Side, frame: [f32; 2]) -> PreviewAudio {
         let path = directory.join(format!("{}.wav", side.label()));
-        let mut writer = hound::WavWriter::create(
-            &path,
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: 8_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .unwrap();
-        for _ in 0..8_000 {
-            for sample in frame {
-                writer.write_sample(sample).unwrap();
-            }
-        }
-        writer.finalize().unwrap();
+        crate::test_audio::write_wav(&path, 2, 8_000, std::iter::repeat_n(frame, 8_000).flatten())
+            .unwrap();
         PreviewAudio::from_file(&path).unwrap()
     }
 

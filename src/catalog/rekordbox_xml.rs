@@ -476,18 +476,7 @@ mod tests {
     fn preserves_playlist_order_media_and_preparation() {
         let directory = tempfile::tempdir().unwrap();
         let audio = directory.path().join("Élan %20.wav");
-        let mut wav = hound::WavWriter::create(
-            &audio,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )
-        .unwrap();
-        wav.write_sample(1_i16).unwrap();
-        wav.finalize().unwrap();
+        crate::test_audio::write_wav(&audio, 1, 44_100, [1_i16]).unwrap();
         let xml = directory.path().join("collection.xml");
         let directory_url = url::Url::from_directory_path(directory.path()).unwrap();
         std::fs::write(

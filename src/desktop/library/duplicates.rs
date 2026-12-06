@@ -5,7 +5,7 @@ use crate::{
     catalog_duplicate_tracks, catalog_track_preparation, merge_catalog_duplicates,
 };
 
-use super::{PreviewDeck, TrackRow, TrackSource};
+use super::{PreviewDeck, TrackRow};
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, WARNING, header_button};
 
 pub(in crate::desktop) struct DuplicateReview {
@@ -30,22 +30,16 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.busy = true;
         self.library.duplicates = None;
-        self.library.message = Some("Checking for duplicate audio…".into());
         self.library.missing = None;
         self.library.device_review = None;
-        self.library.usb_adoption = None;
-        self.library.sync_plan = None;
+        self.library.usb_review = None;
         self.library.exported = None;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { catalog_duplicate_tracks(&catalog) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_work(
+            "Checking for duplicate audio…",
+            move || catalog_duplicate_tracks(&catalog),
+            move |deck, result, _| {
                 deck.library.message = None;
                 match result {
                     Ok(scan) => {
@@ -61,11 +55,9 @@ impl PreviewDeck {
                         deck.library.message = Some(format!("Duplicate scan failed: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn merge_reviewed_duplicates(&mut self, cx: &mut Context<Self>) {
@@ -99,9 +91,7 @@ impl PreviewDeck {
             "Rechecking audio and merging catalog tracks…",
             move || {
                 let report = merge_catalog_duplicates(&catalog, &group, keep)?;
-                let rows = (source != TrackSource::Fixture)
-                    .then(|| source.read_rows(&catalog))
-                    .transpose();
+                let rows = source.read_rows(&catalog);
                 let current = catalog_metadata_rows(&catalog, &[keep]).and_then(|tracks| {
                     let row = tracks
                         .into_iter()
@@ -136,13 +126,12 @@ impl PreviewDeck {
                             report.playlist_entries,
                         ));
                         match rows {
-                            Ok(Some(rows)) => {
+                            Ok(rows) => {
                                 if let Some(related) = &mut deck.library.related {
                                     related.remap_reference(&ids, keep);
                                 }
                                 deck.replace_tracks(deck.playlist.clone(), rows, cx);
                             }
-                            Ok(None) => {}
                             Err(error) => {
                                 deck.library.message = Some(format!(
                                     "Merge saved. Could not reload the current tracks: {error}"

@@ -3,10 +3,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Binary, Nullable},
 };
 
+#[cfg(feature = "desktop")]
+use super::{
+    CatalogTrack, TrackPreparation, preparation::read_preparation, sqlite::catalog_track_by_id_in,
+};
 use super::{
     Result, invalid,
     sqlite::{Id, open_read_only, update_catalog},
@@ -81,44 +85,83 @@ struct AssignmentRow {
     beat_sync: i64,
 }
 
-pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<PadAssignment>; PAD_COUNT]> {
+#[cfg(test)]
+fn read(path: &Path, bank: usize) -> Result<[Option<PadAssignment>; PAD_COUNT]> {
     let bank = bank_index(bank)?;
-    let mut pads = [None; PAD_COUNT];
     if !path.try_exists()? {
-        return Ok(pads);
+        return Ok([None; PAD_COUNT]);
+    }
+    open_read_only(path)?.transaction(|connection| read_assignments(connection, bank))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) type SampleTrack = (CatalogTrack, TrackPreparation);
+
+#[cfg(feature = "desktop")]
+type BankTracks = [Option<(PadAssignment, Result<SampleTrack>)>; PAD_COUNT];
+
+#[cfg(feature = "desktop")]
+pub(crate) fn read_track(path: &Path, id: i64) -> Result<SampleTrack> {
+    open_read_only(path)?.transaction(|connection| read_track_in(connection, id))
+}
+
+#[cfg(feature = "desktop")]
+fn read_track_in(connection: &mut SqliteConnection, id: i64) -> Result<SampleTrack> {
+    let track = catalog_track_by_id_in(connection, id)?.ok_or("Catalog track no longer exists")?;
+    Ok((track, read_preparation(connection, id)?))
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn read_bank(path: &Path, bank: usize, only_pads: &[usize]) -> Result<BankTracks> {
+    let bank = bank_index(bank)?;
+    if !path.try_exists()? {
+        return Ok(std::array::from_fn(|_| None));
     }
     open_read_only(path)?.transaction(|connection| {
-        let assignments = sql_query(
-            "SELECT pad, track_id, playback_mode, start_us, end_us, gain, beat_sync
-             FROM sampler_bank_pads WHERE bank = ?",
-        )
-        .bind::<BigInt, _>(bank)
-        .load::<AssignmentRow>(connection)?;
-        for assignment in assignments {
-            let slot = pads
-                .get_mut(usize::try_from(assignment.pad)?)
-                .ok_or_else(|| invalid("Invalid sampler pad in catalog"))?;
-            let mode = match assignment.playback_mode {
-                0 => PlaybackMode::OneShot,
-                1 => PlaybackMode::Gate,
-                2 => PlaybackMode::Loop,
-                _ => return Err(invalid("Invalid sampler playback mode in catalog").into()),
-            };
-            *slot = Some(PadAssignment {
-                track_id: assignment.track_id,
-                mode,
-                region: assignment.end_us.map(|end_us| SampleRegion {
-                    start_us: assignment.start_us,
-                    end_us,
-                }),
-                mix: PadMix {
-                    gain: u8::try_from(assignment.gain)?,
-                    sync: assignment.beat_sync != 0,
-                },
-            });
-        }
-        Ok(pads)
+        let pads = read_assignments(connection, bank)?;
+        Ok(std::array::from_fn(|index| {
+            let assignment =
+                pads[index].filter(|_| only_pads.is_empty() || only_pads.contains(&index))?;
+            Some((assignment, read_track_in(connection, assignment.track_id)))
+        }))
     })
+}
+
+fn read_assignments(
+    connection: &mut SqliteConnection,
+    bank: i64,
+) -> Result<[Option<PadAssignment>; PAD_COUNT]> {
+    let mut pads = [None; PAD_COUNT];
+    let assignments = sql_query(
+        "SELECT pad, track_id, playback_mode, start_us, end_us, gain, beat_sync
+             FROM sampler_bank_pads WHERE bank = ?",
+    )
+    .bind::<BigInt, _>(bank)
+    .load::<AssignmentRow>(connection)?;
+    for assignment in assignments {
+        let slot = pads
+            .get_mut(usize::try_from(assignment.pad)?)
+            .ok_or_else(|| invalid("Invalid sampler pad in catalog"))?;
+        let mode = match assignment.playback_mode {
+            0 => PlaybackMode::OneShot,
+            1 => PlaybackMode::Gate,
+            2 => PlaybackMode::Loop,
+            _ => return Err(invalid("Invalid sampler playback mode in catalog").into()),
+        };
+        *slot = Some(PadAssignment {
+            track_id: assignment.track_id,
+            mode,
+            region: assignment.end_us.map(|end_us| SampleRegion {
+                start_us: assignment.start_us,
+                end_us,
+            }),
+            mix: PadMix {
+                gain: u8::try_from(assignment.gain)?,
+                sync: assignment.beat_sync != 0,
+            },
+        });
+    }
+    Ok(pads)
 }
 
 pub(crate) fn assign(

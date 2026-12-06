@@ -163,16 +163,13 @@ impl PreviewDeck {
         self.cue_banks.notice = None;
         let old_id = self.cue_banks.selected().map(|bank| bank.id);
         let path = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let (result, banks) = cx
-                .background_executor()
-                .spawn(async move {
-                    let result = edit(&path);
-                    let banks = catalog_cue_banks(&path);
-                    (result, banks)
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            crate::desktop::dialog::background(move || {
+                let result = edit(&path);
+                let banks = catalog_cue_banks(&path);
+                (result, banks)
+            }),
+            move |deck, (result, banks), cx| {
                 deck.cue_banks.saving = false;
                 let selected = result.as_ref().ok().copied().or(old_id);
                 match banks {
@@ -193,11 +190,9 @@ impl PreviewDeck {
                     }
                     Err(error) => deck.cue_banks.notice = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn set_cue_bank_slot(&mut self, clear: bool, cx: &mut Context<Self>) {

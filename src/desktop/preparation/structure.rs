@@ -675,17 +675,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let catalog = directory.path().join("tracks.sqlite");
         let media = directory.path().join("track.wav");
-        let mut writer = hound::WavWriter::create(
-            &media,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
-        writer.write_sample(1_i16)?;
-        writer.finalize()?;
+        crate::test_audio::write_wav(&media, 1, 44_100, [1_i16])?;
         let playlist = create_native_playlist(&catalog, "Annotated")?;
         crate::add_local_audio(&catalog, playlist, &[media])?;
         let id = crate::catalog_playlist_tracks(&catalog, playlist)?[0].id;

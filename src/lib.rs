@@ -6,6 +6,9 @@ mod fixture;
 mod harmonic;
 #[cfg(any(feature = "desktop", test))]
 mod link;
+#[cfg(test)]
+#[path = "../tests/support/audio.rs"]
+mod test_audio;
 
 pub use catalog::{AppleMusicImportReport, import_apple_music_xml};
 pub use catalog::{

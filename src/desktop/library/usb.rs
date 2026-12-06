@@ -15,7 +15,9 @@ use crate::{
 use super::{PreviewDeck, dialog, volumes::DriveId};
 use crate::desktop::{LINE, MUTED, SELECTED, header_button};
 
-pub(in crate::desktop) enum AdoptionReview {
+pub(super) enum UsbReview {
+    Sync(Box<crate::CatalogSyncPlan>),
+    Blocked(Vec<String>),
     Inspected(UsbAdoptionPreview),
     BackedUp(BackedUpUsbAdoption),
 }
@@ -26,12 +28,6 @@ fn sync_action(kind: CatalogSyncChangeKind) -> &'static str {
         CatalogSyncChangeKind::Update => "Update",
         CatalogSyncChangeKind::Remove => "Remove",
     }
-}
-
-enum UsbCheck {
-    Ready(Box<crate::CatalogSyncPlan>),
-    Blocked(Vec<String>),
-    Recovered,
 }
 
 impl PreviewDeck {
@@ -74,9 +70,7 @@ impl PreviewDeck {
     }
 
     fn clear_usb_transfer(&mut self) {
-        self.library.sync_plan = None;
-        self.library.usb_check_issues.clear();
-        self.library.usb_adoption = None;
+        self.library.usb_review = None;
         self.library.exported = None;
         self.library.message = None;
     }
@@ -130,7 +124,9 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.usb_check_issues.clear();
+        self.library
+            .usb_review
+            .take_if(|review| matches!(review, UsbReview::Blocked(_)));
         self.library.usb_options = !self.library.usb_options;
         if self.library.usb_options {
             if self.library.devices.selected.is_none() {
@@ -145,7 +141,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.sync_plan = None;
+        self.library.usb_review = None;
         if ids.iter().all(|id| self.library.usb_selected.contains(id)) {
             self.library.usb_selected.retain(|id| !ids.contains(id));
         } else {
@@ -271,7 +267,7 @@ impl PreviewDeck {
                             .on_click(cx.listener(|deck, _, _, cx| {
                                 if !deck.library.busy {
                                     deck.library.usb_sync_mode = false;
-                                    deck.library.sync_plan = None;
+                                    deck.library.usb_review = None;
                                     cx.notify();
                                 }
                             })),
@@ -442,7 +438,7 @@ impl PreviewDeck {
                                     if !deck.library.busy {
                                         deck.library.usb_settings = None;
                                         deck.library.usb_edit_settings = false;
-                                        deck.library.sync_plan = None;
+                                        deck.library.usb_review = None;
                                         deck.library.message = None;
                                         cx.notify();
                                     }
@@ -534,7 +530,7 @@ impl PreviewDeck {
                                                     &mut deck.library.usb_settings
                                             {
                                                 profile.set_player_setting(setting);
-                                                deck.library.sync_plan = None;
+                                                deck.library.usb_review = None;
                                                 cx.notify();
                                             }
                                         }))
@@ -565,7 +561,7 @@ impl PreviewDeck {
                 Ok(Some(profile)) => {
                     deck.library.usb_settings = Some(profile);
                     deck.library.usb_edit_settings = false;
-                    deck.library.sync_plan = None;
+                    deck.library.usb_review = None;
                     deck.library.message =
                         Some("My Settings will be included in the next package or sync".into());
                 }
@@ -578,11 +574,7 @@ impl PreviewDeck {
         );
     }
 
-    pub(in crate::desktop) fn sync_preview(
-        &self,
-        plan: &crate::CatalogSyncPlan,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn sync_preview(&self, plan: &crate::CatalogSyncPlan, cx: &mut Context<Self>) -> gpui::Div {
         let changes = plan.changes();
         let player_edits = plan.has_player_edits();
         let rows = plan.playlist_changes().len() + plan.audio_changes().len();
@@ -633,7 +625,7 @@ impl PreviewDeck {
                             "usb-sync-changes",
                             rows,
                             cx.processor(|deck, range: std::ops::Range<usize>, _, _| {
-                                let Some(plan) = &deck.library.sync_plan else {
+                                let Some(UsbReview::Sync(plan)) = &deck.library.usb_review else {
                                     return Vec::new();
                                 };
                                 let playlists = plan.playlist_changes();
@@ -665,7 +657,7 @@ impl PreviewDeck {
             )
             .child(header_button("cancel-usb-sync", "Cancel").on_click(cx.listener(
                 |deck, _, _, cx| {
-                    deck.library.sync_plan = None;
+                    deck.library.usb_review = None;
                     cx.notify();
                 },
             )))
@@ -682,7 +674,7 @@ impl PreviewDeck {
             )
     }
 
-    pub(in crate::desktop) fn usb_check_issues(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn usb_check_issues(&self, issues: &[String], cx: &mut Context<Self>) -> gpui::Div {
         div()
             .flex_none()
             .flex()
@@ -699,7 +691,7 @@ impl PreviewDeck {
                     .child(
                         header_button("dismiss-usb-check", "Close").on_click(cx.listener(
                             |deck, _, _, cx| {
-                                deck.library.usb_check_issues.clear();
+                                deck.library.usb_review = None;
                                 cx.notify();
                             },
                         )),
@@ -712,13 +704,7 @@ impl PreviewDeck {
                     .max_h(px(128.0))
                     .text_xs()
                     .text_color(rgb(MUTED))
-                    .children(
-                        self.library
-                            .usb_check_issues
-                            .iter()
-                            .cloned()
-                            .map(|issue| div().child(issue)),
-                    ),
+                    .children(issues.iter().cloned().map(|issue| div().child(issue))),
             )
     }
 
@@ -757,7 +743,7 @@ impl PreviewDeck {
             move |root| {
                 let Some(hfs_plus) = hfs_plus else {
                     return recover_managed_export(&root)
-                        .map(|()| UsbCheck::Recovered)
+                        .map(|()| None)
                         .map_err(|error| error.to_string());
                 };
                 let result = match settings.as_ref() {
@@ -767,9 +753,9 @@ impl PreviewDeck {
                     None => preview_catalog_tree_sync(&catalog, &selection, &root, hfs_plus),
                 };
                 match result {
-                    Ok(plan) => Ok(UsbCheck::Ready(Box::new(plan))),
+                    Ok(plan) => Ok(Some(UsbReview::Sync(Box::new(plan)))),
                     Err(error) => match error.downcast_ref::<crate::UsbMediaIssues>() {
-                        Some(issues) => Ok(UsbCheck::Blocked(issues.messages().to_vec())),
+                        Some(issues) => Ok(Some(UsbReview::Blocked(issues.messages().to_vec()))),
                         None => Err(error.to_string()),
                     },
                 }
@@ -777,9 +763,8 @@ impl PreviewDeck {
             |deck, result, cx| {
                 deck.library.message = None;
                 match result {
-                    Ok(Some(UsbCheck::Ready(plan))) => deck.library.sync_plan = Some(*plan),
-                    Ok(Some(UsbCheck::Blocked(issues))) => deck.library.usb_check_issues = issues,
-                    Ok(Some(UsbCheck::Recovered)) => {
+                    Ok(Some(Some(review))) => deck.library.usb_review = Some(review),
+                    Ok(Some(None)) => {
                         deck.library.message = Some("USB recovery check finished".into());
                         deck.refresh_devices(cx);
                     }
@@ -795,13 +780,17 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(plan) = self.library.sync_plan.take() else {
+        let Some(UsbReview::Sync(plan)) = self
+            .library
+            .usb_review
+            .take_if(|r| matches!(r, UsbReview::Sync(_)))
+        else {
             return;
         };
         let target = plan.destination().to_owned();
         self.library_work(
             "Syncing both USB libraries…",
-            move || sync_catalog_playlist(plan),
+            move || sync_catalog_playlist(*plan),
             move |deck, result, cx| {
                 deck.library.message = Some(match result {
                     Ok(()) => format!(
@@ -876,10 +865,18 @@ fn adoption_playlist_label(playlist: &UsbPlaylistInventory) -> String {
 }
 
 impl PreviewDeck {
-    pub(in crate::desktop) fn usb_adoption_panel(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    pub(in crate::desktop) fn usb_review_panel(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        if self.performance.active {
+            return None;
+        }
+        Some(match self.library.usb_review.as_ref()? {
+            UsbReview::Sync(plan) => self.sync_preview(plan, cx),
+            UsbReview::Blocked(issues) => self.usb_check_issues(issues, cx),
+            review => self.usb_adoption_panel(review, cx),
+        })
+    }
+
+    fn usb_adoption_panel(&self, review: &UsbReview, cx: &mut Context<Self>) -> gpui::Div {
         let panel = div()
             .flex_none()
             .px_3()
@@ -889,24 +886,22 @@ impl PreviewDeck {
             .flex()
             .flex_col()
             .gap_1();
-        let Some(review) = self.library.usb_adoption.as_ref() else {
-            return panel;
-        };
         let (target, libraries, replacement, changes, backup) = match review {
-            AdoptionReview::Inspected(review) => (
+            UsbReview::Inspected(review) => (
                 review.destination(),
                 review.libraries(),
                 review.replacement(),
                 review.changes(),
                 None,
             ),
-            AdoptionReview::BackedUp(review) => (
+            UsbReview::BackedUp(review) => (
                 review.destination(),
                 review.libraries(),
                 review.replacement(),
                 review.changes(),
                 Some(review.backup_path()),
             ),
+            _ => return panel,
         };
         let mut inventory = div()
             .id("usb-adoption-inventory")
@@ -954,7 +949,7 @@ impl PreviewDeck {
                     .child(header_button("cancel-usb-adoption", "Cancel").on_click(cx.listener(
                         |deck, _, _, cx| {
                             if !deck.library.busy {
-                                deck.library.usb_adoption = None;
+                                deck.library.usb_review = None;
                                 cx.notify();
                             }
                         },
@@ -969,7 +964,7 @@ impl PreviewDeck {
                             if backup.is_some() { "Replace libraries and adopt" } else { "Choose backup folder…" },
                         )
                         .on_click(cx.listener(move |deck, _, _, cx| {
-                            if matches!(deck.library.usb_adoption, Some(AdoptionReview::BackedUp(_))) {
+                            if matches!(deck.library.usb_review, Some(UsbReview::BackedUp(_))) {
                                 deck.apply_usb_adoption(cx);
                             } else {
                                 deck.choose_adoption_backup(cx);
@@ -1000,7 +995,7 @@ impl PreviewDeck {
             |deck, result, _| {
                 deck.library.message = None;
                 match result {
-                    Ok(review) => deck.library.usb_adoption = review.map(AdoptionReview::Inspected),
+                    Ok(review) => deck.library.usb_review = review.map(UsbReview::Inspected),
                     Err(error) => {
                         deck.library.usb_options = true;
                         deck.library.message = Some(format!("USB adoption check failed: {error}"));
@@ -1030,11 +1025,13 @@ impl PreviewDeck {
                     .update(cx, |deck, cx| {
                         deck.library.message = Some("Copying and verifying the USB backup…".into());
                         cx.notify();
-                        deck.library.usb_adoption.take()
+                        deck.library
+                            .usb_review
+                            .take_if(|r| matches!(r, UsbReview::Inspected(_)))
                     })
                     .ok()
                     .flatten();
-                let Some(AdoptionReview::Inspected(review)) = review else {
+                let Some(UsbReview::Inspected(review)) = review else {
                     return Ok(None);
                 };
                 cx.background_executor()
@@ -1049,9 +1046,7 @@ impl PreviewDeck {
             |deck, result, _| {
                 deck.library.message = None;
                 match result {
-                    Ok(Some(review)) => {
-                        deck.library.usb_adoption = Some(AdoptionReview::BackedUp(review))
-                    }
+                    Ok(Some(review)) => deck.library.usb_review = Some(UsbReview::BackedUp(review)),
                     Ok(None) => {}
                     Err(error) => {
                         deck.library.usb_options = true;
@@ -1067,7 +1062,11 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(AdoptionReview::BackedUp(review)) = self.library.usb_adoption.take() else {
+        let Some(UsbReview::BackedUp(review)) = self
+            .library
+            .usb_review
+            .take_if(|r| matches!(r, UsbReview::BackedUp(_)))
+        else {
             return;
         };
         let target = review.destination().to_owned();

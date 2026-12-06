@@ -198,12 +198,11 @@ impl PreviewDeck {
         }
         self.recording.pending = true;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { open_setlist(&folder.join(SETLIST_FILE), &catalog) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            crate::desktop::dialog::background(move || {
+                open_setlist(&folder.join(SETLIST_FILE), &catalog)
+            }),
+            move |deck, result, _| {
                 deck.recording.pending = false;
                 match result {
                     Ok(saved) => deck.show_saved_recording(saved),
@@ -211,11 +210,9 @@ impl PreviewDeck {
                         deck.recording.message = Some(format!("Could not open setlist: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn show_saved_recording(&mut self, saved: SavedSet) {
@@ -388,19 +385,7 @@ mod tests {
             },
         )
         .unwrap();
-        let mut wav = hound::WavWriter::create(
-            folder.join("Mix.wav"),
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: 8_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .unwrap();
-        wav.write_sample(0.0_f32).unwrap();
-        wav.write_sample(0.0_f32).unwrap();
-        wav.finalize().unwrap();
+        crate::test_audio::write_wav(&folder.join("Mix.wav"), 2, 8_000, [0.0_f32; 2]).unwrap();
     }
 
     #[test]

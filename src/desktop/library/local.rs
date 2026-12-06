@@ -6,15 +6,16 @@ use gpui::{
 };
 
 use crate::catalog::{
-    PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules, add_local_audio_with_ids,
-    append_catalog_tracks, catalog_native_folders, catalog_playlists, create_native_folder,
+    CatalogPage, PlaylistEntrySelection, PlaylistMove, SmartPlaylistRules,
+    add_local_audio_with_ids, append_catalog_tracks, catalog_navigation, create_native_folder,
     create_native_playlist_in, create_smart_playlist, import_audio_sources, move_playlist_entries,
     organize_native_playlist, remove_playlist_entries, save_setlist_playlist,
     save_smart_playlist_rules,
 };
 
 use super::{
-    PreviewDeck, TrackSource, analysis::AnalysisScope, library_row, playlist_label, prepare_catalog,
+    PreviewDeck, TrackSource, analysis::AnalysisScope, dialog, library_row, playlist_label,
+    prepare_catalog,
 };
 use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
@@ -539,7 +540,7 @@ impl PreviewDeck {
             .selected_positions()
             .filter_map(|position| match self.browser.tracks[position].id {
                 TrackId::Catalog(track_id) => Some(PlaylistEntrySelection { position, track_id }),
-                TrackId::Fixture(_) | TrackId::Sample(_) => None,
+                TrackId::Sample(_) => None,
             })
             .collect()
     }
@@ -634,10 +635,7 @@ impl PreviewDeck {
     ) -> Stateful<Div> {
         if let Some(playlist) = self.manual_playlist() {
             self.external_audio_drop_target(rows, Some(playlist), cx)
-        } else if matches!(
-            self.library.source,
-            TrackSource::AllTracks | TrackSource::Fixture
-        ) {
+        } else if self.library.source == TrackSource::AllTracks {
             self.external_audio_drop_target(rows, None, cx)
         } else {
             rows
@@ -682,8 +680,7 @@ impl PreviewDeck {
             None => "All Tracks".into(),
         };
         self.library.exported = None;
-        self.library.sync_plan = None;
-        self.library.usb_check_issues.clear();
+        self.library.usb_review = None;
         let catalog = self.library.path.clone();
         let source = self.library.source;
         let smart = self
@@ -727,13 +724,8 @@ impl PreviewDeck {
                     }
                     match rows {
                         Ok(Some(rows)) if deck.library.source == source => {
-                            if source == TrackSource::Fixture {
-                                deck.library.open(TrackSource::AllTracks);
-                                deck.replace_tracks("All Tracks".into(), rows, cx);
-                            } else {
-                                deck.browser.reload_rows(rows);
-                                deck.refresh_collection_categories();
-                            }
+                            deck.browser.reload_rows(rows);
+                            deck.refresh_collection_categories();
                         }
                         Ok(_) => {}
                         Err(error) => {
@@ -772,7 +764,7 @@ impl PreviewDeck {
         let (progress, failed) = match kind {
             PlaylistWrite::Edit => {
                 self.library.exported = None;
-                self.library.sync_plan = None;
+                self.library.usb_review = None;
                 (None, "Playlist change failed")
             }
             PlaylistWrite::ImportPlaylist => (Some("Importing playlist…"), "Import failed"),
@@ -787,34 +779,23 @@ impl PreviewDeck {
         }
         let catalog = self.library.path.clone();
         self.library_task(
-            async move |_, cx| -> Result<_> {
-                cx.background_executor()
-                    .spawn(async move {
-                        let mut change = edit(catalog.clone())?;
-                        let reopened = catalog_playlists(&catalog).map(|playlists| {
-                            let details = (|| -> Result<_> {
-                                change.resolve_target(&playlists)?;
-                                let rows = change
-                                    .active
-                                    .map(|id| TrackSource::Playlist(id).read_rows(&catalog))
-                                    .transpose()?;
-                                Ok((rows, catalog_native_folders(&catalog)?))
-                            })();
-                            (playlists, details)
-                        });
-                        Ok((change, reopened))
-                    })
-                    .await
-            },
+            dialog::background(move || -> Result<_> {
+                let mut change = edit(catalog.clone())?;
+                let reopened = catalog_navigation(&catalog, |playlists| {
+                    change.resolve_target(playlists)?;
+                    Ok(change.active.map(CatalogPage::Playlist))
+                });
+                Ok((change, reopened))
+            }),
             move |deck, result, cx| {
                 let (saved, message) = match result {
                     Ok((change, reopened)) => {
                         let collection_refreshed =
                             kind == PlaylistWrite::ImportCollection && reopened.is_ok();
-                        let applied = reopened.and_then(|(playlists, details)| {
-                            deck.library.playlists = playlists;
-                            let (rows, folders) = details?;
-                            deck.library.organizer.folders = folders;
+                        let applied = reopened.and_then(|navigation| {
+                            deck.library.playlists = navigation.playlists;
+                            deck.library.organizer.folders = navigation.folders;
+                            let rows = navigation.rows?;
                             match kind {
                                 PlaylistWrite::Edit => deck.library.organizer.cancel_edit(),
                                 PlaylistWrite::ImportPlaylist => {
@@ -830,7 +811,11 @@ impl PreviewDeck {
                                 deck.select_playlist(change.active, change.folder, keep_workspace);
                             deck.refresh_split_browser(cx);
                             if let Some(rows) = rows {
-                                deck.replace_tracks(label, rows, cx);
+                                deck.replace_tracks(
+                                    label,
+                                    super::BrowseRows::catalog(rows.tracks, rows.rules),
+                                    cx,
+                                );
                                 if !change.select.is_empty() {
                                     deck.browser.select_positions(&change.select);
                                     if let Some(visible) = deck.browser.selected_visible() {

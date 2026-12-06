@@ -2,10 +2,7 @@ use gpui::{Window, fill, px, rgba};
 
 use crate::GridAnchor;
 
-use super::{
-    wave_colors::{Appearance, WaveView},
-    waveform::{WaveArea, WaveRange, Waveform},
-};
+use super::waveform::{WaveArea, WaveRange};
 
 const DISPLAY_US: f64 = 8_000_000.0;
 
@@ -189,26 +186,17 @@ fn beats_in(grid: &[GridAnchor], start: f64, end: f64, minimum_step: f64) -> Vec
     beats
 }
 
-pub(super) fn paint_timeline(
+pub(super) fn paint_timeline_grid(
     window: &mut Window,
     area: WaveArea,
     timeline: Timeline,
-    waveform: &Waveform,
     grid: &[GridAnchor],
-    appearance: &Appearance,
 ) {
     let width = area.time_extent();
     let height = area.cross_extent();
     if width <= px(0.0) {
         return;
     }
-    appearance.paint(
-        window,
-        area,
-        waveform,
-        timeline.track_range(),
-        WaveView::Detail,
-    );
     let ticks = beats_in(
         grid,
         timeline.start.max(0.0),

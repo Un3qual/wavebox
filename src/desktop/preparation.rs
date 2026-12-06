@@ -9,8 +9,7 @@ use structure::StructureEditor;
 use std::{path::Path, sync::atomic::AtomicBool, time::Duration};
 
 use gpui::{
-    App, Bounds, ClickEvent, Context, Entity, FontWeight, Pixels, Window, div, fill, prelude::*,
-    px, rgb, rgba,
+    App, ClickEvent, Context, Entity, FontWeight, Window, div, fill, prelude::*, px, rgb, rgba,
 };
 
 use crate::{
@@ -203,18 +202,17 @@ pub(super) fn position_label(micros: i64) -> String {
     }
 }
 
-pub(super) fn paint_preparation(
-    bounds: Bounds<Pixels>,
-    preparation: &TrackPreparation,
+pub(super) fn paint_grid_anchors(
+    area: WaveArea,
+    grid: &[GridAnchor],
     duration_us: u128,
     range: super::WaveRange,
     window: &mut Window,
 ) {
-    let area = WaveArea::from(bounds);
     if duration_us == 0 || area.time_extent() <= px(2.0) {
         return;
     }
-    for anchor in &preparation.grid {
+    for anchor in grid {
         let fraction = range.screen_fraction(anchor.start_us as f64 / duration_us as f64);
         if anchor.start_us < 0
             || anchor.start_us as u128 > duration_us
@@ -227,14 +225,6 @@ pub(super) fn paint_preparation(
             rgba(0xededf16e),
         ));
     }
-    paint_censor_regions(
-        bounds,
-        &preparation.censor_regions,
-        duration_us,
-        range,
-        window,
-    );
-    paint_marks(bounds, &preparation.marks, duration_us, range, None, window);
 }
 
 pub(super) fn paint_marks(

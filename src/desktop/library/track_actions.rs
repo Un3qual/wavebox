@@ -128,22 +128,16 @@ impl PreviewDeck {
         let track = &browser.tracks[index];
         let generation = browser.generation;
         let track_id = track.id;
-        let row = row.when(
-            matches!(track_id, TrackId::Catalog(_))
-                || (pane == TrackPane::Main
-                    && self.performance.active
-                    && matches!(track.media, Media::Fixture(_))),
-            |row| {
-                let source = match pane {
-                    TrackPane::Main => self.library.playlist_id(),
-                    TrackPane::Split => self.library.split.playlist_id(),
-                };
-                row.on_drag(
-                    TrackDrag::for_row(pane, browser, source, index),
-                    |drag, _, _, cx| cx.new(|_| drag.clone()),
-                )
-            },
-        );
+        let row = row.when(matches!(track_id, TrackId::Catalog(_)), |row| {
+            let source = match pane {
+                TrackPane::Main => self.library.playlist_id(),
+                TrackPane::Split => self.library.split.playlist_id(),
+            };
+            row.on_drag(
+                TrackDrag::for_row(pane, browser, source, index),
+                |drag, _, _, cx| cx.new(|_| drag.clone()),
+            )
+        });
         if pane == TrackPane::Split {
             return row;
         }

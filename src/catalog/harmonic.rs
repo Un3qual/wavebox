@@ -64,17 +64,7 @@ fn key_persists_without_replacing_an_earlier_result() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let catalog = dir.path().join("catalog.sqlite");
     let audio = dir.path().join("chord.wav");
-    let mut writer = hound::WavWriter::create(
-        &audio,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    writer.write_sample(1_i16)?;
-    writer.finalize()?;
+    crate::test_audio::write_wav(&audio, 1, 44_100, [1_i16])?;
     let playlist = create_native_playlist(&catalog, "Keys")?;
     add_local_audio(&catalog, playlist, std::slice::from_ref(&audio))?;
     let track = &catalog_playlist_tracks(&catalog, playlist)?[0];

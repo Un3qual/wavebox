@@ -11,7 +11,7 @@ use crate::{
     preview_usb_reconciliation,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, dialog, usb::AdoptionReview};
+use super::{PreviewDeck, analysis::AnalysisScope, dialog, usb::UsbReview};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
@@ -444,7 +444,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        self.library.sync_plan = None;
+        self.library.usb_review = None;
         let catalog = self.library.path.clone();
         self.choose_usb_path(
             (selected, "Choose the USB root to inspect"),
@@ -696,10 +696,10 @@ impl PreviewDeck {
                     ));
                     match adoption {
                         Some(Ok(preview)) => {
-                            deck.library.usb_adoption = Some(AdoptionReview::Inspected(preview));
+                            deck.library.usb_review = Some(UsbReview::Inspected(preview));
                         }
                         Some(Err(error)) => {
-                            deck.library.usb_adoption = None;
+                            deck.library.usb_review = None;
                             deck.library.message = Some(format!(
                                 "{entries} · USB publication preview failed: {error}"
                             ));

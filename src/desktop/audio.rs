@@ -27,7 +27,7 @@ use std::{
     num::NonZeroU32,
     path::Path,
     sync::{
-        Arc, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -39,16 +39,15 @@ use rodio::{Decoder, Player, Source, cpal::BufferSize, mixer::Mixer, nz};
 #[cfg(not(target_os = "macos"))]
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
 
-use crate::{
-    CensorEffect, CensorRegion, GridAnchor, TrackPreparation,
-    fixture::{SAMPLE_RATE, fixture_samples},
-};
+#[cfg(test)]
+use crate::fixture::{SAMPLE_RATE, fixture_samples};
+use crate::{CensorEffect, CensorRegion, GridAnchor, TrackPreparation};
 
 use super::{performance::Side, waveform::Waveform};
 
-use beat_sync::{BeatFollower, SyncInbox};
+use beat_sync::{BeatFollower, Follower};
 pub(super) use beat_sync::{BeatLink, SyncRate};
-use censor::{CensorFrames, PlaybackInbox};
+use censor::CensorFrames;
 pub(super) use device::{
     OutputBuffer, OutputDevices, OutputPreferences, OutputRoute, RecordingInput, buffer_label,
     pair_label,
@@ -90,6 +89,7 @@ pub(super) struct PreviewAudio {
 }
 
 impl PreviewAudio {
+    #[cfg(test)]
     pub fn fixture(tone_hz: u16) -> Self {
         let samples = fixture_samples(tone_hz)
             .map(|sample| f32::from(sample) / 32_768.0)
@@ -277,6 +277,36 @@ pub(super) enum WaveMotion {
     Scratch = 2,
 }
 
+// Coalesce edits without blocking the audio callback. The next send drops the
+// old value on the control thread after the callback swaps it out.
+#[derive(Default)]
+struct PlaybackInbox<T> {
+    ready: AtomicBool,
+    pending: Mutex<T>,
+}
+
+impl<T> PlaybackInbox<T> {
+    fn send(&self, value: T) {
+        let mut pending = self
+            .pending
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *pending = value;
+        self.ready.store(true, Ordering::Release);
+    }
+
+    fn receive(&self, current: &mut T) -> bool {
+        if self.ready.load(Ordering::Acquire)
+            && let Ok(mut pending) = self.pending.try_lock()
+        {
+            std::mem::swap(current, &mut *pending);
+            self.ready.store(false, Ordering::Relaxed);
+            return true;
+        }
+        false
+    }
+}
+
 struct PlaybackControl {
     phase: AtomicU64,
     slip_phase: AtomicU64,
@@ -287,9 +317,9 @@ struct PlaybackControl {
     corrected_speed: AtomicU32,
     key_lock: AtomicBool,
     pitch_ratio: AtomicU32,
-    sync_inbox: SyncInbox,
-    censor_inbox: PlaybackInbox<[CensorFrames]>,
-    metronome_grid: PlaybackInbox<[GridAnchor]>,
+    sync_inbox: PlaybackInbox<Option<Follower>>,
+    censor_inbox: PlaybackInbox<Arc<[CensorFrames]>>,
+    metronome_grid: PlaybackInbox<Arc<[GridAnchor]>>,
     metronome_level: AtomicU8,
     command: AtomicUsize,
     loop_bounds: AtomicU64,
@@ -310,7 +340,7 @@ impl PlaybackControl {
             corrected_speed: AtomicU32::new(0),
             key_lock: AtomicBool::new(false),
             pitch_ratio: AtomicU32::new(0),
-            sync_inbox: SyncInbox::default(),
+            sync_inbox: PlaybackInbox::default(),
             censor_inbox: PlaybackInbox::default(),
             metronome_grid: PlaybackInbox::default(),
             metronome_level: AtomicU8::new(0),
@@ -2126,7 +2156,7 @@ impl Transport {
         self.set_speed(speed);
         if let Some((_, control)) = &self.playback {
             control.corrected_speed.store(0, Ordering::Relaxed);
-            control.sync_inbox.send(link.clone());
+            control.sync_inbox.send(link.clone().map(Follower::new));
         }
         self.beat_link = link;
     }
@@ -2253,7 +2283,7 @@ impl Transport {
             control.publish_slip_position(self.paused_slip.take());
         }
         if let Some(link) = &self.beat_link {
-            control.sync_inbox.send(Some(link.clone()));
+            control.sync_inbox.send(Some(Follower::new(link.clone())));
         }
         let mut playback = audio.source(self.anchor, self.loop_frames, control.clone());
         if double_source.is_some() {
@@ -2297,6 +2327,28 @@ impl Transport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_inbox_coalesces_updates_and_leaves_old_values_with_the_sender() {
+        let inbox = PlaybackInbox::default();
+        let old = Arc::new(1);
+        let mut current = Some(old.clone());
+        inbox.send(Some(Arc::new(2)));
+        inbox.send(None);
+
+        let locked = inbox.pending.lock().unwrap();
+        assert!(!inbox.receive(&mut current));
+        drop(locked);
+        assert!(inbox.receive(&mut current));
+        assert!(current.is_none());
+        assert_eq!(Arc::strong_count(&old), 2);
+
+        inbox.send(Some(Arc::new(3)));
+        assert_eq!(Arc::strong_count(&old), 1);
+        assert!(inbox.receive(&mut current));
+        assert_eq!(current.as_deref(), Some(&3));
+        assert!(!inbox.receive(&mut current));
+    }
 
     #[test]
     fn zero_tempo_silences_the_source_without_advancing_until_tempo_returns() {
@@ -3955,20 +4007,8 @@ mod tests {
     fn nonfinite_float_wav_samples_are_silenced_before_reaching_the_deck() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("float.wav");
-        let mut writer = hound::WavWriter::create(
-            &path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 48_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .unwrap();
-        for sample in [0.5, f32::NAN, f32::INFINITY, -0.5] {
-            writer.write_sample(sample).unwrap();
-        }
-        writer.finalize().unwrap();
+        crate::test_audio::write_wav(&path, 1, 48_000, [0.5, f32::NAN, f32::INFINITY, -0.5])
+            .unwrap();
         assert_eq!(
             &*PreviewAudio::from_file(&path).unwrap().samples,
             &[0.5, 0.0, 0.0, -0.5]
@@ -4118,21 +4158,13 @@ mod tests {
     fn imported_stereo_wav_uses_its_own_frame_count_and_rate() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("track.wav");
-        let mut writer = hound::WavWriter::create(
+        crate::test_audio::write_wav(
             &path,
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: 48_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
+            2,
+            48_000,
+            std::iter::repeat_n([0i16, i16::MAX], 4_800).flatten(),
         )
         .unwrap();
-        for _ in 0..4_800 {
-            writer.write_sample(0i16).unwrap();
-            writer.write_sample(i16::MAX).unwrap();
-        }
-        writer.finalize().unwrap();
         let audio = PreviewAudio::from_file(&path).unwrap();
         assert_eq!(audio.frames, 4_800);
         assert_eq!(audio.sample_rate.get(), 48_000);

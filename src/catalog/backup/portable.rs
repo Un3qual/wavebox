@@ -234,19 +234,7 @@ mod tests {
         let source = temporary.path().join("Intro.wav");
         let separate = temporary.path().join("Archives");
         std::fs::create_dir(&separate)?;
-        let mut writer = hound::WavWriter::create(
-            &source,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 8_000,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )?;
-        for _ in 0..8_000 {
-            writer.write_sample(1_000i16)?;
-        }
-        writer.finalize()?;
+        crate::test_audio::write_wav(&source, 1, 8_000, std::iter::repeat_n(1_000i16, 8_000))?;
         let audio = std::fs::read(&source)?;
 
         let id = create_native_playlist(&live, "Booth")?;

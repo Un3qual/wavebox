@@ -285,16 +285,13 @@ impl PreviewDeck {
         self.table_focus.focus(window);
         self.metadata.saving = true;
         self.metadata.error = None;
-        self.library.busy = true;
         let catalog = self.library.path.clone();
         let ids = self.metadata.ids.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { edit_metadata_and_read_rows(&catalog, &ids, &edit) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                deck.library.busy = false;
+        self.library_task(
+            crate::desktop::dialog::background(move || {
+                edit_metadata_and_read_rows(&catalog, &ids, &edit)
+            }),
+            move |deck, result, cx| {
                 deck.metadata.saving = false;
                 match result {
                     Ok(MetadataChange { count, rows }) => {
@@ -314,11 +311,9 @@ impl PreviewDeck {
                         deck.metadata.error = Some(format!("Could not save metadata: {error}"))
                     }
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn refresh_metadata_rows(&mut self, rows: MetadataRows, cx: &mut Context<Self>) {

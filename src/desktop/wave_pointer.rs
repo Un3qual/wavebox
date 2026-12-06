@@ -53,12 +53,11 @@ impl WavePointer {
 pub(super) fn bind_wave_pointer(
     window: &mut Window,
     entity: WeakEntity<PreviewDeck>,
-    bounds: impl Into<WaveArea>,
+    area: WaveArea,
     deck: WaveDeck,
     range: WaveRange,
     motion: WaveMotion,
 ) {
-    let area = bounds.into();
     let press = entity.clone();
     let movement = entity.clone();
     let wheel = entity.clone();

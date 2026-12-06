@@ -456,18 +456,7 @@ mod tests {
 
     fn write_wav(path: &Path) {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut wav = hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 44_100,
-                bits_per_sample: 16,
-                sample_format: hound::SampleFormat::Int,
-            },
-        )
-        .unwrap();
-        wav.write_sample(1_i16).unwrap();
-        wav.finalize().unwrap();
+        crate::test_audio::write_wav(path, 1, 44_100, [1_i16]).unwrap();
     }
 
     #[test]

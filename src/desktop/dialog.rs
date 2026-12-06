@@ -91,6 +91,12 @@ pub(super) fn work<T: Send + 'static, E: std::fmt::Display + 'static>(
     }
 }
 
+pub(super) fn background<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl AsyncFnOnce(&WeakEntity<PreviewDeck>, &mut AsyncApp) -> T + 'static {
+    async move |_, cx: &mut AsyncApp| cx.background_executor().spawn(async move { work() }).await
+}
+
 impl PreviewDeck {
     pub(super) fn run_task<T: 'static>(
         &mut self,

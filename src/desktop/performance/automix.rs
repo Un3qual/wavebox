@@ -570,20 +570,7 @@ mod tests {
     use crate::{desktop::TrackRow, fixture::FIXTURE_TRACKS};
 
     fn write_wav(path: &Path, sample: f32) {
-        let mut writer = hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels: 1,
-                sample_rate: 8_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .unwrap();
-        for _ in 0..8_000 {
-            writer.write_sample(sample).unwrap();
-        }
-        writer.finalize().unwrap();
+        crate::test_audio::write_wav(path, 1, 8_000, std::iter::repeat_n(sample, 8_000)).unwrap();
     }
 
     fn install(performance: &mut Performance, dir: &Path, sample: f32) -> Request {

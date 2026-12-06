@@ -1,10 +1,11 @@
 use std::{
+    collections::{BTreeMap, VecDeque},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::Arc,
 };
 
 use gpui::{
-    App, Context, Image, ImageFormat, ObjectFit, RenderImage, div, img, prelude::*, px, rgb,
+    App, Context, Image, ImageFormat, ObjectFit, RenderImage, Task, div, img, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -12,15 +13,26 @@ use crate::{
     edit_track_artwork,
 };
 
-use super::{MUTED, PreviewDeck, TrackId, TrackRow, WARNING, header_button};
+use super::{MUTED, PreviewDeck, Side, TrackId, WARNING, WaveDeck, header_button};
 
-pub(super) type Cover = Arc<RenderImage>;
-pub(super) type CoverSlot = Arc<OnceLock<Option<Cover>>>;
+type Cover = Arc<RenderImage>;
+const CACHE_SIZE: usize = 128;
+const ACTIVE_COVERS: usize = Side::ALL.len() + 3;
+
+#[derive(Default)]
+pub(super) struct ArtworkCache {
+    covers: BTreeMap<i64, CachedCover>,
+    order: VecDeque<i64>,
+}
+
+enum CachedCover {
+    Loading { _task: Task<()> },
+    Ready(Option<Cover>),
+}
 
 #[derive(Default)]
 pub(super) struct ArtworkEditor {
     pub busy: bool,
-    cover: Option<CoverSlot>,
     error: Option<String>,
 }
 
@@ -63,51 +75,84 @@ pub(super) fn artwork_thumbnail(cover: Cover, width: f32) -> impl IntoElement {
         .object_fit(ObjectFit::Cover)
 }
 
-impl TrackRow {
-    pub(super) fn artwork(&self) -> Option<Cover> {
-        self.artwork.as_ref()?.get()?.clone()
-    }
-
-    pub(super) fn show_artwork(&mut self, cover: Option<Cover>) {
-        self.artwork = Some(Arc::new(OnceLock::from(cover)));
-    }
-}
-
 impl PreviewDeck {
-    pub(super) fn request_track_artwork(
-        &self,
-        id: TrackId,
-        cx: &mut Context<Self>,
-    ) -> Option<CoverSlot> {
+    pub(super) fn track_artwork(&self, id: TrackId) -> Option<Cover> {
         let TrackId::Catalog(id) = id else {
             return None;
         };
-        let catalog = self.library.path.clone();
-        let decode = artwork_decoder(cx);
-        let slot = Arc::new(OnceLock::new());
-        let pending = slot.clone();
-        cx.spawn(async move |view, cx| {
-            cx.background_executor()
-                .spawn(async move {
-                    let cover = read_cover(&catalog, id, decode).ok().flatten();
-                    let _ = pending.set(cover);
+        match self.artwork.covers.get(&id)? {
+            CachedCover::Ready(cover) => cover.clone(),
+            CachedCover::Loading { .. } => None,
+        }
+    }
+
+    pub(super) fn request_track_artwork(&mut self, id: TrackId, cx: &mut Context<Self>) {
+        let TrackId::Catalog(id) = id else {
+            return;
+        };
+        if self.artwork.covers.len() >= self.artwork.order.len() + CACHE_SIZE
+            && !self.artwork_in_use(id)
+        {
+            return;
+        }
+        self.artwork.covers.entry(id).or_insert_with(|| {
+            let catalog = self.library.path.clone();
+            let decode = artwork_decoder(cx);
+            let task = cx.spawn(async move |view, cx| {
+                let cover = cx
+                    .background_executor()
+                    .spawn(async move { read_cover(&catalog, id, decode).ok().flatten() })
+                    .await;
+                let _ = view.update(cx, |deck, cx| {
+                    deck.set_track_artwork(id, cover);
+                    cx.notify();
+                });
+            });
+            CachedCover::Loading { _task: task }
+        });
+    }
+
+    fn set_track_artwork(&mut self, id: i64, cover: Option<Cover>) {
+        if matches!(
+            self.artwork.covers.insert(id, CachedCover::Ready(cover)),
+            Some(CachedCover::Ready(_))
+        ) {
+            self.artwork.order.retain(|cached| *cached != id);
+        }
+        self.artwork.order.push_back(id);
+        if self.artwork.order.len() > CACHE_SIZE + ACTIVE_COVERS
+            && let Some(index) = self
+                .artwork
+                .order
+                .iter()
+                .position(|id| !self.artwork_in_use(*id))
+            && let Some(expired) = self.artwork.order.remove(index)
+        {
+            self.artwork.covers.remove(&expired);
+        }
+    }
+
+    fn artwork_in_use(&self, id: i64) -> bool {
+        self.metadata.artwork_target() == Some(id)
+            || self.track_inspector_visible()
+                && self
+                    .inspected_track()
+                    .is_some_and(|track| track.id == TrackId::Catalog(id))
+            || std::iter::once(WaveDeck::Preview)
+                .chain(Side::ALL.map(WaveDeck::Performance))
+                .any(|target| {
+                    self.deck_state(target)
+                        .loaded
+                        .as_ref()
+                        .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id))
                 })
-                .await;
-            let _ = view.update(cx, |_, cx| cx.notify());
-        })
-        .detach();
-        Some(slot)
     }
 
     pub(super) fn open_artwork_editor(&mut self, cx: &mut Context<Self>) {
-        let cover = self
-            .metadata
-            .artwork_target()
-            .and_then(|id| self.request_track_artwork(TrackId::Catalog(id), cx));
-        self.metadata.artwork = ArtworkEditor {
-            cover,
-            ..ArtworkEditor::default()
-        };
+        self.metadata.artwork = ArtworkEditor::default();
+        if let Some(id) = self.metadata.artwork_target() {
+            self.request_track_artwork(TrackId::Catalog(id), cx);
+        }
     }
 
     pub(super) fn artwork_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -124,12 +169,9 @@ impl PreviewDeck {
                     .gap_2()
                     .child("Artwork")
                     .when_some(
-                        editor
-                            .cover
-                            .as_ref()
-                            .and_then(|slot| slot.get())
-                            .cloned()
-                            .flatten(),
+                        self.metadata
+                            .artwork_target()
+                            .and_then(|id| self.track_artwork(TrackId::Catalog(id))),
                         |row, cover| row.child(artwork_thumbnail(cover, 30.0)),
                     )
                     .when(editor.busy, |row| {
@@ -213,18 +255,7 @@ impl PreviewDeck {
                 deck.metadata.artwork.busy = false;
                 match result {
                     Ok(Some(cover)) => {
-                        deck.metadata.artwork.cover = Some(Arc::new(OnceLock::from(cover.clone())));
-                        let id = TrackId::Catalog(id);
-                        if let Some(loaded) = deck
-                            .preview
-                            .loaded
-                            .as_mut()
-                            .filter(|loaded| loaded.track.id == id)
-                        {
-                            loaded.track.show_artwork(cover.clone());
-                        }
-                        deck.performance.show_track_artwork(id, cover);
-                        deck.invalidate_library_cover(id);
+                        deck.set_track_artwork(id, cover);
                         deck.library.message = Some("Artwork saved in the catalog".into());
                     }
                     Ok(None) => {}

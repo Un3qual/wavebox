@@ -1,3 +1,6 @@
+#[path = "support/audio.rs"]
+mod test_audio;
+
 use std::{error::Error, fs, path::Path};
 
 use wavebox::{
@@ -9,19 +12,7 @@ use wavebox::{
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
 
 fn audio(path: &Path) -> Result<()> {
-    let mut writer = hound::WavWriter::create(
-        path,
-        hound::WavSpec {
-            channels: 1,
-            sample_rate: 44_100,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        },
-    )?;
-    for _ in 0..1024 {
-        writer.write_sample(400_i16)?;
-    }
-    writer.finalize()?;
+    test_audio::write_wav(path, 1, 44_100, [400_i16; 1024])?;
     Ok(())
 }
 

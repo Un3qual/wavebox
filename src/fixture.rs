@@ -242,7 +242,7 @@ fn write_wav_for(path: &Path, tone_hz: u16, seconds: u32) -> Result<(), hound::E
     wav.finalize()
 }
 
-#[cfg(feature = "desktop")]
+#[cfg(all(feature = "desktop", test))]
 pub(crate) fn fixture_samples(tone_hz: u16) -> impl Iterator<Item = i16> {
     fixture_samples_for(tone_hz, DURATION_SECS)
 }

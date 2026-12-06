@@ -457,20 +457,7 @@ mod tests {
     }
 
     fn stereo_wav(path: &Path, samples: impl IntoIterator<Item = f32>) {
-        let mut wav = hound::WavWriter::create(
-            path,
-            hound::WavSpec {
-                channels: 2,
-                sample_rate: 8_000,
-                bits_per_sample: 32,
-                sample_format: hound::SampleFormat::Float,
-            },
-        )
-        .unwrap();
-        for sample in samples {
-            wav.write_sample(sample).unwrap();
-        }
-        wav.finalize().unwrap();
+        crate::test_audio::write_wav(path, 2, 8_000, samples).unwrap();
     }
 
     #[test]

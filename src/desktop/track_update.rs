@@ -68,14 +68,23 @@ pub(super) struct LocalTrackLoad {
     pub(super) preparation: crate::catalog::Result<Option<TrackPreparation>>,
 }
 
+impl TrackRow {
+    pub(super) fn decode_audio(&self) -> crate::catalog::Result<PreviewAudio> {
+        match &self.media {
+            Media::Local(path) => PreviewAudio::from_file(path),
+            _ => Err(format!("{} has no available local audio", self.title).into()),
+        }
+    }
+}
+
 pub(super) fn decode_local_track(
     catalog: &Path,
     track: TrackRow,
 ) -> Result<LocalTrackLoad, String> {
-    let Media::Local(path) = &track.media else {
+    let Media::Local(_) = &track.media else {
         return Err(format!("{} has no available local audio", track.title));
     };
-    let audio = PreviewAudio::from_file(path);
+    let audio = track.decode_audio();
     // Separate errors so a preparation edit saved during decoding can supply the current data.
     let preparation = match track.id {
         TrackId::Catalog(id) if audio.is_ok() => {

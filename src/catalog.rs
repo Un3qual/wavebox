@@ -239,7 +239,10 @@ pub use m3u::{
 };
 pub use metadata::{TrackMetadataEdit, edit_catalog_metadata};
 #[cfg(feature = "desktop")]
-pub(crate) use sqlite::{catalog_metadata_rows, catalog_playlist_candidates, catalog_track_by_id};
+pub(crate) use sqlite::{
+    CatalogPage, catalog_metadata_rows, catalog_navigation, catalog_playlist_candidates,
+    catalog_track_by_id,
+};
 
 pub(crate) use device::reader as usb_reader;
 pub use device::{
