@@ -1,11 +1,13 @@
-use gpui::{Context, Div, Stateful, div, prelude::*, px, rgb};
+use gpui::{Context, Div, Stateful, div, prelude::*, rgb};
 
 use crate::{
     CatalogDuplicateReview, DuplicateTrack, catalog::catalog_metadata_rows,
     catalog_duplicate_tracks, catalog_track_preparation, merge_catalog_duplicates,
 };
 
-use super::{PreviewDeck, TrackRow};
+use super::{
+    PreviewDeck, TrackRow, close_library_review, library_review_header, library_review_panel,
+};
 use crate::desktop::{ACCENT, LINE, MUTED, SELECTED, TrackId, WARNING, header_button};
 
 pub(in crate::desktop) struct DuplicateReview {
@@ -174,36 +176,22 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let panel = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let panel = library_review_panel();
         let Some(review) = &self.library.duplicates else {
             return panel;
         };
         let total = review.scan.groups.len();
         let busy = self.library.busy;
-        let header = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .h(px(41.0))
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(div().flex_1().child("Exact duplicates"))
+        let header = library_review_header(div().flex_1().child("Exact duplicates"))
             .child(
                 header_button("rescan-duplicates", "Scan again")
                     .on_click(cx.listener(|deck, _, _, cx| deck.scan_duplicate_tracks(cx))),
             )
-            .child(
-                header_button("close-duplicates", "Close").on_click(cx.listener(
-                    |deck, _, _, cx| {
-                        if !deck.library.busy {
-                            deck.library.duplicates = None;
-                            cx.notify();
-                        }
-                    },
-                )),
-            );
+            .child(close_library_review(
+                "close-duplicates",
+                |library| library.duplicates = None,
+                cx,
+            ));
         let panel =
             panel
                 .child(header)
@@ -236,32 +224,24 @@ impl PreviewDeck {
             && !self.editor.saving
             && self.preview.load.is_none();
         let message = review.error.as_deref().or(group.conflict());
-        let group_bar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .h_9()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(div().flex_1().text_sm().child(format!(
-                "Group {} of {total} · {} tracks",
-                review.index + 1,
-                group.tracks().len()
-            )))
-            .when(review.index > 0, |bar| {
-                bar.child(
-                    header_button("previous-duplicate-group", "Previous")
-                        .on_click(cx.listener(|deck, _, _, cx| deck.move_duplicate_group(-1, cx))),
-                )
-            })
-            .when(review.index + 1 < total, |bar| {
-                bar.child(
-                    header_button("next-duplicate-group", "Next")
-                        .on_click(cx.listener(|deck, _, _, cx| deck.move_duplicate_group(1, cx))),
-                )
-            });
+        let group_bar = library_review_header(div().flex_1().text_sm().child(format!(
+            "Group {} of {total} · {} tracks",
+            review.index + 1,
+            group.tracks().len()
+        )))
+        .h_9()
+        .when(review.index > 0, |bar| {
+            bar.child(
+                header_button("previous-duplicate-group", "Previous")
+                    .on_click(cx.listener(|deck, _, _, cx| deck.move_duplicate_group(-1, cx))),
+            )
+        })
+        .when(review.index + 1 < total, |bar| {
+            bar.child(
+                header_button("next-duplicate-group", "Next")
+                    .on_click(cx.listener(|deck, _, _, cx| deck.move_duplicate_group(1, cx))),
+            )
+        });
         panel.child(group_bar)
             .child(div().id("duplicate-candidates").flex_1().min_h_0().overflow_y_scroll().children(
                 group.tracks().iter().map(|track| self.duplicate_candidate(track, selected == Some(track.id), cx)),

@@ -11,7 +11,10 @@ use crate::{
     preview_usb_reconciliation,
 };
 
-use super::{PreviewDeck, analysis::AnalysisScope, dialog, usb::UsbReview};
+use super::{
+    PreviewDeck, analysis::AnalysisScope, close_library_review, dialog, library_review_header,
+    library_review_panel, usb::UsbReview,
+};
 use crate::desktop::{LINE, MUTED, SELECTED, clock, header_button};
 
 #[derive(Clone)]
@@ -731,129 +734,113 @@ impl PreviewDeck {
             _ => None,
         };
         let needs_audio = matches!(&device.review, DeviceMode::Playlist(_, review) if review.audio_to_copy().0 > 0);
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+        library_review_panel()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .px_3()
-                    .h(px(43.0))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(div().truncate().text_sm().child(device.review.heading()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child(device.review.summary()),
-                            ),
+                library_review_header(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().text_sm().child(device.review.heading()))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(device.review.summary()),
+                        ),
+                )
+                .gap_1()
+                .h(px(43.0))
+                .when_some(alternate_format, |row, format| {
+                    row.child(
+                        header_button("choose-usb-history-format", format.label())
+                            .text_xs()
+                            .px_2()
+                            .on_click(cx.listener(move |deck, _, _, cx| {
+                                deck.review_usb_history_format(format, cx);
+                            })),
                     )
-                    .when_some(alternate_format, |row, format| {
-                        row.child(
-                            header_button("choose-usb-history-format", format.label())
-                                .text_xs()
-                                .px_2()
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    deck.review_usb_history_format(format, cx);
-                                })),
-                        )
-                    })
-                    .when(device.can_import && device.conflicts != 0, |row| {
-                        row.child(
-                            header_button("usb-replace-cues", "Replace slot conflicts")
-                                .text_xs()
-                                .px_2()
-                                .when(device.replacements, |button| button.bg(rgb(SELECTED)))
-                                .on_click(cx.listener(|deck, _, _, cx| {
-                                    if !deck.library.busy
-                                        && let Some(device) = &mut deck.library.device_review
-                                    {
-                                        device.replacements = !device.replacements;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .when(device.can_import, |row| {
-                        row.child(
-                            header_button(
-                                "import-usb-matches",
-                                if needs_audio {
-                                    "Copy audio and import…"
-                                } else if reconcile {
-                                    "Import and preview sync"
-                                } else if folder {
-                                    "Import folder"
-                                } else if playlist {
-                                    "Import playlist"
-                                } else {
-                                    "Import matches"
-                                },
-                            )
+                })
+                .when(device.can_import && device.conflicts != 0, |row| {
+                    row.child(
+                        header_button("usb-replace-cues", "Replace slot conflicts")
                             .text_xs()
                             .px_2()
-                            .on_click(
-                                cx.listener(|deck, _, _, cx| deck.import_reviewed_device(cx)),
-                            ),
-                        )
-                    })
-                    .when(can_clean, |row| {
-                        row.child(
-                            header_button("apply-usb-duplicate-cleanup", "Remove reviewed copies")
-                                .text_xs()
-                                .px_2()
-                                .on_click(cx.listener(|deck, _, _, cx| {
-                                    deck.apply_usb_duplicate_cleanup(cx)
-                                })),
-                        )
-                    })
-                    .when(playlist || cleanup, |row| {
-                        row.child(
-                            header_button("back-to-usb-playlists", "Back")
-                                .text_xs()
-                                .px_2()
-                                .on_click(cx.listener(|deck, _, _, cx| {
-                                    if !deck.library.busy
-                                        && let Some(DeviceView {
-                                            review:
-                                                DeviceMode::Playlist(browse, _)
-                                                | DeviceMode::Cleanup(browse, _),
-                                            ..
-                                        }) = &deck.library.device_review
-                                    {
-                                        deck.library.device_review =
-                                            Some(DeviceView::browse(browse.clone()));
-                                        deck.library.message = None;
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                    })
-                    .child(
-                        header_button("close-usb-review", "Close")
-                            .text_xs()
-                            .px_2()
+                            .when(device.replacements, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, _, cx| {
-                                if !deck.library.busy {
-                                    deck.library.device_review = None;
+                                if !deck.library.busy
+                                    && let Some(device) = &mut deck.library.device_review
+                                {
+                                    device.replacements = !device.replacements;
                                     cx.notify();
                                 }
                             })),
-                    ),
+                    )
+                })
+                .when(device.can_import, |row| {
+                    row.child(
+                        header_button(
+                            "import-usb-matches",
+                            if needs_audio {
+                                "Copy audio and import…"
+                            } else if reconcile {
+                                "Import and preview sync"
+                            } else if folder {
+                                "Import folder"
+                            } else if playlist {
+                                "Import playlist"
+                            } else {
+                                "Import matches"
+                            },
+                        )
+                        .text_xs()
+                        .px_2()
+                        .on_click(cx.listener(|deck, _, _, cx| deck.import_reviewed_device(cx))),
+                    )
+                })
+                .when(can_clean, |row| {
+                    row.child(
+                        header_button("apply-usb-duplicate-cleanup", "Remove reviewed copies")
+                            .text_xs()
+                            .px_2()
+                            .on_click(
+                                cx.listener(|deck, _, _, cx| deck.apply_usb_duplicate_cleanup(cx)),
+                            ),
+                    )
+                })
+                .when(playlist || cleanup, |row| {
+                    row.child(
+                        header_button("back-to-usb-playlists", "Back")
+                            .text_xs()
+                            .px_2()
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                if !deck.library.busy
+                                    && let Some(DeviceView {
+                                        review:
+                                            DeviceMode::Playlist(browse, _)
+                                            | DeviceMode::Cleanup(browse, _),
+                                        ..
+                                    }) = &deck.library.device_review
+                                {
+                                    deck.library.device_review =
+                                        Some(DeviceView::browse(browse.clone()));
+                                    deck.library.message = None;
+                                    cx.notify();
+                                }
+                            })),
+                    )
+                })
+                .child(
+                    close_library_review(
+                        "close-usb-review",
+                        |library| library.device_review = None,
+                        cx,
+                    )
+                    .text_xs()
+                    .px_2(),
+                ),
             )
             .child(
                 uniform_list(

@@ -25,7 +25,8 @@ use std::{
 };
 
 use gpui::{
-    AsyncApp, Context, Entity, FocusHandle, SharedString, WeakEntity, div, prelude::*, px, rgb,
+    AsyncApp, Context, Div, Entity, FocusHandle, SharedString, Stateful, WeakEntity, Window, div,
+    prelude::*, px, rgb,
 };
 
 use crate::{
@@ -35,8 +36,8 @@ use crate::{
 };
 
 use super::{
-    ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId, TrackRow,
-    dialog,
+    ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId,
+    TrackPane, TrackRow, dialog,
 };
 pub(super) use local::{Change, PlaylistWrite};
 pub(super) use navigation::Category;
@@ -271,11 +272,7 @@ impl Library {
     }
 
     pub(super) fn playlist_id(&self) -> Option<i64> {
-        if let TrackSource::Playlist(id) = self.source {
-            Some(id)
-        } else {
-            None
-        }
+        self.source.playlist_id()
     }
 
     pub(super) fn active_playlist(&self) -> Option<&CatalogPlaylist> {
@@ -638,22 +635,61 @@ impl PreviewDeck {
             })
     }
 
+    fn open_pane_source(
+        &mut self,
+        pane: TrackPane,
+        source: TrackSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match pane {
+            TrackPane::Main => {
+                if source == TrackSource::AllTracks {
+                    self.clear_collection_focus();
+                }
+                self.open_track_source(source, cx);
+            }
+            TrackPane::Split => self.read_split_source(source, false, cx),
+        }
+        self.track_pane(pane).1.focus(window);
+    }
+
+    fn all_tracks_row(&self, pane: TrackPane, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (id, source) = match pane {
+            TrackPane::Main => ("all-tracks", self.library.source),
+            TrackPane::Split => ("split-source-option", self.library.split.source),
+        };
+        let row = library_row((id, 0), "All Tracks".into())
+            .flex_none()
+            .when(source == TrackSource::AllTracks, |row| {
+                row.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
+            })
+            .on_click(cx.listener(move |deck, _, window, cx| {
+                deck.open_pane_source(pane, TrackSource::AllTracks, window, cx)
+            }));
+        self.external_audio_drop_target(row, None, cx)
+    }
+
     fn catalog_playlist_row(
         &self,
         kind: &'static str,
         playlist: &CatalogPlaylist,
         title: impl gpui::IntoElement,
+        pane: TrackPane,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> Stateful<Div> {
         let id = playlist.id;
+        let active = match pane {
+            TrackPane::Main => self.library.playlist_id(),
+            TrackPane::Split => self.library.split.playlist_id(),
+        };
         let row = library_row_frame((kind, id as usize))
             .child(title)
-            .when(self.library.playlist_id() == Some(id), |row| {
+            .when(active == Some(id), |row| {
                 row.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
             })
             .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.open_playlist(id, cx);
-                deck.table_focus.focus(window);
+                deck.open_pane_source(pane, TrackSource::Playlist(id), window, cx)
             }));
         if playlist.is_native() && playlist.smart_rules.is_none() {
             self.playlist_track_drop_target(row, id, cx)
@@ -775,14 +811,20 @@ impl PreviewDeck {
                                     .child(label.to_owned()),
                             )
                         });
-                    self.catalog_playlist_row("sidebar-playlist", playlist, title, cx)
-                        .pl(indent)
-                        .when(caption.is_some(), |row| row.h_11())
-                        .child(self.pin_button(Pin::Playlist(playlist.id), cx))
-                        .when(
-                            playlist.is_native() && playlist.smart_rules.is_some(),
-                            |row| row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart")),
-                        )
+                    self.catalog_playlist_row(
+                        "sidebar-playlist",
+                        playlist,
+                        title,
+                        TrackPane::Main,
+                        cx,
+                    )
+                    .pl(indent)
+                    .when(caption.is_some(), |row| row.h_11())
+                    .child(self.pin_button(Pin::Playlist(playlist.id), cx))
+                    .when(
+                        playlist.is_native() && playlist.smart_rules.is_some(),
+                        |row| row.child(div().text_xs().text_color(rgb(MUTED)).child("Smart")),
+                    )
                 }
             });
         }
@@ -905,27 +947,14 @@ impl PreviewDeck {
                     "playlist-search-result",
                     playlist,
                     div().flex_1().min_w_0().truncate().child(title),
+                    TrackPane::Main,
                     cx,
                 )
             }));
             "Library"
         } else {
             content = content
-                .child(
-                    self.external_audio_drop_target(
-                        library_row(("all-tracks", 0), "All Tracks".into())
-                            .when(self.library.source == TrackSource::AllTracks, |row| {
-                                row.bg(rgb(super::SELECTED)).text_color(rgb(ACCENT))
-                            })
-                            .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.clear_collection_focus();
-                                deck.open_all_tracks(cx);
-                                deck.table_focus.focus(window);
-                            })),
-                        None,
-                        cx,
-                    ),
-                )
+                .child(self.all_tracks_row(TrackPane::Main, cx))
                 .child(self.pinned_rows(tree, cx))
                 .child(self.category_panel(cx))
                 .child(self.related_tracks_row(cx))
@@ -1124,6 +1153,36 @@ fn library_row_frame(id: (&'static str, usize)) -> gpui::Stateful<gpui::Div> {
         .rounded_sm()
         .cursor_pointer()
         .hover(|row| row.bg(rgb(SURFACE)))
+}
+
+fn library_review_panel() -> Div {
+    div().flex().flex_col().flex_1().min_w_0().min_h_0()
+}
+
+fn library_review_header(title: impl IntoElement) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap_2()
+        .px_3()
+        .h(px(41.0))
+        .border_b_1()
+        .border_color(rgb(LINE))
+        .child(title)
+}
+
+fn close_library_review(
+    id: &'static str,
+    dismiss: fn(&mut Library),
+    cx: &mut Context<PreviewDeck>,
+) -> Stateful<Div> {
+    super::header_button(id, "Close").on_click(cx.listener(move |deck, _, _, cx| {
+        if !deck.library.busy {
+            dismiss(&mut deck.library);
+            cx.notify();
+        }
+    }))
 }
 
 #[cfg(test)]

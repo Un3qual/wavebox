@@ -4,18 +4,17 @@ use gpui::{
 };
 
 use super::{
-    PlaylistItem, PlaylistTree, PreviewDeck, TextField, TrackSource, library_row, playlist_label,
+    PlaylistTree, PreviewDeck, TextField, TrackSource, folder_columns::FolderColumns,
+    playlist_label,
 };
 use crate::desktop::{
-    Browser, LINE, MUTED, SELECTED, TableDensity, header_button, track_update::TrackUpdate,
+    Browser, LINE, SELECTED, TableDensity, TrackPane, header_button, track_update::TrackUpdate,
 };
 
 pub(in crate::desktop) struct SplitBrowser {
     open: bool,
-    picker: bool,
-    folder: Vec<String>,
-    folder_source: Option<String>,
-    source: TrackSource,
+    pub(super) folders: FolderColumns,
+    pub(super) source: TrackSource,
     pub(in crate::desktop) browser: Browser,
     search: Entity<TextField>,
     pub(in crate::desktop) focus: FocusHandle,
@@ -38,9 +37,7 @@ impl SplitBrowser {
         .detach();
         Self {
             open: false,
-            picker: false,
-            folder: Vec::new(),
-            folder_source: None,
+            folders: FolderColumns::default(),
             source: TrackSource::AllTracks,
             browser: Browser::default(),
             search,
@@ -57,7 +54,7 @@ impl SplitBrowser {
 
     pub(super) fn close(&mut self) {
         self.open = false;
-        self.picker = false;
+        self.folders.open = false;
         self.load = None;
     }
 
@@ -139,7 +136,7 @@ impl PreviewDeck {
                 let split = &mut deck.library.split;
                 let focused = split.focus.is_focused(window) || split.search_focused(window, cx);
                 split.open = !split.open;
-                split.picker = false;
+                split.folders.open = false;
                 if split.open {
                     deck.library.files.open = false;
                     deck.refresh_split_browser(cx);
@@ -155,26 +152,17 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn refresh_split_browser(&mut self, cx: &mut Context<Self>) {
-        if !self.library.split.open {
-            return;
+        if self.library.split.open {
+            self.read_split_source(self.library.split.source, true, cx);
         }
-        let source = self.library.split.source;
-        let source = match source {
-            TrackSource::Playlist(id)
-                if !self
-                    .library
-                    .playlists
-                    .iter()
-                    .any(|playlist| playlist.id == id) =>
-            {
-                TrackSource::AllTracks
-            }
-            source => source,
-        };
-        self.read_split_source(source, true, cx);
     }
 
-    fn read_split_source(&mut self, source: TrackSource, refresh: bool, cx: &mut Context<Self>) {
+    pub(super) fn read_split_source(
+        &mut self,
+        mut source: TrackSource,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let TrackSource::Playlist(id) = source
             && !self
                 .library
@@ -182,7 +170,10 @@ impl PreviewDeck {
                 .iter()
                 .any(|playlist| playlist.id == id)
         {
-            return;
+            if !refresh {
+                return;
+            }
+            source = TrackSource::AllTracks;
         }
         let split = &mut self.library.split;
         if split.source != source {
@@ -190,7 +181,7 @@ impl PreviewDeck {
             split.browser.replace(Vec::new());
         }
         split.source = source;
-        split.picker = false;
+        split.folders.open = false;
         split.error = None;
         let catalog = self.library.path.clone();
         split.load = Some(cx.spawn(async move |view, cx| {
@@ -289,25 +280,30 @@ impl PreviewDeck {
                             .truncate()
                             .px_2()
                             .text_xs()
-                            .when(split.picker, |button| button.bg(rgb(SELECTED)))
+                            .when(split.folders.open, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, _, cx| {
-                                deck.library.split.picker = !deck.library.split.picker;
+                                let folders = &mut deck.library.split.folders;
+                                folders.open = !folders.open;
                                 cx.notify();
                             })),
                     )
                     .child(div().flex_1().min_w_0().child(split.search.clone())),
             )
-            .when(split.picker, |pane| {
-                pane.child(self.split_folder_columns(tree, cx))
+            .when(split.folders.open, |pane| {
+                pane.child(self.all_tracks_row(TrackPane::Split, cx)).child(
+                    self.playlist_columns(tree, TrackPane::Split, cx)
+                        .flex_1()
+                        .min_h_0(),
+                )
             })
-            .when_some(target.filter(|_| !split.picker), |pane, target| {
+            .when_some(target.filter(|_| !split.folders.open), |pane, target| {
                 self.playlist_track_drop_target(pane, target, cx)
             })
             .when(
-                !split.picker && split.source == TrackSource::AllTracks,
+                !split.folders.open && split.source == TrackSource::AllTracks,
                 |pane| self.external_audio_drop_target(pane, None, cx),
             )
-            .when(!split.picker, |pane| {
+            .when(!split.folders.open, |pane| {
                 pane.child(self.render_track_heading(TableDensity::Split, cx))
                     .child(self.render_track_list(
                         TableDensity::Split,
@@ -322,148 +318,5 @@ impl PreviewDeck {
                     ))
                     .child(Self::track_footer(&split.browser, split.error.as_deref()).truncate())
             })
-    }
-
-    fn split_folder_columns(
-        &self,
-        tree: &PlaylistTree<'_>,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let split = &self.library.split;
-        let folder = &split.folder;
-        let children = tree
-            .children(folder)
-            .filter(|(source, _)| folder.is_empty() || *source == split.folder_source.as_deref());
-        let mut folders: Vec<_> = children
-            .clone()
-            .filter_map(|(source, item)| match item {
-                PlaylistItem::Folder(path) => Some((path.last()?, source)),
-                _ => None,
-            })
-            .collect();
-        folders.sort();
-        let playlists = children.filter_map(|(_, item)| match item {
-            PlaylistItem::Playlist(playlist) => Some(playlist),
-            _ => None,
-        });
-        let parent_label = folder.last().map(|name| format!("‹ {name}"));
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_h_0()
-            .child(self.split_source_row(TrackSource::AllTracks, 0, "All Tracks".into(), false, cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_1()
-                    .min_h_0()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .id("split-folders")
-                            .w_2_5()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .border_r_1()
-                            .border_color(rgb(LINE))
-                            .px_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("Folders"),
-                            )
-                            .when_some(parent_label, |column, label| {
-                                column.child(
-                                    library_row(("split-folder-parent", 0), label.into()).on_click(
-                                        cx.listener(|deck, _, _, cx| {
-                                            deck.library.split.folder.pop();
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                            })
-                            .children(folders.into_iter().enumerate().map(
-                                |(index, (name, source))| {
-                                    let label = match source.filter(|_| folder.is_empty()) {
-                                        Some(source) => {
-                                            format!("{name} · {} ›", tree.source_label(source))
-                                        }
-                                        None => format!("{name} ›"),
-                                    };
-                                    let name = name.clone();
-                                    let source = source.map(str::to_owned);
-                                    library_row(("split-folder", index), label.into()).on_click(
-                                        cx.listener(move |deck, _, _, cx| {
-                                            deck.library.split.folder.push(name.clone());
-                                            deck.library.split.folder_source.clone_from(&source);
-                                            cx.notify();
-                                        }),
-                                    )
-                                },
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("split-playlist-options")
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_y_scroll()
-                            .px_1()
-                            .child(
-                                div()
-                                    .px_2()
-                                    .py_1()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .child("Playlists"),
-                            )
-                            .children(playlists.map(|playlist| {
-                                let mut title = playlist.path.last().cloned().unwrap_or_default();
-                                if let Some(source) =
-                                    tree.source_caption(playlist).filter(|_| folder.is_empty())
-                                {
-                                    title.push_str(" · ");
-                                    title.push_str(source);
-                                }
-                                self.split_source_row(
-                                    TrackSource::Playlist(playlist.id),
-                                    playlist.id as usize,
-                                    title,
-                                    playlist.is_native() && playlist.smart_rules.is_none(),
-                                    cx,
-                                )
-                            })),
-                    ),
-            )
-    }
-
-    fn split_source_row(
-        &self,
-        source: TrackSource,
-        index: usize,
-        title: String,
-        accepts_copy: bool,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let row = library_row(("split-source-option", index), title.into())
-            .when(self.library.split.source == source, |row| {
-                row.bg(rgb(SELECTED))
-            })
-            .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.read_split_source(source, false, cx);
-                deck.library.split.focus.focus(window);
-            }));
-        match source {
-            TrackSource::Playlist(id) if accepts_copy => {
-                self.playlist_track_drop_target(row, id, cx)
-            }
-            TrackSource::AllTracks => self.external_audio_drop_target(row, None, cx),
-            _ => row,
-        }
     }
 }

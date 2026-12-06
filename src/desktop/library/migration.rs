@@ -8,7 +8,10 @@ use crate::{
     import_rekordbox_database, relink_missing_media,
 };
 
-use super::{Change, PlaylistWrite, PreviewDeck, analysis::AnalysisScope, dialog, prepare_catalog};
+use super::{
+    Change, PlaylistWrite, PreviewDeck, analysis::AnalysisScope, close_library_review, dialog,
+    library_review_header, library_review_panel, prepare_catalog,
+};
 use crate::desktop::{LINE, MUTED, header_button};
 
 pub(super) fn is_rekordbox_database(path: &Path) -> bool {
@@ -333,44 +336,24 @@ impl PreviewDeck {
         tracks: &[MissingMediaTrack],
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
+        library_review_panel()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .h(px(41.0))
-                    .flex_none()
-                    .border_b_1()
-                    .border_color(rgb(LINE))
-                    .child(
-                        div()
-                            .flex_1()
-                            .child(format!("Missing audio · {}", tracks.len())),
+                library_review_header(
+                    div()
+                        .flex_1()
+                        .child(format!("Missing audio · {}", tracks.len())),
+                )
+                .when(!tracks.is_empty(), |row| {
+                    row.child(
+                        header_button("relink-folder", "Relink folder")
+                            .on_click(cx.listener(|deck, _, _, cx| deck.choose_relink_folder(cx))),
                     )
-                    .when(!tracks.is_empty(), |row| {
-                        row.child(
-                            header_button("relink-folder", "Relink folder").on_click(
-                                cx.listener(|deck, _, _, cx| deck.choose_relink_folder(cx)),
-                            ),
-                        )
-                    })
-                    .child(
-                        header_button("close-missing", "Close").on_click(cx.listener(
-                            |deck, _, _, cx| {
-                                if !deck.library.busy {
-                                    deck.library.missing = None;
-                                    cx.notify();
-                                }
-                            },
-                        )),
-                    ),
+                })
+                .child(close_library_review(
+                    "close-missing",
+                    |library| library.missing = None,
+                    cx,
+                )),
             )
             .when(tracks.is_empty(), |panel| {
                 panel.child(

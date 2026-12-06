@@ -5,7 +5,7 @@ use gpui::{Context, ScrollHandle, SharedString, div, prelude::*, px, rgb};
 use super::{PlaylistItem, PlaylistTree, PreviewDeck, library_row};
 use crate::{
     CatalogPlaylist,
-    desktop::{ACCENT, LINE, MUTED, SELECTED, WELL, header_button},
+    desktop::{ACCENT, LINE, MUTED, SELECTED, TrackPane, WELL, header_button},
 };
 
 #[derive(Default)]
@@ -23,7 +23,11 @@ impl FolderColumns {
             .path
             .split_last()
             .map_or_else(Vec::new, |(_, parent)| parent.to_vec());
-        self.scroll.scroll_to_item(self.path.len() + 1);
+        self.reveal_depth(self.path.len());
+    }
+
+    fn reveal_depth(&self, depth: usize) {
+        self.scroll.scroll_to_item(depth + 1);
     }
 }
 
@@ -46,15 +50,10 @@ impl PreviewDeck {
                 button.bg(rgb(SELECTED))
             })
             .on_click(cx.listener(|deck, _, _, cx| {
-                let browser = &mut deck.library.folder_columns;
-                browser.open = !browser.open;
+                deck.library.folder_columns.open = !deck.library.folder_columns.open;
+                let browser = &deck.library.folder_columns;
                 if browser.open {
-                    let depth = if browser.source.is_none() {
-                        deck.library.organizer.selected_folder.len()
-                    } else {
-                        browser.path.len()
-                    };
-                    browser.scroll.scroll_to_item(depth + 1);
+                    browser.reveal_depth(deck.column_path(TrackPane::Main, browser).len());
                 }
                 cx.notify();
             }))
@@ -65,26 +64,75 @@ impl PreviewDeck {
         tree: &PlaylistTree<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let state = &self.library.folder_columns;
-        let source = state.source.as_deref();
-        let path = if source.is_none() {
-            &self.library.organizer.selected_folder
-        } else {
-            &state.path
-        };
-        div()
-            .id("playlist-folder-columns")
-            .w_full()
+        self.playlist_columns(tree, TrackPane::Main, cx)
             .h(px(122.0))
             .flex_none()
-            .flex()
-            .overflow_x_scroll()
-            .track_scroll(&state.scroll)
-            .bg(rgb(WELL))
             .border_b_1()
             .border_color(rgb(LINE))
+    }
+
+    fn column_path<'a>(&'a self, pane: TrackPane, location: &'a FolderColumns) -> &'a [String] {
+        if pane == TrackPane::Main && location.source.is_none() {
+            &self.library.organizer.selected_folder
+        } else {
+            &location.path
+        }
+    }
+
+    fn navigate_column(
+        &mut self,
+        pane: TrackPane,
+        new_source: Option<&Option<String>>,
+        path: &[String],
+        cx: &mut Context<Self>,
+    ) {
+        let location = match pane {
+            TrackPane::Main => &mut self.library.folder_columns,
+            TrackPane::Split => &mut self.library.split.folders,
+        };
+        if let Some(source) = new_source {
+            location.source.clone_from(source);
+        }
+        let destination = if pane == TrackPane::Main && location.source.is_none() {
+            &mut self.library.organizer.selected_folder
+        } else {
+            &mut location.path
+        };
+        destination.clear();
+        destination.extend_from_slice(path);
+        location.reveal_depth(path.len());
+        cx.notify();
+    }
+
+    pub(super) fn playlist_columns(
+        &self,
+        tree: &PlaylistTree<'_>,
+        pane: TrackPane,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let (id, location, width) = match pane {
+            TrackPane::Main => (
+                "playlist-folder-columns",
+                &self.library.folder_columns,
+                px(148.0),
+            ),
+            TrackPane::Split => (
+                "split-folder-columns",
+                &self.library.split.folders,
+                px(crate::desktop::SECONDARY_PANE_MIN_WIDTH / 2.0),
+            ),
+        };
+        let source = location.source.as_deref();
+        let path = self.column_path(pane, location);
+        div()
+            .id(id)
+            .w_full()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&location.scroll)
+            .bg(rgb(WELL))
             .child(
-                column("playlist-folder-sources").children(
+                column("playlist-folder-sources", width).children(
                     std::iter::once(None)
                         .chain(tree.sources.iter().copied().map(Some))
                         .enumerate()
@@ -96,14 +144,7 @@ impl PreviewDeck {
                                 .child(div().flex_none().text_color(rgb(MUTED)).child("›"))
                                 .when(active, |row| row.bg(rgb(SELECTED)).text_color(rgb(ACCENT)))
                                 .on_click(cx.listener(move |deck, _, _, cx| {
-                                    let state = &mut deck.library.folder_columns;
-                                    state.source.clone_from(&choice);
-                                    state.path.clear();
-                                    if choice.is_none() {
-                                        deck.library.organizer.selected_folder.clear();
-                                    }
-                                    state.scroll.scroll_to_item(1);
-                                    cx.notify();
+                                    deck.navigate_column(pane, Some(&choice), &[], cx);
                                 }))
                         }),
                 ),
@@ -120,14 +161,17 @@ impl PreviewDeck {
                     })
                     .collect();
                 let playlists = children.filter_map(|(_, item)| match item {
-                    PlaylistItem::Playlist(playlist) if !playlist.is_collection() => Some(playlist),
+                    PlaylistItem::Playlist(playlist) => Some(playlist),
                     _ => None,
                 });
                 let empty = folders.is_empty() && playlists.clone().next().is_none();
-                column(SharedString::from(format!(
-                    "playlist-folder-column:{source:?}:{:?}",
-                    &path[..depth]
-                )))
+                column(
+                    SharedString::from(format!(
+                        "playlist-folder-column:{source:?}:{:?}",
+                        &path[..depth]
+                    )),
+                    width,
+                )
                 .when(empty, |column| {
                     column.child(
                         div()
@@ -148,14 +192,7 @@ impl PreviewDeck {
                         .child(div().flex_none().text_color(rgb(MUTED)).child("›"))
                         .when(active, |row| row.bg(rgb(SELECTED)).text_color(rgb(ACCENT)))
                         .on_click(cx.listener(move |deck, _, _, cx| {
-                            let state = &mut deck.library.folder_columns;
-                            if state.source.is_none() {
-                                deck.library.organizer.selected_folder.clone_from(&child);
-                            } else {
-                                state.path.clone_from(&child);
-                            }
-                            state.scroll.scroll_to_item(depth + 2);
-                            cx.notify();
+                            deck.navigate_column(pane, None, &child, cx);
                         }))
                 }))
                 .children(playlists.map(|playlist| {
@@ -167,6 +204,7 @@ impl PreviewDeck {
                             .min_w_0()
                             .truncate()
                             .child(playlist.path.last().cloned().unwrap_or_default()),
+                        pane,
                         cx,
                     )
                 }))
@@ -174,10 +212,10 @@ impl PreviewDeck {
     }
 }
 
-fn column(id: impl Into<gpui::ElementId>) -> gpui::Stateful<gpui::Div> {
+fn column(id: impl Into<gpui::ElementId>, width: gpui::Pixels) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .w(px(148.0))
+        .w(width)
         .h_full()
         .flex_none()
         .overflow_y_scroll()
@@ -203,10 +241,13 @@ mod tests {
             playlist(2, "wavebox:local", &["Mixes", "Archive", "Yesterday"]),
             playlist(3, "/one/collection.xml", &["Mixes", "Other set"]),
             playlist(4, "/two/collection.xml", &["Mixes", "Different source"]),
+            playlist(5, "/one/collection.xml", &[]),
+            playlist(6, "/empty/collection.xml", &[]),
         ];
         let native = [vec!["Mixes".into(), "Empty".into()]];
         let path = ["Mixes".into()];
         let tree = PlaylistTree::new(&native, &playlists);
+        assert!(!tree.sources.contains("/empty/collection.xml"));
         assert_eq!(
             tree.source_label("/one/collection.xml"),
             "one/collection.xml"
@@ -223,6 +264,10 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         assert_eq!(children(None, &[]), BTreeSet::from(["Mixes"]));
+        assert_eq!(
+            children(Some("/one/collection.xml"), &[]),
+            BTreeSet::from(["Mixes"])
+        );
         assert_eq!(
             children(None, &path),
             BTreeSet::from(["Archive", "Empty", "Tonight"])
