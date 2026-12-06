@@ -3,19 +3,18 @@ use std::path::Path;
 use gpui::{Context, IntoElement, div, prelude::*, rgb};
 use rand::seq::SliceRandom;
 
-use crate::{
-    catalog::{catalog_track_by_id, rehearsal::read_rehearsal},
-    catalog_track_preparation,
-};
+use crate::catalog::{catalog_track_by_id, rehearsal::read_rehearsal};
 
 use super::{
     super::{
-        ACCENT, LoadedTrack, MUTED, Media, PreviewDeck, TrackId, TrackRow, WARNING,
+        ACCENT, MUTED, PreviewDeck, TrackId, WARNING,
         audio::{AudioOutput, PreviewAudio},
         header_button,
         style::ControlHint,
+        track_update::{LocalTrackLoad, decode_local_track},
+        wave_pointer::WaveDeck,
     },
-    CrossfaderAssignment, PendingLoad, Performance, Side, TrackUpdate, sorted_preparation,
+    CrossfaderAssignment, PendingLoad, Performance, Side, TrackUpdate,
 };
 
 const MAX_FADE_SECONDS: f64 = 4.0;
@@ -423,24 +422,11 @@ impl Performance {
     }
 }
 
-fn read_track(catalog: &Path, id: i64) -> Result<LoadedTrack, String> {
+fn read_track(catalog: &Path, id: i64) -> Result<LocalTrackLoad, String> {
     let track = catalog_track_by_id(catalog, id)
         .map_err(|error| error.to_string())?
         .ok_or("Track is no longer in the catalog")?;
-    let preparation = catalog_track_preparation(catalog, track.id)
-        .map(sorted_preparation)
-        .map_err(|error| format!("Could not read preparation: {error}"))?;
-    let track = TrackRow::from(track);
-    let Media::Local(path) = &track.media else {
-        return Err(format!("{} has no available local audio", track.title));
-    };
-    let audio = PreviewAudio::from_file(path)
-        .map_err(|error| format!("Could not decode {}: {error}", track.title))?;
-    Ok(LoadedTrack {
-        track,
-        audio,
-        preparation: Some(preparation),
-    })
+    decode_local_track(catalog, track.into())
 }
 
 impl PreviewDeck {
@@ -453,52 +439,34 @@ impl PreviewDeck {
             return changed;
         };
         let catalog = self.library.path.clone();
-        let task = cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let ready = read_track(&catalog, request.track)?;
-                    let points = previous.and_then(|outgoing| {
+        self.performance.automix.load = Some(PendingLoad::spawn(
+            cx,
+            TrackId::Catalog(request.track),
+            move || {
+                let decoded = read_track(&catalog, request.track);
+                let points = previous
+                    .filter(|_| decoded.as_ref().is_ok_and(|load| load.audio.is_ok()))
+                    .and_then(|outgoing| {
                         read_rehearsal(&catalog, [outgoing, request.track])
                             .ok()
                             .flatten()
                     });
-                    Ok((ready, points))
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                if !deck
-                    .performance
-                    .automix
-                    .run
-                    .as_ref()
-                    .is_some_and(|run| run.matches(request))
-                {
-                    return;
-                }
-                let Some(load) = deck.performance.automix.load.take() else {
-                    return;
-                };
-                let result = result.and_then(|(mut ready, points)| {
-                    load.apply_to_decoded(&mut ready);
-                    if deck.accept_performance(
-                        request.side,
-                        ready.track,
-                        ready.audio,
-                        ready.preparation,
-                        cx,
-                    ) {
-                        Ok(points)
-                    } else {
-                        Err(format!("{} is busy", request.side.deck()))
-                    }
+                (decoded, points)
+            },
+            move |deck| {
+                let automix = &mut deck.performance.automix;
+                automix.run.as_ref().filter(|run| run.matches(request))?;
+                Some(&mut automix.load)
+            },
+            move |deck, pending, (decoded, points), cx| {
+                let result = pending.finish(decoded).and_then(|ready| {
+                    deck.accept_deck_track(WaveDeck::Performance(request.side), ready, cx)
+                        .then_some(points)
+                        .ok_or_else(|| format!("{} is busy", request.side.deck()))
                 });
                 deck.performance.loaded_automix(request, result);
-                cx.notify();
-            });
-        });
-        self.performance.automix.load =
-            Some(PendingLoad::new(task, TrackId::Catalog(request.track)));
+            },
+        ));
         true
     }
 
@@ -585,7 +553,7 @@ mod tests {
     use rodio::nz;
 
     use super::*;
-    use crate::fixture::FIXTURE_TRACKS;
+    use crate::{desktop::TrackRow, fixture::FIXTURE_TRACKS};
 
     fn write_wav(path: &Path, sample: f32) {
         let mut writer = hound::WavWriter::create(
@@ -789,11 +757,15 @@ mod tests {
             .pop()
             .unwrap();
 
-        let ready = read_track(&catalog, row.id).unwrap();
+        let load = || {
+            PendingLoad::new(gpui::Task::ready(()), TrackId::Catalog(row.id))
+                .finish(read_track(&catalog, row.id))
+        };
+        let ready = load().unwrap();
         assert_eq!(ready.audio.frames, 8_000);
         assert!(ready.preparation.is_some());
         std::fs::remove_file(audio).unwrap();
-        assert!(read_track(&catalog, row.id).is_err());
+        assert!(load().is_err());
     }
 
     #[test]

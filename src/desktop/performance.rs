@@ -37,17 +37,17 @@ use crate::catalog::{
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 
 use super::{
-    ACCENT, FOREGROUND, Icon, LINE, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED, ToolbarMenu,
-    TrackId, TrackRow, WARNING, WELL,
+    ACCENT, FOREGROUND, Icon, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck, SELECTED,
+    ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
     artwork::{Cover, artwork_thumbnail},
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
-    decode_local_track, glass, header_button, icon, icon_button, icon_label, play_button,
+    glass, header_button, icon, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_marks},
     style::ControlHint,
-    track_update::{PendingLoad, TrackUpdate, sorted_preparation},
+    track_update::{PendingLoad, TrackUpdate, decode_local_track, sorted_preparation},
     wave_colors::{WaveColors, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
     waveform::{WaveArea, WaveAxis},
@@ -768,7 +768,6 @@ impl PreviewDeck {
         if !self.performance.active || !self.performance.layout.enables(side) {
             return;
         }
-        let recall = point.map(|point| (point, self.cue_banks.playback_generation));
         self.performance.select_deck(side);
         let Some(track) = track else {
             cx.notify();
@@ -779,61 +778,111 @@ impl PreviewDeck {
             cx.notify();
             return;
         }
-        channel.load = None;
-        channel.error = None;
+        self.load_track_on(
+            WaveDeck::Performance(side),
+            track,
+            point.map(LoadStart::CueBank),
+            cx,
+        );
+    }
+
+    fn deck_load(&mut self, target: WaveDeck) -> (&mut Option<PendingLoad>, &mut Option<String>) {
+        match target {
+            WaveDeck::Preview => (&mut self.load, &mut self.error),
+            WaveDeck::Performance(side) => {
+                let channel = &mut self.performance.channels[side as usize];
+                (&mut channel.load, &mut channel.error)
+            }
+        }
+    }
+
+    pub(super) fn load_track_on(
+        &mut self,
+        target: WaveDeck,
+        track: TrackRow,
+        start: Option<LoadStart>,
+        cx: &mut Context<Self>,
+    ) {
+        let (load, error) = self.deck_load(target);
+        *load = None;
+        *error = None;
         match &track.media {
             Media::Fixture(tone) => {
-                let audio = PreviewAudio::fixture(*tone);
-                self.accept_performance(side, track, audio, None, cx);
+                let loaded = LoadedTrack {
+                    audio: PreviewAudio::fixture(*tone),
+                    track,
+                    preparation: None,
+                };
+                self.finish_deck_load(
+                    target,
+                    loaded,
+                    start.filter(|start| matches!(start, LoadStart::Inline(_))),
+                    cx,
+                );
             }
-            Media::Sample => channel.error = Some("Load samples from the sampler".into()),
-            Media::Unavailable { reason, location } => {
-                channel.error = Some(format!("{reason} · {location}"));
-            }
-            Media::Local(path) => {
-                let path = path.clone();
+            Media::Local(_) => {
                 let catalog = self.library.path.clone();
-                let track_id = track.id;
-                let task = cx.spawn(async move |view, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { decode_local_track(&catalog, track_id, &path) })
-                        .await;
-                    let _ = view.update(cx, |deck, cx| {
-                        let channel = &mut deck.performance.channels[side as usize];
-                        let Some(pending) = channel.load.take_if(|pending| pending.id == track_id)
-                        else {
-                            return;
-                        };
-                        if recall.is_some_and(|(_, generation)| {
-                            generation != deck.cue_banks.playback_generation
-                        }) {
-                            cx.notify();
+                let generation = self.cue_banks.playback_generation;
+                *self.deck_load(target).0 = Some(PendingLoad::spawn(
+                    cx,
+                    track.id,
+                    move || decode_local_track(&catalog, track),
+                    move |deck| Some(deck.deck_load(target).0),
+                    move |deck, pending, decoded, cx| {
+                        if start.is_some()
+                            && (deck.cue_banks.playback_generation != generation
+                                || target == WaveDeck::Preview && deck.performance.active)
+                        {
                             return;
                         }
-                        match pending.finish(track, result) {
-                            Ok(LoadedTrack {
-                                track,
-                                audio,
-                                preparation,
-                            }) => {
-                                if deck.accept_performance(side, track, audio, preparation, cx)
-                                    && let Some((point, _)) = recall
-                                {
-                                    deck.launch_performance_bank_point(side, point);
-                                }
-                            }
-                            Err(error) => {
-                                deck.performance.channels[side as usize].error = Some(error);
-                            }
+                        if target == WaveDeck::Preview
+                            && matches!(start, Some(LoadStart::CueBank(_)))
+                            && deck.transport.is_playing()
+                        {
+                            deck.error = Some("Pause the deck before loading another track".into());
+                            return;
                         }
-                        cx.notify();
-                    });
+                        match pending.finish(decoded) {
+                            Ok(loaded) => deck.finish_deck_load(target, loaded, start, cx),
+                            Err(error) => *deck.deck_load(target).1 = Some(error),
+                        }
+                    },
+                ));
+            }
+            Media::Sample => *error = Some("Load samples from the sampler".into()),
+            Media::Unavailable { reason, location } => {
+                *error = Some(if target == WaveDeck::Preview && location.is_empty() {
+                    (*reason).to_owned()
+                } else {
+                    format!("{reason} · {location}")
                 });
-                channel.load = Some(PendingLoad::new(task, track_id));
             }
         }
         cx.notify();
+    }
+
+    fn finish_deck_load(
+        &mut self,
+        target: WaveDeck,
+        loaded: LoadedTrack,
+        start: Option<LoadStart>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.accept_deck_track(target, loaded, cx) {
+            return;
+        }
+        match (target, start) {
+            (WaveDeck::Preview, Some(LoadStart::CueBank(point))) => {
+                self.launch_preview_bank_point(point)
+            }
+            (WaveDeck::Preview, Some(LoadStart::Inline(fraction))) => {
+                self.launch_inline_preview(fraction, cx)
+            }
+            (WaveDeck::Performance(side), Some(LoadStart::CueBank(point))) => {
+                self.launch_performance_bank_point(side, point);
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn performance_cue_bank_entry(&self) -> Option<CueBankEntry> {
@@ -884,34 +933,48 @@ impl PreviewDeck {
         }
     }
 
-    fn accept_performance(
+    fn accept_deck_track(
         &mut self,
-        side: Side,
-        mut track: TrackRow,
-        audio: PreviewAudio,
-        preparation: Option<Arc<TrackPreparation>>,
+        target: WaveDeck,
+        mut loaded: LoadedTrack,
         cx: &mut Context<Self>,
     ) -> bool {
-        track.artwork = self.request_track_artwork(track.id, cx);
+        loaded.track.artwork = self.request_track_artwork(loaded.track.id, cx);
         let cue_frame = self
             .preferences
             .auto_cue()
-            .frame(&audio, preparation.as_deref());
-        if self
-            .performance
-            .replace_track(side, track, audio, preparation)
-        {
-            let channel = &mut self.performance.channels[side as usize];
-            channel.quantize = self.preferences.quantize_on_load();
-            channel.cue.point = cue_frame;
-            channel.transport.park_at_cue(cue_frame);
-            self.recording.track_loaded(side as usize);
-            self.clear_wave(WaveDeck::Performance(side));
-            self.prepare_wave_colors_for(WaveDeck::Performance(side), cx);
-            true
-        } else {
-            false
+            .frame(&loaded.audio, loaded.preparation.as_deref());
+        match target {
+            WaveDeck::Preview => {
+                self.clear_wave(target);
+                self.preview_wave = Default::default();
+                self.wave_colors.reset_track();
+                self.transport.reset();
+                self.transport.park_at_cue(cue_frame);
+                loaded.install_preparation(&mut self.transport);
+                self.loaded = Some(loaded);
+                self.error = None;
+                self.reset_editor(None, cx);
+            }
+            WaveDeck::Performance(side) => {
+                if !self.performance.replace_track(
+                    side,
+                    loaded.track,
+                    loaded.audio,
+                    loaded.preparation,
+                ) {
+                    return false;
+                }
+                let channel = &mut self.performance.channels[side as usize];
+                channel.quantize = self.preferences.quantize_on_load();
+                channel.cue.point = cue_frame;
+                channel.transport.park_at_cue(cue_frame);
+                self.recording.track_loaded(side as usize);
+                self.clear_wave(target);
+            }
         }
+        self.prepare_wave_colors_for(target, cx);
+        true
     }
 
     pub(super) fn toggle_performance(&mut self, side: Side, cx: &mut Context<Self>) {
@@ -2407,13 +2470,11 @@ mod tests {
             .load
             .take()
             .unwrap()
-            .finish(
-                loaded.track.clone(),
-                Ok(crate::desktop::LocalTrackLoad {
-                    audio: loaded.audio.clone(),
-                    preparation: Ok(None),
-                }),
-            )
+            .finish(Ok(crate::desktop::track_update::LocalTrackLoad {
+                track: loaded.track.clone(),
+                audio: Ok(loaded.audio.clone()),
+                preparation: Ok(None),
+            }))
             .unwrap();
         assert_eq!(loaded.preparation, pending.preparation);
         performance.refresh_preparation(id, &TrackPreparation::default());

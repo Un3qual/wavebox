@@ -24,12 +24,7 @@ mod wave_pointer;
 mod waveform;
 
 use std::{
-    cell::Cell,
-    collections::BTreeSet,
-    path::{Path, PathBuf},
-    process::ExitCode,
-    rc::Rc,
-    sync::Arc,
+    cell::Cell, collections::BTreeSet, path::PathBuf, process::ExitCode, rc::Rc, sync::Arc,
     time::Duration,
 };
 
@@ -42,7 +37,7 @@ use gpui::{
 
 use crate::{
     CatalogTrack, CueBankPoint, MusicalKey, SmartPlaylistRules, TrackColor, TrackPreparation,
-    catalog_playlists, catalog_track_preparation,
+    catalog_playlists,
     fixture::{FIXTURE_TRACKS, FixtureTrack},
 };
 use audio::{AudioOutput, PreviewAudio, Transport, WaveMotion};
@@ -249,26 +244,6 @@ enum TrackId {
     Sample(u64),
 }
 
-struct LocalTrackLoad {
-    audio: PreviewAudio,
-    preparation: crate::catalog::Result<Option<TrackPreparation>>,
-}
-
-fn decode_local_track(
-    catalog: &Path,
-    id: TrackId,
-    path: &Path,
-) -> crate::catalog::Result<LocalTrackLoad> {
-    let audio = PreviewAudio::from_file(path)?;
-    // Decode and preparation errors are handled separately. A pending performance
-    // load may already have newer preparation data.
-    let preparation = match id {
-        TrackId::Catalog(id) => catalog_track_preparation(catalog, id).map(Some),
-        TrackId::Fixture(_) | TrackId::Sample(_) => Ok(None),
-    };
-    Ok(LocalTrackLoad { audio, preparation })
-}
-
 #[derive(Clone)]
 enum Media {
     Fixture(u16),
@@ -340,9 +315,9 @@ impl TrackRow {
 }
 
 #[derive(Clone, Copy)]
-enum PreviewStart {
-    CueBank(CueBankPoint, u64),
-    Inline(f32, u64),
+enum LoadStart {
+    CueBank(CueBankPoint),
+    Inline(f32),
 }
 
 struct LoadedTrack {
@@ -890,7 +865,7 @@ impl PreviewDeck {
     }
 
     fn load_preview_track(&mut self, track: TrackRow, cx: &mut Context<Self>) {
-        self.load_preview_track_at(track, None, cx);
+        self.load_preview(track, None, cx);
     }
 
     fn load_preview_track_at(
@@ -899,106 +874,17 @@ impl PreviewDeck {
         point: Option<CueBankPoint>,
         cx: &mut Context<Self>,
     ) {
-        let start =
-            point.map(|point| PreviewStart::CueBank(point, self.cue_banks.playback_generation));
-        self.load_preview(track, start, cx);
+        self.load_preview(track, point.map(LoadStart::CueBank), cx);
     }
 
     fn load_inline_preview(&mut self, track: TrackRow, fraction: f32, cx: &mut Context<Self>) {
-        let start = PreviewStart::Inline(fraction, self.cue_banks.playback_generation);
-        self.load_preview(track, Some(start), cx);
+        self.load_preview(track, Some(LoadStart::Inline(fraction)), cx);
     }
 
-    fn load_preview(
-        &mut self,
-        track: TrackRow,
-        start: Option<PreviewStart>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.editor.saving {
-            return;
+    fn load_preview(&mut self, track: TrackRow, start: Option<LoadStart>, cx: &mut Context<Self>) {
+        if !self.editor.saving {
+            self.load_track_on(WaveDeck::Preview, track, start, cx);
         }
-        self.load = None;
-        match &track.media {
-            Media::Fixture(tone) => {
-                let audio = PreviewAudio::fixture(*tone);
-                self.accept_loaded(
-                    LoadedTrack {
-                        track,
-                        audio,
-                        preparation: None,
-                    },
-                    cx,
-                );
-                if let Some(PreviewStart::Inline(fraction, _)) = start {
-                    self.launch_inline_preview(fraction, cx);
-                }
-            }
-            Media::Sample => self.error = Some("Load samples from the sampler".into()),
-            Media::Unavailable { reason, location } => {
-                self.error = Some(if location.is_empty() {
-                    (*reason).to_owned()
-                } else {
-                    format!("{reason} · {location}")
-                });
-            }
-            Media::Local(path) => {
-                let path = path.clone();
-                let catalog = self.library.path.clone();
-                let id = track.id;
-                self.error = None;
-                let task = cx.spawn(async move |view, cx| {
-                    let result = cx
-                        .background_executor()
-                        .spawn(async move { decode_local_track(&catalog, id, &path) })
-                        .await;
-                    let _ = view.update(cx, |deck, cx| {
-                        let Some(pending) = deck.load.take_if(|pending| pending.id == id) else {
-                            return;
-                        };
-                        let generation = match start {
-                            Some(
-                                PreviewStart::CueBank(_, generation)
-                                | PreviewStart::Inline(_, generation),
-                            ) => Some(generation),
-                            None => None,
-                        };
-                        if generation.is_some_and(|generation| {
-                            deck.performance.active
-                                || deck.cue_banks.playback_generation != generation
-                        }) {
-                            cx.notify();
-                            return;
-                        }
-                        if matches!(start, Some(PreviewStart::CueBank(..)))
-                            && deck.transport.is_playing()
-                        {
-                            deck.error = Some("Pause the deck before loading another track".into());
-                            cx.notify();
-                            return;
-                        }
-                        match pending.finish(track, result) {
-                            Ok(loaded) => {
-                                deck.accept_loaded(loaded, cx);
-                                match start {
-                                    Some(PreviewStart::CueBank(point, _)) => {
-                                        deck.launch_preview_bank_point(point)
-                                    }
-                                    Some(PreviewStart::Inline(fraction, _)) => {
-                                        deck.launch_inline_preview(fraction, cx)
-                                    }
-                                    None => {}
-                                }
-                            }
-                            Err(error) => deck.error = Some(error),
-                        }
-                        cx.notify();
-                    });
-                });
-                self.load = Some(PendingLoad::new(task, id));
-            }
-        }
-        cx.notify();
     }
 
     fn launch_inline_preview(&mut self, fraction: f32, cx: &mut Context<Self>) {
@@ -1013,24 +899,6 @@ impl PreviewDeck {
                 .map(|error| format!("Preview failed: {error}"));
             cx.notify();
         }
-    }
-
-    fn accept_loaded(&mut self, mut loaded: LoadedTrack, cx: &mut Context<Self>) {
-        loaded.track.artwork = self.request_track_artwork(loaded.track.id, cx);
-        self.clear_wave(WaveDeck::Preview);
-        self.preview_wave = WaveRange::default();
-        self.wave_colors.reset_track();
-        self.transport.reset();
-        self.transport.park_at_cue(
-            self.preferences
-                .auto_cue()
-                .frame(&loaded.audio, loaded.preparation.as_deref()),
-        );
-        loaded.install_preparation(&mut self.transport);
-        self.loaded = Some(loaded);
-        self.error = None;
-        self.reset_editor(None, cx);
-        self.prepare_wave_colors(cx);
     }
 
     fn waveform(

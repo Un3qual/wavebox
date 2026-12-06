@@ -1,10 +1,10 @@
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 use gpui::{Context, ScrollStrategy, Task};
 
 use super::{
-    LoadedTrack, LocalTrackLoad, MusicalKey, PreviewDeck, SortColumn, TrackId, TrackPreparation,
-    TrackRow, Transport,
+    LoadedTrack, Media, MusicalKey, PreviewAudio, PreviewDeck, SortColumn, TrackId,
+    TrackPreparation, TrackRow, Transport,
 };
 
 pub(super) enum TrackUpdate<'a> {
@@ -62,6 +62,34 @@ pub(super) fn sorted_preparation(mut preparation: TrackPreparation) -> Arc<Track
     Arc::new(preparation)
 }
 
+pub(super) struct LocalTrackLoad {
+    pub(super) track: TrackRow,
+    pub(super) audio: crate::catalog::Result<PreviewAudio>,
+    pub(super) preparation: crate::catalog::Result<Option<TrackPreparation>>,
+}
+
+pub(super) fn decode_local_track(
+    catalog: &Path,
+    track: TrackRow,
+) -> Result<LocalTrackLoad, String> {
+    let Media::Local(path) = &track.media else {
+        return Err(format!("{} has no available local audio", track.title));
+    };
+    let audio = PreviewAudio::from_file(path);
+    // Separate errors so a preparation edit saved during decoding can supply the current data.
+    let preparation = match track.id {
+        TrackId::Catalog(id) if audio.is_ok() => {
+            crate::catalog_track_preparation(catalog, id).map(Some)
+        }
+        _ => Ok(None),
+    };
+    Ok(LocalTrackLoad {
+        track,
+        audio,
+        preparation,
+    })
+}
+
 pub(super) struct PendingLoad {
     _task: Task<()>,
     pub(super) id: TrackId,
@@ -71,6 +99,27 @@ pub(super) struct PendingLoad {
 }
 
 impl PendingLoad {
+    pub(super) fn spawn<T: Send + 'static>(
+        cx: &mut Context<PreviewDeck>,
+        id: TrackId,
+        read: impl FnOnce() -> T + Send + 'static,
+        slot: impl FnOnce(&mut PreviewDeck) -> Option<&mut Option<Self>> + 'static,
+        finish: impl FnOnce(&mut PreviewDeck, Self, T, &mut Context<PreviewDeck>) + 'static,
+    ) -> Self {
+        let task = cx.spawn(async move |view, cx| {
+            let result = cx.background_executor().spawn(async move { read() }).await;
+            let _ = view.update(cx, |deck, cx| {
+                if let Some(pending) =
+                    slot(deck).and_then(|slot| slot.take_if(|pending| pending.id == id))
+                {
+                    finish(deck, pending, result, cx);
+                    cx.notify();
+                }
+            });
+        });
+        Self::new(task, id)
+    }
+
     pub(super) fn new(task: Task<()>, id: TrackId) -> Self {
         Self {
             _task: task,
@@ -100,12 +149,20 @@ impl PendingLoad {
 
     pub(super) fn finish(
         self,
-        mut track: TrackRow,
-        decoded: crate::catalog::Result<LocalTrackLoad>,
+        decoded: Result<LocalTrackLoad, String>,
     ) -> Result<LoadedTrack, String> {
-        self.update_row(&mut track);
-        let LocalTrackLoad { audio, preparation } =
-            decoded.map_err(|error| format!("Could not decode {}: {error}", track.title))?;
+        let LocalTrackLoad {
+            mut track,
+            audio,
+            preparation,
+        } = decoded?;
+        if let Some(key) = self.key {
+            track.key = Some(key);
+        }
+        if let Some(metadata) = &self.metadata {
+            track.update_metadata_from(metadata);
+        }
+        let audio = audio.map_err(|error| format!("Could not decode {}: {error}", track.title))?;
         let preparation = match self.preparation {
             Some(preparation) => Some(preparation),
             None => preparation
@@ -117,22 +174,6 @@ impl PendingLoad {
             audio,
             preparation,
         })
-    }
-
-    pub(super) fn apply_to_decoded(self, loaded: &mut LoadedTrack) {
-        self.update_row(&mut loaded.track);
-        if let Some(preparation) = self.preparation {
-            loaded.preparation = Some(preparation);
-        }
-    }
-
-    fn update_row(&self, track: &mut TrackRow) {
-        if let Some(key) = self.key {
-            track.key = Some(key);
-        }
-        if let Some(metadata) = &self.metadata {
-            track.update_metadata_from(metadata);
-        }
     }
 }
 
@@ -257,10 +298,11 @@ mod tests {
             assert_eq!(row.title, "Renamed");
         }
         let decoded = LocalTrackLoad {
-            audio: super::super::PreviewAudio::fixture(110),
-            preparation: Ok(Some(TrackPreparation::default())),
+            track,
+            audio: Ok(PreviewAudio::fixture(110)),
+            preparation: Err("Preparation changed while loading".into()),
         };
-        let loaded = pending.finish(track, Ok(decoded)).unwrap();
+        let loaded = pending.finish(Ok(decoded)).unwrap();
         assert_eq!(loaded.track.title, "Renamed");
         assert_eq!(loaded.track.key, Some(key));
         assert_eq!(loaded.preparation, Some(preparation));

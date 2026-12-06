@@ -33,7 +33,8 @@ use super::{
         style::ControlHint,
         wave_pointer::WaveDeck,
     },
-    Fader, PendingLoad, Performance, PreviewDeck, Side, TrackId, TrackRow, header_button,
+    Fader, LoadedTrack, PendingLoad, Performance, PreviewDeck, Side, TrackId, TrackRow,
+    header_button,
 };
 
 #[derive(Clone)]
@@ -833,34 +834,36 @@ impl PreviewDeck {
         self.finish_wave_for(WaveDeck::Performance(side));
         let id = track.id;
         self.performance.remember_scratch_source(id, origin.clone());
-        let task = cx.spawn(async move |view, cx| {
-            let audio = cx
-                .background_executor()
-                .spawn(async move { scratch_audio(clip, origin.region, &origin.censor_regions) })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                let channel = &mut deck.performance.channels[side as usize];
-                if channel.load.as_ref().is_none_or(|load| load.id != id) {
-                    return;
-                }
-                channel.load = None;
+        let pending = PendingLoad::spawn(
+            cx,
+            id,
+            move || scratch_audio(clip, origin.region, &origin.censor_regions),
+            move |deck| Some(&mut deck.performance.channels[side as usize].load),
+            move |deck, _, audio, cx| {
                 if deck.performance.active && deck.performance.layout.enables(side) {
                     match audio {
                         Ok(audio) => {
-                            deck.accept_performance(side, track, audio, None, cx);
+                            deck.accept_deck_track(
+                                WaveDeck::Performance(side),
+                                LoadedTrack {
+                                    track,
+                                    audio,
+                                    preparation: None,
+                                },
+                                cx,
+                            );
                         }
                         Err(error) => {
-                            channel.error =
+                            deck.performance.channels[side as usize].error =
                                 Some(format!("Could not prepare sample for Scratch: {error}"))
                         }
                     }
                 }
-                cx.notify();
-            });
-        });
+            },
+        );
         let channel = &mut self.performance.channels[side as usize];
         channel.error = None;
-        channel.load = Some(PendingLoad::new(task, id));
+        channel.load = Some(pending);
         cx.notify();
     }
 
