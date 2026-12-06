@@ -156,15 +156,7 @@ impl SmartPlaylistRules {
     }
 
     fn validate(&self) -> Result<()> {
-        let has_legacy = !self.query.trim().is_empty()
-            || self.min_bpm.is_some()
-            || self.max_bpm.is_some()
-            || self.key_code.is_some()
-            || has_text(&self.genre)
-            || self.min_rating.is_some()
-            || has_text(&self.comment)
-            || has_text(&self.my_tag)
-            || self.color.is_some();
+        let has_legacy = self.key_code.is_some() || !self.legacy_conditions().is_empty();
         if !self.conditions.is_empty() {
             if has_legacy {
                 return Err(invalid("Use editable conditions or legacy filters").into());
@@ -209,11 +201,16 @@ impl SmartPlaylistRules {
 
     #[cfg(any(feature = "desktop", test))]
     pub(crate) fn editable_conditions(&self) -> Vec<SmartCondition> {
+        if self.conditions.is_empty() {
+            self.legacy_conditions()
+        } else {
+            self.conditions.clone()
+        }
+    }
+
+    fn legacy_conditions(&self) -> Vec<SmartCondition> {
         use SmartField::*;
         use SmartOperator::*;
-        if !self.conditions.is_empty() {
-            return self.conditions.clone();
-        }
         let mut conditions = Vec::new();
         if !self.query.trim().is_empty() {
             conditions.push(SmartCondition::new(Search, AllWords, self.query.trim()));
@@ -253,46 +250,29 @@ impl SmartPlaylistRules {
     }
 
     pub(crate) fn matcher(&self) -> TrackMatcher {
-        let conditions = (!self.conditions.is_empty()).then(|| {
-            let today = today_utc();
-            self.conditions
-                .iter()
-                .map(|condition| condition.compile(today))
-                .collect()
-        });
+        let legacy = self.conditions.is_empty();
+        let mut legacy_conditions;
+        let (conditions, match_mode) = if legacy {
+            legacy_conditions = self.legacy_conditions();
+            // Check scalar filters before scanning or allocating text for each track.
+            legacy_conditions.sort_by_key(|condition| match condition.field {
+                SmartField::Search => 2,
+                SmartField::Genre | SmartField::Comment | SmartField::MyTag => 1,
+                _ => 0,
+            });
+            (&legacy_conditions, SmartMatchMode::All)
+        } else {
+            (&self.conditions, self.match_mode)
+        };
+        let today = today_utc();
         TrackMatcher {
-            match_mode: self.match_mode,
-            conditions,
-            query: self.query.trim().to_lowercase(),
-            min_bpm: self.min_bpm,
-            max_bpm: self.max_bpm,
-            key: self.key_code.and_then(MusicalKey::from_code),
-            genre: self
-                .genre
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase(),
-            min_rating: self.min_rating,
-            comment: self
-                .comment
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase(),
-            my_tag: self
-                .my_tag
-                .as_deref()
-                .unwrap_or_default()
-                .trim()
-                .to_lowercase(),
-            color: self.color,
+            match_mode,
+            conditions: conditions
+                .iter()
+                .map(|condition| condition.compile_for(today, legacy))
+                .collect(),
         }
     }
-}
-
-fn has_text(value: &Option<String>) -> bool {
-    value.as_ref().is_some_and(|value| !value.trim().is_empty())
 }
 
 fn today_utc() -> NaiveDate {
@@ -304,6 +284,7 @@ enum ConditionValue {
     Text(String),
     Color(TrackColor),
     Number(f64, Option<f64>),
+    LegacyNumber(f64, Option<f64>),
     Key(MusicalKey),
     Date(NaiveDate, Option<NaiveDate>),
 }
@@ -316,6 +297,14 @@ struct CompiledCondition {
 
 impl SmartCondition {
     fn compile(&self, today: NaiveDate) -> std::result::Result<CompiledCondition, &'static str> {
+        self.compile_for(today, false)
+    }
+
+    fn compile_for(
+        &self,
+        today: NaiveDate,
+        legacy: bool,
+    ) -> std::result::Result<CompiledCondition, &'static str> {
         use SmartField::*;
         use SmartOperator::*;
         if !self.field.operators().contains(&self.operator) {
@@ -341,6 +330,7 @@ impl SmartCondition {
             ),
             Bpm | Rating => {
                 let parse = |text: &str| match self.field {
+                    _ if legacy => text.parse().map_err(|_| "Enter a numeric value"),
                     Bpm => text
                         .parse::<f64>()
                         .ok()
@@ -354,7 +344,11 @@ impl SmartCondition {
                         .ok_or("Enter a whole rating from 0 to 5"),
                 };
                 let (start, end) = self.bounds(parse)?;
-                ConditionValue::Number(start, end)
+                if legacy {
+                    ConditionValue::LegacyNumber(start, end)
+                } else {
+                    ConditionValue::Number(start, end)
+                }
             }
             Key => ConditionValue::Key(
                 MusicalKey::parse_camelot(value).ok_or("Enter a Camelot key such as 8A")?,
@@ -423,7 +417,7 @@ impl CompiledCondition {
         use SmartField::*;
         use SmartOperator::*;
         match &self.value {
-            ConditionValue::Words(words) => contains_words(track, words.iter().map(String::as_str)),
+            ConditionValue::Words(words) => contains_words(track, words),
             ConditionValue::Text(value) if self.field == MyTag => {
                 let contains = matches!(self.operator, Contains | DoesNotContain);
                 let found = track.my_tags.iter().any(|tag| {
@@ -458,9 +452,12 @@ impl CompiledCondition {
                     _ => false,
                 }
             }
-            ConditionValue::Number(start, end) => {
-                let actual = match self.field {
-                    Bpm => track.bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0),
+            ConditionValue::Number(start, end) | ConditionValue::LegacyNumber(start, end) => {
+                let legacy = matches!(self.value, ConditionValue::LegacyNumber(..));
+                let actual = match (self.field, legacy) {
+                    (Bpm, true) => track.bpm,
+                    (Bpm, false) => track.bpm.filter(|bpm| bpm.is_finite() && *bpm > 0.0),
+                    (Rating, true) => track.rating.map(f64::from),
                     _ => Some(f64::from(track.rating.unwrap_or(0))),
                 };
                 actual.is_some_and(|value| self.matches_ordered(value, *start, *end))
@@ -643,16 +640,7 @@ impl CatalogTrack {
 
 pub(crate) struct TrackMatcher {
     match_mode: SmartMatchMode,
-    conditions: Option<std::result::Result<Vec<CompiledCondition>, &'static str>>,
-    query: String,
-    min_bpm: Option<f64>,
-    max_bpm: Option<f64>,
-    key: Option<MusicalKey>,
-    genre: String,
-    min_rating: Option<i32>,
-    comment: String,
-    my_tag: String,
-    color: Option<TrackColor>,
+    conditions: std::result::Result<Vec<CompiledCondition>, &'static str>,
 }
 
 pub(crate) struct TrackFilterValues<'a> {
@@ -687,76 +675,16 @@ impl TrackMatcher {
     }
 
     pub(crate) fn matches(&self, track: &TrackFilterValues<'_>) -> bool {
-        if let Some(conditions) = &self.conditions {
-            return conditions
-                .as_ref()
-                .is_ok_and(|conditions| match self.match_mode {
-                    SmartMatchMode::All => {
-                        conditions.iter().all(|condition| condition.matches(track))
-                    }
-                    SmartMatchMode::Any => {
-                        conditions.iter().any(|condition| condition.matches(track))
-                    }
-                });
-        }
-        if self
-            .key
-            .is_some_and(|reference| track.key.is_none_or(|key| !reference.compatible_with(key)))
-        {
-            return false;
-        }
-        if (self.min_bpm.is_some() || self.max_bpm.is_some())
-            && !track.bpm.is_some_and(|bpm| {
-                self.min_bpm.is_none_or(|min| bpm >= min)
-                    && self.max_bpm.is_none_or(|max| bpm <= max)
+        self.conditions
+            .as_ref()
+            .is_ok_and(|conditions| match self.match_mode {
+                SmartMatchMode::All => conditions.iter().all(|condition| condition.matches(track)),
+                SmartMatchMode::Any => conditions.iter().any(|condition| condition.matches(track)),
             })
-        {
-            return false;
-        }
-        if self
-            .min_rating
-            .is_some_and(|min| track.rating.is_none_or(|rating| rating < min))
-        {
-            return false;
-        }
-        if self.color.is_some_and(|color| track.color != Some(color))
-            || (!self.my_tag.is_empty()
-                && !track
-                    .my_tags
-                    .iter()
-                    .any(|tag| tag.to_lowercase().contains(&self.my_tag)))
-        {
-            return false;
-        }
-        if self.query.is_empty() && self.genre.is_empty() && self.comment.is_empty() {
-            return true;
-        }
-        if (!self.genre.is_empty()
-            && !track
-                .genre
-                .unwrap_or_default()
-                .to_lowercase()
-                .contains(&self.genre))
-            || (!self.comment.is_empty()
-                && !track
-                    .comment
-                    .unwrap_or_default()
-                    .to_lowercase()
-                    .contains(&self.comment))
-        {
-            return false;
-        }
-        if self.query.is_empty() {
-            return true;
-        }
-        contains_words(track, self.query.split_whitespace())
     }
 }
 
-fn contains_words<'a>(
-    track: &TrackFilterValues<'_>,
-    mut words: impl Iterator<Item = &'a str>,
-) -> bool {
+fn contains_words(track: &TrackFilterValues<'_>, words: &[String]) -> bool {
     let fields = [
         Some(track.title),
         track.artist,
@@ -765,7 +693,9 @@ fn contains_words<'a>(
         track.comment,
     ]
     .map(|value| value.unwrap_or_default().to_lowercase());
-    words.all(|word| fields.iter().any(|text| text.contains(word)))
+    words
+        .iter()
+        .all(|word| fields.iter().any(|text| text.contains(word)))
 }
 
 #[cfg(test)]
@@ -781,6 +711,22 @@ mod tests {
     };
     use diesel::connection::SimpleConnection;
     use rbox::{DeviceLibrary, OneLibrary};
+
+    fn basic_track() -> TrackFilterValues<'static> {
+        TrackFilterValues {
+            title: "Track",
+            artist: None,
+            album: None,
+            genre: None,
+            comment: None,
+            rating: None,
+            bpm: None,
+            key: None,
+            date_added: None,
+            my_tags: &[],
+            color: None,
+        }
+    }
 
     fn set_bpm(catalog: &Path, track: &CatalogTrack, bpm: f64) -> Result<()> {
         let before = catalog_track_preparation(catalog, track.id)?.grid;
@@ -941,20 +887,34 @@ mod tests {
     }
 
     #[test]
+    fn flat_filters_match_all_and_keep_raw_numeric_metadata() {
+        let mut rules = SmartPlaylistRules {
+            query: "track".into(),
+            max_bpm: Some(120.0),
+            match_mode: SmartMatchMode::Any,
+            ..Default::default()
+        };
+        let mut track = basic_track();
+        assert!(SmartPlaylistRules::default().matcher().matches(&track));
+        let matcher = rules.matcher();
+        assert!(!matcher.matches(&track));
+        track.bpm = Some(0.0);
+        assert!(matcher.matches(&track));
+
+        rules.min_rating = Some(0);
+        assert!(rules.validate().is_err());
+        let matcher = rules.matcher();
+        assert!(!matcher.matches(&track));
+        track.rating = Some(0);
+        assert!(matcher.matches(&track));
+    }
+
+    #[test]
     fn relative_date_conditions_cover_calendar_boundaries_and_skip_unknown_dates() -> Result<()> {
         let today = parse_date("2024-03-31").ok_or("invalid fixture date")?;
         let track = |date_added| TrackFilterValues {
-            title: "Track",
-            artist: None,
-            album: None,
-            genre: None,
-            comment: None,
-            rating: None,
-            bpm: None,
-            key: None,
             date_added,
-            my_tags: &[],
-            color: None,
+            ..basic_track()
         };
         let in_last_month =
             SmartCondition::new(SmartField::DateAdded, SmartOperator::InLastMonths, "1")
