@@ -122,8 +122,7 @@ pub(in crate::desktop) enum PlaylistWrite {
 
 impl PreviewDeck {
     fn active_native_playlist(&self) -> Option<&crate::CatalogPlaylist> {
-        self.library
-            .active_playlist()
+        self.active_playlist()
             .filter(|playlist| playlist.is_native())
     }
 
@@ -170,7 +169,7 @@ impl PreviewDeck {
         rules: SmartPlaylistRules,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.library.playlist_id() {
+        if let Some(id) = self.playlist_id() {
             self.change_playlist(cx, move |catalog| {
                 save_smart_playlist_rules(&catalog, id, &rules)?;
                 Ok(Change::open(id))
@@ -263,7 +262,7 @@ impl PreviewDeck {
                             .px_1()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.library.organizer.name_edit = None;
-                                window.focus(&deck.table_focus);
+                                window.focus(&deck.main.focus);
                                 cx.notify();
                             })),
                     )
@@ -284,7 +283,7 @@ impl PreviewDeck {
             return;
         };
         let name = self.library.name.read(cx).text.clone();
-        let active = self.library.playlist_id();
+        let active = self.playlist_id();
         let queue_ids = matches!(edit, NameEdit::SetQueue).then(|| self.library.queue.track_ids());
         self.change_playlist(cx, move |catalog| {
             prepare_catalog(&catalog)?;
@@ -347,13 +346,13 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let selected = self.browser.selected_positions().count();
+        let selected = self.main.browser.selected_positions().count();
         let native = self.has_native_playlist();
         let can_copy = selected > 0
             && self.library.playlists.iter().any(|playlist| {
                 playlist.is_native()
                     && playlist.smart_rules.is_none()
-                    && Some(playlist.id) != self.library.playlist_id()
+                    && Some(playlist.id) != self.playlist_id()
             });
         let editing_tracks = selected > 0 && self.manual_playlist().is_some();
         div()
@@ -398,7 +397,7 @@ impl PreviewDeck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.choose_track_copy(cx))),
                 )
             })
-            .when(self.library.playlist_id().is_some(), |row| {
+            .when(self.playlist_id().is_some(), |row| {
                 row.child(
                     header_button("export-m3u-playlist", "Export M3U…")
                         .h_7()
@@ -446,13 +445,14 @@ impl PreviewDeck {
     }
 
     pub(super) fn can_copy_tracks(&self) -> bool {
-        self.browser
+        self.main
+            .browser
             .selected_positions()
-            .any(|index| matches!(self.browser.tracks[index].id, TrackId::Catalog(_)))
+            .any(|index| matches!(self.main.browser.tracks[index].id, TrackId::Catalog(_)))
             && self.library.playlists.iter().any(|playlist| {
                 playlist.is_native()
                     && playlist.smart_rules.is_none()
-                    && Some(playlist.id) != self.library.playlist_id()
+                    && Some(playlist.id) != self.playlist_id()
             })
     }
 
@@ -460,7 +460,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let source = self.library.playlist_id();
+        let source = self.playlist_id();
         let tracks: Vec<_> = self
             .selected_entries()
             .into_iter()
@@ -536,9 +536,10 @@ impl PreviewDeck {
     }
 
     fn selected_entries(&self) -> Vec<PlaylistEntrySelection> {
-        self.browser
+        self.main
+            .browser
             .selected_positions()
-            .filter_map(|position| match self.browser.tracks[position].id {
+            .filter_map(|position| match self.main.browser.tracks[position].id {
                 TrackId::Catalog(track_id) => Some(PlaylistEntrySelection { position, track_id }),
                 TrackId::Sample(_) => None,
             })
@@ -635,7 +636,7 @@ impl PreviewDeck {
     ) -> Stateful<Div> {
         if let Some(playlist) = self.manual_playlist() {
             self.external_audio_drop_target(rows, Some(playlist), cx)
-        } else if self.library.source == TrackSource::AllTracks {
+        } else if self.main.source == TrackSource::AllTracks {
             self.external_audio_drop_target(rows, None, cx)
         } else {
             rows
@@ -682,9 +683,8 @@ impl PreviewDeck {
         self.library.exported = None;
         self.library.usb_review = None;
         let catalog = self.library.path.clone();
-        let source = self.library.source;
+        let source = self.main.source;
         let smart = self
-            .library
             .active_playlist()
             .is_some_and(|entry| entry.smart_rules.is_some());
         self.library_work(
@@ -723,8 +723,8 @@ impl PreviewDeck {
                         message.push_str(&format!(" · {skipped} skipped"));
                     }
                     match rows {
-                        Ok(Some(rows)) if deck.library.source == source => {
-                            deck.browser.reload_rows(rows);
+                        Ok(Some(rows)) if deck.main.source == source => {
+                            deck.main.browser.reload_rows(rows);
                             deck.refresh_collection_categories();
                         }
                         Ok(_) => {}
@@ -817,10 +817,8 @@ impl PreviewDeck {
                                     cx,
                                 );
                                 if !change.select.is_empty() {
-                                    deck.browser.select_positions(&change.select);
-                                    if let Some(visible) = deck.browser.selected_visible() {
-                                        deck.scroll.scroll_to_item(visible, ScrollStrategy::Center);
-                                    }
+                                    deck.main.browser.select_positions(&change.select);
+                                    deck.main.reveal(ScrollStrategy::Center);
                                 }
                             }
                             Ok(())

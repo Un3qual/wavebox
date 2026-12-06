@@ -84,7 +84,7 @@ impl PreviewDeck {
                         let next = change(shift);
                         deck.performance
                             .set_key_shift(side, (next != 0).then_some(next));
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                         cx.notify();
                     }))
                 })
@@ -145,7 +145,7 @@ impl PreviewDeck {
                     .when(can_sync, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.performance.sync_key(side);
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             cx.notify();
                         }))
                     }),

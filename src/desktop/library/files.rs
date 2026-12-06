@@ -70,8 +70,8 @@ impl PreviewDeck {
             .on_click(cx.listener(|deck, _, window, cx| {
                 deck.library.files.open = !deck.library.files.open;
                 if deck.library.files.open {
-                    deck.library.split.close();
-                    deck.table_focus.focus(window);
+                    deck.close_split();
+                    deck.main.focus.focus(window);
                     if deck.library.files.directory.is_none() {
                         deck.choose_local_directory(cx);
                     }
@@ -191,7 +191,7 @@ impl PreviewDeck {
                             .text_xs()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.library.files.open = false;
-                                deck.table_focus.focus(window);
+                                deck.main.focus.focus(window);
                                 cx.notify();
                             })),
                     ),

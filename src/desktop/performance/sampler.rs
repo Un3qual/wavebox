@@ -1017,9 +1017,10 @@ impl PreviewDeck {
     }
 
     fn sampler_selected_ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.browser
+        self.main
+            .browser
             .selected_positions()
-            .filter_map(|position| Self::local_track_id(self.browser.tracks.get(position)?))
+            .filter_map(|position| Self::local_track_id(self.main.browser.tracks.get(position)?))
     }
 
     fn bulk_sampler_pads(&mut self, import: bool, cx: &mut Context<Self>) {

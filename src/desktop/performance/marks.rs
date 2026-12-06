@@ -474,7 +474,7 @@ impl PreviewDeck {
                                             .as_ref()
                                             .is_some_and(|loaded| loaded.track.id == track_id)
                                         {
-                                            deck.table_focus.focus(window);
+                                            deck.main.focus.focus(window);
                                             deck.trigger_performance_pad(side, slot, cx);
                                         }
                                     }))
@@ -542,7 +542,7 @@ impl PreviewDeck {
                                                     {
                                                         channel.keyboard_cue = Some(slot);
                                                         deck.performance.select_deck(side);
-                                                        deck.table_focus.focus(window);
+                                                        deck.main.focus.focus(window);
                                                         cx.notify();
                                                     }
                                                 },
@@ -573,7 +573,7 @@ impl PreviewDeck {
                         "Previous saved loop",
                         can_launch && index > 0,
                         cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.step_saved_loop(side, -1, cx);
                         }),
                     ))
@@ -592,7 +592,7 @@ impl PreviewDeck {
                         "Next saved loop",
                         can_launch && index + 1 < count,
                         cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.step_saved_loop(side, 1, cx);
                         }),
                     ))
@@ -602,7 +602,7 @@ impl PreviewDeck {
                         "Engage saved loop",
                         can_engage,
                         cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.engage_saved_loop(side, cx);
                         }),
                     ))
@@ -640,7 +640,7 @@ impl PreviewDeck {
                                 label,
                                 can_launch && channel.memory_cue_target(step).is_some(),
                                 cx.listener(move |deck, _, window, cx| {
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     deck.recall_memory_cue(side, step, cx);
                                 }),
                             )

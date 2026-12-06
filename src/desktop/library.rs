@@ -25,8 +25,8 @@ use std::{
 };
 
 use gpui::{
-    AsyncApp, Context, Div, Entity, FocusHandle, SharedString, Stateful, WeakEntity, Window, div,
-    prelude::*, px, rgb,
+    AsyncApp, Context, Div, Entity, FocusHandle, ScrollStrategy, SharedString, Stateful, Task,
+    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -36,7 +36,7 @@ use crate::{
 };
 
 use super::{
-    ACCENT, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId,
+    ACCENT, Browser, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, TextField, ToolbarMenu, TrackId,
     TrackPane, TrackRow, dialog,
 };
 pub(super) use local::{Change, PlaylistWrite};
@@ -72,15 +72,62 @@ impl TrackSource {
     }
 }
 
+pub(super) struct BrowserPane {
+    source: TrackSource,
+    folders: folder_columns::FolderColumns,
+    pub(super) browser: Browser,
+    pub(super) search: Entity<TextField>,
+    pub(super) focus: FocusHandle,
+    pub(super) scroll: UniformListScrollHandle,
+    load: Option<Task<()>>,
+    error: Option<String>,
+}
+
+impl BrowserPane {
+    pub(super) fn new(pane: TrackPane, cx: &mut Context<PreviewDeck>) -> Self {
+        let (id, placeholder) = match pane {
+            TrackPane::Main => ("track-search", "Search tracks"),
+            TrackPane::Split => ("split-search", "Search right pane"),
+        };
+        let search = cx.new(|cx| TextField::new(id, "TrackSearch", placeholder, cx));
+        cx.observe(&search, move |deck, input, cx| {
+            let pane = deck.pane_mut(pane);
+            if pane.browser.filter(&input.read(cx).text) {
+                pane.reveal(ScrollStrategy::Top);
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            source: TrackSource::AllTracks,
+            folders: folder_columns::FolderColumns::default(),
+            browser: Browser::default(),
+            search,
+            focus: cx.focus_handle(),
+            scroll: UniformListScrollHandle::new(),
+            load: None,
+            error: None,
+        }
+    }
+
+    fn playlist_id(&self) -> Option<i64> {
+        self.source.playlist_id()
+    }
+
+    pub(super) fn reveal(&self, strategy: ScrollStrategy) {
+        if let Some(row) = self.browser.selected_visible() {
+            self.scroll.scroll_to_item(row, strategy);
+        }
+    }
+}
+
 pub(super) struct Library {
     pub path: PathBuf,
     pub playlists: Vec<CatalogPlaylist>,
     pub message: Option<String>,
     pub busy: bool,
     pub(super) rekordbox_report: Option<crate::RekordboxMigrationReport>,
-    source: TrackSource,
     files: files::FileBrowser,
-    folder_columns: folder_columns::FolderColumns,
     tags: tags::Tags,
     pub(super) related: Option<related::RelatedTracks>,
     restore_related_selection: Option<(TrackSource, TrackId)>,
@@ -108,7 +155,7 @@ pub(super) struct Library {
     pub device_review: Option<device::DeviceView>,
     pub(in crate::desktop) duplicates: Option<duplicates::DuplicateReview>,
     pub analysis: analysis::BatchAnalysis,
-    pub(super) split: split::SplitBrowser,
+    pub(super) split_open: bool,
     pub(super) strips: strips::PreviewStrips,
     pub(super) track_menu: Option<track_actions::TrackMenu>,
     collapsed_folders: HashMap<String, HashSet<Vec<String>>>,
@@ -234,9 +281,7 @@ impl Library {
             message: None,
             busy: false,
             rekordbox_report: None,
-            source: TrackSource::AllTracks,
             files: files::FileBrowser::default(),
-            folder_columns: folder_columns::FolderColumns::default(),
             tags: tags::Tags::new(cx),
             related: None,
             restore_related_selection: None,
@@ -263,50 +308,80 @@ impl Library {
             device_review: None,
             duplicates: None,
             analysis: analysis::BatchAnalysis::default(),
-            split: split::SplitBrowser::new(cx),
+            split_open: false,
             strips: strips::PreviewStrips::default(),
             navigation: navigation::Navigation::default(),
             track_menu: None,
             collapsed_folders: HashMap::new(),
         }
     }
+}
+
+impl PreviewDeck {
+    pub(super) fn pane(&self, pane: TrackPane) -> &BrowserPane {
+        match pane {
+            TrackPane::Main => &self.main,
+            TrackPane::Split => &self.split,
+        }
+    }
+
+    pub(super) fn pane_mut(&mut self, pane: TrackPane) -> &mut BrowserPane {
+        match pane {
+            TrackPane::Main => &mut self.main,
+            TrackPane::Split => &mut self.split,
+        }
+    }
+
+    fn close_split(&mut self) {
+        self.library.split_open = false;
+        self.split.folders.open = false;
+        self.split.load = None;
+    }
+
+    pub(super) fn visible_panes(&self) -> impl Iterator<Item = &BrowserPane> {
+        std::iter::once(&self.main).chain(self.library.split_open.then_some(&self.split))
+    }
 
     pub(super) fn playlist_id(&self) -> Option<i64> {
-        self.source.playlist_id()
+        self.main.playlist_id()
     }
 
     pub(super) fn active_playlist(&self) -> Option<&CatalogPlaylist> {
         let id = self.playlist_id()?;
-        self.playlists.iter().find(|playlist| playlist.id == id)
+        self.library
+            .playlists
+            .iter()
+            .find(|playlist| playlist.id == id)
     }
 
-    fn open(&mut self, source: TrackSource) {
-        self.source = source;
-        self.track_menu = None;
+    fn open_library_source(&mut self, source: TrackSource) {
+        self.main.source = source;
+        self.library.track_menu = None;
         if source != TrackSource::Related {
-            self.related = None;
+            self.library.related = None;
         }
-        self.import = None;
-        self.m3u_issues.clear();
-        self.organizer.cancel_edit();
-        self.missing = None;
-        self.device_review = None;
-        self.duplicates = None;
-        self.usb_options = false;
-        self.usb_review = None;
-        self.exported = None;
-        self.message = None;
+        self.library.import = None;
+        self.library.m3u_issues.clear();
+        self.library.organizer.cancel_edit();
+        self.library.missing = None;
+        self.library.device_review = None;
+        self.library.duplicates = None;
+        self.library.usb_options = false;
+        self.library.usb_review = None;
+        self.library.exported = None;
+        self.library.message = None;
     }
 
     pub(super) fn take_related_selection(&mut self) -> Option<TrackId> {
-        let (source, id) = self.restore_related_selection.take()?;
-        (self.source == source).then_some(id)
+        let (source, id) = self.library.restore_related_selection.take()?;
+        (self.main.source == source).then_some(id)
     }
 
     pub(super) fn related_tracks(&self) -> Option<&related::RelatedTracks> {
-        self.related
+        self.library
+            .related
             .as_ref()
-            .filter(|_| self.source == TrackSource::Related)
+            .filter(|_| self.main.source == TrackSource::Related)
     }
 }
 
@@ -481,70 +556,129 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn refresh_sampler_import(&mut self, cx: &mut Context<Self>) {
-        if self.library.source == TrackSource::AllTracks {
+        if self.main.source == TrackSource::AllTracks {
             self.open_all_tracks(cx);
         }
         self.refresh_split_browser(cx);
     }
 
     pub(super) fn open_all_tracks(&mut self, cx: &mut Context<Self>) {
-        self.open_track_source(TrackSource::AllTracks, cx);
+        self.read_pane_source(TrackPane::Main, TrackSource::AllTracks, false, cx);
     }
 
     pub(super) fn open_playlist(&mut self, id: i64, cx: &mut Context<Self>) {
-        self.open_track_source(TrackSource::Playlist(id), cx);
+        self.read_pane_source(TrackPane::Main, TrackSource::Playlist(id), false, cx);
     }
 
-    fn open_track_source(&mut self, source: TrackSource, cx: &mut Context<Self>) {
-        if self.library.busy {
+    fn read_pane_source(
+        &mut self,
+        pane: TrackPane,
+        mut source: TrackSource,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let main = pane == TrackPane::Main;
+        if main && self.library.busy {
             return;
         }
-        let progress = if let Some(id) = source.playlist_id() {
-            let Some(playlist) = self
+        let progress = if let TrackSource::Playlist(id) = source {
+            match self
                 .library
                 .playlists
                 .iter()
                 .find(|playlist| playlist.id == id)
-            else {
-                return;
-            };
-            playlist
-                .smart_rules
-                .as_ref()
-                .map(|_| "Reading smart playlist…")
+            {
+                Some(playlist) => playlist
+                    .smart_rules
+                    .as_ref()
+                    .map(|_| "Reading smart playlist…"),
+                None if refresh => {
+                    source = TrackSource::AllTracks;
+                    Some("Reading library…")
+                }
+                None => return,
+            }
         } else {
             Some("Reading library…")
         };
-        let show = move |deck: &mut Self,
-                         result: crate::catalog::Result<BrowseRows>,
-                         cx: &mut Context<Self>| {
-            match result {
-                Ok(rows) => deck.show_track_source(source, rows, cx),
-                Err(error) => {
-                    let target = if source.playlist_id().is_some() {
-                        "playlist"
-                    } else {
-                        "tracks"
-                    };
-                    deck.library.message = Some(format!("Could not read {target}: {error}"));
-                    cx.notify();
+        let catalog = self.library.path.clone();
+        if main {
+            if progress.is_none() {
+                self.finish_pane_read(pane, source, refresh, source.read_rows(&catalog), cx);
+                return;
+            }
+            self.library.busy = true;
+            self.library.message = progress.map(str::to_owned);
+        } else {
+            let split = &mut self.split;
+            split.folders.open = false;
+            if split.source != source {
+                // The old rows belong to the previous source.
+                split.browser.replace(Vec::new());
+            }
+            split.source = source;
+            split.error = None;
+        }
+        self.pane_mut(pane).load = Some(cx.spawn(async move |view, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { source.read_rows(&catalog) })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.pane_mut(pane).load = None;
+                if main {
+                    deck.library.busy = false;
+                }
+                deck.finish_pane_read(pane, source, refresh, result, cx);
+            });
+        }));
+        cx.notify();
+    }
+
+    fn finish_pane_read(
+        &mut self,
+        pane: TrackPane,
+        source: TrackSource,
+        refresh: bool,
+        rows: crate::catalog::Result<BrowseRows>,
+        cx: &mut Context<Self>,
+    ) {
+        let main = pane == TrackPane::Main;
+        match rows {
+            Ok(rows) if main => self.show_track_source(source, rows, cx),
+            Ok(rows) => {
+                let pane = self.pane_mut(pane);
+                if refresh {
+                    pane.browser.reload_rows(rows);
+                    pane.reveal(ScrollStrategy::Center);
+                } else {
+                    pane.browser.open_rows(rows);
+                    pane.browser.filter(&pane.search.read(cx).text);
+                    pane.reveal(ScrollStrategy::Top);
                 }
             }
-        };
-        let catalog = &self.library.path;
-        if let Some(progress) = progress {
-            let catalog = catalog.clone();
-            self.library_work(progress, move || source.read_rows(&catalog), show, cx);
-        } else {
-            show(self, source.read_rows(catalog), cx);
+            Err(error) => {
+                let status = if main {
+                    &mut self.library.message
+                } else {
+                    &mut self.split.error
+                };
+                let target = if main && source.playlist_id().is_some() {
+                    "playlist"
+                } else {
+                    "tracks"
+                };
+                *status = Some(format!("Could not read {target}: {error}"));
+            }
         }
+        cx.notify();
     }
 
     fn show_track_source(&mut self, source: TrackSource, rows: BrowseRows, cx: &mut Context<Self>) {
         let label = if let Some(id) = source.playlist_id() {
             self.select_playlist(Some(id), None, false)
         } else {
-            self.library.open(source);
+            self.open_library_source(source);
             "All Tracks".into()
         };
         self.replace_tracks(label, rows, cx);
@@ -556,15 +690,15 @@ impl PreviewDeck {
         folder: Option<Vec<String>>,
         editing: bool,
     ) -> String {
-        let library = &mut self.library;
         if let Some(id) = id {
             let source = TrackSource::Playlist(id);
             if editing {
-                library.source = source;
+                self.main.source = source;
             } else {
-                library.open(source);
+                self.open_library_source(source);
             }
         }
+        let library = &mut self.library;
         let playlist = library.playlists.iter().find(|entry| Some(entry.id) == id);
         if let Some(folder) = folder.or_else(|| {
             let playlist = playlist.filter(|playlist| playlist.is_native())?;
@@ -578,7 +712,7 @@ impl PreviewDeck {
             library.organizer.selected_folder = folder;
         }
         playlist.map_or_else(String::new, |playlist| {
-            library.folder_columns.reveal(playlist);
+            self.main.folders.reveal(playlist);
             playlist_label(&playlist.path)
         })
     }
@@ -642,22 +776,17 @@ impl PreviewDeck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match pane {
-            TrackPane::Main => {
-                if source == TrackSource::AllTracks {
-                    self.clear_collection_focus();
-                }
-                self.open_track_source(source, cx);
-            }
-            TrackPane::Split => self.read_split_source(source, false, cx),
+        if pane == TrackPane::Main && source == TrackSource::AllTracks {
+            self.clear_collection_focus();
         }
-        self.track_pane(pane).1.focus(window);
+        self.read_pane_source(pane, source, false, cx);
+        self.pane(pane).focus.focus(window);
     }
 
     fn all_tracks_row(&self, pane: TrackPane, cx: &mut Context<Self>) -> Stateful<Div> {
         let (id, source) = match pane {
-            TrackPane::Main => ("all-tracks", self.library.source),
-            TrackPane::Split => ("split-source-option", self.library.split.source),
+            TrackPane::Main => ("all-tracks", self.main.source),
+            TrackPane::Split => ("split-source-option", self.split.source),
         };
         let row = library_row((id, 0), "All Tracks".into())
             .flex_none()
@@ -680,8 +809,8 @@ impl PreviewDeck {
     ) -> Stateful<Div> {
         let id = playlist.id;
         let active = match pane {
-            TrackPane::Main => self.library.playlist_id(),
-            TrackPane::Split => self.library.split.playlist_id(),
+            TrackPane::Main => self.playlist_id(),
+            TrackPane::Split => self.split.playlist_id(),
         };
         let row = library_row_frame((kind, id as usize))
             .child(title)

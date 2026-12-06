@@ -85,8 +85,7 @@ impl DeviceWorkspace {
 
 impl PreviewDeck {
     pub(super) fn default_usb_selection(&self) -> HashSet<i64> {
-        self.library
-            .playlist_id()
+        self.playlist_id()
             .into_iter()
             .filter(|id| {
                 self.library

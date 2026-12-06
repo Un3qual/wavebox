@@ -26,10 +26,10 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn inspected_track(&self) -> Option<&TrackRow> {
-        let browser = if self.metadata.inspector.split && self.library.split.open() {
+        let browser = if self.metadata.inspector.split && self.library.split_open {
             self.split_browser_tracks()
         } else {
-            &self.browser
+            &self.main.browser
         };
         browser.selected.and_then(|index| browser.tracks.get(index))
     }

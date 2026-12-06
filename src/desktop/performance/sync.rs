@@ -221,7 +221,7 @@ impl PreviewDeck {
                     .when(!can_lead, |button| button.opacity(0.45).cursor_default())
                     .when(can_lead, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.performance.select_master(side);
                             cx.notify();
                         }))
@@ -237,7 +237,7 @@ impl PreviewDeck {
                     .when(!can_follow, |button| button.opacity(0.45).cursor_default())
                     .when(can_follow, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.performance.toggle_sync(side);
                             cx.notify();
                         }))

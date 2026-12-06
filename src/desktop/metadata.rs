@@ -198,8 +198,8 @@ impl TrackRow {
 
 impl PreviewDeck {
     fn selected_metadata_tracks(&self) -> impl Iterator<Item = (i64, &TrackRow)> {
-        self.browser.selected_positions().filter_map(|index| {
-            let track = self.browser.tracks.get(index)?;
+        self.main.browser.selected_positions().filter_map(|index| {
+            let track = self.main.browser.tracks.get(index)?;
             let TrackId::Catalog(id) = track.id else {
                 return None;
             };
@@ -263,7 +263,7 @@ impl PreviewDeck {
             field.update(cx, |input, cx| input.set_text(current, cx));
             field.read(cx).focus.focus(window);
         } else {
-            self.table_focus.focus(window);
+            self.main.focus.focus(window);
         }
         cx.notify();
     }
@@ -281,7 +281,7 @@ impl PreviewDeck {
                 return;
             }
         };
-        self.table_focus.focus(window);
+        self.main.focus.focus(window);
         self.metadata.saving = true;
         self.metadata.error = None;
         let catalog = self.library.path.clone();
@@ -356,7 +356,7 @@ impl PreviewDeck {
                             .h_7()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.metadata.close();
-                                deck.table_focus.focus(window);
+                                deck.main.focus.focus(window);
                                 cx.notify();
                             })),
                     )

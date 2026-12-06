@@ -254,14 +254,13 @@ impl TableColumns {
 impl PreviewDeck {
     fn save_columns(&mut self) {
         if self
+            .main
             .browser
             .sort_column()
             .is_some_and(|column| !self.columns.visible(column))
         {
-            self.browser.sort(None);
-            if let Some(row) = self.browser.selected_visible() {
-                self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-            }
+            self.main.browser.sort(None);
+            self.main.reveal(ScrollStrategy::Center);
         }
         self.columns.error = self
             .columns

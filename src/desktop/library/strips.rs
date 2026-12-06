@@ -119,10 +119,10 @@ impl PreviewDeck {
             return;
         }
         for visible in visible.clone().take(CACHE_SIZE) {
-            let Some(&index) = self.browser.matches.get(visible) else {
+            let Some(&index) = self.main.browser.matches.get(visible) else {
                 break;
             };
-            self.request_track_artwork(self.browser.tracks[index].id, cx);
+            self.request_track_artwork(self.main.browser.tracks[index].id, cx);
         }
         if self.library.strips.loading.is_some() {
             return;
@@ -130,7 +130,7 @@ impl PreviewDeck {
         let Some((id, source)) = visible
             .take(CACHE_SIZE)
             .filter_map(|visible| {
-                let track = &self.browser.tracks[*self.browser.matches.get(visible)?];
+                let track = &self.main.browser.tracks[*self.main.browser.matches.get(visible)?];
                 let Media::Local(path) = &track.media else {
                     return None;
                 };
@@ -166,8 +166,8 @@ impl PreviewDeck {
         index: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let generation = self.browser.generation;
-        let track = &self.browser.tracks[index];
+        let generation = self.main.browser.generation;
+        let track = &self.main.browser.tracks[index];
         let strip = self
             .library
             .strips
@@ -294,14 +294,14 @@ impl PreviewDeck {
         pane: TrackPane,
         cx: &mut Context<Self>,
     ) {
-        let browser = self.track_pane(pane).0;
+        let browser = &self.pane(pane).browser;
         let Some(index) = browser.selected else {
             return;
         };
         match pane {
             TrackPane::Main => {
                 self.library.strips.open = true;
-                self.audition_inline(index, self.browser.generation, None, cx);
+                self.audition_inline(index, self.main.browser.generation, None, cx);
             }
             TrackPane::Split => {
                 if let Some(track) = browser.tracks.get(index).cloned() {
@@ -320,12 +320,12 @@ impl PreviewDeck {
     ) {
         if !self.inline_preview_visible()
             || self.editor.saving
-            || self.browser.generation != generation
-            || self.browser.visible_position(index).is_none()
+            || self.main.browser.generation != generation
+            || self.main.browser.visible_position(index).is_none()
         {
             return;
         }
-        self.audition_track(self.browser.tracks[index].clone(), fraction, cx);
+        self.audition_track(self.main.browser.tracks[index].clone(), fraction, cx);
     }
 
     fn audition_track(&mut self, track: TrackRow, fraction: Option<f32>, cx: &mut Context<Self>) {

@@ -715,7 +715,7 @@ impl PreviewDeck {
             }
             self.performance.cancel_interaction();
             self.performance.active = enabled;
-            self.table_focus.focus(window);
+            self.main.focus.focus(window);
             cx.notify();
         }
     }
@@ -1795,7 +1795,7 @@ impl PreviewDeck {
                     .tooltip(move |_, cx| cx.new(|_| ControlHint(side.deck())).into())
                     .on_click(cx.listener(move |deck, _, window, cx| {
                         deck.performance.select_deck(side);
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                         cx.notify();
                     })),
             )
@@ -1861,7 +1861,7 @@ impl PreviewDeck {
                 .when(
                     !self.performance.workspace.layout.four()
                         && state.load.is_none()
-                        && self.browser.selected.is_some(),
+                        && self.main.browser.selected.is_some(),
                     |panel| {
                         panel.child(
                             div().flex().child(
@@ -1875,7 +1875,7 @@ impl PreviewDeck {
                                 .bg(rgb(SELECTED))
                                 .on_click(cx.listener(
                                     move |deck, _, window, cx| {
-                                        deck.table_focus.focus(window);
+                                        deck.main.focus.focus(window);
                                         deck.load_performance(side, cx);
                                     },
                                 )),
@@ -2054,7 +2054,7 @@ impl PreviewDeck {
                             })
                             .when(!reverse, |button| {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     deck.performance.target = side;
                                     let transport = &mut deck.performance.channels[side as usize]
                                         .deck
@@ -2128,7 +2128,7 @@ impl PreviewDeck {
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.performance.target = side;
                             let transport =
                                 &mut deck.performance.channels[side as usize].deck.transport;
@@ -2155,7 +2155,7 @@ impl PreviewDeck {
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.performance.toggle_reverse(side);
                             cx.notify();
                         }))

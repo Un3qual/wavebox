@@ -124,14 +124,14 @@ impl PreviewDeck {
         index: usize,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let browser = self.track_pane(pane).0;
+        let browser = &self.pane(pane).browser;
         let track = &browser.tracks[index];
         let generation = browser.generation;
         let track_id = track.id;
         let row = row.when(matches!(track_id, TrackId::Catalog(_)), |row| {
             let source = match pane {
-                TrackPane::Main => self.library.playlist_id(),
-                TrackPane::Split => self.library.split.playlist_id(),
+                TrackPane::Main => self.playlist_id(),
+                TrackPane::Split => self.split.playlist_id(),
             };
             row.on_drag(
                 TrackDrag::for_row(pane, browser, source, index),
@@ -193,7 +193,7 @@ impl PreviewDeck {
         before: Option<PlaylistEntrySelection>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let generation = self.browser.generation;
+        let generation = self.main.browser.generation;
         row.when_some(
             self.manual_playlist()
                 .filter(|_| !self.library.busy && !self.performance.active),
@@ -217,7 +217,10 @@ impl PreviewDeck {
                 .on_drop(
                     cx.listener(move |deck, drag: &TrackDrag, _, cx| match drag.pane {
                         TrackPane::Main => {
-                            let entries = deck.browser.command_entries(drag.index, drag.generation);
+                            let entries = deck
+                                .main
+                                .browser
+                                .command_entries(drag.index, drag.generation);
                             if !entries.is_empty() {
                                 deck.reorder_tracks(target, entries, before, cx);
                             }
@@ -232,7 +235,7 @@ impl PreviewDeck {
     fn can_drop_in_playlist_editor(&self, drag: &TrackDrag, target: i64, generation: u64) -> bool {
         if self.performance.active
             || self.library.busy
-            || self.browser.generation != generation
+            || self.main.browser.generation != generation
             || self.manual_playlist() != Some(target)
             || !self
                 .track_from_drag(drag)
@@ -243,8 +246,8 @@ impl PreviewDeck {
         match drag.pane {
             TrackPane::Main => {
                 drag.source == Some(target)
-                    && self.browser.sort_column().is_none()
-                    && self.browser.matches.len() == self.browser.tracks.len()
+                    && self.main.browser.sort_column().is_none()
+                    && self.main.browser.matches.len() == self.main.browser.tracks.len()
             }
             TrackPane::Split => drag.source != Some(target),
         }
@@ -253,11 +256,10 @@ impl PreviewDeck {
     /// A deck takes the row under the pointer, even when that row is part of a selection.
     fn track_from_drag(&self, drag: &TrackDrag) -> Option<&crate::desktop::TrackRow> {
         let (browser, playlist) = match drag.pane {
-            TrackPane::Main => (&self.browser, self.library.playlist_id()),
-            TrackPane::Split if self.library.split.open() => (
-                &self.library.split.browser,
-                self.library.split.playlist_id(),
-            ),
+            TrackPane::Main => (&self.main.browser, self.playlist_id()),
+            TrackPane::Split if self.library.split_open => {
+                (&self.split.browser, self.split.playlist_id())
+            }
             TrackPane::Split => return None,
         };
         if !drag.is_current_source(browser, playlist) {
@@ -279,7 +281,7 @@ impl PreviewDeck {
         .on_drop(cx.listener(move |view, drag: &TrackDrag, window, cx| {
             if let Some(track) = view.track_from_drag(drag).cloned() {
                 view.load_dropped_performance_track(side, track, cx);
-                view.table_focus.focus(window);
+                view.main.focus.focus(window);
             }
         }))
     }
@@ -316,14 +318,14 @@ impl PreviewDeck {
         if self.library.busy || self.performance.active || drag.source == Some(target) {
             return;
         }
-        let split = &self.library.split;
-        if drag.pane == TrackPane::Split && !split.open() {
+        let split = &self.split;
+        if drag.pane == TrackPane::Split && !self.library.split_open {
             return;
         }
         let tracks = drag.resolve(
-            &self.browser,
+            &self.main.browser,
             &split.browser,
-            self.library.playlist_id(),
+            self.playlist_id(),
             split.playlist_id(),
         );
         if tracks.is_empty() {
@@ -335,7 +337,7 @@ impl PreviewDeck {
             return;
         };
         let title = playlist_label(&playlist.path);
-        let visible = self.library.playlist_id() == Some(target);
+        let visible = self.playlist_id() == Some(target);
         self.change_playlist(cx, move |catalog| {
             append_catalog_tracks(&catalog, target, &tracks)?;
             let unit = if tracks.len() == 1 { "track" } else { "tracks" };
@@ -358,7 +360,7 @@ impl PreviewDeck {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.browser.select_for_command(index, generation) {
+        if !self.main.browser.select_for_command(index, generation) {
             return;
         }
         self.library.track_menu = Some(TrackMenu {
@@ -366,7 +368,7 @@ impl PreviewDeck {
             generation,
             position,
         });
-        self.table_focus.focus(window);
+        self.main.focus.focus(window);
         cx.notify();
     }
 
@@ -379,15 +381,15 @@ impl PreviewDeck {
             generation,
             position,
         } = self.library.track_menu?;
-        if self.browser.generation != generation || self.browser.selected != Some(index) {
+        if self.main.browser.generation != generation || self.main.browser.selected != Some(index) {
             return None;
         }
-        let track = self.browser.tracks.get(index)?;
+        let track = self.main.browser.tracks.get(index)?;
         let available = !matches!(track.media, Media::Unavailable { .. });
         let can_edit = !self.performance.active && !self.library.busy;
         let can_copy = can_edit && self.can_copy_tracks();
         let can_remove = can_edit && self.manual_playlist().is_some();
-        let entries = self.browser.selected_positions().count();
+        let entries = self.main.browser.selected_positions().count();
         let load_label = if self.performance.active {
             format!("Load to {}", self.performance.target.label())
         } else {
@@ -463,8 +465,8 @@ impl PreviewDeck {
                 let Some(menu) = deck.library.track_menu.take() else {
                     return;
                 };
-                if deck.browser.generation == menu.generation
-                    && deck.browser.selected == Some(menu.index)
+                if deck.main.browser.generation == menu.generation
+                    && deck.main.browser.selected == Some(menu.index)
                 {
                     action(deck, cx);
                 }

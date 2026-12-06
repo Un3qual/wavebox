@@ -81,23 +81,25 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn refresh_collection_categories(&mut self) {
-        if self.library.source == TrackSource::AllTracks {
+        if self.main.source == TrackSource::AllTracks {
             let nav = &mut self.library.navigation;
-            nav.options = nav
-                .category
-                .map_or_else(Vec::new, |category| category.options(&self.browser.tracks));
+            nav.options = nav.category.map_or_else(Vec::new, |category| {
+                category.options(&self.main.browser.tracks)
+            });
             let selected = nav
                 .selected
                 .clone()
                 .filter(|value| nav.options.iter().any(|(key, _)| key == value));
             nav.selected = selected.clone();
-            self.browser.browse_category(nav.category.zip(selected));
+            self.main
+                .browser
+                .browse_category(nav.category.zip(selected));
         }
     }
 
     fn select_collection_category(&mut self, category: Category, cx: &mut Context<Self>) {
         let nav = &mut self.library.navigation;
-        let current = self.library.source == TrackSource::AllTracks;
+        let current = self.main.source == TrackSource::AllTracks;
         nav.category = (!current || nav.category != Some(category)).then_some(category);
         nav.selected = None;
         if current {
@@ -110,7 +112,7 @@ impl PreviewDeck {
 
     pub(super) fn clear_collection_focus(&mut self) {
         self.library.navigation.selected = None;
-        self.browser.browse_category(None);
+        self.main.browser.browse_category(None);
     }
 
     pub(super) fn category_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -132,7 +134,7 @@ impl PreviewDeck {
                     .min_w_0()
                     .px_0()
                     .when(
-                        self.library.source == TrackSource::AllTracks
+                        self.main.source == TrackSource::AllTracks
                             && nav.category == Some(category),
                         |button| button.bg(rgb(SELECTED)),
                     )
@@ -142,7 +144,7 @@ impl PreviewDeck {
             })))
             .when_some(
                 nav.category
-                    .filter(|_| self.library.source == TrackSource::AllTracks),
+                    .filter(|_| self.main.source == TrackSource::AllTracks),
                 |panel, category| {
                     panel
                         .child(
@@ -151,8 +153,8 @@ impl PreviewDeck {
                                 .when(nav.selected.is_none(), |row| row.text_color(rgb(ACCENT)))
                                 .on_click(cx.listener(|deck, _, window, cx| {
                                     deck.library.navigation.selected = None;
-                                    deck.browser.browse_category(None);
-                                    deck.table_focus.focus(window);
+                                    deck.main.browser.browse_category(None);
+                                    deck.main.focus.focus(window);
                                     cx.notify();
                                 })),
                         )
@@ -183,14 +185,14 @@ impl PreviewDeck {
                                                             move |deck, _, window, cx| {
                                                                 deck.library.navigation.selected =
                                                                     Some(key.clone());
-                                                                deck.browser.browse_category(Some(
-                                                                    (category, key.clone()),
-                                                                ));
-                                                                deck.scroll.scroll_to_item(
+                                                                deck.main.browser.browse_category(
+                                                                    Some((category, key.clone())),
+                                                                );
+                                                                deck.main.scroll.scroll_to_item(
                                                                     0,
                                                                     gpui::ScrollStrategy::Top,
                                                                 );
-                                                                deck.table_focus.focus(window);
+                                                                deck.main.focus.focus(window);
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -324,7 +326,7 @@ impl PreviewDeck {
                 match &target {
                     Pin::Playlist(id) => {
                         deck.open_playlist(*id, cx);
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                     }
                     Pin::Folder { .. } => deck.library.navigation.folder = Some(target.clone()),
                 }

@@ -299,11 +299,11 @@ impl PreviewDeck {
     ) {
         match self.performance.channels[side as usize].pad_mode {
             PadMode::Slicer => {
-                self.table_focus.focus(window);
+                self.main.focus.focus(window);
                 self.start_slicer(side, SlicerHold::Key(slot), cx);
             }
             PadMode::PadFx => {
-                self.table_focus.focus(window);
+                self.main.focus.focus(window);
                 self.trigger_fx_pad(side, SlicerHold::Key(slot), cx);
             }
             _ => self.trigger_performance_pad(side, slot, cx),
@@ -436,7 +436,7 @@ impl PreviewDeck {
                         .text_xs()
                         .when(mode == choice, |button| button.bg(rgb(SELECTED)))
                         .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.set_performance_pad_mode(side, choice, cx);
                         }))
                 }),
@@ -457,7 +457,7 @@ impl PreviewDeck {
                         .on_click(cx.listener(move |deck, _, window, cx| {
                             deck.performance.select_deck(side);
                             deck.performance.pad_edit = edit.is_none().then_some((side, None));
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             cx.notify();
                         })),
                 )
@@ -520,7 +520,7 @@ impl PreviewDeck {
                                     .as_ref()
                                     .is_some_and(|loaded| loaded.track.id == track)
                                 {
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     deck.start_slicer(side, SlicerHold::Pointer(slot), cx);
                                 }
                             }),
@@ -593,7 +593,7 @@ impl PreviewDeck {
                                         .as_ref()
                                         .is_some_and(|loaded| loaded.track.id == track_id)
                                     {
-                                        deck.table_focus.focus(window);
+                                        deck.main.focus.focus(window);
                                         deck.click_performance_pad(side, slot, cx);
                                     }
                                 }))

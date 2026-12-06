@@ -66,7 +66,7 @@ impl PreviewDeck {
 
     pub(super) fn playlist_palette_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = &self.library.palette;
-        let selected = self.library.playlist_id();
+        let selected = self.playlist_id();
         let editable = !self.library.busy && !palette.busy;
         div()
             .px_2()
@@ -127,7 +127,7 @@ impl PreviewDeck {
                                     .when_some(id, |button, id| {
                                         button.on_click(cx.listener(move |deck, _, window, cx| {
                                             deck.open_playlist(id, cx);
-                                            deck.table_focus.focus(window);
+                                            deck.main.focus.focus(window);
                                         }))
                                     }),
                             )

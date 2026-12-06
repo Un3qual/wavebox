@@ -252,11 +252,11 @@ impl PreviewDeck {
         self.preview.apply_update(&update);
         self.performance.apply_track_update(&update);
         self.apply_split_track_update(&update, cx);
-        if self.browser.apply_track_update(&update) && matches!(update, TrackUpdate::Metadata(_)) {
+        if self.main.browser.apply_track_update(&update)
+            && matches!(update, TrackUpdate::Metadata(_))
+        {
             self.refresh_collection_categories();
-            if let Some(position) = self.browser.selected_visible() {
-                self.scroll.scroll_to_item(position, ScrollStrategy::Center);
-            }
+            self.main.reveal(ScrollStrategy::Center);
         }
     }
 }

@@ -63,7 +63,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(playlist) = self.library.active_playlist() else {
+        let Some(playlist) = self.active_playlist() else {
             return;
         };
         let id = playlist.id;

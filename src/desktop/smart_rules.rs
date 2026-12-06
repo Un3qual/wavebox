@@ -171,7 +171,7 @@ impl SmartRuleEditor {
                 header_button("smart-rules-cancel", "Cancel").on_click(cx.listener(
                     |deck, _, window, cx| {
                         deck.filters.editor = None;
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                         cx.notify();
                     },
                 )),
@@ -198,7 +198,7 @@ impl SmartRuleEditor {
                             deck.filters.editor = None;
                             deck.start_smart_playlist_name(rules, window, cx);
                         } else {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.update_smart_playlist(rules, cx);
                         }
                     }
@@ -297,7 +297,7 @@ impl SmartRuleEditor {
                                 if let Some(editor) = &mut deck.filters.editor {
                                     editor.rows.remove(index);
                                     editor.menu = None;
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     cx.notify();
                                 }
                             })),

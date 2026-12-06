@@ -268,7 +268,7 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn show_missing_media(&mut self, cx: &mut Context<Self>) {
-        let Some(playlist) = self.library.playlist_id().filter(|_| !self.library.busy) else {
+        let Some(playlist) = self.playlist_id().filter(|_| !self.library.busy) else {
             return;
         };
         let catalog = self.library.path.clone();
@@ -289,7 +289,7 @@ impl PreviewDeck {
     }
 
     fn choose_relink_folder(&mut self, cx: &mut Context<Self>) {
-        let Some(playlist) = self.library.playlist_id().filter(|_| !self.library.busy) else {
+        let Some(playlist) = self.playlist_id().filter(|_| !self.library.busy) else {
             return;
         };
         let catalog = self.library.path.clone();

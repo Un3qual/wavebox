@@ -30,10 +30,10 @@ use std::{
 };
 
 use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, KeyBinding, KeyDownEvent,
-    KeyUpEvent, MouseButton, Pixels, ScrollStrategy, TitlebarOptions, UniformListScrollHandle,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowOptions, actions, div, point,
-    prelude::*, px, relative, rgb, rgba, size, uniform_list,
+    App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, KeyDownEvent, KeyUpEvent,
+    MouseButton, Pixels, ScrollStrategy, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, relative, rgb, rgba, size,
+    uniform_list,
 };
 
 use crate::{
@@ -172,7 +172,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         }
                     })
                     .detach();
-                    cx.on_blur(&deck.table_focus, window, |deck, _, cx| {
+                    cx.on_blur(&deck.main.focus, window, |deck, _, cx| {
                         if deck.performance.release_all_slices() {
                             cx.notify();
                         }
@@ -184,7 +184,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 deck.update(cx, |deck, _| {
                     deck.midi.set_window_active(window.is_window_active());
                 });
-                window.focus(&deck.read(cx).table_focus);
+                window.focus(&deck.read(cx).main.focus);
                 let deck_for_close = deck.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     deck_for_close
@@ -612,10 +612,11 @@ impl TableDensity {
 
 struct PreviewDeck {
     library: Library,
+    main: library::BrowserPane,
+    split: library::BrowserPane,
     toolbar_menu: Option<OpenMenu>,
     cue_banks: cue_banks::CueBanks,
     playlist: String,
-    browser: Browser,
     columns: TableColumns,
     harmonic_enabled: bool,
     filters: TrackFilters,
@@ -634,10 +635,7 @@ struct PreviewDeck {
     #[cfg(target_os = "macos")]
     midi: midi::Midi,
     recording: recording::Recording,
-    table_focus: FocusHandle,
-    search: Entity<TextField>,
     editor: Editor,
-    scroll: UniformListScrollHandle,
 }
 
 const TRACK_NUMBER_WIDTH: f32 = 36.0;
@@ -648,20 +646,6 @@ const SECONDARY_PANE_MAX_WIDTH: f32 = 470.0;
 
 impl PreviewDeck {
     fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
-        let search =
-            cx.new(|cx| TextField::new("track-search", "TrackSearch", "Search tracks", cx));
-        cx.observe(&search, |deck, search, cx| {
-            let text = &search.read(cx).text;
-            if !deck.browser.filter(text) {
-                return;
-            }
-            if let Some(row) = deck.browser.selected_visible() {
-                deck.scroll.scroll_to_item(row, ScrollStrategy::Top);
-            }
-            cx.notify();
-        })
-        .detach();
-
         let performance = Performance::default();
         let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
         let output = output.with_headphone_controls(performance.headphone_controls());
@@ -675,10 +659,11 @@ impl PreviewDeck {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
             library: Library::new(catalog, cx),
+            main: library::BrowserPane::new(TrackPane::Main, cx),
+            split: library::BrowserPane::new(TrackPane::Split, cx),
             toolbar_menu: None,
             cue_banks: cue_banks::CueBanks::new(cx),
             playlist: "All Tracks".into(),
-            browser: Browser::default(),
             columns,
             harmonic_enabled: false,
             filters: TrackFilters::new(cx),
@@ -698,10 +683,7 @@ impl PreviewDeck {
             resizing_performance: false,
             preferences,
             recording: recording::Recording::default(),
-            table_focus: cx.focus_handle(),
-            search,
             editor: Editor::new(cx),
-            scroll: UniformListScrollHandle::new(),
         };
         if deck.library.path.exists() {
             deck.restore_library_pins();
@@ -791,8 +773,8 @@ impl PreviewDeck {
         self.use_split_track_inspector(false);
         self.playlist = playlist;
         self.filters.editor = None;
-        if let Some(related) = self.library.related_tracks() {
-            self.browser.replace_related(
+        if let Some(related) = self.related_tracks() {
+            self.main.browser.replace_related(
                 rows,
                 related.reference_id(),
                 related.rules(),
@@ -803,45 +785,28 @@ impl PreviewDeck {
         } else {
             if rules.is_some() {
                 self.harmonic_enabled = false;
-                self.search
+                self.main
+                    .search
                     .update(cx, |input, cx| input.set_text(String::new(), cx));
                 self.filters.fields.set(&SmartPlaylistRules::default(), cx);
                 self.filters.open = true;
             }
-            self.browser.open_rows(BrowseRows { rows, rules });
+            self.main.browser.open_rows(BrowseRows { rows, rules });
         }
         self.refresh_collection_categories();
-        if let Some(id) = self.library.take_related_selection()
+        if let Some(id) = self.take_related_selection()
             && let Some(row) = self
+                .main
                 .browser
                 .matches
                 .iter()
                 .copied()
-                .find(|&row| self.browser.tracks[row].id == id)
+                .find(|&row| self.main.browser.tracks[row].id == id)
         {
-            self.browser.select_positions(&[row]);
+            self.main.browser.select_positions(&[row]);
         }
-        if let Some(row) = self.browser.selected_visible() {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
-        }
+        self.main.reveal(ScrollStrategy::Top);
         cx.notify();
-    }
-
-    fn track_pane(&self, pane: TrackPane) -> (&Browser, &FocusHandle, &UniformListScrollHandle) {
-        match pane {
-            TrackPane::Main => (&self.browser, &self.table_focus, &self.scroll),
-            TrackPane::Split => {
-                let split = &self.library.split;
-                (&split.browser, &split.focus, &split.scroll)
-            }
-        }
-    }
-
-    fn pane_browser_mut(&mut self, pane: TrackPane) -> &mut Browser {
-        match pane {
-            TrackPane::Main => &mut self.browser,
-            TrackPane::Split => &mut self.library.split.browser,
-        }
     }
 
     fn move_selection(
@@ -852,14 +817,14 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         self.use_split_track_inspector(pane == TrackPane::Split);
-        let browser = self.pane_browser_mut(pane);
+        let browser = &mut self.pane_mut(pane).browser;
         let row = if extend {
             browser.extend_selection(direction)
         } else {
             browser.move_selection(direction)
         };
         if let Some(row) = row {
-            self.track_pane(pane).2.scroll_to_item(
+            self.pane(pane).scroll.scroll_to_item(
                 row,
                 if direction < 0 {
                     ScrollStrategy::Top
@@ -872,28 +837,22 @@ impl PreviewDeck {
     }
 
     fn load_track_from(&mut self, pane: TrackPane, cx: &mut Context<Self>) {
-        match pane {
-            TrackPane::Main => self.load_selected(cx),
-            TrackPane::Split => self.load_split_track(cx),
+        let track = self.pane(pane).browser.selected_track().cloned();
+        if self.performance.active {
+            if pane == TrackPane::Main || track.is_some() {
+                self.load_performance_track(self.performance.target, track, cx);
+            }
+        } else if let Some(track) = track {
+            self.load_preview_track(track, cx);
         }
     }
 
     fn selected_track(&self) -> Option<TrackRow> {
-        self.browser
-            .selected
-            .and_then(|row| self.browser.tracks.get(row))
-            .cloned()
+        self.main.browser.selected_track().cloned()
     }
 
     fn load_selected(&mut self, cx: &mut Context<Self>) {
-        if self.performance.active {
-            self.load_performance(self.performance.target, cx);
-            return;
-        }
-        let Some(track) = self.selected_track() else {
-            return;
-        };
-        self.load_preview_track(track, cx);
+        self.load_track_from(TrackPane::Main, cx);
     }
 
     fn load_preview_track(&mut self, track: TrackRow, cx: &mut Context<Self>) {
@@ -1124,10 +1083,8 @@ impl PreviewDeck {
         }
         let mut filters = self.filters.fields.values(cx);
         filters.key_code = self.harmonic_filter_key(cx).map(MusicalKey::code);
-        if self.browser.filter_fields(filters)
-            && let Some(row) = self.browser.selected_visible()
-        {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+        if self.main.browser.filter_fields(filters) {
+            self.main.reveal(ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -1147,7 +1104,7 @@ impl PreviewDeck {
             .flatten();
         self.filters
             .fields
-            .rules(&self.search.read(cx).text, mix_reference, cx)
+            .rules(&self.main.search.read(cx).text, mix_reference, cx)
     }
 
     fn track_filters(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1170,11 +1127,10 @@ impl PreviewDeck {
             .h_10()
             .px_3();
         let smart_rules = self
-            .library
             .active_playlist()
             .and_then(|playlist| playlist.smart_rules.as_ref());
         let has_filters = self.filters.fields.filled(cx)
-            || !self.search.read(cx).text.trim().is_empty()
+            || !self.main.search.read(cx).text.trim().is_empty()
             || (self.harmonic_enabled && self.key_reference().is_some());
         let rules = self.current_smart_rules(cx);
         panel
@@ -1186,7 +1142,7 @@ impl PreviewDeck {
                                 .px_2()
                                 .on_click(cx.listener(|deck, _, window, cx| {
                                     deck.filters.fields.set(&SmartPlaylistRules::default(), cx);
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                 })),
                         )
                     })
@@ -1207,7 +1163,7 @@ impl PreviewDeck {
                     .when(
                         smart_rules.is_none()
                             && !self.performance.active
-                            && self.library.related_tracks().is_none(),
+                            && self.related_tracks().is_none(),
                         |row| {
                             row.when_some(rules.as_ref().ok(), |row, _| {
                                 row.child(
@@ -1223,7 +1179,7 @@ impl PreviewDeck {
                                     .on_click(cx.listener(
                                         |deck, _, window, cx| {
                                             if !deck.library.busy
-                                                && !deck.search.read(cx).composing()
+                                                && !deck.main.search.read(cx).composing()
                                                 && !deck.filters.composing(cx)
                                                 && let Ok(rules) = deck.current_smart_rules(cx)
                                             {
@@ -1250,7 +1206,7 @@ impl PreviewDeck {
         label: &str,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let direction = column.map_or("", |column| self.track_pane(pane).0.sort_arrow(column));
+        let direction = column.map_or("", |column| self.pane(pane).browser.sort_arrow(column));
         div()
             .id(gpui::SharedString::from(format!("sort-{label}")))
             .h_6()
@@ -1264,8 +1220,9 @@ impl PreviewDeck {
             .hover(|heading| heading.text_color(rgb(FOREGROUND)))
             .child(format!("{label}{direction}"))
             .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.pane_browser_mut(pane).sort(column);
-                let (browser, focus, scroll) = deck.track_pane(pane);
+                deck.pane_mut(pane).browser.sort(column);
+                let pane = deck.pane(pane);
+                let (browser, focus, scroll) = (&pane.browser, &pane.focus, &pane.scroll);
                 if let Some(row) = browser.selected_visible() {
                     scroll.scroll_to_item(row, ScrollStrategy::Center);
                 }
@@ -1302,7 +1259,7 @@ impl PreviewDeck {
     fn has_track_actions(&self) -> bool {
         self.key_reference().is_some()
             || (!self.performance.active
-                && (self.library.playlist_id().is_some()
+                && (self.playlist_id().is_some()
                     || self.has_metadata_selection()
                     || self.can_export_playlists()))
     }
@@ -1329,7 +1286,7 @@ impl PreviewDeck {
                 ))
             })
             .when(!self.performance.active, |menu| {
-                menu.when(self.library.playlist_id().is_some(), |menu| {
+                menu.when(self.playlist_id().is_some(), |menu| {
                     menu.child(self.playlist_actions(cx))
                 })
                 .when(self.has_metadata_selection(), |menu| {
@@ -1341,7 +1298,7 @@ impl PreviewDeck {
                     ))
                 })
                 .when(
-                    self.library.playlist_id().is_some() && self.browser.track_count() > 0,
+                    self.playlist_id().is_some() && self.main.browser.track_count() > 0,
                     |menu| {
                         menu.child(self.toolbar_item(
                             "batch-analysis",
@@ -1352,7 +1309,7 @@ impl PreviewDeck {
                     },
                 )
                 .when(
-                    self.library.playlist_id().is_some() && !self.has_native_playlist(),
+                    self.playlist_id().is_some() && !self.has_native_playlist(),
                     |menu| {
                         menu.child(self.toolbar_item(
                             "missing-media",
@@ -1389,7 +1346,7 @@ impl PreviewDeck {
                             button.bg(rgb(SELECTED))
                         })
                         .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.load_performance(side, cx);
                         }))
                 }))
@@ -1399,14 +1356,14 @@ impl PreviewDeck {
                     .h_7()
                     .px_2()
                     .text_xs()
-                    .when(self.browser.selected.is_none(), |button| {
+                    .when(self.main.browser.selected.is_none(), |button| {
                         button.text_color(rgb(MUTED))
                     })
-                    .when(self.browser.selected.is_some(), |button| {
+                    .when(self.main.browser.selected.is_some(), |button| {
                         button.bg(rgb(SELECTED))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                         deck.load_selected(cx);
                     })),
             )
@@ -1419,8 +1376,8 @@ impl PreviewDeck {
         tree: &PlaylistTree<'_>,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let tracks = self.browser.track_count();
-        let secondary = self.library.split.open() || self.local_files_visible();
+        let tracks = self.main.browser.track_count();
+        let secondary = self.library.split_open || self.local_files_visible();
         let inspector = self.track_inspector_visible();
         let split = secondary || inspector;
         let mut table_width = viewport_width - px(LIBRARY_WIDTH);
@@ -1433,10 +1390,9 @@ impl PreviewDeck {
         }
         let density = TableDensity::for_width(table_width);
         let smart = self
-            .library
             .active_playlist()
             .is_some_and(|playlist| playlist.smart_rules.is_some());
-        let related = self.library.related_tracks().is_some();
+        let related = self.related_tracks().is_some();
         let stacked = split || viewport_width < px(880.0);
         let title = || {
             div()
@@ -1462,7 +1418,7 @@ impl PreviewDeck {
                         .gap_2()
                         .px_3()
                         .child(title().w_1_2())
-                        .child(div().flex_1().min_w_0().child(self.search.clone())),
+                        .child(div().flex_1().min_w_0().child(self.main.search.clone())),
                 )
             })
             .child(
@@ -1487,7 +1443,7 @@ impl PreviewDeck {
                                 .w(relative(0.30))
                                 .max_w(px(280.0))
                                 .min_w_0()
-                                .child(self.search.clone()),
+                                .child(self.main.search.clone()),
                         )
                     })
                     .child(
@@ -1503,7 +1459,7 @@ impl PreviewDeck {
                                 deck.filters.open = !deck.filters.open;
                                 if !deck.filters.open {
                                     if deck.filters.focused(window, cx) {
-                                        deck.table_focus.focus(window);
+                                        deck.main.focus.focus(window);
                                     }
                                     deck.filters.editor = None;
                                 }
@@ -1540,7 +1496,7 @@ impl PreviewDeck {
             )
             .when(
                 self.library.organizer.open
-                    && self.library.playlist_id().is_some()
+                    && self.playlist_id().is_some()
                     && !self.performance.active,
                 |table| table.child(self.playlist_organizer(cx)),
             )
@@ -1552,7 +1508,7 @@ impl PreviewDeck {
                         "No tracks meet the related criteria"
                     } else if tracks == 0 && smart {
                         "No tracks match these rules"
-                    } else if tracks == 0 && self.library.playlist_id().is_some() {
+                    } else if tracks == 0 && self.playlist_id().is_some() {
                         "This playlist is empty"
                     } else if tracks == 0 {
                         "No tracks in the library"
@@ -1565,7 +1521,7 @@ impl PreviewDeck {
             ))
             .child(
                 self.track_list_footer(
-                    Self::track_footer(&self.browser, None)
+                    Self::track_footer(&self.main.browser, None)
                         .id("track-list-footer")
                         .gap_2()
                         .when_some(self.library_audition.error.as_deref(), |row, error| {
@@ -1668,7 +1624,8 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
         let pane = density.pane();
-        let (browser, focus, scroll) = self.track_pane(pane);
+        let state = self.pane(pane);
+        let (browser, focus, scroll) = (&state.browser, &state.focus, &state.scroll);
         let count = browser.matches.len();
         let rows = div()
             .id(match pane {
@@ -1725,7 +1682,7 @@ impl PreviewDeck {
                     if density == TableDensity::Full {
                         deck.request_inline_previews(range.clone(), cx);
                     }
-                    let browser = deck.track_pane(pane).0;
+                    let browser = &deck.pane(pane).browser;
                     range
                         .filter_map(|visible| browser.matches.get(visible).copied())
                         .map(|index| deck.render_track_row(index, density, cx))
@@ -1747,7 +1704,7 @@ impl PreviewDeck {
     ) -> gpui::Stateful<gpui::Div> {
         let pane = density.pane();
         let split = pane == TrackPane::Split;
-        let (browser, _, _) = self.track_pane(pane);
+        let browser = &self.pane(pane).browser;
         let track = &browser.tracks[index];
         let compact = density != TableDensity::Full;
         let selected = browser.is_selected(index);
@@ -1855,7 +1812,7 @@ impl PreviewDeck {
                     } else {
                         SelectGesture::Single
                     };
-                    let Some(load) = deck.pane_browser_mut(pane).click(
+                    let Some(load) = deck.pane_mut(pane).browser.click(
                         index,
                         generation,
                         event.click_count(),
@@ -1863,7 +1820,7 @@ impl PreviewDeck {
                     ) else {
                         return;
                     };
-                    deck.track_pane(pane).1.focus(window);
+                    deck.pane(pane).focus.focus(window);
                     deck.use_split_track_inspector(split);
                     if load {
                         deck.load_track_from(pane, cx);
@@ -1887,10 +1844,12 @@ fn show_filter_error(row: gpui::Div, message: &str) -> gpui::Div {
 
 impl Render for PreviewDeck {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.browser.filter_harmonic(self.harmonic_filter_key(cx))
-            && let Some(row) = self.browser.selected_visible()
+        if self
+            .main
+            .browser
+            .filter_harmonic(self.harmonic_filter_key(cx))
         {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Top);
+            self.main.reveal(ScrollStrategy::Top);
         }
         let waveform_height = if window.viewport_size().height < px(600.0) {
             px(24.0)
@@ -1953,8 +1912,9 @@ impl Render for PreviewDeck {
                 }),
             )
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
-                if deck.search.read(cx).focus.is_focused(window)
-                    || deck.library.split.search_focused(window, cx)
+                if deck
+                    .visible_panes()
+                    .any(|pane| pane.search.read(cx).focus.is_focused(window))
                     || deck.filters.focused(window, cx)
                     || deck.editor.tempo.read(cx).focus.is_focused(window)
                     || deck.editor.cue_label.read(cx).focus.is_focused(window)
@@ -1969,21 +1929,32 @@ impl Render for PreviewDeck {
             .on_action(cx.listener(|deck, _: &FocusSearch, window, cx| {
                 if deck.preferences.open {
                     deck.focus_preferences_search(window, cx);
-                } else if !deck.library.split.focus_search_from_table(window, cx) {
-                    deck.search.read(cx).focus.focus(window);
+                } else {
+                    deck.visible_panes()
+                        .find(|pane| pane.focus.is_focused(window))
+                        .unwrap_or(&deck.main)
+                        .search
+                        .read(cx)
+                        .focus
+                        .focus(window);
                 }
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
-                if deck.search.read(cx).composing()
-                    || deck.library.split.search_composing(cx)
+                if deck
+                    .visible_panes()
+                    .any(|pane| pane.search.read(cx).composing())
                     || deck.filters.composing(cx)
                     || deck.editor.tempo.read(cx).composing()
                     || deck.editor.cue_label.read(cx).composing()
                     || deck.cue_banks.name.read(cx).composing()
                 {
                     cx.propagate();
-                } else if !deck.library.split.focus_table_from_search(window, cx) {
-                    deck.table_focus.focus(window);
+                } else {
+                    deck.visible_panes()
+                        .find(|pane| pane.search.read(cx).focus.is_focused(window))
+                        .unwrap_or(&deck.main)
+                        .focus
+                        .focus(window);
                 }
             }))
             .on_action(cx.listener(|deck, _: &CreatePlaylist, _, cx| deck.create_playlist(cx)))
@@ -2064,11 +2035,7 @@ impl Render for PreviewDeck {
             )
         })
         .when(
-            !self.performance.active
-                && self
-                    .library
-                    .analysis
-                    .visible(self.library.playlist_id().is_some()),
+            !self.performance.active && self.library.analysis.visible(self.playlist_id().is_some()),
             |workspace| workspace.child(self.analysis_panel(cx)),
         )
         .when(self.cue_banks.open, |view| {
@@ -2134,7 +2101,7 @@ impl Render for PreviewDeck {
                     |library| {
                         library
                             .child(self.render_tracks(window.viewport_size().width, &tree, cx))
-                            .when(self.library.split.open(), |browser| {
+                            .when(self.library.split_open, |browser| {
                                 browser.child(self.render_split_browser(&tree, cx))
                             })
                             .when(self.local_files_visible(), |browser| {

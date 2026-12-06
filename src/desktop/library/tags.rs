@@ -82,11 +82,10 @@ impl PreviewDeck {
 
     fn sync_my_tag_filter(&mut self, cx: &mut Context<Self>) {
         let state = &self.library.tags;
-        self.browser
+        self.main
+            .browser
             .filter_my_tags(state.filters.clone(), state.mode);
-        if let Some(row) = self.browser.selected_visible() {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
-        }
+        self.main.reveal(ScrollStrategy::Center);
         cx.notify();
     }
 
@@ -125,7 +124,7 @@ impl PreviewDeck {
             Some(NameEdit::NewTag(category)) => MyTagLibraryEdit::CreateTag { name, category },
             None => return,
         };
-        self.table_focus.focus(window);
+        self.main.focus.focus(window);
         self.edit_my_tag_library(edit, cx);
     }
 
@@ -162,9 +161,10 @@ impl PreviewDeck {
             return;
         }
         let ids: Vec<_> = self
+            .main
             .browser
             .selected_positions()
-            .filter_map(|index| match self.browser.tracks[index].id {
+            .filter_map(|index| match self.main.browser.tracks[index].id {
                 TrackId::Catalog(id) => Some(id),
                 TrackId::Sample(_) => None,
             })
@@ -226,7 +226,7 @@ impl PreviewDeck {
                     state.status = None;
                     deck.refresh_my_tag_library(cx);
                 } else {
-                    deck.table_focus.focus(window);
+                    deck.main.focus.focus(window);
                 }
             },
             cx,
@@ -463,7 +463,7 @@ impl PreviewDeck {
                             .child(tag_button("cancel-my-tag-name", "Cancel").on_click(
                                 cx.listener(|deck, _, window, cx| {
                                     deck.library.tags.editing = None;
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     cx.notify();
                                 }),
                             ))
@@ -478,10 +478,9 @@ impl PreviewDeck {
                 |panel, tag| {
                     let id = tag.id;
                     let current = tag.category;
-                    let track_selection = self
-                        .browser
-                        .selected_positions()
-                        .any(|index| matches!(self.browser.tracks[index].id, TrackId::Catalog(_)));
+                    let track_selection = self.main.browser.selected_positions().any(|index| {
+                        matches!(self.main.browser.tracks[index].id, TrackId::Catalog(_))
+                    });
                     panel.child(
                         div()
                             .px_3()

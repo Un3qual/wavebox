@@ -33,7 +33,7 @@ impl FolderColumns {
 
 impl PreviewDeck {
     pub(in crate::desktop) fn folder_columns_visible(&self) -> bool {
-        self.library.folder_columns.open
+        self.main.folders.open
             && !self.performance.active
             && self.library.import.is_none()
             && self.library.organizer.destination.is_none()
@@ -46,12 +46,10 @@ impl PreviewDeck {
             .w_full()
             .justify_start()
             .text_xs()
-            .when(self.library.folder_columns.open, |button| {
-                button.bg(rgb(SELECTED))
-            })
+            .when(self.main.folders.open, |button| button.bg(rgb(SELECTED)))
             .on_click(cx.listener(|deck, _, _, cx| {
-                deck.library.folder_columns.open = !deck.library.folder_columns.open;
-                let browser = &deck.library.folder_columns;
+                deck.main.folders.open = !deck.main.folders.open;
+                let browser = &deck.main.folders;
                 if browser.open {
                     browser.reveal_depth(deck.column_path(TrackPane::Main, browser).len());
                 }
@@ -86,10 +84,11 @@ impl PreviewDeck {
         path: &[String],
         cx: &mut Context<Self>,
     ) {
-        let location = match pane {
-            TrackPane::Main => &mut self.library.folder_columns,
-            TrackPane::Split => &mut self.library.split.folders,
-        };
+        let location = &mut match pane {
+            TrackPane::Main => &mut self.main,
+            TrackPane::Split => &mut self.split,
+        }
+        .folders;
         if let Some(source) = new_source {
             location.source.clone_from(source);
         }
@@ -110,18 +109,14 @@ impl PreviewDeck {
         pane: TrackPane,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let (id, location, width) = match pane {
-            TrackPane::Main => (
-                "playlist-folder-columns",
-                &self.library.folder_columns,
-                px(148.0),
-            ),
+        let (id, width) = match pane {
+            TrackPane::Main => ("playlist-folder-columns", px(148.0)),
             TrackPane::Split => (
                 "split-folder-columns",
-                &self.library.split.folders,
                 px(crate::desktop::SECONDARY_PANE_MIN_WIDTH / 2.0),
             ),
         };
+        let location = &self.pane(pane).folders;
         let source = location.source.as_deref();
         let path = self.column_path(pane, location);
         div()

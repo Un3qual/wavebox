@@ -330,6 +330,10 @@ impl Browser {
         self.visible_positions.get(index).copied().flatten()
     }
 
+    pub(super) fn selected_track(&self) -> Option<&TrackRow> {
+        self.tracks.get(self.selected?)
+    }
+
     pub fn selected_visible(&self) -> Option<usize> {
         self.selected.and_then(|row| self.visible_position(row))
     }

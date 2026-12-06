@@ -314,7 +314,7 @@ impl PreviewDeck {
                             button.bg(rgb(SELECTED))
                         })
                         .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                             deck.performance.target = side;
                             deck.performance.channels[side as usize].beat_count = count;
                             cx.notify();
@@ -330,7 +330,7 @@ impl PreviewDeck {
             .text_xs()
             .when(channel.quantize, |button| button.bg(rgb(SELECTED)))
             .on_click(cx.listener(move |deck, _, window, cx| {
-                deck.table_focus.focus(window);
+                deck.main.focus.focus(window);
                 deck.performance.target = side;
                 let channel = &mut deck.performance.channels[side as usize];
                 channel.quantize = !channel.quantize;
@@ -370,7 +370,7 @@ impl PreviewDeck {
                 label,
                 ready,
                 cx.listener(move |deck, _, window, cx| {
-                    deck.table_focus.focus(window);
+                    deck.main.focus.focus(window);
                     let count = deck.performance.channels[side as usize].beat_count;
                     let action = jump_direction.map_or(BeatAction::Loop(count), |direction| {
                         BeatAction::Jump(direction * count)
@@ -420,7 +420,7 @@ impl PreviewDeck {
                             .when(!enabled, |button| button.opacity(0.45).cursor_default())
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
-                                    deck.table_focus.focus(window);
+                                    deck.main.focus.focus(window);
                                     deck.apply_manual_loop(side, action, cx);
                                 }))
                             })
@@ -437,7 +437,7 @@ impl PreviewDeck {
                     },
                     active,
                     cx.listener(move |deck, _, window, cx| {
-                        deck.table_focus.focus(window);
+                        deck.main.focus.focus(window);
                         deck.exit_performance_loop(side, cx);
                     }),
                 )

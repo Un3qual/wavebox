@@ -325,7 +325,7 @@ impl RelatedTracks {
 impl PreviewDeck {
     fn related_reference_input(&self, loaded: bool) -> Option<(&TrackRow, Option<MusicalKey>)> {
         if !loaded {
-            let track = self.browser.tracks.get(self.browser.selected?)?;
+            let track = self.main.browser.tracks.get(self.main.browser.selected?)?;
             Some((track, track.key))
         } else if self.performance.active {
             let loaded = self.performance.selected_deck_track()?;
@@ -343,17 +343,17 @@ impl PreviewDeck {
 
     pub(super) fn related_tracks_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         library_row(("related-tracks", 0), "Related Tracks".into())
-            .when(self.library.source == TrackSource::Related, |row| {
+            .when(self.main.source == TrackSource::Related, |row| {
                 row.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
             })
             .on_click(cx.listener(|deck, _, window, cx| {
                 deck.open_related_tracks(cx);
-                deck.table_focus.focus(window);
+                deck.main.focus.focus(window);
             }))
     }
 
     fn open_related_tracks(&mut self, cx: &mut Context<Self>) {
-        if self.library.busy || self.library.source == TrackSource::Related {
+        if self.library.busy || self.main.source == TrackSource::Related {
             return;
         }
         let Some(reference) = self
@@ -366,7 +366,7 @@ impl PreviewDeck {
         };
         let mut related = RelatedTracks::new(
             reference,
-            self.library.source,
+            self.main.source,
             self.selected_track().map(|track| track.id),
         );
         let catalog = self.library.path.clone();
@@ -385,9 +385,9 @@ impl PreviewDeck {
             move |deck, result, cx| match result {
                 Ok((related, tracks)) => {
                     if related.ranked {
-                        deck.browser.sort(None);
+                        deck.main.browser.sort(None);
                     }
-                    deck.library.open(TrackSource::Related);
+                    deck.open_library_source(TrackSource::Related);
                     deck.library.related = Some(related);
                     deck.replace_tracks("Related Tracks".into(), tracks, cx);
                 }
@@ -403,7 +403,7 @@ impl PreviewDeck {
         if self.library.busy {
             return;
         }
-        let Some(related) = self.library.related_tracks() else {
+        let Some(related) = self.related_tracks() else {
             return;
         };
         let previous = related.previous;
@@ -433,17 +433,15 @@ impl PreviewDeck {
     }
 
     fn refresh_related_tracks(&mut self, cx: &mut Context<Self>) {
-        if let Some(related) = self.library.related_tracks() {
-            self.browser.filter_related(
+        if let Some(related) = self.related_tracks() {
+            self.main.browser.filter_related(
                 related.reference_id(),
                 related.rules(),
                 related.saved_filter(),
                 related.scope_filter(),
                 related.ranking(),
             );
-            if let Some(row) = self.browser.selected_visible() {
-                self.scroll.scroll_to_item(row, ScrollStrategy::Top);
-            }
+            self.main.reveal(ScrollStrategy::Top);
         }
         cx.notify();
     }
@@ -536,7 +534,7 @@ impl PreviewDeck {
             .text_xs()
             .border_b_1()
             .border_color(rgb(LINE));
-        let Some(related) = self.library.related_tracks() else {
+        let Some(related) = self.related_tracks() else {
             return panel;
         };
         let reference = &related.reference;
@@ -600,7 +598,7 @@ impl PreviewDeck {
                     .child(header_button("related-back", "Back").h_6().px_2().on_click(
                         cx.listener(|deck, _, window, cx| {
                             deck.return_from_related_tracks(cx);
-                            deck.table_focus.focus(window);
+                            deck.main.focus.focus(window);
                         }),
                     )),
             )
@@ -665,7 +663,7 @@ impl PreviewDeck {
                                     related.ranked = !related.ranked;
                                     related.saved_only = false;
                                     if related.ranked {
-                                        deck.browser.sort(None);
+                                        deck.main.browser.sort(None);
                                     }
                                 }
                                 deck.refresh_related_tracks(cx);

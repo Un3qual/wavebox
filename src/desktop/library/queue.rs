@@ -120,7 +120,7 @@ impl PreviewDeck {
             .on_click(cx.listener(|deck, _, window, cx| {
                 deck.library.queue.open = !deck.library.queue.open;
                 if !deck.library.queue.open && deck.library.queue_focus.is_focused(window) {
-                    deck.table_focus.focus(window);
+                    deck.main.focus.focus(window);
                 }
                 cx.notify();
             }))
@@ -153,9 +153,10 @@ impl PreviewDeck {
     pub(in crate::desktop) fn queue_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let queue = &self.library.queue;
         let can_add = self
+            .main
             .browser
             .selected_positions()
-            .any(|row| matches!(self.browser.tracks[row].id, TrackId::Catalog(_)));
+            .any(|row| matches!(self.main.browser.tracks[row].id, TrackId::Catalog(_)));
         let can_save = !self.library.busy && !queue.entries.is_empty();
         let has_selection = queue.selected.is_some();
         div()
@@ -199,7 +200,7 @@ impl PreviewDeck {
                             .when(!can_add, |button| button.opacity(0.4).cursor_default())
                             .when(can_add, |button| {
                                 button.on_click(cx.listener(|deck, _, _, cx| {
-                                    deck.library.queue.add_selection(&deck.browser);
+                                    deck.library.queue.add_selection(&deck.main.browser);
                                     cx.notify();
                                 }))
                             }),

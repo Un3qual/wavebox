@@ -187,7 +187,7 @@ impl PreviewDeck {
             self.toolbar_menu = None;
             self.preferences.capture_focus.focus(window);
         } else {
-            self.table_focus.focus(window);
+            self.main.focus.focus(window);
         }
         cx.notify();
     }

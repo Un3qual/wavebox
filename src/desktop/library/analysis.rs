@@ -241,7 +241,6 @@ impl PreviewDeck {
 
     fn analyze_playlist(&mut self, analysis: Analysis, cx: &mut Context<Self>) {
         let Some(playlist) = self
-            .library
             .playlist_id()
             .filter(|_| !self.library.busy && self.library.analysis.cancel.is_none())
         else {

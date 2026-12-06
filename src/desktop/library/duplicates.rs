@@ -88,7 +88,7 @@ impl PreviewDeck {
             .map(|track| TrackId::Catalog(track.id))
             .collect::<Vec<_>>();
         let catalog = self.library.path.clone();
-        let source = self.library.source;
+        let source = self.main.source;
         self.library_work(
             "Rechecking audio and merging catalog tracks…",
             move || {
