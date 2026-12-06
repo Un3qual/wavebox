@@ -6,8 +6,9 @@ suite and release build on Windows Server 2022. A successful run provides a
 manual checks below. The artifact also contains the license and source revision.
 
 For a local build, run from an x64 Developer PowerShell on a native Windows host.
-Install the MSVC C++ tools and Windows SDK through Visual Studio, a
-native x64 Rust toolchain, and Perl. The release build uses the SDK’s
+Install the MSVC C++ tools and Windows SDK through Visual Studio, plus native
+x64 Rustup and Perl. Rustup selects the version in `rust-toolchain.toml`.
+The release build uses the SDK’s
 `fxc.exe` for GPUI and the bundled OneLibrary build uses Perl for OpenSSL.
 
 ```powershell
@@ -31,4 +32,4 @@ The available test host was arm64 macOS. Its only registered VirtualBox
 guest was Debian Arm64, so the Windows build and manual checks remain
 pending. The workflow packages an unsigned portable preview.
 
-[Windows Rust requirements](https://doc.rust-lang.org/stable/rustc/platform-support/windows-msvc.html) · [GPUI build source](https://docs.rs/crate/gpui/0.2.2/source/build.rs) · [OpenSSL Windows notes](https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md)
+[Windows Rust requirements](https://doc.rust-lang.org/stable/rustc/platform-support/windows-msvc.html) · [GPUI Windows package](https://crates.io/crates/gpui-pre-windows/0.3.15) · [OpenSSL Windows notes](https://github.com/openssl/openssl/blob/master/NOTES-WINDOWS.md)

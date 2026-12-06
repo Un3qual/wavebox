@@ -265,9 +265,9 @@ impl PreviewDeck {
         if self.metadata.enabled[index] {
             let current = self.metadata.values[index].clone().unwrap_or_default();
             field.update(cx, |input, cx| input.set_text(current, cx));
-            field.read(cx).focus.focus(window);
+            field.read(cx).focus.clone().focus(window, cx);
         } else {
-            self.main.focus.focus(window);
+            self.main.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -285,7 +285,7 @@ impl PreviewDeck {
                 return;
             }
         };
-        self.main.focus.focus(window);
+        self.main.focus.focus(window, cx);
         self.metadata.saving = true;
         self.metadata.error = None;
         let catalog = self.library.path.clone();
@@ -360,7 +360,7 @@ impl PreviewDeck {
                             .h_7()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.metadata.close();
-                                deck.main.focus.focus(window);
+                                deck.main.focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )
@@ -553,7 +553,12 @@ impl PreviewDeck {
                                         let active = deck.metadata.tag_action != Some(action);
                                         deck.metadata.tag_action = active.then_some(action);
                                         if active {
-                                            deck.metadata.tag.read(cx).focus.focus(window);
+                                            deck.metadata
+                                                .tag
+                                                .read(cx)
+                                                .focus
+                                                .clone()
+                                                .focus(window, cx);
                                         }
                                         cx.notify();
                                     }

@@ -10,7 +10,7 @@ default-run = "wavebox-export-fixture"
 members = ["crates/beat-grid"]
 
 [features]
-desktop = ["dep:block2", "dep:gpui", "dep:gpui-component", "dep:image", "dep:objc2-core-audio", "dep:objc2-core-foundation", "dep:rand", "dep:rusty_link", "rodio/playback", "beat-grid/neural"]
+desktop = ["dep:block2", "dep:gpui", "dep:image", "dep:objc2-core-audio", "dep:objc2-core-foundation", "dep:rand", "dep:rusty_link", "rodio/playback", "beat-grid/neural"]
 
 [[bin]]
 name = "wavebox"
@@ -24,8 +24,7 @@ beat-grid = { path = "crates/beat-grid" }
 chrono = { version = "0.4.45", default-features = false, features = ["std"] }
 diesel = { version = "2.4", default-features = false, features = ["sqlite"] }
 encoding_rs = "0.8.44"
-gpui = { version = "=0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"], optional = true }
-gpui-component = { version = "=0.5.1", default-features = false, optional = true }
+gpui = { package = "gpui-kit", version = "=0.12.0", default-features = false, features = ["gpui-pre", "component", "x11"], optional = true }
 hound = "3.5"
 image = { version = "0.25", default-features = false, optional = true }
 quick-xml = "0.42"
@@ -55,7 +54,10 @@ rusty_link = { version = "=0.4.9", optional = true }
 rustix = { version = "1.1", features = ["fs"] }
 
 # The desktop preview uses the dev profile. Keep layout and painting responsive there.
-[profile.dev.package.gpui]
+[profile.dev.package.gpui-pre]
+opt-level = 3
+
+[profile.dev.package.gpui-pre-macos]
 opt-level = 3
 
 [profile.dev.package.taffy]

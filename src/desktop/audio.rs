@@ -490,7 +490,7 @@ impl PlaybackControl {
 
     fn cancel_loop_exit(&self) -> bool {
         self.loop_exit
-            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |frame| {
+            .try_update(Ordering::AcqRel, Ordering::Relaxed, |frame| {
                 (frame < LOOP_EXITED).then_some(NO_LOOP_EXIT)
             })
             .is_ok()
@@ -2445,7 +2445,13 @@ mod tests {
         heard.extend(mix.by_ref().take(400));
         assert!(heard[..320].iter().all(|&sample| sample == 0.0));
         assert!(heard[320..500].iter().any(|sample| sample.abs() > 0.04));
-        assert!(heard.chunks_exact(2).all(|frame| frame[0] == frame[1]));
+        assert!(
+            heard
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == frame[1])
+        );
         progress.stop();
         let _ = mix.next();
         assert_eq!(blocks.try_recv().unwrap().samples(), heard);
@@ -2559,7 +2565,9 @@ mod tests {
         assert!(tone_level(left(), rate.get(), 440.0 * f64::from(tempo)) < 0.08);
         assert!(
             output
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .all(|pair| (pair[0] * 0.5 + pair[1]).abs() < 0.000_01)
         );
         assert_eq!(
@@ -2594,7 +2602,9 @@ mod tests {
             assert!(tone_level(left(), rate.get(), 440.0 * f64::from(speed)) < 0.09);
             assert!(
                 output
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .all(|pair| (pair[0] * 0.5 + pair[1]).abs() < 0.000_01)
             );
             assert_eq!(
@@ -2854,7 +2864,9 @@ mod tests {
             let samples = mixed.take(frames * 2).collect::<Vec<_>>();
             let beats = |channel: usize| {
                 samples
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .enumerate()
                     .filter(|&(index, frame)| {
                         index > 64
@@ -3033,7 +3045,9 @@ mod tests {
         let mixed: Vec<_> = output.by_ref().take(96_400).collect();
         let onsets = |channel: usize| {
             mixed
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .enumerate()
                 .filter(|(index, frame)| {
                     frame[channel] > 0.15
@@ -3057,8 +3071,15 @@ mod tests {
         left.set_volume(0.0);
         right.set_volume(1.0);
         let after: Vec<_> = output.by_ref().take(49_000).collect();
-        assert!(after.chunks_exact(2).skip(500).all(|frame| frame[0] == 0.0));
-        assert!(after.chunks_exact(2).any(|frame| frame[1] > 0.4));
+        assert!(
+            after
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .skip(500)
+                .all(|frame| frame[0] == 0.0)
+        );
+        assert!(after.as_chunks::<2>().0.iter().any(|frame| frame[1] > 0.4));
         assert!(left.frame() > played.0 && right.frame() > played.1);
         assert!(left.is_playing() && right.is_playing());
     }
@@ -3290,7 +3311,13 @@ mod tests {
         let mut source = audio.source(2_500, None, control.clone());
         control.move_to(WaveMotion::Scratch, 800);
         let reversed: Vec<_> = source.by_ref().take(1_400).collect();
-        assert!(reversed.chunks_exact(2).all(|frame| frame[0] == -frame[1]));
+        assert!(
+            reversed
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| frame[0] == -frame[1])
+        );
         assert!(reversed[600] > reversed[1_000]);
         assert!(control.frame() < 1_100);
         control.move_to(WaveMotion::Scratch, 0);
@@ -3801,7 +3828,13 @@ mod tests {
         deck.start_source(&mixer, &audio);
 
         let held: Vec<_> = mix.by_ref().take(66).collect();
-        assert!(held[..64].chunks_exact(2).all(|pair| pair == [0.3, -0.15]));
+        assert!(
+            held[..64]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|pair| *pair == [0.3, -0.15])
+        );
         assert_eq!(&held[64..], &[0.6, -0.3]);
 
         deck.set_filter(1.0);
@@ -4134,7 +4167,13 @@ mod tests {
         b.start_source(&mixer, &audio);
 
         let mixed: Vec<_> = samples.by_ref().take(768).collect();
-        assert!(mixed.chunks_exact(2).all(|frame| frame == [0.7, -1.3]));
+        assert!(
+            mixed
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .all(|frame| *frame == [0.7, -1.3])
+        );
         assert_eq!(a.take_peak(), 0.65);
         assert_eq!(b.take_peak(), 0.65);
         assert_eq!(peak.take(), 1.3);

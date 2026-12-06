@@ -30,10 +30,13 @@ use std::{
 };
 
 use gpui::{
-    App, Application, Bounds, Context, Entity, FontWeight, KeyBinding, KeyDownEvent, KeyUpEvent,
-    MouseButton, Pixels, ScrollStrategy, TitlebarOptions, Window, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, actions, div, point, prelude::*, px, relative, rgb, rgba, size,
-    uniform_list,
+    App, Bounds, Context, Entity, FontWeight, KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton,
+    Pixels, ScrollStrategy, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, actions,
+    component::{Theme, ThemeMode},
+    div, point,
+    prelude::*,
+    px, relative, rgb, rgba, size, uniform_list,
 };
 
 use crate::{
@@ -89,14 +92,15 @@ pub fn run_preview_deck() -> ExitCode {
 pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     let result = Rc::new(Cell::new(ExitCode::SUCCESS));
     let exit = result.clone();
-    let app = Application::new().with_assets(Icons);
+    let app = gpui::application().with_assets(Icons);
     app.run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
-        let theme = gpui_component::Theme::global_mut(cx);
-        theme.background = rgba(0).into();
-        theme.foreground = rgb(FOREGROUND).into();
-        theme.muted_foreground = rgb(MUTED).into();
+        gpui::init(cx);
+        Theme::change(ThemeMode::Dark, None, cx);
+        Theme::update(cx, |theme| {
+            theme.background = rgba(0).into();
+            theme.foreground = rgb(FOREGROUND).into();
+            theme.muted_foreground = rgb(MUTED).into();
+        });
         cx.bind_keys([
             KeyBinding::new(
                 "space",
@@ -134,7 +138,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("cmd-q", Quit, None),
         ]);
         let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
-        let window = cx.open_window(
+        let window = gpui::open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 window_min_size: Some(size(px(760.0), px(560.0))),
@@ -151,6 +155,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 },
                 ..Default::default()
             },
+            cx,
             |window, cx| {
                 let deck = cx.new(|cx| {
                     let deck = PreviewDeck::new(catalog, window, cx);
@@ -190,18 +195,18 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 deck.update(cx, |deck, _| {
                     deck.midi.set_window_active(window.is_window_active());
                 });
-                window.focus(&deck.read(cx).main.focus);
+                deck.read(cx).main.focus.clone().focus(window, cx);
                 let deck_for_close = deck.downgrade();
                 window.on_window_should_close(cx, move |_, cx| {
                     deck_for_close
                         .update(cx, |deck, cx| deck.close_recording(cx))
                         .unwrap_or(true)
                 });
-                cx.new(|cx| gpui_component::Root::new(deck, window, cx))
+                deck
             },
         );
-        let window = match window {
-            Ok(window) => window,
+        let (window, deck) = match window {
+            Ok((window, deck)) => (window.window_id(), deck.downgrade()),
             Err(error) => {
                 eprintln!("Opening Wavebox failed: {error}");
                 exit.set(ExitCode::FAILURE);
@@ -210,21 +215,19 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             }
         };
         cx.on_action(move |_: &Quit, cx| {
-            if window
-                .update(cx, |root, _, cx| {
-                    root.view()
-                        .clone()
-                        .downcast::<PreviewDeck>()
-                        .map_or(true, |deck| {
-                            deck.update(cx, |deck, cx| deck.close_recording(cx))
-                        })
-                })
+            if deck
+                .update(cx, |deck, cx| deck.close_recording(cx))
                 .unwrap_or(true)
             {
                 cx.quit();
             }
         });
-        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.on_window_closed(move |cx, closed| {
+            if closed == window {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.activate(true);
     });
     result.get()
@@ -1161,7 +1164,7 @@ impl PreviewDeck {
                                 .px_2()
                                 .on_click(cx.listener(|deck, _, window, cx| {
                                     deck.filters.fields.set(&SmartPlaylistRules::default(), cx);
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                 })),
                         )
                     })
@@ -1245,7 +1248,7 @@ impl PreviewDeck {
                 if let Some(row) = browser.selected_visible() {
                     scroll.scroll_to_item(row, ScrollStrategy::Center);
                 }
-                focus.focus(window);
+                focus.focus(window, cx);
                 cx.notify();
             }))
     }
@@ -1365,7 +1368,7 @@ impl PreviewDeck {
                             button.bg(rgb(SELECTED))
                         })
                         .on_click(cx.listener(move |deck, _, window, cx| {
-                            deck.main.focus.focus(window);
+                            deck.main.focus.focus(window, cx);
                             deck.load_performance(side, cx);
                         }))
                 }))
@@ -1382,7 +1385,7 @@ impl PreviewDeck {
                         button.bg(rgb(SELECTED))
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         deck.load_selected(cx);
                     })),
             )
@@ -1478,7 +1481,7 @@ impl PreviewDeck {
                                 deck.filters.open = !deck.filters.open;
                                 if !deck.filters.open {
                                     if deck.filters.focused(window, cx) {
-                                        deck.main.focus.focus(window);
+                                        deck.main.focus.focus(window, cx);
                                     }
                                     deck.filters.editor = None;
                                 }
@@ -1708,7 +1711,7 @@ impl PreviewDeck {
                         .collect()
                 }),
             )
-            .track_scroll(scroll.clone())
+            .track_scroll(scroll)
             .w_full()
             .flex_1()
             .min_h_0(),
@@ -1826,7 +1829,7 @@ impl PreviewDeck {
                     let modifiers = event.modifiers();
                     let gesture = if modifiers.shift {
                         SelectGesture::Range
-                    } else if modifiers.secondary() {
+                    } else if modifiers.secondary(cx) {
                         SelectGesture::Toggle
                     } else {
                         SelectGesture::Single
@@ -1839,7 +1842,7 @@ impl PreviewDeck {
                     ) else {
                         return;
                     };
-                    deck.pane(pane).focus.focus(window);
+                    deck.pane(pane).focus.focus(window, cx);
                     deck.use_split_track_inspector(split);
                     if load {
                         deck.load_track_from(pane, cx);
@@ -1955,7 +1958,8 @@ impl Render for PreviewDeck {
                         .search
                         .read(cx)
                         .focus
-                        .focus(window);
+                        .clone()
+                        .focus(window, cx);
                 }
             }))
             .on_action(cx.listener(|deck, _: &FocusTracks, window, cx| {
@@ -1973,7 +1977,7 @@ impl Render for PreviewDeck {
                         .find(|pane| pane.search.read(cx).focus.is_focused(window))
                         .unwrap_or(&deck.main)
                         .focus
-                        .focus(window);
+                        .focus(window, cx);
                 }
             }))
             .on_action(cx.listener(|deck, _: &CreatePlaylist, _, cx| deck.create_playlist(cx)))

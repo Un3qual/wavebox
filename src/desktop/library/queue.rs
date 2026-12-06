@@ -120,7 +120,7 @@ impl PreviewDeck {
             .on_click(cx.listener(|deck, _, window, cx| {
                 deck.library.queue.open = !deck.library.queue.open;
                 if !deck.library.queue.open && deck.library.queue_focus.is_focused(window) {
-                    deck.main.focus.focus(window);
+                    deck.main.focus.focus(window, cx);
                 }
                 cx.notify();
             }))
@@ -270,7 +270,7 @@ impl PreviewDeck {
                             range.map(|index| deck.queue_row(index, cx)).collect()
                         }),
                     )
-                    .track_scroll(queue.scroll.clone())
+                    .track_scroll(&queue.scroll)
                     .w_full()
                     .h(px(28.0 * queue.entries.len().min(3) as f32)),
                 )
@@ -334,7 +334,7 @@ impl PreviewDeck {
             .on_click(
                 cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
                     deck.library.queue.selected = Some(index);
-                    deck.library.queue_focus.focus(window);
+                    deck.library.queue_focus.focus(window, cx);
                     if event.click_count() == 2 {
                         deck.load_queue_track(deck.performance.target, cx);
                     }

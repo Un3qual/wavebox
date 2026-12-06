@@ -42,7 +42,7 @@ impl PreviewDeck {
                     if split.focus.is_focused(window)
                         || split.search.read(cx).focus.is_focused(window)
                     {
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                     }
                     deck.close_split();
                 } else {

@@ -296,7 +296,7 @@ impl PreviewDeck {
                                 button.on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(move |deck, _, window, cx| {
-                                        deck.main.focus.focus(window);
+                                        deck.main.focus.focus(window, cx);
                                         deck.trigger_fx_pad(side, SlicerHold::Pointer(slot), cx);
                                     }),
                                 )

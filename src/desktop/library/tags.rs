@@ -109,7 +109,7 @@ impl PreviewDeck {
         state.status = None;
         state.editing = Some(editing);
         state.name.update(cx, |field, cx| field.set_text(name, cx));
-        state.name.read(cx).focus.focus(window);
+        state.name.read(cx).focus.clone().focus(window, cx);
         cx.notify();
     }
 
@@ -124,7 +124,7 @@ impl PreviewDeck {
             Some(NameEdit::NewTag(category)) => MyTagLibraryEdit::CreateTag { name, category },
             None => return,
         };
-        self.main.focus.focus(window);
+        self.main.focus.focus(window, cx);
         self.edit_my_tag_library(edit, cx);
     }
 
@@ -226,7 +226,7 @@ impl PreviewDeck {
                     state.status = None;
                     deck.refresh_my_tag_library(cx);
                 } else {
-                    deck.main.focus.focus(window);
+                    deck.main.focus.focus(window, cx);
                 }
             },
             cx,
@@ -463,7 +463,7 @@ impl PreviewDeck {
                             .child(tag_button("cancel-my-tag-name", "Cancel").on_click(
                                 cx.listener(|deck, _, window, cx| {
                                     deck.library.tags.editing = None;
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                     cx.notify();
                                 }),
                             ))

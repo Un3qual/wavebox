@@ -348,7 +348,7 @@ impl PreviewDeck {
             })
             .on_click(cx.listener(|deck, _, window, cx| {
                 deck.open_related_tracks(cx);
-                deck.main.focus.focus(window);
+                deck.main.focus.focus(window, cx);
             }))
     }
 
@@ -598,7 +598,7 @@ impl PreviewDeck {
                     .child(header_button("related-back", "Back").h_6().px_2().on_click(
                         cx.listener(|deck, _, window, cx| {
                             deck.return_from_related_tracks(cx);
-                            deck.main.focus.focus(window);
+                            deck.main.focus.focus(window, cx);
                         }),
                     )),
             )

@@ -105,7 +105,7 @@ impl RasterCache {
                 let x = screen(view.position(start));
                 let span = screen(view.position(end)) - x;
                 let bounds = area.region(x, px(0.0), span, area.cross_extent());
-                let _ = window.paint_image(bounds, Default::default(), image, 0, false);
+                let _ = window.paint_image(bounds, bounds, Default::default(), image, 0, false);
             }
         });
     }
@@ -150,8 +150,14 @@ impl RasterCache {
             if width > px(0.0) {
                 let clip = area.region(start, px(0.0), width, area.cross_extent());
                 window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                    let _ =
-                        window.paint_image(bounds, Default::default(), image.clone(), frame, false);
+                    let _ = window.paint_image(
+                        bounds,
+                        bounds,
+                        Default::default(),
+                        image.clone(),
+                        frame,
+                        false,
+                    );
                 });
             }
         }
@@ -220,10 +226,9 @@ fn overview_image(appearance: &Appearance, key: Key, waveform: &Waveform) -> Til
     }
     // Clip the two images at the playhead so progress never invalidates the raster.
     let bright = raster.clone().frame();
-    for pixel in raster.pixels.chunks_exact_mut(4) {
-        let color = u32::from_be_bytes([0, pixel[2], pixel[1], pixel[0]]);
-        let [_, red, green, blue] = progress_color(color, true).to_be_bytes();
-        pixel[..3].copy_from_slice(&[blue, green, red]);
+    for [blue, green, red, _] in raster.pixels.as_chunks_mut::<4>().0 {
+        let color = u32::from_be_bytes([0, *red, *green, *blue]);
+        [_, *red, *green, *blue] = progress_color(color, true).to_be_bytes();
     }
     Arc::new(RenderImage::new(vec![bright, raster.frame()]))
 }

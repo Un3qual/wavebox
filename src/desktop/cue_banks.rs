@@ -111,7 +111,7 @@ impl PreviewDeck {
                         Err(error) => deck.cue_banks.notice = Some(error.to_string()),
                     }
                 } else if deck.cue_banks.name.read(cx).focus.is_focused(window) {
-                    deck.main.focus.focus(window);
+                    deck.main.focus.focus(window, cx);
                 }
                 cx.notify();
             }))

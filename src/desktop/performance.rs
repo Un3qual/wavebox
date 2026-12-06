@@ -715,7 +715,7 @@ impl PreviewDeck {
             }
             self.performance.cancel_interaction();
             self.performance.active = enabled;
-            self.main.focus.focus(window);
+            self.main.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -1795,7 +1795,7 @@ impl PreviewDeck {
                     .tooltip(move |_, cx| cx.new(|_| ControlHint(side.deck())).into())
                     .on_click(cx.listener(move |deck, _, window, cx| {
                         deck.performance.select_deck(side);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         cx.notify();
                     })),
             )
@@ -1875,7 +1875,7 @@ impl PreviewDeck {
                                 .bg(rgb(SELECTED))
                                 .on_click(cx.listener(
                                     move |deck, _, window, cx| {
-                                        deck.main.focus.focus(window);
+                                        deck.main.focus.focus(window, cx);
                                         deck.load_performance(side, cx);
                                     },
                                 )),
@@ -2054,7 +2054,7 @@ impl PreviewDeck {
                             })
                             .when(!reverse, |button| {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                     deck.performance.target = side;
                                     let transport = &mut deck.performance.channels[side as usize]
                                         .deck
@@ -2128,7 +2128,7 @@ impl PreviewDeck {
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
-                            deck.main.focus.focus(window);
+                            deck.main.focus.focus(window, cx);
                             deck.performance.target = side;
                             let transport =
                                 &mut deck.performance.channels[side as usize].deck.transport;
@@ -2155,7 +2155,7 @@ impl PreviewDeck {
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
-                            deck.main.focus.focus(window);
+                            deck.main.focus.focus(window, cx);
                             deck.performance.toggle_reverse(side);
                             cx.notify();
                         }))

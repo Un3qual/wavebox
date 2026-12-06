@@ -214,7 +214,7 @@ impl PreviewDeck {
         self.library
             .name
             .update(cx, |input, cx| input.set_text(text, cx));
-        window.focus(&self.library.name.read(cx).focus);
+        self.library.name.read(cx).focus.clone().focus(window, cx);
         cx.notify();
     }
 
@@ -262,7 +262,7 @@ impl PreviewDeck {
                             .px_1()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.library.organizer.name_edit = None;
-                                window.focus(&deck.main.focus);
+                                deck.main.focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )

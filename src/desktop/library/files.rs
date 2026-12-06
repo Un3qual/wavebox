@@ -71,7 +71,7 @@ impl PreviewDeck {
                 deck.library.files.open = !deck.library.files.open;
                 if deck.library.files.open {
                     deck.close_split();
-                    deck.main.focus.focus(window);
+                    deck.main.focus.focus(window, cx);
                     if deck.library.files.directory.is_none() {
                         deck.choose_local_directory(cx);
                     }
@@ -191,7 +191,7 @@ impl PreviewDeck {
                             .text_xs()
                             .on_click(cx.listener(|deck, _, window, cx| {
                                 deck.library.files.open = false;
-                                deck.main.focus.focus(window);
+                                deck.main.focus.focus(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -342,7 +342,7 @@ impl PreviewDeck {
                     deck.open_local_directory(path.clone(), cx);
                 } else {
                     let selection = &mut deck.library.files.selection;
-                    if event.modifiers().secondary() {
+                    if event.modifiers().secondary(cx) {
                         if !selection.remove(&path) {
                             selection.insert(path.clone());
                         }

@@ -1,6 +1,6 @@
 use gpui::{
     Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    ScrollWheelEvent, WeakEntity, Window, px,
+    ScrollEvent, WeakEntity, Window, px,
 };
 
 use super::{
@@ -85,7 +85,7 @@ pub(super) fn bind_wave_pointer(
             });
         }
     });
-    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+    window.on_mouse_event(move |event: &ScrollEvent, phase, _, cx| {
         let delta = f64::from(f32::from(event.delta.pixel_delta(px(24.0)).y));
         if phase == DispatchPhase::Bubble && delta != 0.0 && area.contains(event.position) {
             let factor = (-delta / 120.0).clamp(-1.0, 1.0).exp2();

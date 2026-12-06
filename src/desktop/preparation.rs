@@ -900,7 +900,7 @@ impl PreviewDeck {
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
                         deck.set_preparation_tab(Tab::Cues);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         deck.sync_mark_details(cx);
                         cx.notify();
                     })),
@@ -913,7 +913,7 @@ impl PreviewDeck {
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
                         deck.set_preparation_tab(Tab::Loops);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         deck.sync_mark_details(cx);
                         cx.notify();
                     })),
@@ -926,7 +926,7 @@ impl PreviewDeck {
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
                         deck.set_preparation_tab(Tab::Beatgrid);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         cx.notify();
                     })),
             )
@@ -938,7 +938,7 @@ impl PreviewDeck {
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
                         deck.set_preparation_tab(Tab::Phrases);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         deck.load_structure(cx);
                         cx.notify();
                     })),
@@ -951,7 +951,7 @@ impl PreviewDeck {
                     })
                     .on_click(cx.listener(|deck, _, window, cx| {
                         deck.set_preparation_tab(Tab::Censor);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         cx.notify();
                     })),
             )

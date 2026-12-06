@@ -1,7 +1,7 @@
 use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Bounds, Context, Corner, Div, ElementId, IntoElement, MouseDownEvent, Pixels, SharedString,
+    Anchor, Bounds, Context, Div, ElementId, IntoElement, MouseDownEvent, Pixels, SharedString,
     Stateful, anchored, canvas, deferred, div, point, prelude::*, px, rgb,
 };
 
@@ -102,7 +102,7 @@ impl PreviewDeck {
             menu.kind == ToolbarMenu::LibraryTools || menu.trigger.bottom() + px(200.0) > height;
         let anchor = if above {
             anchored()
-                .anchor(Corner::BottomLeft)
+                .anchor(Anchor::BottomLeft)
                 .position(menu.trigger.origin - gap)
         } else {
             anchored().position(menu.trigger.bottom_left() + gap)

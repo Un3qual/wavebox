@@ -341,11 +341,19 @@ mod tests {
             .flat_map(|block| block.samples().to_vec())
             .collect();
         assert_eq!(&recorded[..2], &[0.46875, -0.46875]);
-        assert!(recorded.chunks_exact(2).any(|pair| pair == [0.625, -0.625]));
         assert!(
             recorded
-                .chunks_exact(2)
-                .any(|pair| pair == [0.65625, -0.65625])
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| *pair == [0.625, -0.625])
+        );
+        assert!(
+            recorded
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| *pair == [0.65625, -0.65625])
         );
     }
 }

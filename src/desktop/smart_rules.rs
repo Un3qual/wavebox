@@ -106,7 +106,7 @@ impl SmartRuleEditor {
             scroll: ScrollHandle::new(),
         };
         if let Some(row) = editor.rows.first() {
-            row.value.read(cx).focus.focus(window);
+            row.value.read(cx).focus.clone().focus(window, cx);
         } else {
             editor.add_row(window, cx);
         }
@@ -119,7 +119,7 @@ impl SmartRuleEditor {
             window,
             cx,
         );
-        row.value.read(cx).focus.focus(window);
+        row.value.read(cx).focus.clone().focus(window, cx);
         self.rows.push(row);
         self.scroll.scroll_to_bottom();
         self.menu = None;
@@ -174,7 +174,7 @@ impl SmartRuleEditor {
                 header_button("smart-rules-cancel", "Cancel").on_click(cx.listener(
                     |deck, _, window, cx| {
                         deck.filters.editor = None;
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                         cx.notify();
                     },
                 )),
@@ -201,7 +201,7 @@ impl SmartRuleEditor {
                             deck.filters.editor = None;
                             deck.start_smart_playlist_name(rules, window, cx);
                         } else {
-                            deck.main.focus.focus(window);
+                            deck.main.focus.focus(window, cx);
                             deck.update_smart_playlist(rules, cx);
                         }
                     }
@@ -300,7 +300,7 @@ impl SmartRuleEditor {
                                 if let Some(editor) = &mut deck.filters.editor {
                                     editor.rows.remove(index);
                                     editor.menu = None;
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                     cx.notify();
                                 }
                             })),
@@ -368,7 +368,7 @@ impl SmartRuleEditor {
                                             });
                                         }
                                     }
-                                    row.value.read(cx).focus.focus(window);
+                                    row.value.read(cx).focus.clone().focus(window, cx);
                                     editor.menu = None;
                                     cx.notify();
                                 }
@@ -390,7 +390,7 @@ impl SmartRuleEditor {
                                 if let Some(editor) = &mut deck.filters.editor {
                                     let row = &mut editor.rows[index];
                                     row.operator = operator;
-                                    row.value.read(cx).focus.focus(window);
+                                    row.value.read(cx).focus.clone().focus(window, cx);
                                     editor.menu = None;
                                     cx.notify();
                                 }

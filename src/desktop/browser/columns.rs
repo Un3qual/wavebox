@@ -245,8 +245,8 @@ impl TableColumns {
             } else {
                 px(0.0)
             })
-            .when(saved.is_none() && flexible, |cell| cell.flex_grow())
-            .when(flexible || saved.is_some(), |cell| cell.flex_shrink())
+            .when(saved.is_none() && flexible, |cell| cell.flex_grow_1())
+            .when(flexible || saved.is_some(), |cell| cell.flex_shrink_1())
             .when(!flexible && saved.is_none(), |cell| cell.flex_none())
     }
 }

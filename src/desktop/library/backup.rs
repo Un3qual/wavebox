@@ -31,7 +31,7 @@ impl PreviewDeck {
                                 dialog::Open::Either,
                                 "Choose a Wavebox catalog file or backup folder",
                             )
-                        })?;
+                        });
                         let Some(source) = chooser.await? else {
                             return Ok(None);
                         };
@@ -47,7 +47,7 @@ impl PreviewDeck {
                             dialog::Open::Folder,
                             "Choose a parent folder for the catalog and audio",
                         )
-                    })?;
+                    });
                     chooser.await?
                 } else {
                     let name = if restoring {
@@ -55,7 +55,7 @@ impl PreviewDeck {
                     } else {
                         "Wavebox Backup.sqlite"
                     };
-                    let chooser = cx.update(|cx| dialog::save(cx, &catalog, name))?;
+                    let chooser = cx.update(|cx| dialog::save(cx, &catalog, name));
                     chooser.await?
                 };
                 let Some(destination) = destination else {

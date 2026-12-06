@@ -281,7 +281,7 @@ impl PreviewDeck {
         .on_drop(cx.listener(move |view, drag: &TrackDrag, window, cx| {
             if let Some(track) = view.track_from_drag(drag).cloned() {
                 view.load_dropped_performance_track(side, track, cx);
-                view.main.focus.focus(window);
+                view.main.focus.focus(window, cx);
             }
         }))
     }
@@ -368,7 +368,7 @@ impl PreviewDeck {
             generation,
             position,
         });
-        self.main.focus.focus(window);
+        self.main.focus.focus(window, cx);
         cx.notify();
     }
 

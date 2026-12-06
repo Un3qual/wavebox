@@ -787,7 +787,7 @@ impl PreviewDeck {
             self.clear_collection_focus();
         }
         self.read_pane_source(pane, source, false, cx);
-        self.pane(pane).focus.focus(window);
+        self.pane(pane).focus.focus(window, cx);
     }
 
     fn all_tracks_row(&self, pane: TrackPane, cx: &mut Context<Self>) -> Stateful<Div> {
@@ -1192,7 +1192,12 @@ impl PreviewDeck {
                                         deck.library.playlist_search.update(cx, |field, cx| {
                                             field.set_text(String::new(), cx)
                                         });
-                                        deck.library.playlist_search.read(cx).focus.focus(window);
+                                        deck.library
+                                            .playlist_search
+                                            .read(cx)
+                                            .focus
+                                            .clone()
+                                            .focus(window, cx);
                                     },
                                 )),
                             )

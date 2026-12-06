@@ -127,7 +127,7 @@ impl PreviewDeck {
                                     .when_some(id, |button, id| {
                                         button.on_click(cx.listener(move |deck, _, window, cx| {
                                             deck.open_playlist(id, cx);
-                                            deck.main.focus.focus(window);
+                                            deck.main.focus.focus(window, cx);
                                         }))
                                     }),
                             )

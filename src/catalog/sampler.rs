@@ -366,8 +366,8 @@ pub(crate) fn read_pattern(path: &Path, slot: usize) -> Result<Option<Pattern>> 
                     *step = u16::from(value);
                 }
             } else if saved.steps.len() == count * 2 {
-                for (step, pair) in pattern.steps.iter_mut().zip(saved.steps.chunks_exact(2)) {
-                    *step = u16::from_le_bytes([pair[0], pair[1]]);
+                for (step, pair) in pattern.steps.iter_mut().zip(saved.steps.as_chunks::<2>().0) {
+                    *step = u16::from_le_bytes(*pair);
                 }
             } else {
                 return Err(invalid("Invalid sampler pattern length").into());

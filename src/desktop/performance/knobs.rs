@@ -262,7 +262,7 @@ impl PreviewDeck {
                                     if !deck.performance.active {
                                         return;
                                     }
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                     deck.performance.target = knob.side();
                                     // A press after a drag can still have a double-click count.
                                     let reset = deck.performance.knob_click.take() == Some(knob)

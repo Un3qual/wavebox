@@ -1,8 +1,10 @@
 use gpui::{
-    Context, Entity, EntityInputHandler, FocusHandle, Focusable, MouseButton, Window, div,
-    prelude::*, rgb,
+    Context, Entity, FocusHandle, Focusable, MouseButton, Window,
+    component::input::{Input, InputState},
+    div,
+    prelude::*,
+    rgb,
 };
-use gpui_component::input::{Input, InputState, Paste};
 
 use super::{ACCENT, LINE, MUTED, SURFACE};
 
@@ -26,14 +28,13 @@ impl TextField {
     ) -> Self {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let focus = input.read(cx).focus_handle(cx);
-        cx.observe_in(&input, window, |field, input, window, cx| {
+        cx.observe(&input, |field, input, cx| {
             if field.pending_value {
                 return;
             }
-            let composing = input.update(cx, |input, cx| {
-                input.marked_text_range(window, cx).is_some()
-            });
-            let value = input.read(cx).value();
+            let input = input.read(cx);
+            let composing = input.is_composing();
+            let value = input.value();
             if field.text != value.as_ref() || field.composing != composing {
                 field.text.clear();
                 field.text.push_str(value.as_ref());
@@ -94,28 +95,25 @@ impl Render for TextField {
             })
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|field, _, window, _| field.focus.focus(window)),
+                cx.listener(|field, _, window, cx| field.focus.focus(window, cx)),
             )
-            .capture_action(cx.listener(|field, _: &Paste, window, cx| {
-                let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-                    cx.stop_propagation();
-                    return;
-                };
-                if text.contains(['\n', '\r']) {
-                    // Keep words separated when pasting several lines into one field.
-                    cx.stop_propagation();
-                    field.input.update(cx, |input, cx| {
-                        input.replace_text_in_range(
-                            None,
-                            &text.replace(['\n', '\r'], " "),
-                            window,
-                            cx,
-                        );
-                    });
-                }
-            }))
             .child(
                 Input::new(&self.input)
+                    .on_paste({
+                        let input = self.input.clone();
+                        move |clipboard, window, cx| {
+                            let Some(text) =
+                                clipboard.text().filter(|text| text.contains(['\n', '\r']))
+                            else {
+                                return false;
+                            };
+                            // Keep words separated when pasting several lines into one field.
+                            input.update(cx, |input, cx| {
+                                input.replace(text.replace(['\n', '\r'], " "), window, cx);
+                            });
+                            true
+                        }
+                    })
                     .appearance(false)
                     .p_0()
                     .flex_1()

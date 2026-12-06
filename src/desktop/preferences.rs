@@ -1,7 +1,8 @@
 use std::{fs, io, path::Path};
 
 use gpui::{
-    Context, Entity, FocusHandle, IntoElement, KeyDownEvent, Window, div, prelude::*, px, rgb,
+    Context, Entity, FocusHandle, IntoElement, KeyDownEvent, OperatingSystem, Window, div,
+    prelude::*, px, rgb,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
@@ -95,16 +96,24 @@ impl Settings {
             .map(|binding| binding.command)
     }
 
-    fn assign(&mut self, command: Command, key: Option<Key>) -> Result<(), String> {
+    fn assign(
+        &mut self,
+        command: Command,
+        key: Option<Key>,
+        os: OperatingSystem,
+    ) -> Result<(), String> {
         if let Some(key) = &key {
             if key.reserved() {
-                return Err(format!("{} is a Wavebox navigation shortcut", key.label()));
+                return Err(format!(
+                    "{} is a Wavebox navigation shortcut",
+                    key.label(os)
+                ));
             }
             if let Some(conflict) = self.lookup(key).filter(|other| *other != command) {
                 let deck = conflict.deck.map_or("Selected deck", Side::deck);
                 return Err(format!(
                     "{} is assigned to {} on {deck}",
-                    key.label(),
+                    key.label(os),
                     conflict.action.label()
                 ));
             }
@@ -192,15 +201,20 @@ impl PreviewDeck {
         if self.preferences.open {
             self.library.track_menu = None;
             self.toolbar_menu = None;
-            self.preferences.capture_focus.focus(window);
+            self.preferences.capture_focus.focus(window, cx);
         } else {
-            self.main.focus.focus(window);
+            self.main.focus.focus(window, cx);
         }
         cx.notify();
     }
 
     pub(super) fn focus_preferences_search(&self, window: &mut Window, cx: &mut Context<Self>) {
-        self.preferences.search.read(cx).focus.focus(window);
+        self.preferences
+            .search
+            .read(cx)
+            .focus
+            .clone()
+            .focus(window, cx);
     }
 
     pub(super) fn close_preferences(&mut self) {
@@ -221,7 +235,11 @@ impl PreviewDeck {
             self.preferences.capture = None;
             if event.keystroke.key != "escape" {
                 let key = Key::from(&event.keystroke);
-                match self.preferences.settings.assign(command, Some(key)) {
+                match self
+                    .preferences
+                    .settings
+                    .assign(command, Some(key), cx.platform_info().os)
+                {
                     Ok(()) => self.save_preferences(),
                     Err(error) => self.preferences.message = Some(error),
                 }
@@ -397,7 +415,7 @@ impl PreviewDeck {
                     .bindings
                     .iter()
                     .find(|binding| binding.command == command);
-                let key = binding.map(|binding| binding.key.label());
+                let key = binding.map(|binding| binding.key.label(cx.platform_info().os));
                 if !label.to_lowercase().contains(&filter)
                     && !key.as_ref().is_some_and(|key| key.contains(&filter))
                 {
@@ -428,7 +446,7 @@ impl PreviewDeck {
                             .when(capturing, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(
                                 move |deck, _, window, cx| {
-                                    deck.preferences.capture_focus.focus(window);
+                                    deck.preferences.capture_focus.focus(window, cx);
                                     deck.preferences.capture = Some(command);
                                     deck.preferences.message = None;
                                     cx.notify();
@@ -442,7 +460,11 @@ impl PreviewDeck {
                                     .text_xs()
                                     .text_color(rgb(MUTED))
                                     .on_click(cx.listener(move |deck, _, _, cx| {
-                                        let _ = deck.preferences.settings.assign(command, None);
+                                        let _ = deck.preferences.settings.assign(
+                                            command,
+                                            None,
+                                            cx.platform_info().os,
+                                        );
                                         deck.preferences.capture = None;
                                         deck.save_preferences();
                                         cx.notify();
@@ -589,12 +611,13 @@ mod tests {
             deck: Some(Side::B),
             action: Action::Play,
         };
-        settings.assign(play_a, Some(key("cmd-j"))).unwrap();
-        assert!(settings.assign(play_b, Some(key("cmd-j"))).is_err());
-        assert!(settings.assign(play_b, Some(key("enter"))).is_err());
+        let os = OperatingSystem::Mac;
+        settings.assign(play_a, Some(key("cmd-j")), os).unwrap();
+        assert!(settings.assign(play_b, Some(key("cmd-j")), os).is_err());
+        assert!(settings.assign(play_b, Some(key("enter")), os).is_err());
         assert_eq!(settings.lookup(&key("cmd-j")), Some(play_a));
         assert_eq!(settings.lookup(&key("space")).unwrap().deck, None);
-        settings.assign(play_a, None).unwrap();
+        settings.assign(play_a, None, os).unwrap();
         assert_eq!(settings.lookup(&key("cmd-j")), None);
     }
 }

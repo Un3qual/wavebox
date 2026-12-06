@@ -80,7 +80,7 @@ impl PreviewDeck {
         .when(!enabled, |button| button.opacity(0.45).cursor_default())
         .when(enabled, |button| {
             button.on_click(cx.listener(move |deck, _, window, cx| {
-                deck.main.focus.focus(window);
+                deck.main.focus.focus(window, cx);
                 if deck.performance.double_track(side, &mut deck.output) {
                     deck.recording.track_loaded(side as usize);
                     deck.clear_wave(WaveDeck::Performance(side));

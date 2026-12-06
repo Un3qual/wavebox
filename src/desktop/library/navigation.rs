@@ -154,7 +154,7 @@ impl PreviewDeck {
                                 .on_click(cx.listener(|deck, _, window, cx| {
                                     deck.library.navigation.selected = None;
                                     deck.main.browser.browse_category(None);
-                                    deck.main.focus.focus(window);
+                                    deck.main.focus.focus(window, cx);
                                     cx.notify();
                                 })),
                         )
@@ -192,7 +192,7 @@ impl PreviewDeck {
                                                                     0,
                                                                     gpui::ScrollStrategy::Top,
                                                                 );
-                                                                deck.main.focus.focus(window);
+                                                                deck.main.focus.focus(window, cx);
                                                                 cx.notify();
                                                             },
                                                         )),
@@ -326,7 +326,7 @@ impl PreviewDeck {
                 match &target {
                     Pin::Playlist(id) => {
                         deck.open_playlist(*id, cx);
-                        deck.main.focus.focus(window);
+                        deck.main.focus.focus(window, cx);
                     }
                     Pin::Folder { .. } => deck.library.navigation.folder = Some(target.clone()),
                 }

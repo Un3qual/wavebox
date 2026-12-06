@@ -1,4 +1,4 @@
-use gpui::{Keystroke, Modifiers};
+use gpui::{Keystroke, Modifiers, OperatingSystem};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::performance::Side;
@@ -23,13 +23,13 @@ impl Key {
         self.name == stroke.key && self.modifiers == stroke.modifiers
     }
 
-    pub(super) fn label(&self) -> String {
+    pub(super) fn label(&self, os: OperatingSystem) -> String {
         Keystroke {
             key: self.name.clone(),
             key_char: None,
             modifiers: self.modifiers,
         }
-        .unparse()
+        .unparse(os)
     }
 
     pub(super) fn reserved(&self) -> bool {
