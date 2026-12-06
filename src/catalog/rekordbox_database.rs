@@ -194,15 +194,7 @@ fn read_snapshot(
     connection: &mut SqliteConnection,
     mut read_grid: impl FnMut(&str) -> Result<Option<GridAnchor>>,
 ) -> Result<CollectionImport> {
-    let mut imported = CollectionImport {
-        source,
-        tracks: Vec::new(),
-        rekordbox_metadata: Default::default(),
-        playlists: Vec::new(),
-        warnings: Vec::new(),
-        omitted_warnings: 0,
-        rekordbox: Default::default(),
-    };
+    let mut imported = CollectionImport::new(source);
     let mut marks = read_cues(connection, &mut imported)?;
     let has_date = has_column(connection, "djmdContent", "StockDate")?;
     let has_plays = has_column(connection, "djmdContent", "DJPlayCount")?;

@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     io::ErrorKind,
     ops::{Deref, DerefMut},
     path::Path,
@@ -13,7 +12,7 @@ use diesel::{
 };
 
 use super::{
-    ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
+    ImportedTrack, Result, SmartPlaylistRules,
     duplicates::check_duplicate_source,
     invalid,
     metadata::index_source_track,
@@ -368,11 +367,6 @@ pub(super) fn catalog_destination(path: &Path) -> Result<std::path::PathBuf> {
     Ok(parent.join(file_name))
 }
 
-pub(super) fn write_playlist(path: &Path, imported: &PlaylistImport) -> Result<i64> {
-    let path = checked_catalog_destination(path, &imported.source, imported.tracks.values())?;
-    write_catalog(&path, |connection| refresh_playlist(connection, imported))
-}
-
 pub(super) fn checked_catalog_destination<'a>(
     path: &Path,
     source: &'a Path,
@@ -498,27 +492,6 @@ pub(super) fn replace_playlist_entries(
         insert_playlist_entry(connection, playlist_id, position, track_id)?;
     }
     Ok(())
-}
-
-fn refresh_playlist(connection: &mut SqliteConnection, imported: &PlaylistImport) -> Result<i64> {
-    let source_id = import_source(connection, &imported.source)?;
-    let playlist_id = import_playlist_id(connection, source_id, &imported.path)?;
-    let mut track_ids = HashMap::new();
-    let mut entries = Vec::with_capacity(imported.entry_keys.len());
-    for key in &imported.entry_keys {
-        let track_id = match track_ids.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
-            std::collections::hash_map::Entry::Vacant(entry) => *entry.insert(refresh_track(
-                connection,
-                source_id,
-                key,
-                &imported.tracks[key],
-            )?),
-        };
-        entries.push(track_id);
-    }
-    replace_playlist_entries(connection, playlist_id, entries)?;
-    Ok(playlist_id)
 }
 
 pub(super) fn refresh_track(

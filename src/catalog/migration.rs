@@ -11,10 +11,10 @@ use diesel::{
 use serde::Serialize;
 
 use super::{
-    ImportWarning, ImportedTrack, Result, SmartPlaylistRules,
+    ImportReport, ImportWarning, ImportedTrack, Result, SmartPlaylistRules,
     duplicates::verify_relinked_audio,
     invalid,
-    rekordbox_xml::{local_file_path, read_collection},
+    rekordbox_xml::{local_file_path, read_import},
     sqlite::{
         CatalogPlaylist, Id, checked_catalog_destination, import_playlist_id, import_source,
         open_read_only, refresh_track, replace_playlist_entries, update_catalog, write_catalog,
@@ -23,7 +23,7 @@ use super::{
 
 pub(super) const MAX_MIGRATION_WARNINGS: usize = 100;
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct CollectionImport {
     pub source: PathBuf,
     pub tracks: Vec<(String, ImportedTrack)>,
@@ -32,6 +32,15 @@ pub(super) struct CollectionImport {
     pub warnings: Vec<ImportWarning>,
     pub omitted_warnings: usize,
     pub rekordbox: RekordboxMigrationReport,
+}
+
+impl CollectionImport {
+    pub(super) fn new(source: PathBuf) -> Self {
+        Self {
+            source,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -133,13 +142,34 @@ impl CatalogPlaylist {
     }
 }
 
+/// Import one playlist from a read-only Rekordbox XML export into a Wavebox catalog.
+pub fn import_rekordbox_playlist(
+    xml_path: &Path,
+    catalog_path: &Path,
+    playlist_path: &[String],
+) -> Result<ImportReport> {
+    let imported = read_import(xml_path, Some(playlist_path))?;
+    let playlist = imported
+        .playlists
+        .first()
+        .ok_or_else(|| invalid("Missing selected playlist"))?;
+    let (playlist_id, _) = write_import(&imported, catalog_path, Some(playlist))?;
+    Ok(ImportReport {
+        playlist_id,
+        path: playlist_path.to_vec(),
+        entries: playlist.entry_keys.len(),
+        tracks: imported.tracks.len(),
+        warnings: imported.warnings,
+    })
+}
+
 /// Import the collection and nested playlists in one transaction. Reimport
 /// refreshes playlists present in the source and keeps local preparation edits.
 pub fn import_rekordbox_collection(
     xml_path: &Path,
     catalog_path: &Path,
 ) -> Result<CollectionImportReport> {
-    write_collection(read_collection(xml_path)?, catalog_path)
+    write_collection(read_import(xml_path, None)?, catalog_path)
 }
 
 /// Import a Rekordbox 6 or 7 master database from a file, backup folder, or Backup Library ZIP.
@@ -160,26 +190,48 @@ pub(super) fn write_collection(
     imported: CollectionImport,
     catalog_path: &Path,
 ) -> Result<CollectionImportReport> {
+    let (collection_id, missing) = write_import(&imported, catalog_path, None)?;
+    Ok(CollectionImportReport {
+        collection_id,
+        playlists: imported.playlists.len(),
+        tracks: imported.tracks.len(),
+        missing,
+        warnings: imported.warnings,
+        omitted_warnings: imported.omitted_warnings,
+        rekordbox: imported.rekordbox,
+    })
+}
+
+fn write_import(
+    imported: &CollectionImport,
+    catalog_path: &Path,
+    selected: Option<&CollectionPlaylist>,
+) -> Result<(i64, usize)> {
     let path = checked_catalog_destination(
         catalog_path,
         &imported.source,
         imported.tracks.iter().map(|(_, track)| track),
     )?;
-    let (collection_id, missing) = write_catalog(&path, |connection| {
+    write_catalog(&path, |connection| {
         let source_id = import_source(connection, &imported.source)?;
-        let collection_id = import_playlist_id(connection, source_id, &[])?;
-        sql_query(
-            "DELETE FROM rekordbox_playlist_order WHERE playlist_id IN (SELECT id FROM playlists WHERE source_id = ?)",
-        ).bind::<BigInt, _>(source_id).execute(connection)?;
-        set_order(connection, collection_id, 0)?;
+        let primary_path = selected
+            .map(|playlist| playlist.path.as_slice())
+            .unwrap_or_default();
+        let primary_id = import_playlist_id(connection, source_id, primary_path)?;
+        if selected.is_none() {
+            sql_query(
+                "DELETE FROM rekordbox_playlist_order WHERE playlist_id IN (SELECT id FROM playlists WHERE source_id = ?)",
+            ).bind::<BigInt, _>(source_id).execute(connection)?;
+            set_order(connection, primary_id, 0)?;
+            sql_query(
+                "DELETE FROM rekordbox_track_metadata WHERE track_id IN (
+                           SELECT id FROM tracks WHERE source_id = ?)",
+            )
+            .bind::<BigInt, _>(source_id)
+            .execute(connection)?;
+        }
         let mut keys = HashMap::with_capacity(imported.tracks.len());
         let mut entries = Vec::with_capacity(imported.tracks.len());
-        sql_query(
-            "DELETE FROM rekordbox_track_metadata WHERE track_id IN (
-                       SELECT id FROM tracks WHERE source_id = ?)",
-        )
-        .bind::<BigInt, _>(source_id)
-        .execute(connection)?;
         for (key, track) in &imported.tracks {
             let id = refresh_track(connection, source_id, key, track)?;
             if let Some(metadata) = imported.rekordbox_metadata.get(key) {
@@ -200,7 +252,15 @@ pub(super) fn write_collection(
             entries.push(id);
             keys.insert(key, id);
         }
-        replace_playlist_entries(connection, collection_id, entries)?;
+        if let Some(playlist) = selected {
+            replace_playlist_entries(
+                connection,
+                primary_id,
+                playlist.entry_keys.iter().map(|key| keys[key]),
+            )?;
+            return Ok((primary_id, 0));
+        }
+        replace_playlist_entries(connection, primary_id, entries)?;
         for (index, playlist) in imported.playlists.iter().enumerate() {
             let id = import_playlist_id(connection, source_id, &playlist.path)?;
             replace_playlist_entries(
@@ -211,17 +271,7 @@ pub(super) fn write_collection(
             super::smart::refresh_imported_rules(connection, id, playlist.smart_rules.as_ref())?;
             set_order(connection, id, index + 1)?;
         }
-        let missing = missing_media_in(connection, collection_id)?;
-        Ok((collection_id, missing.len()))
-    })?;
-    Ok(CollectionImportReport {
-        collection_id,
-        playlists: imported.playlists.len(),
-        tracks: imported.tracks.len(),
-        missing,
-        warnings: imported.warnings,
-        omitted_warnings: imported.omitted_warnings,
-        rekordbox: imported.rekordbox,
+        Ok((primary_id, missing_media_in(connection, primary_id)?.len()))
     })
 }
 

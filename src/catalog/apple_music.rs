@@ -45,15 +45,7 @@ pub fn import_apple_music_xml(source: &Path, catalog: &Path) -> Result<AppleMusi
         .first_element_child()
         .ok_or_else(|| invalid("Apple Music plist is empty"))?;
     let root = Dict::read(contents)?;
-    let mut imported = CollectionImport {
-        source,
-        tracks: Vec::new(),
-        rekordbox_metadata: Default::default(),
-        playlists: Vec::new(),
-        warnings: Vec::new(),
-        omitted_warnings: 0,
-        rekordbox: Default::default(),
-    };
+    let mut imported = CollectionImport::new(source);
     let track_nodes = root
         .get("Tracks")
         .ok_or_else(|| invalid("Apple Music plist is missing Tracks"))?;

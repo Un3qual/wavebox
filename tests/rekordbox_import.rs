@@ -447,6 +447,47 @@ fn reruns_keep_ids_and_refresh_only_the_selected_import() {
 }
 
 #[test]
+fn selected_refresh_ignores_invalid_unrelated_rows_and_preserves_collection_metadata() {
+    let fixture = Fixture::new();
+    let source = fixture
+        .original
+        .replace("TrackID=\"42\"", "TrackID=\"42\" Label=\"Original\"");
+    fs::write(&fixture.xml, &source).unwrap();
+    wavebox::import_rekordbox_collection(&fixture.xml, &fixture.catalog).unwrap();
+    let playlists = || {
+        wavebox::catalog_playlists(&fixture.catalog)
+            .unwrap()
+            .into_iter()
+            .map(|playlist| (playlist.id, playlist.path))
+            .collect::<Vec<_>>()
+    };
+    let before = playlists();
+    let previous_entries = entries(&fixture);
+
+    fs::write(
+        &fixture.xml,
+        source
+            .replace("TrackID=\"9\"", "UnknownID=\"9\"")
+            .replace("KeyType=\"1\"", "KeyType=\"unsupported\"")
+            .replace("Label=\"Original\"", "Label=\"Updated\""),
+    )
+    .unwrap();
+    assert!(wavebox::import_rekordbox_collection(&fixture.xml, &fixture.catalog).is_err());
+    let report = succeeded(fixture.import());
+    assert_eq!(report["playlist_id"], before[1].0);
+    assert_eq!(report["warnings"][1]["kind"], "missing_media");
+    assert_eq!(playlists(), before);
+    assert_eq!(entries(&fixture), previous_entries);
+    assert_eq!(
+        rows(
+            &fixture,
+            "SELECT label AS value FROM rekordbox_track_metadata"
+        ),
+        ["Original"]
+    );
+}
+
+#[test]
 fn rejects_unrelated_databases_and_rolls_back_failed_refreshes() {
     let fixture = Fixture::new();
     sql_query("CREATE TABLE unrelated(name TEXT)")

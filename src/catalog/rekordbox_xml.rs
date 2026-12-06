@@ -6,14 +6,14 @@ use roxmltree::{Document, Node};
 use url::Url;
 
 use super::{
-    GridAnchor, ImportWarning, ImportedTrack, MarkKind, PlaylistImport, PositionMark, Result,
-    invalid,
+    GridAnchor, ImportWarning, ImportedTrack, MarkKind, PositionMark, Result, invalid,
     migration::{
         CollectionImport, CollectionPlaylist, MAX_MIGRATION_WARNINGS, RekordboxTrackMetadata,
     },
 };
 
 type XmlNode<'a> = Node<'a, 'a>;
+type TrackIndex<'a> = HashMap<&'a str, Option<XmlNode<'a>>>;
 
 fn read_document<'a>(text: &'a str, path: &Path) -> Result<Document<'a>> {
     let document = Document::parse(text)
@@ -86,10 +86,7 @@ pub(super) fn playlist_paths(path: &Path) -> Result<Vec<Vec<String>>> {
         .collect())
 }
 
-fn track_index<'a>(
-    collection: XmlNode<'a>,
-    attribute: &str,
-) -> HashMap<&'a str, Option<XmlNode<'a>>> {
+fn track_index<'a>(collection: XmlNode<'a>, attribute: &str) -> TrackIndex<'a> {
     let mut index = HashMap::new();
     for track in children(collection, "TRACK") {
         if let Some(key) = track.attribute(attribute) {
@@ -102,107 +99,71 @@ fn track_index<'a>(
     index
 }
 
-pub(super) fn read_playlist(path: &Path, playlist_path: &[String]) -> Result<PlaylistImport> {
-    let source = path.canonicalize()?;
-    let text = fs::read_to_string(&source)?;
-    let document = read_document(&text, &source)?;
-    let collection = required_child(document.root_element(), "COLLECTION")?;
-    let node = select_playlist(playlist_root(&document)?, playlist_path)?;
-    let by_id = track_index(collection, "TrackID");
-    let by_location = if node.attribute("KeyType") == Some("1") {
-        track_index(collection, "Location")
-    } else {
-        HashMap::new()
-    };
-    let entries = resolve_entries(node, playlist_path, &by_id, &by_location)?;
-    let mut imported = PlaylistImport {
-        source,
-        path: playlist_path.to_vec(),
-        entry_keys: Vec::with_capacity(entries.len()),
-        tracks: HashMap::new(),
-        warnings: Vec::new(),
-    };
-    for (id, track) in entries {
-        if !imported.tracks.contains_key(id) {
-            let track = import_track(track, id, &mut imported.warnings)?;
-            imported.tracks.insert(id.to_owned(), track);
-        }
-        imported.entry_keys.push(id.to_owned());
-    }
-    Ok(imported)
-}
-
-pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
+pub(super) fn read_import(path: &Path, selected: Option<&[String]>) -> Result<CollectionImport> {
     let source = path.canonicalize()?;
     let text = fs::read_to_string(&source)?;
     let document = read_document(&text, &source)?;
     let collection = required_child(document.root_element(), "COLLECTION")?;
     let by_id = track_index(collection, "TrackID");
-    let mut imported = CollectionImport {
-        source,
-        tracks: Vec::with_capacity(by_id.len()),
-        rekordbox_metadata: Default::default(),
-        playlists: Vec::new(),
-        warnings: Vec::new(),
-        omitted_warnings: 0,
-        rekordbox: Default::default(),
-    };
-    for node in children(collection, "TRACK") {
-        let id = node
-            .attribute("TrackID")
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| invalid("A track in the collection has no TrackID"))?;
-        if matches!(by_id.get(id), Some(None)) {
-            return Err(invalid(format!("Collection has duplicate TrackID {id}")).into());
+    let mut imported = CollectionImport::new(source);
+    if selected.is_none() {
+        imported.tracks.reserve(by_id.len());
+        for node in children(collection, "TRACK") {
+            let id = node
+                .attribute("TrackID")
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("A track in the collection has no TrackID"))?;
+            if matches!(by_id.get(id), Some(None)) {
+                return Err(invalid(format!("Collection has duplicate TrackID {id}")).into());
+            }
+            import_track(&mut imported, node, id, true)?;
         }
-        let mut warnings = Vec::new();
-        let track = import_track(node, id, &mut warnings)?;
-        warnings.retain(|warning| !matches!(warning.kind, "missing_media" | "unavailable_media"));
-        let remaining = MAX_MIGRATION_WARNINGS - imported.warnings.len();
-        imported.omitted_warnings += warnings.len().saturating_sub(remaining);
-        imported
-            .warnings
-            .extend(warnings.into_iter().take(remaining));
-        let date_added = node
-            .attribute("DateAdded")
-            .and_then(RekordboxTrackMetadata::date);
-        let label = node.attribute("Label").map(str::to_owned);
-        let play_count = node
-            .attribute("PlayCount")
-            .and_then(|value| value.parse::<i32>().ok())
-            .filter(|value| *value >= 0);
-        if date_added.is_some() || label.is_some() || play_count.is_some() {
-            imported.rekordbox_metadata.insert(
-                id.to_owned(),
-                RekordboxTrackMetadata {
-                    source_has_date: date_added.is_some(),
-                    date_added,
-                    label,
-                    play_count,
-                },
-            );
-        }
-        imported.tracks.push((id.to_owned(), track));
     }
-    if children(document.root_element(), "PLAYLISTS")
-        .next()
-        .is_some()
+    let (single, root) = match selected {
+        Some(path) => {
+            let node = select_playlist(playlist_root(&document)?, path)?;
+            (Some((path.to_vec(), node)), None)
+        }
+        None if children(document.root_element(), "PLAYLISTS")
+            .next()
+            .is_some() =>
+        {
+            (None, Some(playlist_root(&document)?))
+        }
+        None => (None, None),
+    };
+    let mut paths = HashSet::new();
+    let mut by_location = None;
+    for (path, node) in single
+        .into_iter()
+        .chain(root.into_iter().flat_map(playlist_nodes))
     {
-        let by_location = track_index(collection, "Location");
-        let mut paths = HashSet::new();
-        for (path, node) in playlist_nodes(playlist_root(&document)?) {
-            if !paths.insert(path.clone()) {
+        if selected.is_none() && !paths.insert(path.clone()) {
+            return Err(invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into());
+        }
+        let by_key = match node.attribute("KeyType") {
+            Some("0") => &by_id,
+            Some("1") => by_location.get_or_insert_with(|| track_index(collection, "Location")),
+            _ => {
                 return Err(
-                    invalid(format!("Rekordbox playlist path {path:?} is ambiguous")).into(),
+                    invalid(format!("Playlist {path:?} has an unsupported KeyType")).into(),
                 );
             }
-            let entries = resolve_entries(node, &path, &by_id, &by_location)?;
-            imported.playlists.push(CollectionPlaylist {
-                smart_rules: None,
-                path,
-                entry_keys: entries.into_iter().map(|(id, _)| id.to_owned()).collect(),
-            });
+        };
+        let entries = resolve_entries(node, &path, &by_id, by_key)?;
+        if selected.is_some() {
+            let mut seen = HashSet::new();
+            for &(id, track) in &entries {
+                if seen.insert(id) {
+                    import_track(&mut imported, track, id, false)?;
+                }
+            }
         }
+        imported.playlists.push(CollectionPlaylist {
+            smart_rules: None,
+            path,
+            entry_keys: entries.into_iter().map(|(id, _)| id.to_owned()).collect(),
+        });
     }
     Ok(imported)
 }
@@ -210,34 +171,24 @@ pub(super) fn read_collection(path: &Path) -> Result<CollectionImport> {
 fn resolve_entries<'a>(
     node: XmlNode<'a>,
     path: &[String],
-    by_id: &HashMap<&'a str, Option<XmlNode<'a>>>,
-    by_location: &HashMap<&'a str, Option<XmlNode<'a>>>,
+    by_id: &TrackIndex<'a>,
+    by_key: &TrackIndex<'a>,
 ) -> Result<Vec<(&'a str, XmlNode<'a>)>> {
-    let by_key = match node.attribute("KeyType") {
-        Some("0") => by_id,
-        Some("1") => by_location,
-        _ => return Err(invalid(format!("Playlist {path:?} has an unsupported KeyType")).into()),
-    };
     children(node, "TRACK")
         .map(|entry| {
             let key = entry
                 .attribute("Key")
                 .ok_or_else(|| invalid(format!("A track in playlist {path:?} has no Key")))?;
-            let track = match by_key.get(key) {
-                Some(Some(track)) => *track,
-                Some(None) => {
-                    return Err(invalid(format!(
+            let track = by_key
+                .get(key)
+                .ok_or_else(|| {
+                    invalid(format!("Playlist {path:?} refers to missing track {key:?}"))
+                })?
+                .ok_or_else(|| {
+                    invalid(format!(
                         "Playlist {path:?} has an ambiguous track reference {key:?}"
                     ))
-                    .into());
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "Playlist {path:?} refers to missing track {key:?}"
-                    ))
-                    .into());
-                }
-            };
+                })?;
             let id = track
                 .attribute("TrackID")
                 .filter(|id| !id.is_empty())
@@ -274,25 +225,28 @@ fn select_playlist<'a>(mut node: XmlNode<'a>, path: &[String]) -> Result<XmlNode
 }
 
 fn import_track(
+    imported: &mut CollectionImport,
     track: XmlNode<'_>,
     id: &str,
-    warnings: &mut Vec<ImportWarning>,
-) -> Result<ImportedTrack> {
+    whole_collection: bool,
+) -> Result<()> {
     let location = track.attribute("Location").unwrap_or_default().to_owned();
     let local_path = local_file_path(&location);
-    let media_warning = match &local_path {
-        Some(path) if !path.is_file() => Some("missing_media"),
-        None => Some("unavailable_media"),
-        Some(_) => None,
-    };
-    if let Some(kind) = media_warning {
-        warnings.push(ImportWarning {
-            track_key: id.to_owned(),
-            kind,
-            detail: location.clone(),
-        });
+    if !whole_collection {
+        let media_warning = match &local_path {
+            Some(path) if !path.is_file() => Some("missing_media"),
+            None => Some("unavailable_media"),
+            Some(_) => None,
+        };
+        if let Some(kind) = media_warning {
+            imported.warnings.push(ImportWarning {
+                track_key: id.to_owned(),
+                kind,
+                detail: location.clone(),
+            });
+        }
     }
-    let mut imported = ImportedTrack {
+    let mut parsed = ImportedTrack {
         title: track.attribute("Name").map(str::to_owned),
         artist: track.attribute("Artist").map(str::to_owned),
         album: track.attribute("Album").map(str::to_owned),
@@ -318,14 +272,41 @@ fn import_track(
         grid_anchors: Vec::new(),
     };
     for mark in children(track, "POSITION_MARK") {
-        if let Some(mark) = read_mark(mark, id, warnings)? {
-            imported.position_marks.push(mark);
+        if let Some(mark) = read_mark(mark, id, &mut imported.warnings)? {
+            parsed.position_marks.push(mark);
         }
     }
     for grid in children(track, "TEMPO") {
-        imported.grid_anchors.push(read_grid(grid, id)?);
+        parsed.grid_anchors.push(read_grid(grid, id)?);
     }
-    Ok(imported)
+    if whole_collection {
+        imported.omitted_warnings += imported
+            .warnings
+            .len()
+            .saturating_sub(MAX_MIGRATION_WARNINGS);
+        imported.warnings.truncate(MAX_MIGRATION_WARNINGS);
+        let date_added = track
+            .attribute("DateAdded")
+            .and_then(RekordboxTrackMetadata::date);
+        let label = track.attribute("Label").map(str::to_owned);
+        let play_count = track
+            .attribute("PlayCount")
+            .and_then(|value| value.parse::<i32>().ok())
+            .filter(|value| *value >= 0);
+        if date_added.is_some() || label.is_some() || play_count.is_some() {
+            imported.rekordbox_metadata.insert(
+                id.to_owned(),
+                RekordboxTrackMetadata {
+                    source_has_date: date_added.is_some(),
+                    date_added,
+                    label,
+                    play_count,
+                },
+            );
+        }
+    }
+    imported.tracks.push((id.to_owned(), parsed));
+    Ok(())
 }
 
 pub(super) fn local_file_path(location: &str) -> Option<PathBuf> {
@@ -472,6 +453,10 @@ mod tests {
         parts.iter().map(ToString::to_string).collect()
     }
 
+    fn track<'a>(imported: &'a CollectionImport, id: &str) -> &'a ImportedTrack {
+        &imported.tracks.iter().find(|(key, _)| key == id).unwrap().1
+    }
+
     #[test]
     fn preserves_playlist_order_media_and_preparation() {
         let directory = tempfile::tempdir().unwrap();
@@ -485,24 +470,24 @@ mod tests {
         )
         .unwrap();
 
-        let imported = read_playlist(&xml, &playlist_path(&["Test & Sets", "A/B"])).unwrap();
-        assert_eq!(imported.entry_keys, ["42", "7", "42"]);
-        let track = &imported.tracks["42"];
-        assert_eq!(track.title.as_deref(), Some("Élan & Friends"));
-        assert_eq!(track.artist.as_deref(), Some("Mina"));
-        assert_eq!(track.album.as_deref(), Some("Night Set"));
-        assert_eq!(track.local_path.as_deref(), Some(audio.as_path()));
-        assert!(track.location.ends_with("%C3%89lan%20%2520.wav"));
-        assert_eq!(track.position_marks.len(), 4);
-        assert_eq!(track.position_marks[0].start_us, 1_250_000);
-        assert_eq!(track.position_marks[0].slot, Some(0));
-        assert_eq!(track.position_marks[1].slot, None);
-        assert_eq!(track.position_marks[2].end_us, Some(4_500_000));
-        assert_eq!(track.position_marks[3].slot, Some(7));
-        assert_eq!(track.grid_anchors.len(), 2);
-        assert_eq!(track.grid_anchors[1].bpm, 124.5);
-        assert_eq!(track.grid_anchors[1].meter, "3/4");
-        assert_eq!(track.grid_anchors[1].beat, 2);
+        let imported = read_import(&xml, Some(&playlist_path(&["Test & Sets", "A/B"]))).unwrap();
+        assert_eq!(imported.playlists[0].entry_keys, ["42", "7", "42"]);
+        let elan = track(&imported, "42");
+        assert_eq!(elan.title.as_deref(), Some("Élan & Friends"));
+        assert_eq!(elan.artist.as_deref(), Some("Mina"));
+        assert_eq!(elan.album.as_deref(), Some("Night Set"));
+        assert_eq!(elan.local_path.as_deref(), Some(audio.as_path()));
+        assert!(elan.location.ends_with("%C3%89lan%20%2520.wav"));
+        assert_eq!(elan.position_marks.len(), 4);
+        assert_eq!(elan.position_marks[0].start_us, 1_250_000);
+        assert_eq!(elan.position_marks[0].slot, Some(0));
+        assert_eq!(elan.position_marks[1].slot, None);
+        assert_eq!(elan.position_marks[2].end_us, Some(4_500_000));
+        assert_eq!(elan.position_marks[3].slot, Some(7));
+        assert_eq!(elan.grid_anchors.len(), 2);
+        assert_eq!(elan.grid_anchors[1].bpm, 124.5);
+        assert_eq!(elan.grid_anchors[1].meter, "3/4");
+        assert_eq!(elan.grid_anchors[1].beat, 2);
         assert!(
             imported
                 .warnings
@@ -513,17 +498,17 @@ mod tests {
             |warning| warning.track_key == "42" && warning.kind == "unsupported_position_mark"
         ));
 
-        let other = read_playlist(&xml, &playlist_path(&["Other", "A/B"])).unwrap();
-        assert_eq!(other.entry_keys, ["42", "9"]);
-        assert!(other.tracks["9"].local_path.is_none());
+        let other = read_import(&xml, Some(&playlist_path(&["Other", "A/B"]))).unwrap();
+        assert_eq!(other.playlists[0].entry_keys, ["42", "9"]);
+        assert!(track(&other, "9").local_path.is_none());
         assert!(
             other
                 .warnings
                 .iter()
                 .any(|warning| warning.track_key == "9" && warning.kind == "unavailable_media")
         );
-        let empty = read_playlist(&xml, &playlist_path(&["Test & Sets", "Empty"])).unwrap();
-        assert!(empty.entry_keys.is_empty());
+        let empty = read_import(&xml, Some(&playlist_path(&["Test & Sets", "Empty"]))).unwrap();
+        assert!(empty.playlists[0].entry_keys.is_empty());
     }
 
     #[test]
@@ -552,7 +537,7 @@ mod tests {
             ),
         ] {
             std::fs::write(&xml, FIXTURE.replace(before, after)).unwrap();
-            let error = read_playlist(&xml, &path).unwrap_err().to_string();
+            let error = read_import(&xml, Some(&path)).unwrap_err().to_string();
             assert!(error.contains(message), "{error}");
         }
     }
@@ -564,12 +549,13 @@ mod tests {
         let path = playlist_path(&["Other", "A/B"]);
         let localized = FIXTURE.replace("1.250", "1,250").replace("124.5", "124,5");
         std::fs::write(&xml, &localized).unwrap();
-        let imported = read_playlist(&xml, &path).unwrap();
-        assert_eq!(imported.tracks["42"].position_marks[0].start_us, 1_250_000);
-        assert_eq!(imported.tracks["42"].grid_anchors[1].bpm, 124.5);
+        let imported = read_import(&xml, Some(&path)).unwrap();
+        let elan = track(&imported, "42");
+        assert_eq!(elan.position_marks[0].start_us, 1_250_000);
+        assert_eq!(elan.grid_anchors[1].bpm, 124.5);
         std::fs::write(&xml, localized.replace("TrackID=\"7\"", "TrackID=\"42\"")).unwrap();
         assert!(
-            read_playlist(&xml, &path)
+            read_import(&xml, Some(&path))
                 .unwrap_err()
                 .to_string()
                 .contains("duplicate TrackID 42")

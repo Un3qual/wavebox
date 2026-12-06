@@ -37,7 +37,6 @@ mod track_color;
 #[cfg(any(feature = "desktop", test))]
 pub(crate) mod usb_preferences;
 
-use std::collections::HashMap;
 use std::io::{Error, ErrorKind};
 use std::path::{Path, PathBuf};
 
@@ -47,15 +46,6 @@ pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + S
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::new(ErrorKind::InvalidData, message.into())
-}
-
-#[derive(Debug)]
-struct PlaylistImport {
-    source: PathBuf,
-    path: Vec<String>,
-    entry_keys: Vec<String>,
-    tracks: HashMap<String, ImportedTrack>,
-    warnings: Vec<ImportWarning>,
 }
 
 #[derive(Debug)]
@@ -179,23 +169,6 @@ pub struct ImportReport {
     pub warnings: Vec<ImportWarning>,
 }
 
-/// Import one playlist from a read-only Rekordbox XML export into a Wavebox catalog.
-pub fn import_rekordbox_playlist(
-    xml_path: &Path,
-    catalog_path: &Path,
-    playlist_path: &[String],
-) -> Result<ImportReport> {
-    let imported = rekordbox_xml::read_playlist(xml_path, playlist_path)?;
-    let playlist_id = sqlite::write_playlist(catalog_path, &imported)?;
-    Ok(ImportReport {
-        playlist_id,
-        path: imported.path,
-        entries: imported.entry_keys.len(),
-        tracks: imported.tracks.len(),
-        warnings: imported.warnings,
-    })
-}
-
 /// List the exact folder and playlist names in the Rekordbox export.
 pub fn rekordbox_playlist_paths(xml: &Path) -> Result<Vec<Vec<String>>> {
     rekordbox_xml::playlist_paths(xml)
@@ -209,7 +182,7 @@ pub use duplicates::{
 pub use migration::{
     CollectionImportReport, MissingMediaTrack, RekordboxMigrationAction, RekordboxMigrationItem,
     RekordboxMigrationReport, RelinkReport, catalog_missing_media, import_rekordbox_collection,
-    import_rekordbox_database, relink_missing_media,
+    import_rekordbox_database, import_rekordbox_playlist, relink_missing_media,
 };
 pub use native::{
     LocalImportReport, PlaylistEntrySelection, PlaylistMove, add_local_audio,
