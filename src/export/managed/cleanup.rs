@@ -80,7 +80,7 @@ impl UsbDuplicateCleanup {
         target
             .publish_with_checkpoint(
                 Publication::PlaylistCleanup(audio),
-                |stage| {
+                |stage, _| {
                     fs::create_dir(stage.join("Contents"))?;
                     let staged = stage.join(layout);
                     copy_tree(&source, &staged, &library)?;
@@ -140,7 +140,8 @@ pub fn preview_usb_duplicate_cleanup(root: &Path) -> Result<UsbDuplicateCleanup>
     }
     let (groups, unresolved) = duplicates(&browse);
     let modern = removal_ids(&groups, UsbLibraryFormat::OneLibrary);
-    let target = SyncTarget::inspect_with_cleanup(&browse.root, layout.unwrap_or(false), &modern)?;
+    let target =
+        SyncTarget::inspect_with_cleanup(&browse.root, layout.unwrap_or(false), &modern, false)?;
     let library = target
         .managed_library()
         .ok_or("Duplicate cleanup requires a Wavebox-managed USB")?;

@@ -12,12 +12,14 @@ use crate::catalog::usb_reader::{
 };
 
 use super::{
-    Boundary, CLEANUP, CONTENTS, CURRENT, Destination, Inventory, Layout, MANAGED_AUDIO, STATE,
-    SyncTarget, TRANSACTION, Tree, check_root_names, conflict, file_type, move_tree, publish,
-    read_appledouble, read_tree, sync_dir, verify_live, write_json,
+    AudioDelta, Boundary, CLEANUP, CONTENTS, CURRENT, Destination, Inventory, Layout,
+    MANAGED_AUDIO, STATE, SyncTarget, TRANSACTION, Tree, check_root_names, conflict, file_type,
+    move_tree, publish, read_appledouble, read_tree, sync_dir, verify_live, write_json,
 };
 
 mod restore;
+use restore::BackupInventory;
+pub(super) use restore::copy_tree;
 pub use restore::restore_usb_backup;
 
 type Result<T> = std::result::Result<T, Box<dyn Error + Send + Sync>>;
@@ -56,10 +58,7 @@ pub struct UsbLibraryInventory {
 pub(in crate::export) struct OriginalUsb {
     root: PathBuf,
     handle: same_file::Handle,
-    layout: Layout,
-    library: Tree,
-    library_sidecar: Option<[u8; 32]>,
-    contents: Option<Tree>,
+    inventory: BackupInventory,
     pub libraries: Vec<UsbLibraryInventory>,
 }
 
@@ -113,14 +112,17 @@ impl OriginalUsb {
             reviewed_library: None,
             player_edits: false,
             one_library_player_edits: false,
+            fixture: false,
         };
         let original = Self {
             root,
             handle,
-            layout,
-            library,
-            library_sidecar,
-            contents,
+            inventory: BackupInventory {
+                layout,
+                library,
+                library_sidecar,
+                contents,
+            },
             libraries,
         };
         original.verify_source()?;
@@ -128,7 +130,7 @@ impl OriginalUsb {
     }
 
     fn verify_source(&self) -> io::Result<()> {
-        check_root_names(&self.root, &[STATE, CONTENTS, self.layout.name()])?;
+        check_root_names(&self.root, &[STATE, CONTENTS, self.inventory.layout.name()])?;
         if !file_type(&self.root)?.is_some_and(|kind| kind.is_dir())
             || same_file::Handle::from_path(&self.root)? != self.handle
         {
@@ -137,26 +139,14 @@ impl OriginalUsb {
                 "USB changed since preview. Inspect it again",
             ));
         }
-        self.check_copy(&self.root, false).map_err(|error| {
-            conflict(
-                &self.root,
-                format!("USB changed since preview. Inspect it again. {error}"),
-            )
-        })
-    }
-
-    fn check_copy(&self, path: &Path, flush: bool) -> io::Result<()> {
-        if read_tree(&path.join(self.layout.name()), flush)?.as_ref() != Some(&self.library)
-            || read_tree(&path.join(CONTENTS), flush)? != self.contents
-            || read_appledouble(&path.join(self.layout.sidecar_name()), flush)?
-                != self.library_sidecar
-        {
-            return Err(conflict(
-                path,
-                "USB library or audio differs from the inspected files",
-            ));
-        }
-        Ok(())
+        self.inventory
+            .verify(&self.root, false, false)
+            .map_err(|error| {
+                conflict(
+                    &self.root,
+                    format!("USB changed since preview. Inspect it again. {error}"),
+                )
+            })
     }
 
     pub(in crate::export) fn back_up(self, parent: &Path) -> Result<VerifiedBackup> {
@@ -170,29 +160,10 @@ impl OriginalUsb {
             .prefix(".wavebox-backup-")
             .rand_bytes(12)
             .tempdir_in(&parent)?;
-        let library_dir = self.layout.name();
-        copy_tree(
-            &self.root.join(library_dir),
-            &stage.path().join(library_dir),
-            &self.library,
-        )?;
-        if self.library_sidecar.is_some() {
-            let name = self.layout.sidecar_name();
-            let mut input = fs::File::open(self.root.join(name))?;
-            let mut output = fs::File::create_new(stage.path().join(name))?;
-            io::copy(&mut input, &mut output)?;
-        }
-        if let Some(contents) = &self.contents {
-            copy_tree(
-                &self.root.join(CONTENTS),
-                &stage.path().join(CONTENTS),
-                contents,
-            )?;
-        }
+        self.inventory
+            .copy_verified(&self.root, stage.path(), false)?;
         self.verify_source()?;
-        // Verify every copied path and flush the files and nested directories.
-        self.check_copy(stage.path(), true)?;
-        restore::save_inventory(&self, stage.path())?;
+        self.inventory.write(stage.path())?;
         sync_dir(stage.path())?;
         let stage_name = stage
             .path()
@@ -224,8 +195,13 @@ impl VerifiedBackup {
         self.original.verify_source()?;
         if !file_type(&self.path)?.is_some_and(|kind| kind.is_dir())
             || same_file::Handle::from_path(&self.path)? != self.handle
-            || self.original.check_copy(&self.path, false).is_err()
-            || restore::verify_inventory(&self.original, &self.path).is_err()
+            || self
+                .original
+                .inventory
+                .verify(&self.path, false, false)
+                .is_err()
+            || !BackupInventory::read(&self.path)
+                .is_ok_and(|saved| saved == self.original.inventory)
         {
             return Err(conflict(
                 &self.path,
@@ -238,7 +214,7 @@ impl VerifiedBackup {
     pub(in crate::export) fn publish(
         self,
         next_audio: Tree,
-        build: impl FnOnce(&Path) -> std::result::Result<(), Box<dyn Error>>,
+        build: impl FnOnce(&Path, &AudioDelta<'_>) -> std::result::Result<(), Box<dyn Error>>,
     ) -> std::result::Result<(), Box<dyn Error>> {
         self.publish_with_checkpoint(next_audio, build, |_| Ok(()))
     }
@@ -246,23 +222,23 @@ impl VerifiedBackup {
     fn publish_with_checkpoint(
         self,
         next_audio: Tree,
-        build: impl FnOnce(&Path) -> std::result::Result<(), Box<dyn Error>>,
+        build: impl FnOnce(&Path, &AudioDelta<'_>) -> std::result::Result<(), Box<dyn Error>>,
         checkpoint: impl FnMut(Boundary) -> io::Result<()>,
     ) -> std::result::Result<(), Box<dyn Error>> {
         self.verify()?;
         let root = &self.original.root;
         let previous = Inventory {
-            layout: self.original.layout,
+            layout: self.original.inventory.layout,
             audio: Tree::new(),
-            library: self.original.library.clone(),
+            library: self.original.inventory.library.clone(),
             audio_ignores_sidecars: true,
             player_edits: false,
             one_library_player_edits: false,
             one_library_v1: None,
             generation: None,
             scoped_audio: true,
-            adoption_original_contents: Some(self.original.contents.is_some()),
-            adoption_library_sidecar: self.original.library_sidecar,
+            adoption_original_contents: Some(self.original.inventory.contents.is_some()),
+            adoption_library_sidecar: self.original.inventory.library_sidecar,
         };
         let destination = Destination::open_with_initial(root.clone(), true, Some(&previous))?
             .ok_or_else(|| conflict(root, "Unable to initialize the adoption journal"))?;
@@ -274,7 +250,7 @@ impl VerifiedBackup {
         publish(
             destination,
             Some(previous),
-            self.original.layout,
+            self.original.inventory.layout,
             super::Publication::CatalogSync(next_audio),
             build,
             checkpoint,
@@ -325,25 +301,6 @@ fn on_usb_volume(root: &Path, destination: &Path) -> io::Result<bool> {
         }
     }
     Ok(false)
-}
-
-pub(super) fn copy_tree(from: &Path, to: &Path, tree: &Tree) -> io::Result<()> {
-    fs::create_dir(to)?;
-    for (path, digest) in tree {
-        if digest.is_some() {
-            let source = from.join(path);
-            if !file_type(&source)?.is_some_and(|kind| kind.is_file()) {
-                return Err(conflict(
-                    &source,
-                    "USB backup source is no longer a regular file",
-                ));
-            }
-            fs::copy(source, to.join(path))?;
-        } else {
-            fs::create_dir(to.join(path))?;
-        }
-    }
-    Ok(())
 }
 
 fn read_libraries(
@@ -543,7 +500,7 @@ pub(in crate::export) mod tests {
         )?;
         assert!(
             backup
-                .publish(Tree::new(), |_| panic!(
+                .publish(Tree::new(), |_, _| panic!(
                     "backup must be verified before building"
                 ))
                 .is_err()
@@ -556,23 +513,15 @@ pub(in crate::export) mod tests {
         let offline = parent.path().join("removed-device");
         fs::rename(&root, &offline)?;
         fs::create_dir(&root)?;
-        copy_tree(
-            &offline.join("PIONEER"),
-            &root.join("PIONEER"),
-            &backup.original.library,
-        )?;
-        copy_tree(
-            &offline.join(CONTENTS),
-            &root.join(CONTENTS),
-            backup
-                .original
-                .contents
-                .as_ref()
-                .ok_or("missing fixture Contents")?,
-        )?;
+        backup
+            .original
+            .inventory
+            .copy_verified(&offline, &root, false)?;
         assert!(
             backup
-                .publish(Tree::new(), |_| panic!("a different USB must be rejected"))
+                .publish(Tree::new(), |_, _| panic!(
+                    "a different USB must be rejected"
+                ))
                 .is_err()
         );
         assert!(!root.join(STATE).exists());
@@ -610,10 +559,12 @@ pub(in crate::export) mod tests {
             let preview = OriginalUsb {
                 root: root.clone(),
                 handle: same_file::Handle::from_path(&root)?,
-                layout: Layout::Visible,
-                library,
-                library_sidecar: Some(digest_bytes(&sidecar)),
-                contents: None,
+                inventory: BackupInventory {
+                    layout: Layout::Visible,
+                    library,
+                    library_sidecar: Some(digest_bytes(&sidecar)),
+                    contents: None,
+                },
                 libraries: Vec::new(),
             };
             let mut audio = Tree::new();
@@ -629,7 +580,7 @@ pub(in crate::export) mod tests {
             let error = backup
                 .publish_with_checkpoint(
                     audio,
-                    |path| {
+                    |path, _| {
                         fs::create_dir_all(path.join("Contents/Wavebox"))?;
                         fs::write(path.join("Contents/Wavebox/track.wav"), b"new audio")?;
                         fs::create_dir(path.join("PIONEER"))?;

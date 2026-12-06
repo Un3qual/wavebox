@@ -8,7 +8,7 @@ use crate::{
     CueColor, GridAnchor, MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackMetadataEdit,
     add_local_audio, append_catalog_tracks, catalog_playlist_tracks, create_native_folder,
     create_native_playlist, create_native_playlist_in, edit_catalog_metadata,
-    export::{managed::publish_managed_export, stage_fixture_playlist, write_fresh_export},
+    export::{stage_fixture_playlist, sync_fixture_playlist, write_fresh_export},
     move_playlist_entry, save_track_preparation,
 };
 
@@ -69,10 +69,10 @@ pub fn export_managed_fixture(
     hfs_plus: bool,
     revision: FixtureRevision,
 ) -> Result<(), Box<dyn Error>> {
-    let library_dir = if hfs_plus { ".PIONEER" } else { "PIONEER" };
-    publish_managed_export(destination, library_dir, |root| {
-        write_fixture(root, library_dir, revision)
-    })
+    let directory = tempfile::tempdir()?;
+    let (catalog, playlist) =
+        fixture_catalog(directory.path(), revision).map_err(|error| error as Box<dyn Error>)?;
+    sync_fixture_playlist(&catalog, playlist, destination, hfs_plus)
 }
 
 fn export_fixture_with_library_dir(
@@ -416,7 +416,7 @@ mod tests {
             },
         )
         .map_err(|error| error as Box<dyn Error>)?;
-        let error = publish_managed_export(root.path(), "PIONEER", stage).unwrap_err();
+        let error = sync_fixture_playlist(&catalog, playlist, root.path(), false).unwrap_err();
         assert!(error.to_string().contains("Intro: A cue"), "{error}");
         for (path, expected) in paths.into_iter().zip(before) {
             assert_eq!(fs::read(root.path().join(path))?, expected?);

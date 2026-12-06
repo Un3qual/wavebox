@@ -3,9 +3,9 @@ use std::path::Path;
 use std::{fs, io};
 
 use super::{
-    BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS, CURRENT, Layout, NEXT, STATE,
-    TRANSACTION, move_tree, publish_managed_export, publish_with_checkpoint,
-    recover_managed_export,
+    AudioChange, BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS, CURRENT, INTENT, Intent,
+    Layout, NEXT, Publication, STATE, SyncTarget, TRANSACTION, Tree, digest_bytes, move_tree,
+    read_json, recover_managed_export, write_json,
 };
 
 fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
@@ -18,8 +18,39 @@ fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
     fs::write(library.join("modern"), revision)
 }
 
+fn publish_with_checkpoint(
+    root: &Path,
+    layout: &str,
+    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    checkpoint: impl FnMut(Stop) -> io::Result<()>,
+) -> Result<(), Box<dyn Error>> {
+    recover_managed_export(root)?;
+    let target = SyncTarget::inspect_fixture(root, layout == ".PIONEER")?;
+    let path = Path::new("track.wav");
+    let audio = Tree::from([(path.into(), Some(digest_bytes(b"unchanged audio")))]);
+    target.publish_with_checkpoint(
+        Publication::Fixture(audio),
+        |stage, delta| {
+            build(stage)?;
+            if matches!(delta.change(path), Some(AudioChange::Unchanged(_))) {
+                fs::remove_file(stage.join(CONTENTS).join(path))?;
+            }
+            Ok(())
+        },
+        checkpoint,
+    )
+}
+
+fn publish_fixture(
+    root: &Path,
+    layout: &str,
+    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+) -> Result<(), Box<dyn Error>> {
+    publish_with_checkpoint(root, layout, build, |_| Ok(()))
+}
+
 fn publish(root: &Path, layout: &str, revision: &str) -> Result<(), Box<dyn Error>> {
-    publish_managed_export(root, layout, |stage| Ok(build(stage, layout, revision)?))
+    publish_fixture(root, layout, |stage| Ok(build(stage, layout, revision)?))
 }
 
 #[test]
@@ -41,6 +72,39 @@ fn managed_replaces_both_libraries_and_reuses_audio() -> Result<(), Box<dyn Erro
         assert_eq!(fs::metadata(&audio)?.modified()?, before);
         assert_eq!(fs::read_to_string(root.path().join("outside.txt"))?, "keep");
     }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fixture_records_the_filesystem_audio_spelling() -> Result<(), Box<dyn Error>> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let target = SyncTarget::inspect_fixture(root, true)?;
+    let composed = Path::new("Élan.wav");
+    let decomposed = Path::new("E\u{301}lan.wav");
+    let planned = Tree::from([(composed.into(), Some(digest_bytes(b"audio")))]);
+    target.publish(planned, |stage, _| {
+        let contents = stage.join(CONTENTS);
+        fs::create_dir(&contents)?;
+        fs::write(contents.join(decomposed), b"audio")?;
+        assert!(same_file::is_same_file(
+            contents.join(composed),
+            contents.join(decomposed)
+        )?);
+        fs::create_dir(stage.join(".PIONEER"))?;
+        Ok(())
+    })?;
+    let target = SyncTarget::inspect_fixture(root, true)?;
+    let visible = fs::read_dir(root.join(CONTENTS))?
+        .next()
+        .ok_or("missing audio")??;
+    assert!(
+        target
+            .previous_audio()
+            .ok_or("missing inventory")?
+            .contains_key(Path::new(&visible.file_name()))
+    );
     Ok(())
 }
 
@@ -196,7 +260,7 @@ fn managed_serializes_writers_and_preserves_live_files_on_build_failure()
     let root = tempfile::tempdir()?;
     publish(root.path(), "PIONEER", "original")?;
     let marker = "candidate build failed";
-    let failed = publish_managed_export(root.path(), "PIONEER", |stage| {
+    let failed = publish_fixture(root.path(), "PIONEER", |stage| {
         let second = publish(root.path(), "PIONEER", "concurrent").unwrap_err();
         assert!(second.to_string().contains("lock"), "{second}");
         build(stage, "PIONEER", "partial")?;
@@ -356,12 +420,21 @@ fn recovery_can_restart_mid_rollback_and_before_next_publish() -> Result<(), Box
         publish(root, layout.name(), "original")?;
         interrupt(root, layout, Stop::Installed)?;
         let tx = root.join(STATE).join(TRANSACTION);
+        // Older fixture publishers staged the full audio tree on every update.
+        let journal = tx.join(INTENT);
+        let mut intent = read_json::<Intent>(&journal)?.ok_or("missing fixture journal")?;
+        intent.incremental_audio = false;
+        write_json(&journal, &intent)?;
+        fs::copy(
+            root.join("Contents/track.wav"),
+            tx.join("candidate/Contents/track.wav"),
+        )?;
         let live = root.join(layout.name());
         move_tree(&live, &tx.join(CANDIDATE).join(layout.name()))?;
         if backup_already_restored {
             move_tree(&tx.join(BACKUP), &live)?;
         }
-        let failed = publish_managed_export(root, layout.name(), |_| {
+        let failed = publish_fixture(root, layout.name(), |_| {
             assert_eq!(fs::read_to_string(live.join("legacy"))?, "original");
             assert_eq!(fs::read_to_string(live.join("modern"))?, "original");
             Err("stop after observing recovery".into())
@@ -436,7 +509,7 @@ fn incremental_audio_recovers_at_each_move_boundary() -> Result<(), Box<dyn Erro
         let error = target
             .publish_with_checkpoint(
                 super::Publication::CatalogSync(next),
-                |candidate| {
+                |candidate, _| {
                     fs::create_dir_all(candidate.join("Contents/album"))?;
                     fs::write(candidate.join("Contents/album/new.wav"), "new audio")?;
                     fs::write(candidate.join("Contents/track.wav"), "changed audio")?;
@@ -512,7 +585,7 @@ fn interrupted_resync_recovers_the_exact_reviewed_player_generation() -> Result<
     let planned_audio = target.previous_audio().cloned().ok_or("missing audio")?;
     let result = target.publish_with_checkpoint(
         super::Publication::CatalogSync(planned_audio),
-        |stage| {
+        |stage, _| {
             fs::create_dir(stage.join("Contents"))?;
             fs::create_dir(stage.join("PIONEER"))?;
             fs::write(stage.join("PIONEER/legacy"), "edited")?;
@@ -543,7 +616,7 @@ fn recovery_restores_or_commits_the_settings_with_their_library() -> Result<(), 
     for (stop, expected) in [(Stop::Installed, "original"), (Stop::Committed, "edited")] {
         let volume = tempfile::tempdir()?;
         let root = volume.path();
-        publish_managed_export(root, "PIONEER", |stage| {
+        publish_fixture(root, "PIONEER", |stage| {
             build(stage, "PIONEER", "original")?;
             fs::write(stage.join("PIONEER").join(player), "original")?;
             fs::write(stage.join("PIONEER").join(optional), "keep")?;
@@ -554,7 +627,7 @@ fn recovery_restores_or_commits_the_settings_with_their_library() -> Result<(), 
         let error = target
             .publish_with_checkpoint(
                 super::Publication::CatalogSync(audio),
-                |stage| {
+                |stage, _| {
                     fs::create_dir(stage.join("Contents"))?;
                     fs::create_dir(stage.join("PIONEER"))?;
                     fs::write(stage.join("PIONEER/legacy"), "edited")?;

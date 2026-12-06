@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, FileType, OpenOptions};
@@ -12,7 +12,7 @@ pub(crate) mod adoption;
 pub(crate) mod cleanup;
 mod delta;
 mod player;
-pub(super) use delta::add_file;
+pub(super) use delta::{AudioChange, AudioDelta, add_file, existing_audio_path};
 
 #[cfg(test)]
 mod tests;
@@ -126,43 +126,6 @@ struct Destination {
     _lock: File,
 }
 
-pub(crate) fn publish_managed_export(
-    destination: &Path,
-    library_dir: &str,
-    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
-) -> Result<(), Box<dyn Error>> {
-    publish_with_checkpoint(destination, library_dir, build, |_| Ok(()))
-}
-
-fn publish_with_checkpoint(
-    destination: &Path,
-    library_dir: &str,
-    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
-    checkpoint: impl FnMut(Boundary) -> io::Result<()>,
-) -> Result<(), Box<dyn Error>> {
-    let layout = match library_dir {
-        "PIONEER" => Layout::Visible,
-        ".PIONEER" => Layout::HfsPlus,
-        _ => return Err("unknown USB library layout".into()),
-    };
-    let root = destination.canonicalize()?;
-    let destination = Destination::open(root, true)?.ok_or("missing Wavebox state")?;
-    destination.recover()?;
-    let previous = destination.current()?;
-    if previous.as_ref().is_some_and(Inventory::is_adoption) {
-        return Err("This Rekordbox USB needs an adoption preview".into());
-    }
-    publish(
-        destination,
-        previous,
-        layout,
-        Publication::Fixture,
-        build,
-        checkpoint,
-        || Ok(()),
-    )
-}
-
 /// Read-only record of the destination that was open when a sync was previewed.
 pub(super) struct SyncTarget {
     root: PathBuf,
@@ -172,17 +135,23 @@ pub(super) struct SyncTarget {
     reviewed_library: Option<Tree>,
     player_edits: bool,
     one_library_player_edits: bool,
+    pub(super) fixture: bool,
 }
 
 impl SyncTarget {
     pub(super) fn inspect(path: &Path, hfs_plus: bool) -> io::Result<Self> {
-        Self::inspect_with_cleanup(path, hfs_plus, &[])
+        Self::inspect_with_cleanup(path, hfs_plus, &[], false)
+    }
+
+    pub(super) fn inspect_fixture(path: &Path, hfs_plus: bool) -> io::Result<Self> {
+        Self::inspect_with_cleanup(path, hfs_plus, &[], true)
     }
 
     fn inspect_with_cleanup(
         path: &Path,
         hfs_plus: bool,
         remove_modern: &[i64],
+        fixture: bool,
     ) -> io::Result<Self> {
         let root = path.canonicalize()?;
         let handle = same_file::Handle::from_path(&root)?;
@@ -217,12 +186,19 @@ impl SyncTarget {
             }
             check_root_names(&root, &[STATE, CONTENTS, layout.name()])?;
             let library = root.join(layout.name());
-            verify_audio(&root.join(CONTENTS), previous)?;
+            let audio = root.join(CONTENTS);
+            if fixture && previous.audio_ignores_sidecars {
+                return Err(conflict(&root, "Use catalog Sync for this USB"));
+            }
+            verify_audio(&audio, previous)?;
             let live = read_tree(&library, false)?
                 .ok_or_else(|| conflict(&library, "managed library is missing"))?;
             player_edits = previous.player_edits;
             one_library_player_edits = previous.one_library_player_edits;
             if live != previous.library {
+                if fixture {
+                    return Err(conflict(&library, "managed library files differ"));
+                }
                 let changes = player::changed(
                     &library,
                     &previous.library,
@@ -234,9 +210,9 @@ impl SyncTarget {
                 one_library_player_edits |= changes.one_library;
                 reviewed_library = Some(live);
             }
-            if !previous.audio_ignores_sidecars
-                && read_audio_tree(&root.join(CONTENTS), false, true)?.as_ref()
-                    != Some(&previous.audio)
+            if !fixture
+                && !previous.audio_ignores_sidecars
+                && read_audio_tree(&audio, false, true)?.as_ref() != Some(&previous.audio)
             {
                 return Err(conflict(
                     &root,
@@ -254,6 +230,7 @@ impl SyncTarget {
             reviewed_library,
             player_edits,
             one_library_player_edits,
+            fixture,
         })
     }
 
@@ -306,15 +283,20 @@ impl SyncTarget {
     pub(super) fn publish(
         self,
         next_audio: Tree,
-        build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+        build: impl FnOnce(&Path, &AudioDelta<'_>) -> Result<(), Box<dyn Error>>,
     ) -> Result<(), Box<dyn Error>> {
-        self.publish_with_checkpoint(Publication::CatalogSync(next_audio), build, |_| Ok(()))
+        let publication = if self.fixture {
+            Publication::Fixture(next_audio)
+        } else {
+            Publication::CatalogSync(next_audio)
+        };
+        self.publish_with_checkpoint(publication, build, |_| Ok(()))
     }
 
     fn publish_with_checkpoint(
         mut self,
         publication: Publication,
-        build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+        build: impl FnOnce(&Path, &AudioDelta<'_>) -> Result<(), Box<dyn Error>>,
         checkpoint: impl FnMut(Boundary) -> io::Result<()>,
     ) -> Result<(), Box<dyn Error>> {
         if same_file::Handle::from_path(&self.root)? != self.handle {
@@ -352,7 +334,7 @@ impl SyncTarget {
 }
 
 enum Publication {
-    Fixture,
+    Fixture(Tree),
     CatalogSync(Tree),
     PlaylistCleanup(Tree),
 }
@@ -375,23 +357,18 @@ fn publish(
     previous: Option<Inventory>,
     layout: Layout,
     publication: Publication,
-    build: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
+    build: impl FnOnce(&Path, &AudioDelta<'_>) -> Result<(), Box<dyn Error>>,
     mut checkpoint: impl FnMut(Boundary) -> io::Result<()>,
     verify_approval: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), Box<dyn Error>> {
     let library_dir = layout.name();
     let playlist_cleanup = matches!(&publication, Publication::PlaylistCleanup(_));
-    let next_audio = match publication {
-        Publication::Fixture => None,
-        Publication::CatalogSync(audio) | Publication::PlaylistCleanup(audio) => Some(audio),
+    let audio_ignores_sidecars = !matches!(&publication, Publication::Fixture(_));
+    let audio = match publication {
+        Publication::Fixture(audio)
+        | Publication::CatalogSync(audio)
+        | Publication::PlaylistCleanup(audio) => audio,
     };
-    if next_audio.is_none()
-        && previous
-            .as_ref()
-            .is_some_and(|current| current.scoped_audio)
-    {
-        return Err("Use catalog Sync for the adopted USB".into());
-    }
     verify_layout(&destination.root, previous.as_ref(), layout)?;
     verify_live(&destination.root, previous.as_ref())?;
     let transaction = destination.state.join(TRANSACTION);
@@ -401,35 +378,31 @@ fn publish(
     let candidate = transaction.join(CANDIDATE);
     fs::create_dir(&candidate)?;
     let stage = (|| {
-        build(&candidate)?;
+        let empty = Tree::new();
+        let previous_audio = previous.as_ref().map_or(&empty, |record| &record.audio);
+        let delta = AudioDelta::new(previous_audio, &audio)?;
+        build(&candidate, &delta)?;
         let scoped_audio = previous
             .as_ref()
             .is_some_and(|inventory| inventory.scoped_audio);
         let adoption = previous.as_ref().is_some_and(Inventory::is_adoption);
-        let audio_ignores_sidecars = next_audio.is_some();
-        let staged_audio =
-            read_audio_tree(&candidate.join(CONTENTS), true, audio_ignores_sidecars)?
-                .ok_or_else(|| conflict(&candidate, "missing staged audio"))?;
-        let incremental_audio = next_audio.is_some() && previous.is_some();
-        let audio = if let Some(audio) = next_audio {
-            let matches = if let Some(previous) = &previous {
-                delta::AudioDelta::new(&previous.audio, &audio)?.staged() == staged_audio
-            } else {
-                audio == staged_audio
-            };
-            if !matches {
+        let staged_contents = candidate.join(CONTENTS);
+        let staged_audio = read_audio_tree(&staged_contents, true, audio_ignores_sidecars)?
+            .ok_or_else(|| conflict(&candidate, "missing staged audio"))?;
+        let incremental_audio = previous.is_some();
+        let staged_delta = incremental_audio.then(|| delta.staged());
+        let expected_audio = staged_delta.as_ref().unwrap_or(&audio);
+        if expected_audio != &staged_audio {
+            if audio_ignores_sidecars || incremental_audio {
                 return Err(
                     conflict(&candidate, "staged audio differs from the sync preview").into(),
                 );
             }
+            verify_tree_aliases(&staged_contents, &staged_audio, expected_audio)?;
+        }
+        let audio = if incremental_audio {
             audio
         } else {
-            if previous
-                .as_ref()
-                .is_some_and(|current| current.audio != staged_audio)
-            {
-                return Err(conflict(&destination.root, "managed fixture audio differs").into());
-            }
             staged_audio
         };
         let stage_library = candidate.join(library_dir);
@@ -594,7 +567,7 @@ impl Intent {
             == Some(false)
     }
 
-    fn audio_delta(&self) -> io::Result<Option<delta::AudioDelta<'_>>> {
+    fn audio_delta(&self) -> io::Result<Option<AudioDelta<'_>>> {
         if !self.incremental_audio {
             return Ok(None);
         }
@@ -613,7 +586,7 @@ impl Intent {
                 "adoption journal contains audio outside Contents/Wavebox",
             ));
         }
-        delta::AudioDelta::new(&previous.audio, &self.next.audio).map(Some)
+        AudioDelta::new(&previous.audio, &self.next.audio).map(Some)
     }
 }
 
@@ -1191,6 +1164,43 @@ fn verify_tree(path: &Path, expected: &Tree, message: &str) -> io::Result<()> {
         return Err(conflict(path, message));
     }
     Ok(())
+}
+
+// FAT and HFS+ can report different spellings for the same directory entry.
+fn verify_tree_aliases(path: &Path, actual: &Tree, expected: &Tree) -> io::Result<()> {
+    if actual.len() == expected.len() {
+        let mut remaining = actual
+            .iter()
+            .map(|(relative, digest)| {
+                entry_identity(&path.join(relative)).map(|identity| (identity, digest))
+            })
+            .collect::<io::Result<HashMap<_, _>>>()?;
+        for (relative, digest) in expected {
+            if remaining.remove(&entry_identity(&path.join(relative))?) != Some(digest) {
+                return Err(conflict(
+                    path.join(relative),
+                    "entry differs from its verified inventory",
+                ));
+            }
+        }
+        if remaining.is_empty() {
+            return Ok(());
+        }
+    }
+    Err(conflict(path, "files differ from their verified inventory"))
+}
+
+#[cfg(unix)]
+fn entry_identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // Keep identities rather than open file descriptors for large libraries.
+    let metadata = path.metadata()?;
+    Ok((metadata.dev(), metadata.ino()))
+}
+
+#[cfg(not(unix))]
+fn entry_identity(path: &Path) -> io::Result<same_file::Handle> {
+    same_file::Handle::from_path(path)
 }
 
 fn check_root_names(root: &Path, allowed: &[&str]) -> io::Result<()> {

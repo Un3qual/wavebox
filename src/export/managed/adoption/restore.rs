@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::{self, File},
     io,
     path::{Component, Path},
@@ -7,35 +7,30 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use super::{OriginalUsb, on_usb_volume};
+use super::on_usb_volume;
 use crate::export::managed::{
-    CONTENTS, Layout, RESTORE, Tree, check_root_names, check_state_names, conflict, file_type,
-    has_appledouble_header, move_tree, read_appledouble, read_json, read_tree, sync_dir,
-    write_json,
+    CONTENTS, Layout, RESTORE, Tree, check_root_names, check_state_names, conflict, entry_identity,
+    file_type, has_appledouble_header, move_tree, read_appledouble, read_json, read_tree, sync_dir,
+    verify_tree_aliases, write_json,
 };
 
 const INVENTORY: &str = "wavebox-usb-backup.json";
 
 #[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BackupInventory {
-    layout: Layout,
-    library: Tree,
-    contents: Option<Tree>,
-    library_sidecar: Option<[u8; 32]>,
+pub(super) struct BackupInventory {
+    pub(super) layout: Layout,
+    pub(super) library: Tree,
+    pub(super) contents: Option<Tree>,
+    pub(super) library_sidecar: Option<[u8; 32]>,
 }
 
 impl BackupInventory {
-    fn from_original(original: &OriginalUsb) -> Self {
-        Self {
-            layout: original.layout,
-            library: original.library.clone(),
-            contents: original.contents.clone(),
-            library_sidecar: original.library_sidecar,
-        }
+    pub(super) fn write(&self, path: &Path) -> io::Result<()> {
+        write_json(&path.join(INVENTORY), self)
     }
 
-    fn read(path: &Path) -> io::Result<Self> {
+    pub(super) fn read(path: &Path) -> io::Result<Self> {
         let inventory = read_json::<Self>(&path.join(INVENTORY))?.ok_or_else(|| {
             conflict(
                 path,
@@ -65,9 +60,9 @@ impl BackupInventory {
         ]
     }
 
-    fn verify(&self, path: &Path, flush: bool) -> io::Result<()> {
+    pub(super) fn verify(&self, path: &Path, flush: bool, allow_aliases: bool) -> io::Result<()> {
         for (name, entries) in self.directories() {
-            verify_directory(&path.join(name), entries, flush)?;
+            verify_directory(&path.join(name), entries, flush, allow_aliases)?;
         }
         let sidecar = path.join(self.layout.sidecar_name());
         if read_appledouble(&sidecar, flush)? != self.library_sidecar {
@@ -78,25 +73,27 @@ impl BackupInventory {
         }
         Ok(())
     }
-}
 
-pub(super) fn save_inventory(original: &OriginalUsb, path: &Path) -> io::Result<()> {
-    write_json(
-        &path.join(INVENTORY),
-        &BackupInventory::from_original(original),
-    )
-}
-
-pub(super) fn verify_inventory(original: &OriginalUsb, path: &Path) -> io::Result<()> {
-    let saved = BackupInventory::read(path)?;
-    if saved.layout != original.layout
-        || saved.library != original.library
-        || saved.contents != original.contents
-        || saved.library_sidecar != original.library_sidecar
-    {
-        return Err(conflict(path, "The USB backup inventory changed"));
+    pub(super) fn copy_verified(
+        &self,
+        from: &Path,
+        to: &Path,
+        allow_aliases: bool,
+    ) -> io::Result<()> {
+        for (name, entries) in self.directories() {
+            if let Some(entries) = entries {
+                copy_tree(&from.join(name), &to.join(name), entries)?;
+            }
+        }
+        let sidecar = self.layout.sidecar_name();
+        let destination = to.join(sidecar);
+        if self.library_sidecar.is_some() {
+            copy_file(&from.join(sidecar), &destination, true)?;
+        } else if read_appledouble(&destination, false)?.is_some() {
+            fs::remove_file(destination)?;
+        }
+        self.verify(to, true, allow_aliases)
     }
-    Ok(())
 }
 
 /// Verify and restore a Wavebox adoption backup onto a spare volume. Resume an
@@ -126,7 +123,7 @@ fn restore_with_checkpoint(
     }
     let journal = root.join(RESTORE);
     let inventory = BackupInventory::read(&backup)?;
-    inventory.verify(&backup, false)?;
+    inventory.verify(&backup, false, true)?;
     let library = inventory.layout.name();
     let sidecar = inventory.layout.sidecar_name();
 
@@ -135,20 +132,8 @@ fn restore_with_checkpoint(
         let stage = tempfile::Builder::new()
             .prefix(".wavebox-restore-")
             .tempdir_in(&root)?;
-        for (name, entries) in inventory.directories() {
-            if let Some(entries) = entries {
-                copy_directory(&backup.join(name), &stage.path().join(name), entries)?;
-            }
-        }
-        let sidecar_source = backup.join(sidecar);
-        let sidecar_destination = stage.path().join(sidecar);
-        if inventory.library_sidecar.is_some() {
-            copy_file(&sidecar_source, &sidecar_destination, true)?;
-        } else if file_type(&sidecar_destination)?.is_some() {
-            fs::remove_file(&sidecar_destination)?;
-        }
-        inventory.verify(stage.path(), true)?;
-        write_json(&stage.path().join(INVENTORY), &inventory)?;
+        inventory.copy_verified(&backup, stage.path(), true)?;
+        inventory.write(stage.path())?;
         move_tree(stage.path(), &journal)?;
     }
 
@@ -176,12 +161,12 @@ fn restore_with_checkpoint(
         let staged = journal.join(name);
         let live = root.join(name);
         if file_type(&staged)?.is_some() {
-            verify_directory(&staged, entries, false)?;
+            verify_directory(&staged, entries, false, true)?;
             if file_type(&live)?.is_some() {
                 return Err(conflict(live, "Restore would replace existing files"));
             }
         } else {
-            verify_directory(&live, entries, false)?;
+            verify_directory(&live, entries, false, true)?;
         }
     }
     let staged_sidecar = journal.join(sidecar);
@@ -213,7 +198,7 @@ fn restore_with_checkpoint(
     if file_type(&staged_sidecar)?.is_some() {
         move_tree(&staged_sidecar, &live_sidecar)?;
     }
-    inventory.verify(&root, true)?;
+    inventory.verify(&root, true, true)?;
     let cleanup = tempfile::Builder::new()
         .prefix(".wavebox-restored-")
         .tempdir_in(&root)?;
@@ -223,42 +208,30 @@ fn restore_with_checkpoint(
     sync_dir(&root)
 }
 
-fn verify_directory(path: &Path, expected: Option<&Tree>, flush: bool) -> io::Result<()> {
+fn verify_directory(
+    path: &Path,
+    expected: Option<&Tree>,
+    flush: bool,
+    allow_aliases: bool,
+) -> io::Result<()> {
     let actual = read_tree(path, flush)?;
     if actual.as_ref() == expected {
         return Ok(());
     }
-    // FAT and HFS+ can report dissimilar Unicode spellings for the
-    // same directory entry. Match by the host filesystem's file identity.
-    if let (Some(actual), Some(expected)) = (actual, expected)
-        && actual.len() == expected.len()
-    {
-        let mut remaining = actual
-            .into_iter()
-            .map(|(relative, digest)| {
-                entry_identity(&path.join(relative)).map(|handle| (handle, digest))
-            })
-            .collect::<io::Result<HashMap<_, _>>>()?;
-        for (relative, digest) in expected {
-            let identity = entry_identity(&path.join(relative))?;
-            if remaining.remove(&identity).as_ref() != Some(digest) {
-                return Err(conflict(
-                    path.join(relative),
-                    "Restored entry differs from the verified USB backup inventory",
-                ));
-            }
-        }
-        if remaining.is_empty() {
-            return Ok(());
-        }
+    if allow_aliases && let (Some(actual), Some(expected)) = (actual, expected) {
+        return verify_tree_aliases(path, &actual, expected);
     }
     Err(conflict(
         path,
-        "Restored files differ from the verified USB backup inventory",
+        "USB files differ from the verified backup inventory",
     ))
 }
 
-fn copy_directory(from: &Path, to: &Path, expected: &Tree) -> io::Result<()> {
+pub(in crate::export::managed) fn copy_tree(
+    from: &Path,
+    to: &Path,
+    expected: &Tree,
+) -> io::Result<()> {
     fs::create_dir(to)?;
     let sidecar = |path: &Path| {
         path.file_name()
@@ -307,19 +280,6 @@ fn copy_directory(from: &Path, to: &Path, expected: &Tree) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(unix)]
-fn entry_identity(path: &Path) -> io::Result<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    // Keep identities rather than open file descriptors for large libraries.
-    let metadata = path.metadata()?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(unix))]
-fn entry_identity(path: &Path) -> io::Result<same_file::Handle> {
-    same_file::Handle::from_path(path)
-}
-
 fn copy_file(from: &Path, to: &Path, companion: bool) -> io::Result<()> {
     if !file_type(from)?.is_some_and(|kind| kind.is_file()) {
         return Err(conflict(from, "USB backup file is missing"));
@@ -339,7 +299,7 @@ fn copy_file(from: &Path, to: &Path, companion: bool) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{super::OriginalUsb, *};
 
     #[test]
     fn usb_backup_restore_retries_an_interruption_and_rejects_existing_or_changed_files()

@@ -9,12 +9,13 @@ use sha2::{Digest, Sha256};
 use crate::{UsbLibraryFormat, UsbPlaylistComparison, UsbPlaylists, browse_usb_playlists};
 
 use super::super::managed::{
-    SyncTarget, Tree, add_file,
+    AudioChange, AudioDelta, SyncTarget, Tree, add_file,
     adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
+    existing_audio_path, recover_managed_export,
 };
 use super::{
     CatalogExportSelection, ExportTree, Result, SourceTrack, UsbMySettingsProfile, copy_media,
-    invalid, read_media, transfer_path,
+    fixture_path, invalid, read_media, transfer_path,
 };
 
 /// Audio changes for a managed sync. Both libraries are rebuilt from the selected playlist.
@@ -54,7 +55,6 @@ pub struct CatalogSyncPlan {
     selection: Vec<CatalogExportSelection>,
     preserve_folders: bool,
     tree: ExportTree,
-    audio: BTreeMap<String, SyncAudio>,
     inventory: Tree,
     changes: CatalogSyncChanges,
     audio_changes: Vec<CatalogSyncAudioChange>,
@@ -160,11 +160,6 @@ pub fn preview_usb_adoption(
     })
 }
 
-struct SyncAudio {
-    digest: [u8; 32],
-    unchanged: bool,
-}
-
 impl CatalogSyncPlan {
     pub fn playlist_name(&self) -> &str {
         &self.tree.name
@@ -262,6 +257,23 @@ pub fn preview_catalog_tree_sync_with_settings(
     Ok(plan)
 }
 
+pub(crate) fn sync_fixture_playlist(
+    catalog: &Path,
+    playlist_id: i64,
+    destination: &Path,
+    hfs_plus: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    recover_managed_export(destination)?;
+    let plan = preview(
+        catalog.canonicalize()?,
+        &[CatalogExportSelection::Playlist(playlist_id)],
+        SyncTarget::inspect_fixture(destination, hfs_plus)?,
+        false,
+    )
+    .map_err(|error| error as Box<dyn std::error::Error>)?;
+    sync_catalog_playlist(plan).map_err(|error| error as Box<dyn std::error::Error>)
+}
+
 fn preview(
     catalog: PathBuf,
     selection: &[CatalogExportSelection],
@@ -271,79 +283,76 @@ fn preview(
     let tree = ExportTree::load(&catalog, selection, preserve_folders)?;
     verify_player_import(&target, &catalog)?;
     let previous_playlists = verified_playlists(&target)?;
-    let source_paths = tree.sources.iter().map(managed_path).collect::<Vec<_>>();
+    let source_paths = tree
+        .sources
+        .iter()
+        .map(|source| managed_path(source, target.fixture))
+        .collect::<Vec<_>>();
     let playlist_changes =
         playlist_changes(&target, &tree, &source_paths, previous_playlists.as_ref())?;
-    let previous = target.previous_audio();
-    let mut inventory = Tree::new();
+    let empty = Tree::new();
+    let previous = target.previous_audio().unwrap_or(&empty);
+    // Keep the existing directories so unchanged files can stay in place.
+    let mut inventory = previous
+        .iter()
+        .filter(|(_, digest)| digest.is_none())
+        .map(|(path, _)| (path.clone(), None))
+        .collect::<Tree>();
+    let contents = target.path().join("Contents");
+    let mut sources = Vec::new();
+    for (source, path) in tree.sources.iter().zip(&source_paths) {
+        let mut relative = media_path(path)?;
+        if target.fixture {
+            relative = existing_audio_path(&contents, previous, relative)?;
+        }
+        if inventory.get(relative).is_some_and(Option::is_some) {
+            continue;
+        }
+        let (digest, size) = digest_media(&source.path)?;
+        add_file(&mut inventory, relative, digest);
+        sources.push((source, relative, size));
+    }
+    let delta = AudioDelta::new(previous, &inventory)?;
     let mut changes = CatalogSyncChanges::default();
     let mut audio_changes = Vec::new();
-    // Keeping these existing directories allows unchanged files to stay in place.
-    if let Some(previous) = previous {
-        inventory.extend(
-            previous
-                .iter()
-                .filter(|(_, digest)| digest.is_none())
-                .map(|(path, _)| (path.clone(), None)),
-        );
-    }
-    let mut audio = BTreeMap::new();
-    for (source, path) in tree.sources.iter().zip(source_paths) {
-        let Entry::Vacant(entry) = audio.entry(path.clone()) else {
-            continue;
-        };
-        let relative = media_path(&path)?;
-        let (digest, size) = digest_media(&source.path)?;
-        let old = previous.and_then(|tree| tree.get(relative));
-        let unchanged = old == Some(&Some(digest));
-        let kind = match old {
-            None => {
+    for (source, relative, size) in sources {
+        let kind = match delta.change(relative) {
+            Some(AudioChange::Add(_)) => {
                 changes.added += 1;
-                Some(CatalogSyncChangeKind::Add)
+                CatalogSyncChangeKind::Add
             }
-            Some(Some(_)) if unchanged => {
-                changes.unchanged += 1;
-                None
-            }
-            Some(Some(_)) => {
+            Some(AudioChange::Update(..)) => {
                 changes.changed += 1;
-                Some(CatalogSyncChangeKind::Update)
+                CatalogSyncChangeKind::Update
             }
-            Some(None) => {
-                return Err(invalid(format!(
-                    "Managed audio path conflicts with a directory: {path}"
-                ))
-                .into());
+            Some(AudioChange::Unchanged(_)) => {
+                changes.unchanged += 1;
+                continue;
             }
+            _ => return Err("Missing sync audio plan".into()),
         };
-        if let Some(kind) = kind {
-            changes.bytes_to_copy += size;
-            audio_changes.push(CatalogSyncAudioChange {
-                kind,
-                path: transfer_path(&path)?.to_owned(),
-                title: Some(source.track.name.clone()),
-            });
-        }
-        add_file(&mut inventory, relative, digest);
-        entry.insert(SyncAudio { digest, unchanged });
+        changes.bytes_to_copy += size;
+        audio_changes.push(CatalogSyncAudioChange {
+            kind,
+            path: Path::new("Contents").join(relative),
+            title: Some(source.track.name.clone()),
+        });
     }
-    if let Some(previous) = previous {
-        for (path, _) in previous
-            .iter()
-            .filter(|(path, digest)| digest.is_some() && !inventory.contains_key(*path))
-        {
-            changes.removed += 1;
-            let path = Path::new("Contents").join(path);
-            audio_changes.push(CatalogSyncAudioChange {
-                kind: CatalogSyncChangeKind::Remove,
-                title: previous_playlists.as_ref().and_then(|playlists| {
-                    playlists
-                        .audio_title(&target.path().join(&path))
-                        .map(str::to_owned)
-                }),
-                path,
-            });
-        }
+    for relative in delta.removed() {
+        changes.removed += 1;
+        let path = Path::new("Contents").join(relative);
+        audio_changes.push(CatalogSyncAudioChange {
+            kind: CatalogSyncChangeKind::Remove,
+            title: previous_playlists.as_ref().and_then(|playlists| {
+                playlists
+                    .audio_title(&target.path().join(&path))
+                    .map(str::to_owned)
+            }),
+            path,
+        });
+    }
+    if target.fixture && target.previous_audio().is_some() && !audio_changes.is_empty() {
+        return Err(invalid("managed fixture audio differs").into());
     }
     let free_bytes = verify_transfer_space(target.path(), changes.bytes_to_copy)?;
     Ok(CatalogSyncPlan {
@@ -352,7 +361,6 @@ fn preview(
         selection: selection.to_vec(),
         preserve_folders,
         tree,
-        audio,
         inventory,
         changes,
         audio_changes,
@@ -475,7 +483,6 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
         selection,
         preserve_folders,
         tree,
-        audio,
         inventory,
         changes,
         settings,
@@ -488,29 +495,39 @@ fn sync(plan: CatalogSyncPlan, backup: Option<VerifiedBackup>) -> Result<()> {
     verify_player_import(&target, &catalog)?;
     let destination = target.path().to_path_buf();
     let library_dir = target.library_dir();
-    let build = |stage: &Path| {
+    let fixture = target.fixture;
+    let contents = destination.join("Contents");
+    let build = |stage: &Path, delta: &AudioDelta<'_>| {
         fs::create_dir(stage.join("Contents"))?;
         let mut verified = BTreeMap::<String, PathBuf>::new();
         tree.build(stage, library_dir, Some(&destination), |source| {
-            let path = managed_path(source);
+            let path = managed_path(source, fixture);
             let file = match verified.entry(path.clone()) {
                 Entry::Occupied(entry) => entry.get().clone(),
                 Entry::Vacant(entry) => {
-                    let expected = audio.get(&path).ok_or("Missing sync audio plan")?;
                     let relative = transfer_path(&path)?;
-                    let file = if expected.unchanged {
-                        if digest_media(&source.path)?.0 != expected.digest {
-                            return Err(
-                                "Audio source changed since preview. Preview the sync again."
-                                    .into(),
-                            );
+                    let mut inventory_path = media_path(&path)?;
+                    if fixture {
+                        inventory_path =
+                            existing_audio_path(&contents, delta.previous_audio(), inventory_path)?;
+                    }
+                    let file = match delta.change(inventory_path) {
+                        Some(AudioChange::Unchanged(digest)) => {
+                            if digest_media(&source.path)?.0 != digest {
+                                return Err(
+                                    "Audio source changed since preview. Preview the sync again."
+                                        .into(),
+                                );
+                            }
+                            destination.join(relative)
                         }
-                        destination.join(relative)
-                    } else {
-                        let file = stage.join(relative);
-                        // The managed publisher compares the staged digests to the preview before moving files.
-                        copy_media(&source.path, &file)?;
-                        file
+                        Some(AudioChange::Add(_) | AudioChange::Update(..)) => {
+                            let file = stage.join(relative);
+                            // The publisher checks staged digests before moving any files.
+                            copy_media(&source.path, &file)?;
+                            file
+                        }
+                        _ => return Err("Missing sync audio plan".into()),
                     };
                     entry.insert(file).clone()
                 }
@@ -571,7 +588,10 @@ fn media_path(path: &str) -> Result<&Path> {
     Ok(transfer_path(path)?.strip_prefix("Contents")?)
 }
 
-fn managed_path(source: &SourceTrack) -> String {
+fn managed_path(source: &SourceTrack, fixture: bool) -> String {
+    if fixture {
+        return fixture_path(source);
+    }
     // Stable device paths are independent of playlist order and tag edits.
     // Use 160 bits of the canonical path's digest and a short bucket directory
     // so even a large library stays within the legacy filename budget.

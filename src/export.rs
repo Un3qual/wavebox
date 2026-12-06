@@ -16,7 +16,6 @@ mod onelibrary;
 mod playlist;
 pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
 pub use my_settings::{UsbMySettingsProfile, UsbPlayerSetting, UsbTempoRange};
-pub(crate) use playlist::stage_fixture_playlist;
 pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
     CatalogSyncAudioChange, CatalogSyncChangeKind, CatalogSyncChanges, CatalogSyncPlan,
@@ -24,6 +23,7 @@ pub use playlist::{
     export_catalog_tree_with_settings, preview_catalog_sync, preview_catalog_tree_sync,
     preview_catalog_tree_sync_with_settings, sync_catalog_playlist,
 };
+pub(crate) use playlist::{stage_fixture_playlist, sync_fixture_playlist};
 
 /// One catalog playlist or all playlists below a source-specific folder.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

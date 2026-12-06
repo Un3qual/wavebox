@@ -34,6 +34,7 @@ use super::{
 };
 
 mod sync;
+pub(crate) use sync::sync_fixture_playlist;
 pub use sync::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use sync::{
     CatalogSyncAudioChange, CatalogSyncChangeKind, CatalogSyncChanges, CatalogSyncPlan,
@@ -139,12 +140,16 @@ pub(crate) fn stage_fixture_playlist(
     )
     .map_err(|error| error as Box<dyn std::error::Error>)?;
     tree.build(root, library_dir, None, |source| {
-        // Keep the fixture's flat paths stable across revisions and scratch catalogs.
-        let path = format!("/Contents/{}", source.track.file_name());
+        let path = fixture_path(source);
         let staged = root.join(transfer_path(&path)?);
         copy_media(&source.path, &staged)?;
         Ok((path, staged))
     })
+}
+
+// Keep the fixture's flat paths stable across revisions and scratch catalogs.
+fn fixture_path(source: &SourceTrack) -> String {
+    format!("/Contents/{}", source.track.file_name())
 }
 
 struct ExportTree {

@@ -1,5 +1,4 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Component, Path},
 };
@@ -10,14 +9,31 @@ type Digest = [u8; 32];
 
 /// The journal keeps inventories of both complete generations. Only the paths
 /// whose digests differ take part in the per-file moves.
-pub(super) struct AudioDelta<'a> {
+pub(in crate::export) struct AudioDelta<'a> {
     previous: &'a Tree,
     next: &'a Tree,
-    files: BTreeMap<&'a Path, (Option<Digest>, Option<Digest>)>,
+}
+
+pub(in crate::export) enum AudioChange {
+    Add(Digest),
+    Update(Digest, Digest),
+    Remove(Digest),
+    Unchanged(Digest),
+}
+
+impl AudioChange {
+    fn moves(self) -> Option<(Option<Digest>, Option<Digest>)> {
+        match self {
+            Self::Add(after) => Some((None, Some(after))),
+            Self::Update(before, after) => Some((Some(before), Some(after))),
+            Self::Remove(before) => Some((Some(before), None)),
+            Self::Unchanged(_) => None,
+        }
+    }
 }
 
 impl<'a> AudioDelta<'a> {
-    pub(super) fn new(previous: &'a Tree, next: &'a Tree) -> io::Result<Self> {
+    pub(in crate::export) fn new(previous: &'a Tree, next: &'a Tree) -> io::Result<Self> {
         // Empty former album directories remain owned. Avoid moving or pruning
         // them mid-update, and reject journal paths that could escape Contents.
         for (tree, other) in [(previous, next), (next, previous)] {
@@ -44,23 +60,41 @@ impl<'a> AudioDelta<'a> {
                 "incremental sync cannot remove managed audio directories",
             ));
         }
-        let mut files = BTreeMap::<_, (Option<Digest>, Option<Digest>)>::new();
-        for (path, digest) in previous {
-            if let Some(digest) = digest {
-                files.entry(path.as_path()).or_default().0 = Some(*digest);
-            }
+        Ok(Self { previous, next })
+    }
+
+    pub(in crate::export) fn previous_audio(&self) -> &Tree {
+        self.previous
+    }
+
+    pub(in crate::export) fn change(&self, path: &Path) -> Option<AudioChange> {
+        let before = self.previous.get(path).copied().flatten();
+        let after = self.next.get(path).copied().flatten();
+        match (before, after) {
+            (None, Some(after)) => Some(AudioChange::Add(after)),
+            (Some(before), Some(after)) if before == after => Some(AudioChange::Unchanged(after)),
+            (Some(before), Some(after)) => Some(AudioChange::Update(before, after)),
+            (Some(before), None) => Some(AudioChange::Remove(before)),
+            (None, None) => None,
         }
-        for (path, digest) in next {
-            if let Some(digest) = digest {
-                files.entry(path.as_path()).or_default().1 = Some(*digest);
-            }
-        }
-        files.retain(|_, (before, after)| before != after);
-        Ok(Self {
-            previous,
-            next,
-            files,
-        })
+    }
+
+    pub(in crate::export) fn removed(&self) -> impl Iterator<Item = &Path> {
+        self.previous
+            .keys()
+            .map(|path| path.as_path())
+            .filter(|path| matches!(self.change(path), Some(AudioChange::Remove(_))))
+    }
+
+    fn moves(&self) -> impl Iterator<Item = (&Path, (Option<Digest>, Option<Digest>))> {
+        self.next
+            .keys()
+            .chain(
+                self.previous
+                    .keys()
+                    .filter(|path| !self.next.contains_key(*path)),
+            )
+            .filter_map(|path| Some((path.as_path(), self.change(path)?.moves()?)))
     }
 
     pub(super) fn staged(&self) -> Tree {
@@ -73,7 +107,7 @@ impl<'a> AudioDelta<'a> {
 
     fn partial_tree(&self, staging: bool) -> Tree {
         let mut tree = Tree::new();
-        for (&path, &(before, after)) in &self.files {
+        for (path, (before, after)) in self.moves() {
             if let Some(digest) = if staging { after } else { before } {
                 add_file(&mut tree, path, digest);
             }
@@ -104,7 +138,7 @@ impl<'a> AudioDelta<'a> {
                 }
             }
         }
-        for (&path, &(before, after)) in &self.files {
+        for (path, (before, after)) in self.moves() {
             let audio = live.join(path);
             if before.is_some() {
                 move_file(&audio, &backup.join(path))?;
@@ -154,7 +188,9 @@ impl<'a> AudioDelta<'a> {
             }
         }
         for (path, value) in self.previous {
-            if !self.files.contains_key(path.as_path()) && live_tree.get(path) != Some(value) {
+            if self.change(path).and_then(AudioChange::moves).is_none()
+                && live_tree.get(path) != Some(value)
+            {
                 return Err(conflict(
                     live.join(path),
                     "unchanged audio missing during recovery",
@@ -163,7 +199,7 @@ impl<'a> AudioDelta<'a> {
         }
 
         let mut moves = Vec::new();
-        for (&path, &(before, after)) in &self.files {
+        for (path, (before, after)) in self.moves() {
             let current = live_tree.get(path).copied().flatten();
             let saved = backup_tree.get(path).copied().flatten();
             let pending = staged_tree.get(path).copied().flatten();
@@ -191,18 +227,35 @@ impl<'a> AudioDelta<'a> {
                 move_file(&backup.join(path), &live.join(path))?;
             }
         }
-        let new_dirs: BTreeSet<_> = live_tree
+        for (path, _) in live_tree
             .iter()
+            .rev()
             .filter(|(path, value)| value.is_none() && !self.previous.contains_key(*path))
-            .map(|(path, _)| path)
-            .collect();
-        for path in new_dirs.into_iter().rev() {
+        {
             let directory = live.join(path);
             fs::remove_dir(&directory)?;
             sync_dir(parent(&directory)?)?;
         }
         Ok(())
     }
+}
+
+pub(in crate::export) fn existing_audio_path<'a>(
+    contents: &Path,
+    inventory: &'a Tree,
+    relative: &'a Path,
+) -> io::Result<&'a Path> {
+    let requested = contents.join(relative);
+    if !inventory.contains_key(relative)
+        && file_type(&requested)?.is_some_and(|kind| kind.is_file())
+    {
+        for (path, digest) in inventory {
+            if digest.is_some() && same_file::is_same_file(&requested, contents.join(path))? {
+                return Ok(path);
+            }
+        }
+    }
+    Ok(relative)
 }
 
 pub(in crate::export) fn add_file(tree: &mut Tree, path: &Path, digest: Digest) {
