@@ -52,6 +52,13 @@ struct Headphones {
     frame: [f32; 4],
 }
 
+type InternalMix = (
+    Mixer,
+    Option<DeckOutput>,
+    FixedSource<OutputMix>,
+    SyncSender<Capture>,
+);
+
 impl OutputMix {
     fn source(inputs: Inputs, channels: ChannelCount, rate: SampleRate) -> FixedSource<Self> {
         FixedSource::new(
@@ -71,12 +78,7 @@ impl OutputMix {
         peak: Arc<Peak>,
         effects: Option<Arc<EffectControl>>,
         headphones: Option<Arc<HeadphoneMix>>,
-    ) -> AudioResult<(
-        Mixer,
-        Option<DeckOutput>,
-        FixedSource<Self>,
-        SyncSender<Capture>,
-    )> {
+    ) -> AudioResult<InternalMix> {
         if headphones.is_some() && channels.get() < 4 {
             return Err(
                 "This device has no usable output configuration with four or more channels".into(),
