@@ -2035,11 +2035,7 @@ impl Render for PreviewDeck {
         if self.preferences.open {
             return view.child(self.render_preferences(cx));
         }
-        if self.track_inspector_visible()
-            && let Some(id) = self.inspected_track().map(|track| track.id)
-        {
-            self.request_track_artwork(id, cx);
-        }
+        self.request_active_artwork(cx);
         let tree = self.library.playlist_tree();
         view.when(self.performance.active, |view| {
             let height = window.viewport_size().height;

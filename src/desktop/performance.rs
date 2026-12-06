@@ -896,7 +896,6 @@ impl PreviewDeck {
         loaded: LoadedTrack,
         cx: &mut Context<Self>,
     ) -> bool {
-        let id = loaded.track.id;
         let cue_frame = self
             .preferences
             .auto_cue()
@@ -926,7 +925,6 @@ impl PreviewDeck {
                 self.clear_wave(target);
             }
         }
-        self.request_track_artwork(id, cx);
         self.prepare_wave_colors_for(target, cx);
         true
     }

@@ -248,7 +248,6 @@ impl PreviewDeck {
             .update(cx, |input, cx| input.set_text(String::new(), cx));
         self.metadata.common_color = common_color;
         self.metadata.color = None;
-        self.open_artwork_editor(cx);
         self.metadata.error = None;
         cx.notify();
     }

@@ -1,11 +1,8 @@
-use std::{
-    collections::{BTreeMap, VecDeque},
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::BTreeMap, path::Path, sync::Arc, time::Instant};
 
 use gpui::{
-    App, Context, Image, ImageFormat, ObjectFit, RenderImage, Task, div, img, prelude::*, px, rgb,
+    App, AsyncApp, Context, Image, ImageFormat, ObjectFit, RenderImage, Task, div, img, prelude::*,
+    px, rgb,
 };
 
 use crate::{
@@ -16,14 +13,10 @@ use crate::{
 use super::{MUTED, PreviewDeck, Side, TrackId, WARNING, WaveDeck, header_button};
 
 type Cover = Arc<RenderImage>;
-const CACHE_SIZE: usize = 128;
-const ACTIVE_COVERS: usize = Side::ALL.len() + 3;
+const CACHE_SIZE: usize = 128 + Side::ALL.len() + 3;
 
 #[derive(Default)]
-pub(super) struct ArtworkCache {
-    covers: BTreeMap<i64, CachedCover>,
-    order: VecDeque<i64>,
-}
+pub(super) struct ArtworkCache(BTreeMap<TrackId, (Instant, CachedCover)>);
 
 enum CachedCover {
     Loading { _task: Task<()> },
@@ -36,6 +29,7 @@ pub(super) struct ArtworkEditor {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
 enum CoverCommand {
     Choose,
     Hide,
@@ -77,138 +71,138 @@ pub(super) fn artwork_thumbnail(cover: Cover, width: f32) -> impl IntoElement {
 
 impl PreviewDeck {
     pub(super) fn track_artwork(&self, id: TrackId) -> Option<Cover> {
-        let TrackId::Catalog(id) = id else {
-            return None;
-        };
-        match self.artwork.covers.get(&id)? {
+        match &self.artwork.0.get(&id)?.1 {
             CachedCover::Ready(cover) => cover.clone(),
             CachedCover::Loading { .. } => None,
         }
     }
 
+    pub(super) fn request_active_artwork(&mut self, cx: &mut Context<Self>) {
+        for id in self.active_artwork() {
+            self.request_track_artwork(id, cx);
+        }
+    }
+
+    fn active_artwork(&self) -> impl Iterator<Item = TrackId> + Clone + use<> {
+        let loaded = |target| {
+            self.deck_state(target)
+                .loaded
+                .as_ref()
+                .map(|loaded| loaded.track.id)
+        };
+        [
+            loaded(WaveDeck::Preview),
+            self.metadata.artwork_target().map(TrackId::Catalog),
+            self.track_inspector_visible()
+                .then(|| self.inspected_track())
+                .flatten()
+                .map(|track| track.id),
+        ]
+        .into_iter()
+        .chain(Side::ALL.map(|side| loaded(WaveDeck::Performance(side))))
+        .flatten()
+    }
+
     pub(super) fn request_track_artwork(&mut self, id: TrackId, cx: &mut Context<Self>) {
-        let TrackId::Catalog(id) = id else {
+        let TrackId::Catalog(catalog_id) = id else {
             return;
         };
-        if self.artwork.covers.len() >= self.artwork.order.len() + CACHE_SIZE
-            && !self.artwork_in_use(id)
+        if self.artwork.0.contains_key(&id)
+            || self.artwork.0.len() == CACHE_SIZE && !self.evict_artwork(false)
         {
             return;
         }
-        self.artwork.covers.entry(id).or_insert_with(|| {
-            let catalog = self.library.path.clone();
-            let decode = artwork_decoder(cx);
-            let task = cx.spawn(async move |view, cx| {
-                let cover = cx
-                    .background_executor()
-                    .spawn(async move { read_cover(&catalog, id, decode).ok().flatten() })
-                    .await;
-                let _ = view.update(cx, |deck, cx| {
-                    deck.set_track_artwork(id, cover);
-                    cx.notify();
-                });
+        let catalog = self.library.path.clone();
+        let decode = artwork_decoder(cx);
+        let task = cx.spawn(async move |view, cx| {
+            let cover = cx
+                .background_executor()
+                .spawn(async move { read_cover(&catalog, catalog_id, decode).ok().flatten() })
+                .await;
+            let _ = view.update(cx, |deck, cx| {
+                deck.set_track_artwork(id, cover);
+                cx.notify();
             });
-            CachedCover::Loading { _task: task }
         });
+        self.artwork
+            .0
+            .insert(id, (Instant::now(), CachedCover::Loading { _task: task }));
     }
 
-    fn set_track_artwork(&mut self, id: i64, cover: Option<Cover>) {
-        if matches!(
-            self.artwork.covers.insert(id, CachedCover::Ready(cover)),
-            Some(CachedCover::Ready(_))
-        ) {
-            self.artwork.order.retain(|cached| *cached != id);
+    fn set_track_artwork(&mut self, id: TrackId, cover: Option<Cover>) {
+        if self.artwork.0.len() == CACHE_SIZE && !self.artwork.0.contains_key(&id) {
+            self.evict_artwork(true);
         }
-        self.artwork.order.push_back(id);
-        if self.artwork.order.len() > CACHE_SIZE + ACTIVE_COVERS
-            && let Some(index) = self
-                .artwork
-                .order
-                .iter()
-                .position(|id| !self.artwork_in_use(*id))
-            && let Some(expired) = self.artwork.order.remove(index)
-        {
-            self.artwork.covers.remove(&expired);
-        }
+        self.artwork
+            .0
+            .insert(id, (Instant::now(), CachedCover::Ready(cover)));
     }
 
-    fn artwork_in_use(&self, id: i64) -> bool {
-        self.metadata.artwork_target() == Some(id)
-            || self.track_inspector_visible()
-                && self
-                    .inspected_track()
-                    .is_some_and(|track| track.id == TrackId::Catalog(id))
-            || std::iter::once(WaveDeck::Preview)
-                .chain(Side::ALL.map(WaveDeck::Performance))
-                .any(|target| {
-                    self.deck_state(target)
-                        .loaded
-                        .as_ref()
-                        .is_some_and(|loaded| loaded.track.id == TrackId::Catalog(id))
-                })
-    }
-
-    pub(super) fn open_artwork_editor(&mut self, cx: &mut Context<Self>) {
-        self.metadata.artwork = ArtworkEditor::default();
-        if let Some(id) = self.metadata.artwork_target() {
-            self.request_track_artwork(TrackId::Catalog(id), cx);
-        }
+    fn evict_artwork(&mut self, cancel_pending: bool) -> bool {
+        let active = self.active_artwork();
+        let victim = self
+            .artwork
+            .0
+            .iter()
+            .filter(|(id, (_, cover))| {
+                !active.clone().any(|track| track == **id)
+                    && (cancel_pending || matches!(cover, CachedCover::Ready(_)))
+            })
+            .min_by_key(|(_, (time, _))| *time)
+            .map(|(&id, _)| id);
+        victim.and_then(|id| self.artwork.0.remove(&id)).is_some()
     }
 
     pub(super) fn artwork_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let editor = &self.metadata.artwork;
+        let row = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child("Artwork")
+            .when_some(
+                self.metadata
+                    .artwork_target()
+                    .and_then(|id| self.track_artwork(TrackId::Catalog(id))),
+                |row, cover| row.child(artwork_thumbnail(cover, 30.0)),
+            );
+        let row = if editor.busy {
+            row.child(div().text_color(rgb(MUTED)).child("Saving…"))
+        } else {
+            row.children(
+                [
+                    (
+                        "choose-cover-artwork",
+                        "Choose image…",
+                        CoverCommand::Choose,
+                    ),
+                    ("hide-cover-artwork", "Hide", CoverCommand::Hide),
+                    (
+                        "restore-embedded-artwork",
+                        "Use embedded",
+                        CoverCommand::Embedded,
+                    ),
+                ]
+                .map(|(id, label, command)| {
+                    header_button(id, label)
+                        .h_6()
+                        .px_2()
+                        .on_click(cx.listener(move |deck, _, _, cx| deck.update_cover(command, cx)))
+                }),
+            )
+        };
         div()
             .flex()
             .flex_col()
             .gap_1()
             .text_xs()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child("Artwork")
-                    .when_some(
-                        self.metadata
-                            .artwork_target()
-                            .and_then(|id| self.track_artwork(TrackId::Catalog(id))),
-                        |row, cover| row.child(artwork_thumbnail(cover, 30.0)),
-                    )
-                    .when(editor.busy, |row| {
-                        row.child(div().text_color(rgb(MUTED)).child("Saving…"))
-                    })
-                    .when(!editor.busy, |row| {
-                        row.children(
-                            [
-                                (
-                                    "choose-cover-artwork",
-                                    "Choose image…",
-                                    CoverCommand::Choose,
-                                ),
-                                ("hide-cover-artwork", "Hide", CoverCommand::Hide),
-                                (
-                                    "restore-embedded-artwork",
-                                    "Use embedded",
-                                    CoverCommand::Embedded,
-                                ),
-                            ]
-                            .into_iter()
-                            .map(|(id, label, command)| {
-                                header_button(id, label).h_6().px_2().on_click(cx.listener(
-                                    move |deck, _, _, cx| {
-                                        deck.update_cover(&command, cx);
-                                    },
-                                ))
-                            }),
-                        )
-                    }),
-            )
+            .child(row)
             .when_some(editor.error.clone(), |panel, error| {
                 panel.child(div().text_color(rgb(WARNING)).child(error))
             })
     }
 
-    fn update_cover(&mut self, command: &CoverCommand, cx: &mut Context<Self>) {
+    fn update_cover(&mut self, command: CoverCommand, cx: &mut Context<Self>) {
         let Some(id) = self.metadata.artwork_target() else {
             return;
         };
@@ -223,8 +217,8 @@ impl PreviewDeck {
         let hide = matches!(command, CoverCommand::Hide);
         let catalog = self.library.path.clone();
         let decode = artwork_decoder(cx);
-        cx.spawn(async move |view, cx| {
-            let result: Result<Option<Option<Cover>>> = async {
+        self.run_task(
+            async move |_, cx: &mut AsyncApp| -> Result<Option<Option<Cover>>> {
                 let image_path = if let Some(chooser) = chooser {
                     let Some(path) = chooser.await? else {
                         return Ok(None);
@@ -235,36 +229,34 @@ impl PreviewDeck {
                 };
                 cx.background_executor()
                     .spawn(async move {
-                        if let Some(path) = image_path {
+                        let cover = if let Some(path) = image_path {
                             let image = ArtworkImage::from_file(&path)?;
                             let cover = decode(&image)?;
                             edit_track_artwork(&catalog, id, ArtworkEdit::Set(&image))?;
-                            Ok(Some(Some(cover)))
+                            Some(cover)
                         } else if hide {
                             edit_track_artwork(&catalog, id, ArtworkEdit::Hide)?;
-                            Ok(Some(None))
+                            None
                         } else {
                             edit_track_artwork(&catalog, id, ArtworkEdit::UseEmbedded)?;
-                            Ok(Some(read_cover(&catalog, id, decode).ok().flatten()))
-                        }
+                            read_cover(&catalog, id, decode).ok().flatten()
+                        };
+                        Ok(Some(cover))
                     })
                     .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
+            },
+            move |deck, result, _| {
                 deck.metadata.artwork.busy = false;
                 match result {
                     Ok(Some(cover)) => {
-                        deck.set_track_artwork(id, cover);
+                        deck.set_track_artwork(TrackId::Catalog(id), cover);
                         deck.library.message = Some("Artwork saved in the catalog".into());
                     }
                     Ok(None) => {}
                     Err(error) => deck.metadata.artwork.error = Some(error.to_string()),
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 }
