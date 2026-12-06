@@ -3,7 +3,7 @@ use std::error::Error;
 use std::ffi::OsStr;
 use std::fs::{self, File, FileType, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -12,7 +12,7 @@ pub(crate) mod adoption;
 pub(crate) mod cleanup;
 mod delta;
 mod player;
-pub(super) use delta::{AudioChange, AudioDelta, add_file, existing_audio_path};
+pub(super) use delta::{AudioDelta, add_file, inventory_path};
 
 #[cfg(test)]
 mod tests;
@@ -398,17 +398,8 @@ fn publish(
                     conflict(&candidate, "staged audio differs from the sync preview").into(),
                 );
             }
-            // Native FAT metadata belongs to the exact fixture inventory, but
-            // only primary files were supplied by the catalog preview.
-            let mut primary_audio = staged_audio.clone();
-            for (path, digest) in &staged_audio {
-                if digest.is_some() && is_appledouble_companion(&staged_contents.join(path))? {
-                    primary_audio.remove(path);
-                }
-            }
-            if &primary_audio != expected_audio {
-                verify_tree_aliases(&staged_contents, &primary_audio, expected_audio)?;
-            }
+            // Record native FAT metadata without treating it as catalog audio.
+            verify_tree_aliases(&staged_contents, &staged_audio, expected_audio, true)?;
         }
         let audio = if incremental_audio {
             audio
@@ -1192,27 +1183,42 @@ fn verify_tree(path: &Path, expected: &Tree, message: &str) -> io::Result<()> {
 }
 
 // FAT and HFS+ can report different spellings for the same directory entry.
-fn verify_tree_aliases(path: &Path, actual: &Tree, expected: &Tree) -> io::Result<()> {
-    if actual.len() == expected.len() {
-        let mut remaining = actual
-            .iter()
-            .map(|(relative, digest)| {
-                entry_identity(&path.join(relative)).map(|identity| (identity, digest))
-            })
-            .collect::<io::Result<HashMap<_, _>>>()?;
-        for (relative, digest) in expected {
-            if remaining.remove(&entry_identity(&path.join(relative))?) != Some(digest) {
-                return Err(conflict(
-                    path.join(relative),
-                    "entry differs from its verified inventory",
-                ));
-            }
+fn verify_tree_aliases(
+    path: &Path,
+    actual: &Tree,
+    expected: &Tree,
+    ignore_sidecars: bool,
+) -> io::Result<()> {
+    let mut remaining = expected
+        .iter()
+        .map(|(relative, digest)| entry_identity(&path.join(relative)).map(|id| (id, digest)))
+        .collect::<io::Result<HashMap<_, _>>>()?;
+    if remaining.len() != expected.len() {
+        return Err(conflict(
+            path,
+            "verified inventory paths resolve to the same file",
+        ));
+    }
+    for (relative, digest) in actual {
+        let entry = path.join(relative);
+        if ignore_sidecars && digest.is_some() && is_appledouble_companion(&entry)? {
+            continue;
         }
-        if remaining.is_empty() {
-            return Ok(());
+        if remaining.remove(&entry_identity(&entry)?) != Some(digest) {
+            return Err(conflict(entry, "entry differs from its verified inventory"));
         }
     }
-    Err(conflict(path, "files differ from their verified inventory"))
+    if !remaining.is_empty() {
+        return Err(conflict(path, "files differ from their verified inventory"));
+    }
+    Ok(())
+}
+
+fn inventory_relative_path(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 #[cfg(unix)]

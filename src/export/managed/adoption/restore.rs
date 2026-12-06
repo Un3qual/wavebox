@@ -2,7 +2,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     io,
-    path::{Component, Path},
+    path::Path,
 };
 
 use serde::{Deserialize, Serialize};
@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 use super::on_usb_volume;
 use crate::export::managed::{
     CONTENTS, Layout, RESTORE, Tree, check_root_names, check_state_names, conflict, entry_identity,
-    file_type, has_appledouble_header, move_tree, read_appledouble, read_json, read_tree, sync_dir,
-    verify_tree_aliases, write_json,
+    file_type, has_appledouble_header, inventory_relative_path, move_tree, read_appledouble,
+    read_json, read_tree, sync_dir, verify_tree_aliases, write_json,
 };
 
 const INVENTORY: &str = "wavebox-usb-backup.json";
@@ -42,11 +42,7 @@ impl BackupInventory {
             .keys()
             .chain(inventory.contents.iter().flatten().map(|(path, _)| path))
         {
-            if entry.as_os_str().is_empty()
-                || !entry
-                    .components()
-                    .all(|part| matches!(part, Component::Normal(_)))
-            {
+            if !inventory_relative_path(entry) {
                 return Err(conflict(path, "Invalid path in the USB backup inventory"));
             }
         }
@@ -171,29 +167,28 @@ fn restore_with_checkpoint(
     }
     let staged_sidecar = journal.join(sidecar);
     let live_sidecar = root.join(sidecar);
-    match (
-        read_appledouble(&staged_sidecar, false)?,
-        read_appledouble(&live_sidecar, false)?,
-    ) {
-        (Some(found), None) | (None, Some(found)) if Some(found) == inventory.library_sidecar => {}
-        (None, None) if inventory.library_sidecar.is_none() => {}
-        _ => {
-            return Err(conflict(
-                live_sidecar,
-                "Restore would replace existing library metadata",
-            ));
-        }
+    let staged_digest = read_appledouble(&staged_sidecar, false)?;
+    let live_digest = read_appledouble(&live_sidecar, false)?;
+    if staged_digest.or(live_digest) != inventory.library_sidecar
+        || (staged_digest.is_some() && live_digest.is_some())
+    {
+        return Err(conflict(
+            live_sidecar,
+            "Restore would replace existing library metadata",
+        ));
     }
 
     // Publish Contents first so the deck cannot see a library until its audio is available.
-    if file_type(&journal.join(CONTENTS))?.is_some() {
-        move_tree(&journal.join(CONTENTS), &root.join(CONTENTS))?;
+    for (name, step) in [
+        (CONTENTS, RestoreStep::ContentsPublished),
+        (library, RestoreStep::LibraryPublished),
+    ] {
+        let staged = journal.join(name);
+        if file_type(&staged)?.is_some() {
+            move_tree(&staged, &root.join(name))?;
+        }
+        checkpoint(step)?;
     }
-    checkpoint(RestoreStep::ContentsPublished)?;
-    if file_type(&journal.join(library))?.is_some() {
-        move_tree(&journal.join(library), &root.join(library))?;
-    }
-    checkpoint(RestoreStep::LibraryPublished)?;
     // FAT can move the companion automatically with the primary directory.
     if file_type(&staged_sidecar)?.is_some() {
         move_tree(&staged_sidecar, &live_sidecar)?;
@@ -219,7 +214,7 @@ fn verify_directory(
         return Ok(());
     }
     if allow_aliases && let (Some(actual), Some(expected)) = (actual, expected) {
-        return verify_tree_aliases(path, &actual, expected);
+        return verify_tree_aliases(path, &actual, expected, false);
     }
     Err(conflict(
         path,
@@ -247,17 +242,15 @@ pub(in crate::export::managed) fn copy_tree(
     }
     // Create normal files before restoring companions because macOS can
     // generate its own AppleDouble files while populating FAT volumes.
+    let mut expected_sidecars = HashSet::new();
     for (relative, _) in expected
         .iter()
         .filter(|(path, digest)| digest.is_some() && sidecar(path))
     {
-        copy_file(&from.join(relative), &to.join(relative), true)?;
+        let path = to.join(relative);
+        copy_file(&from.join(relative), &path, true)?;
+        expected_sidecars.insert(entry_identity(&path)?);
     }
-    let expected_sidecars = expected
-        .iter()
-        .filter(|(path, digest)| digest.is_some() && sidecar(path))
-        .map(|(path, _)| entry_identity(&to.join(path)))
-        .collect::<io::Result<HashSet<_>>>()?;
     let directories = std::iter::once(to.to_owned()).chain(
         expected
             .iter()

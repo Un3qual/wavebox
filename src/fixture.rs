@@ -69,10 +69,9 @@ pub fn export_managed_fixture(
     hfs_plus: bool,
     revision: FixtureRevision,
 ) -> Result<(), Box<dyn Error>> {
-    let directory = tempfile::tempdir()?;
-    let (catalog, playlist) =
-        fixture_catalog(directory.path(), revision).map_err(|error| error as Box<dyn Error>)?;
-    sync_fixture_playlist(&catalog, playlist, destination, hfs_plus)
+    with_fixture_catalog(revision, |catalog, playlist| {
+        sync_fixture_playlist(catalog, playlist, destination, hfs_plus)
+    })
 }
 
 fn export_fixture_with_library_dir(
@@ -80,19 +79,20 @@ fn export_fixture_with_library_dir(
     library_dir: &str,
 ) -> Result<PathBuf, Box<dyn Error>> {
     write_fresh_export(parent, |root| {
-        write_fixture(root, library_dir, FixtureRevision::Original)
+        with_fixture_catalog(FixtureRevision::Original, |catalog, playlist| {
+            stage_fixture_playlist(catalog, playlist, root, library_dir)
+        })
     })
 }
 
-fn write_fixture(
-    root: &Path,
-    library_dir: &str,
+fn with_fixture_catalog(
     revision: FixtureRevision,
+    action: impl FnOnce(&Path, i64) -> Result<(), Box<dyn Error>>,
 ) -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let (catalog, playlist) =
         fixture_catalog(directory.path(), revision).map_err(|error| error as Box<dyn Error>)?;
-    stage_fixture_playlist(&catalog, playlist, root, library_dir)
+    action(&catalog, playlist)
 }
 
 fn fixture_catalog(
@@ -323,7 +323,9 @@ mod tests {
                 1_250,
             ),
         ] {
-            write_fixture(root, "PIONEER", revision)?;
+            with_fixture_catalog(revision, |catalog, playlist| {
+                stage_fixture_playlist(catalog, playlist, root, "PIONEER")
+            })?;
             let db_dir = root.join("PIONEER/rekordbox");
             let mut legacy = DeviceLibrary::new(&db_dir)?;
             let modern = OneLibrary::from_path(db_dir.join("exportLibrary.db"))?;

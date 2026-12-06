@@ -3,9 +3,9 @@ use std::path::Path;
 use std::{fs, io};
 
 use super::{
-    APPLEDOUBLE_HEADER, AudioChange, BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS,
-    CURRENT, INTENT, Intent, Inventory, Layout, NEXT, Publication, STATE, SyncTarget, TRANSACTION,
-    Tree, digest_bytes, move_tree, read_json, recover_managed_export, write_json,
+    APPLEDOUBLE_HEADER, BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS, CURRENT, INTENT,
+    Intent, Inventory, Layout, NEXT, Publication, STATE, SyncTarget, TRANSACTION, Tree,
+    digest_bytes, move_tree, read_json, recover_managed_export, write_json,
 };
 
 fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
@@ -32,7 +32,7 @@ fn publish_with_checkpoint(
         Publication::Fixture(audio),
         |stage, delta| {
             build(stage)?;
-            if matches!(delta.change(path), Some(AudioChange::Unchanged(_))) {
+            if matches!(delta.digests(path), (Some(before), Some(after)) if before == after) {
                 fs::remove_file(stage.join(CONTENTS).join(path))?;
             }
             Ok(())

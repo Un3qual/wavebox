@@ -1,9 +1,9 @@
-use std::{
-    fs, io,
-    path::{Component, Path},
-};
+use std::{fs, io, path::Path};
 
-use super::{Tree, conflict, file_type, move_tree, parent, read_audio_tree, sync_dir};
+use super::{
+    CONTENTS, Tree, conflict, file_type, inventory_relative_path, move_tree, parent,
+    read_audio_tree, sync_dir,
+};
 
 type Digest = [u8; 32];
 
@@ -14,50 +14,27 @@ pub(in crate::export) struct AudioDelta<'a> {
     next: &'a Tree,
 }
 
-pub(in crate::export) enum AudioChange {
-    Add(Digest),
-    Update(Digest, Digest),
-    Remove(Digest),
-    Unchanged(Digest),
-}
-
-impl AudioChange {
-    fn moves(self) -> Option<(Option<Digest>, Option<Digest>)> {
-        match self {
-            Self::Add(after) => Some((None, Some(after))),
-            Self::Update(before, after) => Some((Some(before), Some(after))),
-            Self::Remove(before) => Some((Some(before), None)),
-            Self::Unchanged(_) => None,
-        }
-    }
-}
-
 impl<'a> AudioDelta<'a> {
     pub(in crate::export) fn new(previous: &'a Tree, next: &'a Tree) -> io::Result<Self> {
         // Empty former album directories remain owned. Avoid moving or pruning
         // them mid-update, and reject journal paths that could escape Contents.
-        for (tree, other) in [(previous, next), (next, previous)] {
-            for (path, digest) in tree {
+        for tree in [previous, next] {
+            for path in tree.keys() {
                 let ancestor = parent(path)?;
-                if path.as_os_str().is_empty()
-                    || !path
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(_)))
+                if !inventory_relative_path(path)
                     || (!ancestor.as_os_str().is_empty() && tree.get(ancestor) != Some(&None))
-                    || other
-                        .get(path)
-                        .is_some_and(|value| value.is_some() != digest.is_some())
                 {
                     return Err(conflict(path, "invalid managed audio inventory entry"));
                 }
             }
         }
-        if previous
+        if let Some((path, _)) = previous
             .iter()
-            .any(|(path, digest)| digest.is_none() && next.get(path) != Some(&None))
+            .find(|(path, digest)| digest.is_none() != next.get(*path).is_some_and(Option::is_none))
         {
-            return Err(io::Error::other(
-                "incremental sync cannot remove managed audio directories",
+            return Err(conflict(
+                path,
+                "incremental sync changed a managed audio directory",
             ));
         }
         Ok(Self { previous, next })
@@ -67,34 +44,26 @@ impl<'a> AudioDelta<'a> {
         self.previous
     }
 
-    pub(in crate::export) fn change(&self, path: &Path) -> Option<AudioChange> {
-        let before = self.previous.get(path).copied().flatten();
-        let after = self.next.get(path).copied().flatten();
-        match (before, after) {
-            (None, Some(after)) => Some(AudioChange::Add(after)),
-            (Some(before), Some(after)) if before == after => Some(AudioChange::Unchanged(after)),
-            (Some(before), Some(after)) => Some(AudioChange::Update(before, after)),
-            (Some(before), None) => Some(AudioChange::Remove(before)),
-            (None, None) => None,
-        }
+    pub(in crate::export) fn digests(&self, path: &Path) -> (Option<Digest>, Option<Digest>) {
+        (
+            self.previous.get(path).copied().flatten(),
+            self.next.get(path).copied().flatten(),
+        )
     }
 
     pub(in crate::export) fn removed(&self) -> impl Iterator<Item = &Path> {
-        self.previous
-            .keys()
-            .map(|path| path.as_path())
-            .filter(|path| matches!(self.change(path), Some(AudioChange::Remove(_))))
+        self.previous.iter().filter_map(|(path, digest)| {
+            (digest.is_some() && !self.next.contains_key(path)).then_some(path.as_path())
+        })
     }
 
     fn moves(&self) -> impl Iterator<Item = (&Path, (Option<Digest>, Option<Digest>))> {
         self.next
             .keys()
-            .chain(
-                self.previous
-                    .keys()
-                    .filter(|path| !self.next.contains_key(*path)),
-            )
-            .filter_map(|path| Some((path.as_path(), self.change(path)?.moves()?)))
+            .map(|path| path.as_path())
+            .chain(self.removed())
+            .map(|path| (path, self.digests(path)))
+            .filter(|(_, (before, after))| before != after)
     }
 
     pub(super) fn staged(&self) -> Tree {
@@ -154,10 +123,8 @@ impl<'a> AudioDelta<'a> {
 
     pub(super) fn verify_backup(&self, backup: &Path) -> io::Result<()> {
         let expected = self.backup();
-        let actual = read_audio_tree(backup, false, true)?;
-        if (expected.is_empty() && actual.is_some())
-            || (!expected.is_empty() && actual.as_ref() != Some(&expected))
-        {
+        let expected = (!expected.is_empty()).then_some(expected);
+        if read_audio_tree(backup, false, true)? != expected {
             return Err(conflict(backup, "previous managed audio changed"));
         }
         Ok(())
@@ -188,9 +155,7 @@ impl<'a> AudioDelta<'a> {
             }
         }
         for (path, value) in self.previous {
-            if self.change(path).and_then(AudioChange::moves).is_none()
-                && live_tree.get(path) != Some(value)
-            {
+            if self.next.get(path) == Some(value) && live_tree.get(path) != Some(value) {
                 return Err(conflict(
                     live.join(path),
                     "unchanged audio missing during recovery",
@@ -240,18 +205,21 @@ impl<'a> AudioDelta<'a> {
     }
 }
 
-pub(in crate::export) fn existing_audio_path<'a>(
-    contents: &Path,
+pub(in crate::export) fn inventory_path<'a>(
+    path: &'a Path,
+    fixture_contents: Option<&Path>,
     inventory: &'a Tree,
-    relative: &'a Path,
 ) -> io::Result<&'a Path> {
-    let requested = contents.join(relative);
-    if !inventory.contains_key(relative)
-        && file_type(&requested)?.is_some_and(|kind| kind.is_file())
+    let relative = path.strip_prefix(CONTENTS).map_err(io::Error::other)?;
+    if let Some(contents) = fixture_contents
+        && !inventory.contains_key(relative)
     {
-        for (path, digest) in inventory {
-            if digest.is_some() && same_file::is_same_file(&requested, contents.join(path))? {
-                return Ok(path);
+        let requested = contents.join(relative);
+        if file_type(&requested)?.is_some_and(|kind| kind.is_file()) {
+            for (path, digest) in inventory {
+                if digest.is_some() && same_file::is_same_file(&requested, contents.join(path))? {
+                    return Ok(path);
+                }
             }
         }
     }
