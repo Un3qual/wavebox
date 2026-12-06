@@ -71,11 +71,11 @@ pub(super) struct Editor {
 }
 
 impl Editor {
-    pub fn new(cx: &mut Context<PreviewDeck>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
             open: false,
-            tempo: cx.new(|cx| TextField::new("grid-tempo", "GridTempo", "BPM", cx)),
-            cue_label: cx.new(|cx| TextField::new("cue-label", "CueLabel", "Label", cx)),
+            tempo: cx.new(|cx| TextField::new("grid-tempo", "GridTempo", "BPM", window, cx)),
+            cue_label: cx.new(|cx| TextField::new("cue-label", "CueLabel", "Label", window, cx)),
             tab: Tab::Cues,
             cue: CueTarget::Hot(0),
             cue_color: None,

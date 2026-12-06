@@ -85,15 +85,19 @@ pub(super) struct MetadataEditor {
 }
 
 impl MetadataEditor {
-    pub fn new(cx: &mut Context<PreviewDeck>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
             inspector: Default::default(),
             fields: std::array::from_fn(|index| {
-                cx.new(|cx| TextField::new(FIELD_IDS[index], "TrackMetadata", LABELS[index], cx))
+                cx.new(|cx| {
+                    TextField::new(FIELD_IDS[index], "TrackMetadata", LABELS[index], window, cx)
+                })
             }),
             values: Default::default(),
             enabled: [false; 6],
-            tag: cx.new(|cx| TextField::new("metadata-my-tag", "TrackMetadata", "Tag name", cx)),
+            tag: cx.new(|cx| {
+                TextField::new("metadata-my-tag", "TrackMetadata", "Tag name", window, cx)
+            }),
             tag_action: None,
             tags: BTreeMap::new(),
             common_color: None,

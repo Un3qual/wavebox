@@ -91,6 +91,12 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
     let exit = result.clone();
     let app = Application::new().with_assets(Icons);
     app.run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        let theme = gpui_component::Theme::global_mut(cx);
+        theme.background = rgba(0).into();
+        theme.foreground = rgb(FOREGROUND).into();
+        theme.muted_foreground = rgb(MUTED).into();
         cx.bind_keys([
             KeyBinding::new(
                 "space",
@@ -103,6 +109,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("shift-up", ExtendPreviousTrack, Some("TrackTable")),
             KeyBinding::new("shift-down", ExtendNextTrack, Some("TrackTable")),
             KeyBinding::new("cmd-f", FocusSearch, Some("PreviewDeck")),
+            KeyBinding::new("cmd-f", FocusSearch, Some("TextEntry > Input")),
             KeyBinding::new(
                 "cmd-l",
                 FocusTracks,
@@ -112,21 +119,20 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             KeyBinding::new("cmd-shift-m", ToggleMixerPanel, Some("BoothWorkspace")),
             KeyBinding::new("cmd-shift-w", ToggleWaveformPanel, Some("BoothWorkspace")),
             KeyBinding::new("cmd-,", OpenPreferences, Some("PreviewDeck")),
-            KeyBinding::new("escape", FocusTracks, Some("TrackSearch")),
-            KeyBinding::new("down", FocusTracks, Some("TrackSearch")),
-            KeyBinding::new("enter", FocusTracks, Some("TrackSearch")),
-            KeyBinding::new("escape", FocusTracks, Some("TrackFilter")),
-            KeyBinding::new("enter", FocusTracks, Some("TrackFilter")),
-            KeyBinding::new("enter", ApplyTempo, Some("GridTempo")),
-            KeyBinding::new("enter", ApplyCueDetails, Some("CueLabel")),
-            KeyBinding::new("enter", CreateCueBank, Some("CueBankName")),
-            KeyBinding::new("enter", CreatePlaylist, Some("PlaylistName")),
-            KeyBinding::new("escape", FocusTracks, Some("GridTempo")),
-            KeyBinding::new("escape", FocusTracks, Some("CueLabel")),
-            KeyBinding::new("escape", FocusTracks, Some("CueBankName")),
+            KeyBinding::new("escape", FocusTracks, Some("TrackSearch > Input")),
+            KeyBinding::new("down", FocusTracks, Some("TrackSearch > Input")),
+            KeyBinding::new("enter", FocusTracks, Some("TrackSearch > Input")),
+            KeyBinding::new("escape", FocusTracks, Some("TrackFilter > Input")),
+            KeyBinding::new("enter", FocusTracks, Some("TrackFilter > Input")),
+            KeyBinding::new("enter", ApplyTempo, Some("GridTempo > Input")),
+            KeyBinding::new("enter", ApplyCueDetails, Some("CueLabel > Input")),
+            KeyBinding::new("enter", CreateCueBank, Some("CueBankName > Input")),
+            KeyBinding::new("enter", CreatePlaylist, Some("PlaylistName > Input")),
+            KeyBinding::new("escape", FocusTracks, Some("GridTempo > Input")),
+            KeyBinding::new("escape", FocusTracks, Some("CueLabel > Input")),
+            KeyBinding::new("escape", FocusTracks, Some("CueBankName > Input")),
             KeyBinding::new("cmd-q", Quit, None),
         ]);
-        text_field::bind(cx);
         let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
         let window = cx.open_window(
             WindowOptions {
@@ -147,7 +153,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
             },
             |window, cx| {
                 let deck = cx.new(|cx| {
-                    let deck = PreviewDeck::new(catalog, cx);
+                    let deck = PreviewDeck::new(catalog, window, cx);
                     cx.observe_window_bounds(window, |deck, _, cx| {
                         if deck.toolbar_menu.take().is_some() {
                             cx.notify();
@@ -191,7 +197,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         .update(cx, |deck, cx| deck.close_recording(cx))
                         .unwrap_or(true)
                 });
-                deck
+                cx.new(|cx| gpui_component::Root::new(deck, window, cx))
             },
         );
         let window = match window {
@@ -205,7 +211,14 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
         };
         cx.on_action(move |_: &Quit, cx| {
             if window
-                .update(cx, |deck, _, cx| deck.close_recording(cx))
+                .update(cx, |root, _, cx| {
+                    root.view()
+                        .clone()
+                        .downcast::<PreviewDeck>()
+                        .map_or(true, |deck| {
+                            deck.update(cx, |deck, cx| deck.close_recording(cx))
+                        })
+                })
                 .unwrap_or(true)
             {
                 cx.quit();
@@ -401,18 +414,24 @@ struct FilterFields {
 }
 
 impl FilterFields {
-    fn new(cx: &mut Context<PreviewDeck>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
-            min_bpm: cx.new(|cx| TextField::new("filter-min-bpm", "TrackFilter", "Min", cx)),
-            max_bpm: cx.new(|cx| TextField::new("filter-max-bpm", "TrackFilter", "Max", cx)),
-            key: cx.new(|cx| TextField::new("filter-mix-key", "TrackFilter", "8A", cx)),
-            genre: cx.new(|cx| TextField::new("filter-genre", "TrackFilter", "Genre", cx)),
-            min_rating: cx.new(|cx| TextField::new("filter-min-rating", "TrackFilter", "1–5", cx)),
-            comment: cx
-                .new(|cx| TextField::new("filter-comment", "TrackFilter", "Contains text", cx)),
-            my_tag: cx.new(|cx| TextField::new("filter-my-tag", "TrackFilter", "Tag name", cx)),
-            color: cx
-                .new(|cx| TextField::new("filter-track-color", "TrackFilter", "e.g. Blue", cx)),
+            min_bpm: cx
+                .new(|cx| TextField::new("filter-min-bpm", "TrackFilter", "Min", window, cx)),
+            max_bpm: cx
+                .new(|cx| TextField::new("filter-max-bpm", "TrackFilter", "Max", window, cx)),
+            key: cx.new(|cx| TextField::new("filter-mix-key", "TrackFilter", "8A", window, cx)),
+            genre: cx.new(|cx| TextField::new("filter-genre", "TrackFilter", "Genre", window, cx)),
+            min_rating: cx
+                .new(|cx| TextField::new("filter-min-rating", "TrackFilter", "1–5", window, cx)),
+            comment: cx.new(|cx| {
+                TextField::new("filter-comment", "TrackFilter", "Contains text", window, cx)
+            }),
+            my_tag: cx
+                .new(|cx| TextField::new("filter-my-tag", "TrackFilter", "Tag name", window, cx)),
+            color: cx.new(|cx| {
+                TextField::new("filter-track-color", "TrackFilter", "e.g. Blue", window, cx)
+            }),
         }
     }
 
@@ -553,8 +572,8 @@ struct TrackFilters {
 }
 
 impl TrackFilters {
-    fn new(cx: &mut Context<PreviewDeck>) -> Self {
-        let fields = FilterFields::new(cx);
+    fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
+        let fields = FilterFields::new(window, cx);
         for field in fields.fields() {
             cx.observe(field, |deck, _, cx| deck.update_track_filters(cx))
                 .detach();
@@ -645,7 +664,7 @@ const SECONDARY_PANE_MIN_WIDTH: f32 = 258.0;
 const SECONDARY_PANE_MAX_WIDTH: f32 = 470.0;
 
 impl PreviewDeck {
-    fn new(catalog: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(catalog: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let performance = Performance::default();
         let (audio_settings, output) = audio_settings::AudioSettings::load(&catalog);
         let output = output.with_headphone_controls(performance.headphone_controls());
@@ -654,20 +673,20 @@ impl PreviewDeck {
             columns.error = Some(format!("Could not read columns: {error}"));
             columns
         });
-        let preferences = preferences::Preferences::new(&catalog, cx);
+        let preferences = preferences::Preferences::new(&catalog, window, cx);
         let mut deck = Self {
             #[cfg(target_os = "macos")]
             midi: midi::Midi::new(&catalog),
-            library: Library::new(catalog, cx),
-            main: library::BrowserPane::new(TrackPane::Main, cx),
-            split: library::BrowserPane::new(TrackPane::Split, cx),
+            library: Library::new(catalog, window, cx),
+            main: library::BrowserPane::new(TrackPane::Main, window, cx),
+            split: library::BrowserPane::new(TrackPane::Split, window, cx),
             toolbar_menu: None,
-            cue_banks: cue_banks::CueBanks::new(cx),
+            cue_banks: cue_banks::CueBanks::new(window, cx),
             playlist: "All Tracks".into(),
             columns,
             harmonic_enabled: false,
-            filters: TrackFilters::new(cx),
-            metadata: metadata::MetadataEditor::new(cx),
+            filters: TrackFilters::new(window, cx),
+            metadata: metadata::MetadataEditor::new(window, cx),
             artwork: Default::default(),
             preview: DeckState::default(),
             library_audition: DeckState {
@@ -683,7 +702,7 @@ impl PreviewDeck {
             resizing_performance: false,
             preferences,
             recording: recording::Recording::default(),
-            editor: Editor::new(cx),
+            editor: Editor::new(window, cx),
         };
         if deck.library.path.exists() {
             deck.restore_library_pins();

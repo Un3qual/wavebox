@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use gpui::{Context, Entity, div, prelude::*, px, rgb};
+use gpui::{Context, Entity, Window, div, prelude::*, px, rgb};
 
 use crate::{
     CueBank, CueBankEntry, CueBankPoint, catalog::Result, catalog_cue_banks, create_cue_bank,
@@ -28,10 +28,12 @@ pub(super) struct CueBanks {
 }
 
 impl CueBanks {
-    pub fn new(cx: &mut Context<PreviewDeck>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
             open: false,
-            name: cx.new(|cx| TextField::new("cue-bank-name", "CueBankName", "New bank name", cx)),
+            name: cx.new(|cx| {
+                TextField::new("cue-bank-name", "CueBankName", "New bank name", window, cx)
+            }),
             playback_generation: 0,
             banks: Vec::new(),
             selected_bank: 0,

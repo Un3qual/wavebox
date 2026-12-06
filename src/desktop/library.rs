@@ -84,12 +84,12 @@ pub(super) struct BrowserPane {
 }
 
 impl BrowserPane {
-    pub(super) fn new(pane: TrackPane, cx: &mut Context<PreviewDeck>) -> Self {
+    pub(super) fn new(pane: TrackPane, window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         let (id, placeholder) = match pane {
             TrackPane::Main => ("track-search", "Search tracks"),
             TrackPane::Split => ("split-search", "Search right pane"),
         };
-        let search = cx.new(|cx| TextField::new(id, "TrackSearch", placeholder, cx));
+        let search = cx.new(|cx| TextField::new(id, "TrackSearch", placeholder, window, cx));
         cx.observe(&search, move |deck, input, cx| {
             let pane = deck.pane_mut(pane);
             if pane.browser.filter(&input.read(cx).text) {
@@ -270,9 +270,16 @@ impl Library {
         PlaylistTree::new(&self.organizer.folders, &self.playlists)
     }
 
-    pub fn new(path: PathBuf, cx: &mut Context<PreviewDeck>) -> Self {
-        let playlist_search =
-            cx.new(|cx| TextField::new("playlist-search", "TrackFilter", "Find playlists", cx));
+    pub fn new(path: PathBuf, window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
+        let playlist_search = cx.new(|cx| {
+            TextField::new(
+                "playlist-search",
+                "TrackFilter",
+                "Find playlists",
+                window,
+                cx,
+            )
+        });
         cx.observe(&playlist_search, |_, _, cx| cx.notify())
             .detach();
         Self {
@@ -282,13 +289,13 @@ impl Library {
             busy: false,
             rekordbox_report: None,
             files: files::FileBrowser::default(),
-            tags: tags::Tags::new(cx),
+            tags: tags::Tags::new(window, cx),
             related: None,
             restore_related_selection: None,
             import: None,
             m3u_issues: Vec::new(),
             playlist_search,
-            name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", cx)),
+            name: cx.new(|cx| TextField::new("playlist-name", "PlaylistName", "Name", window, cx)),
             organizer: local::Organizer::default(),
             palette: palette::PlaylistPalette::default(),
             queue: queue::SetQueue::default(),

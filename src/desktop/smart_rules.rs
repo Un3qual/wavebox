@@ -35,12 +35,13 @@ struct RuleRow {
 }
 
 impl RuleRow {
-    fn new(condition: SmartCondition, cx: &mut Context<PreviewDeck>) -> Self {
-        let value = rule_input("rule-value", "Value", condition.value, cx);
+    fn new(condition: SmartCondition, window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
+        let value = rule_input("rule-value", "Value", condition.value, window, cx);
         let end = rule_input(
             "rule-end",
             "Upper bound",
             condition.end.unwrap_or_default(),
+            window,
             cx,
         );
         Self {
@@ -66,10 +67,11 @@ fn rule_input(
     id: &'static str,
     placeholder: &'static str,
     value: String,
+    window: &mut Window,
     cx: &mut Context<PreviewDeck>,
 ) -> Entity<TextField> {
     let field = cx.new(|cx| {
-        let mut field = TextField::new(id, "TrackFilter", placeholder, cx);
+        let mut field = TextField::new(id, "TrackFilter", placeholder, window, cx);
         field.set_text(value, cx);
         field
     });
@@ -98,7 +100,7 @@ impl SmartRuleEditor {
             rows: rules
                 .editable_conditions()
                 .into_iter()
-                .map(|condition| RuleRow::new(condition, cx))
+                .map(|condition| RuleRow::new(condition, window, cx))
                 .collect(),
             menu: None,
             scroll: ScrollHandle::new(),
@@ -114,6 +116,7 @@ impl SmartRuleEditor {
     fn add_row(&mut self, window: &mut Window, cx: &mut Context<PreviewDeck>) {
         let row = RuleRow::new(
             SmartCondition::new(SmartField::Title, SmartOperator::Contains, ""),
+            window,
             cx,
         );
         row.value.read(cx).focus.focus(window);

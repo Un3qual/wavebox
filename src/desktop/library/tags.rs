@@ -35,7 +35,7 @@ pub(super) struct Tags {
 }
 
 impl Tags {
-    pub(super) fn new(cx: &mut Context<PreviewDeck>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         Self {
             open: false,
             managing: false,
@@ -45,7 +45,7 @@ impl Tags {
             mode: SmartMatchMode::All,
             category: None,
             tag: None,
-            name: cx.new(|cx| TextField::new("my-tag-name", "MyTagName", "Name", cx)),
+            name: cx.new(|cx| TextField::new("my-tag-name", "MyTagName", "Name", window, cx)),
             editing: None,
             status: None,
         }

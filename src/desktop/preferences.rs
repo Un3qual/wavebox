@@ -129,7 +129,7 @@ pub(super) struct Preferences {
 }
 
 impl Preferences {
-    pub fn new(catalog: &Path, cx: &mut Context<PreviewDeck>) -> Self {
+    pub fn new(catalog: &Path, window: &mut Window, cx: &mut Context<PreviewDeck>) -> Self {
         let (settings, message) = match read(catalog, FILE) {
             Ok(settings) => (settings, None),
             Err(error) => (
@@ -141,8 +141,15 @@ impl Preferences {
             settings,
             message,
             open: false,
-            search: cx
-                .new(|cx| TextField::new("shortcut-search", "TrackFilter", "Search shortcuts", cx)),
+            search: cx.new(|cx| {
+                TextField::new(
+                    "shortcut-search",
+                    "TrackFilter",
+                    "Search shortcuts",
+                    window,
+                    cx,
+                )
+            }),
             capture_focus: cx.focus_handle(),
             capture: None,
             scope: None,
