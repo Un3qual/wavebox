@@ -11,7 +11,7 @@ use crate::{UsbLibraryFormat, UsbPlaylistComparison, UsbPlaylists, browse_usb_pl
 use super::super::managed::{
     AudioChange, AudioDelta, SyncTarget, Tree, add_file,
     adoption::{OriginalUsb, UsbLibraryInventory, UsbPlaylistInventory, VerifiedBackup},
-    existing_audio_path, recover_managed_export,
+    existing_audio_path, is_appledouble_companion, recover_managed_export,
 };
 use super::{
     CatalogExportSelection, ExportTree, Result, SourceTrack, UsbMySettingsProfile, copy_media,
@@ -311,6 +311,13 @@ fn preview(
         let (digest, size) = digest_media(&source.path)?;
         add_file(&mut inventory, relative, digest);
         sources.push((source, relative, size));
+    }
+    if target.fixture {
+        for (path, digest) in previous {
+            if digest.is_some() && is_appledouble_companion(&contents.join(path))? {
+                inventory.insert(path.clone(), *digest);
+            }
+        }
     }
     let delta = AudioDelta::new(previous, &inventory)?;
     let mut changes = CatalogSyncChanges::default();

@@ -398,7 +398,17 @@ fn publish(
                     conflict(&candidate, "staged audio differs from the sync preview").into(),
                 );
             }
-            verify_tree_aliases(&staged_contents, &staged_audio, expected_audio)?;
+            // Native FAT metadata belongs to the exact fixture inventory, but
+            // only primary files were supplied by the catalog preview.
+            let mut primary_audio = staged_audio.clone();
+            for (path, digest) in &staged_audio {
+                if digest.is_some() && is_appledouble_companion(&staged_contents.join(path))? {
+                    primary_audio.remove(path);
+                }
+            }
+            if &primary_audio != expected_audio {
+                verify_tree_aliases(&staged_contents, &primary_audio, expected_audio)?;
+            }
         }
         let audio = if incremental_audio {
             audio
@@ -1084,6 +1094,21 @@ fn has_appledouble_header(path: &Path) -> io::Result<bool> {
     }
 }
 
+pub(super) fn is_appledouble_companion(path: &Path) -> io::Result<bool> {
+    let Some(primary) = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_prefix("._"))
+    else {
+        return Ok(false);
+    };
+    Ok(!matches!(primary, "" | "." | "..")
+        && file_type(path)?.is_some_and(|kind| kind.is_file())
+        && file_type(&path.with_file_name(primary))?
+            .is_some_and(|kind| kind.is_dir() || kind.is_file())
+        && has_appledouble_header(path)?)
+}
+
 fn read_appledouble(path: &Path, flush: bool) -> io::Result<Option<[u8; 32]>> {
     let mut file = match file_type(path)? {
         None => return Ok(None),
@@ -1263,23 +1288,16 @@ fn read_entries(
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let kind = entry.file_type()?;
-        let name = entry.file_name();
-        if ignore_sidecars
-            && kind.is_file()
-            && let Some(primary) = name.to_str().and_then(|name| name.strip_prefix("._"))
-            && !matches!(primary, "" | "." | "..")
-            && file_type(&directory.join(primary))?
-                .is_some_and(|kind| kind.is_dir() || kind.is_file())
-            && has_appledouble_header(&entry.path())?
-        {
+        let path = entry.path();
+        if ignore_sidecars && is_appledouble_companion(&path)? {
             continue;
         }
-        let relative = relative.join(name);
+        let relative = relative.join(entry.file_name());
         if kind.is_dir() {
-            read_entries(&entry.path(), &relative, tree, flush, ignore_sidecars)?;
+            read_entries(&path, &relative, tree, flush, ignore_sidecars)?;
             tree.insert(relative, None);
         } else if kind.is_file() {
-            let mut file = File::open(entry.path())?;
+            let mut file = File::open(&path)?;
             let mut hash = Sha256::new();
             io::copy(&mut file, &mut hash)?;
             if flush {
@@ -1287,10 +1305,7 @@ fn read_entries(
             }
             tree.insert(relative, Some(hash.finalize().into()));
         } else {
-            return Err(conflict(
-                entry.path(),
-                "unexpected file type in export tree",
-            ));
+            return Err(conflict(path, "unexpected file type in export tree"));
         }
     }
     if flush {

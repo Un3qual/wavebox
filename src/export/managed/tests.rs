@@ -3,9 +3,9 @@ use std::path::Path;
 use std::{fs, io};
 
 use super::{
-    AudioChange, BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS, CURRENT, INTENT, Intent,
-    Layout, NEXT, Publication, STATE, SyncTarget, TRANSACTION, Tree, digest_bytes, move_tree,
-    read_json, recover_managed_export, write_json,
+    APPLEDOUBLE_HEADER, AudioChange, BACKUP, Boundary as Stop, CANDIDATE, CLEANUP, CONTENTS,
+    CURRENT, INTENT, Intent, Inventory, Layout, NEXT, Publication, STATE, SyncTarget, TRANSACTION,
+    Tree, digest_bytes, move_tree, read_json, recover_managed_export, write_json,
 };
 
 fn build(root: &Path, library_dir: &str, revision: &str) -> io::Result<()> {
@@ -72,6 +72,54 @@ fn managed_replaces_both_libraries_and_reuses_audio() -> Result<(), Box<dyn Erro
         assert_eq!(fs::metadata(&audio)?.modified()?, before);
         assert_eq!(fs::read_to_string(root.path().join("outside.txt"))?, "keep");
     }
+    Ok(())
+}
+
+#[test]
+fn fresh_fixture_records_native_audio_companions() -> Result<(), Box<dyn Error>> {
+    let root = tempfile::tempdir()?;
+    publish_fixture(root.path(), "PIONEER", |stage| {
+        build(stage, "PIONEER", "original")?;
+        fs::write(stage.join("Contents/._track.wav"), APPLEDOUBLE_HEADER)?;
+        Ok(())
+    })?;
+    let companion = root.path().join("Contents/._track.wav");
+    assert_eq!(fs::read(&companion)?, APPLEDOUBLE_HEADER);
+    fs::remove_file(companion)?;
+    assert!(SyncTarget::inspect_fixture(root.path(), false).is_err());
+    Ok(())
+}
+
+#[test]
+fn fixture_update_preserves_owned_companions_and_rejects_new_ones() -> Result<(), Box<dyn Error>> {
+    use crate::{FixtureRevision, export_managed_fixture};
+
+    let root = tempfile::tempdir()?;
+    let root = root.path();
+    export_managed_fixture(root, false, FixtureRevision::Original)?;
+    // Older fixtures recorded all of the native FAT AppleDouble companions.
+    let owned = Path::new("._01 Intro.wav");
+    let companion = root.join(CONTENTS).join(owned);
+    fs::write(&companion, APPLEDOUBLE_HEADER)?;
+    let identity = same_file::Handle::from_path(&companion)?;
+    let record = root.join(STATE).join(CURRENT);
+    let mut inventory = read_json::<Inventory>(&record)?.ok_or("missing fixture inventory")?;
+    inventory
+        .audio
+        .insert(owned.into(), Some(digest_bytes(&APPLEDOUBLE_HEADER)));
+    write_json(&record, &inventory)?;
+
+    export_managed_fixture(root, false, FixtureRevision::Edited)?;
+    assert_eq!(fs::read(&companion)?, APPLEDOUBLE_HEADER);
+    assert_eq!(same_file::Handle::from_path(&companion)?, identity);
+
+    let extra = root.join("Contents/._03 Finale.wav");
+    fs::write(&extra, APPLEDOUBLE_HEADER)?;
+    let library = root.join("PIONEER/rekordbox/export.pdb");
+    let edited = fs::read(&library)?;
+    assert!(export_managed_fixture(root, false, FixtureRevision::Original).is_err());
+    assert_eq!(fs::read(library)?, edited);
+    assert_eq!(fs::read(extra)?, APPLEDOUBLE_HEADER);
     Ok(())
 }
 
