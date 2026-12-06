@@ -213,49 +213,6 @@ fn managed_serializes_writers_and_preserves_live_files_on_build_failure()
     Ok(())
 }
 
-#[test]
-fn managed_invalid_preparation_preserves_published_fixture() -> Result<(), Box<dyn Error>> {
-    use crate::export::{Preparation, PreparedTrack, write_libraries};
-    use crate::{FixtureRevision, export_managed_fixture};
-
-    let root = tempfile::tempdir()?;
-    export_managed_fixture(root.path(), false, FixtureRevision::Original)?;
-    let paths = [
-        "Contents/01 Intro.wav",
-        "PIONEER/rekordbox/export.pdb",
-        "PIONEER/rekordbox/exportLibrary.db",
-    ];
-    let before = paths.map(|path| fs::read(root.path().join(path)));
-    let result = publish_managed_export(root.path(), "PIONEER", |stage| {
-        fs::create_dir(stage.join("Contents"))?;
-        let size = fs::copy(root.path().join(paths[0]), stage.join(paths[0]))?;
-        let invalid = PreparedTrack {
-            id: 101,
-            title: "Intro",
-            file_name: "01 Intro.wav",
-            file_size: size.try_into()?,
-            duration_secs: 8,
-            sample_rate: 44_100,
-            bit_depth: 16,
-            bitrate: 1_411,
-            tone_hz: 220,
-            preparation: Preparation {
-                bpm: 120,
-                downbeat_ms: 500,
-                hot_cue_ms: 8_001,
-                memory_cue_ms: 1_500,
-                saved_loop_ms: 2_000..4_000,
-            },
-        };
-        write_libraries(stage, "PIONEER", "Invalid fixture", &[invalid])
-    });
-    assert!(result.unwrap_err().to_string().contains("Intro: hot cue"));
-    for (path, expected) in paths.into_iter().zip(before) {
-        assert_eq!(fs::read(root.path().join(path))?, expected?);
-    }
-    Ok(())
-}
-
 fn interrupt(root: &Path, layout: Layout, point: Stop) -> Result<(), Box<dyn Error>> {
     let result = publish_with_checkpoint(
         root,

@@ -1,13 +1,15 @@
 use std::error::Error;
 use std::f32::consts::TAU;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use hound::{SampleFormat, WavSpec, WavWriter};
 
-use crate::export::{
-    Preparation, PreparedTrack, managed::publish_managed_export, write_fresh_export,
-    write_libraries,
+use crate::{
+    CueColor, GridAnchor, MarkKind, PlaylistMove, PositionMark, PreparationEdit, TrackMetadataEdit,
+    add_local_audio, append_catalog_tracks, catalog_playlist_tracks, create_native_folder,
+    create_native_playlist, create_native_playlist_in, edit_catalog_metadata,
+    export::{managed::publish_managed_export, stage_fixture_playlist, write_fresh_export},
+    move_playlist_entry, save_track_preparation,
 };
 
 pub(crate) const SAMPLE_RATE: u32 = 44_100;
@@ -87,53 +89,56 @@ fn write_fixture(
     library_dir: &str,
     revision: FixtureRevision,
 ) -> Result<(), Box<dyn Error>> {
-    let contents = root.join("Contents");
-    fs::create_dir(&contents)?;
-    let mut sources = FIXTURE_TRACKS;
+    let directory = tempfile::tempdir()?;
+    let (catalog, playlist) =
+        fixture_catalog(directory.path(), revision).map_err(|error| error as Box<dyn Error>)?;
+    stage_fixture_playlist(&catalog, playlist, root, library_dir)
+}
+
+fn fixture_catalog(
+    directory: &Path,
+    revision: FixtureRevision,
+) -> crate::catalog::Result<(PathBuf, i64)> {
+    let catalog = directory.join("catalog.sqlite");
+    let playlist = create_native_playlist(&catalog, "Wavebox USB Test")?;
+    let paths = FIXTURE_TRACKS.map(|track| directory.join(track.file_name));
+    for (path, track) in paths.iter().zip(FIXTURE_TRACKS) {
+        write_wav_for(path, track.tone_hz, DURATION_SECS)?;
+    }
+    add_local_audio(&catalog, playlist, &paths)?;
+    let tracks = catalog_playlist_tracks(&catalog, playlist)?;
+    if tracks.len() != FIXTURE_TRACKS.len() {
+        return Err("All fixture WAVs must be available in the catalog".into());
+    }
     let edited = matches!(revision, FixtureRevision::Edited);
-    if edited {
-        sources.rotate_left(1);
-    }
-    let mut tracks = Vec::with_capacity(sources.len());
-    for FixtureTrack {
-        id,
-        title,
-        file_name,
-        tone_hz,
-    } in sources
-    {
-        let path = contents.join(file_name);
-        write_wav(&path, tone_hz)?;
-        tracks.push(PreparedTrack {
-            id,
-            title,
-            file_name,
-            file_size: fs::metadata(path)?.len().try_into()?,
-            duration_secs: DURATION_SECS.try_into()?,
-            sample_rate: SAMPLE_RATE.into(),
-            bit_depth: BIT_DEPTH.into(),
-            bitrate: i64::from(SAMPLE_RATE) * i64::from(BIT_DEPTH) * i64::from(CHANNELS) / 1_000,
-            tone_hz,
-            preparation: Preparation {
-                bpm: 120,
-                downbeat_ms: 500,
-                hot_cue_ms: if edited && id == 101 { 1_250 } else { 1_000 },
-                memory_cue_ms: 1_500,
-                saved_loop_ms: 2_000..4_000,
+    for (track, source) in tracks.iter().zip(FIXTURE_TRACKS) {
+        edit_catalog_metadata(
+            &catalog,
+            &[track.id],
+            &TrackMetadataEdit {
+                title: Some(source.title.into()),
+                ..Default::default()
             },
-        });
+        )?;
+        let hot_time = if edited && source.id == 101 {
+            1_250_000
+        } else {
+            1_000_000
+        };
+        let mut hot = PositionMark::hot_cue(0, hot_time);
+        hot.name = "Hot A".into();
+        save_fixture_preparation(&catalog, track.id, hot, "Memory")?;
     }
-    write_libraries(root, library_dir, "Wavebox USB Test", &tracks)
+    if edited {
+        // Seed the same track IDs for both revisions before changing playlist order.
+        let moved = move_playlist_entry(&catalog, playlist, 0, PlaylistMove::Down)?;
+        move_playlist_entry(&catalog, playlist, moved, PlaylistMove::Down)?;
+    }
+    Ok((catalog, playlist))
 }
 
 /// Create a disposable catalog and local audio for the XDJ-RX3 managed USB check.
 pub fn prepare_rx3_test_catalog(parent: &Path) -> crate::catalog::Result<PathBuf> {
-    use crate::{
-        CueColor, GridAnchor, MarkKind, PositionMark, PreparationEdit, TrackMetadataEdit,
-        add_local_audio, append_catalog_tracks, catalog_playlist_tracks, create_native_folder,
-        create_native_playlist_in, edit_catalog_metadata, save_track_preparation,
-    };
-
     let directory = tempfile::Builder::new()
         .prefix("wavebox-rx3-test-")
         .tempdir_in(parent.canonicalize()?)?;
@@ -166,10 +171,22 @@ pub fn prepare_rx3_test_catalog(parent: &Path) -> crate::catalog::Result<PathBuf
     let mut hot_cue = PositionMark::hot_cue(0, 1_000_000);
     hot_cue.name = "Hot Cue A".into();
     hot_cue.color = Some(CueColor::Blue);
+    for track in [intro, finale] {
+        save_fixture_preparation(&catalog, track.id, hot_cue.clone(), "Memory cue")?;
+    }
+    Ok(directory.keep().join("catalog.sqlite"))
+}
+
+fn save_fixture_preparation(
+    catalog: &Path,
+    track_id: i64,
+    hot_cue: PositionMark,
+    memory_name: &str,
+) -> crate::catalog::Result<()> {
     let marks = [
         hot_cue,
         PositionMark {
-            name: "Memory cue".into(),
+            name: memory_name.into(),
             kind: MarkKind::Cue,
             slot: None,
             start_us: 1_500_000,
@@ -191,29 +208,23 @@ pub fn prepare_rx3_test_catalog(parent: &Path) -> crate::catalog::Result<PathBuf
         meter: "4/4".into(),
         beat: 1,
     }];
-    for track in [intro, finale] {
-        save_track_preparation(
-            &catalog,
-            track.id,
-            PreparationEdit::Marks {
-                before: &[],
-                after: &marks,
-            },
-        )?;
-        save_track_preparation(
-            &catalog,
-            track.id,
-            PreparationEdit::Grid {
-                before: &[],
-                after: &grid,
-            },
-        )?;
-    }
-    Ok(directory.keep().join("catalog.sqlite"))
-}
-
-fn write_wav(path: &Path, tone_hz: u16) -> Result<(), hound::Error> {
-    write_wav_for(path, tone_hz, DURATION_SECS)
+    save_track_preparation(
+        catalog,
+        track_id,
+        PreparationEdit::Marks {
+            before: &[],
+            after: &marks,
+        },
+    )?;
+    save_track_preparation(
+        catalog,
+        track_id,
+        PreparationEdit::Grid {
+            before: &[],
+            after: &grid,
+        },
+    )?;
+    Ok(())
 }
 
 fn write_wav_for(path: &Path, tone_hz: u16, seconds: u32) -> Result<(), hound::Error> {
@@ -248,6 +259,7 @@ fn fixture_samples_for(tone_hz: u16, seconds: u32) -> impl Iterator<Item = i16> 
 mod tests {
     use super::*;
     use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz};
+    use std::fs;
 
     #[test]
     fn rx3_catalog_has_long_shared_tracks_and_round_trips_to_both_usb_libraries() {
@@ -296,6 +308,7 @@ mod tests {
     fn fixture_revisions_change_order_and_cue() -> Result<(), Box<dyn Error>> {
         let original = tempfile::tempdir()?;
         let edited = tempfile::tempdir()?;
+        let mut master_ids = std::collections::HashMap::new();
         for (root, revision, order, cue) in [
             (
                 original.path(),
@@ -331,6 +344,12 @@ mod tests {
                     .collect::<Vec<_>>(),
                 order
             );
+            for track in modern_tracks {
+                let master_id = track.master_content_id.ok_or("Missing fixture master ID")?;
+                if let Some(previous) = master_ids.insert(track.title, master_id) {
+                    assert_eq!(previous, master_id);
+                }
+            }
             let intro = legacy_tracks
                 .iter()
                 .find(|track| track.title == "Intro")
@@ -346,6 +365,62 @@ mod tests {
             );
         }
         assert_eq!(fs::read_dir(edited.path().join("Contents"))?.count(), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_fixture_preparation_keeps_the_live_export() -> Result<(), Box<dyn Error>> {
+        let source = tempfile::tempdir()?;
+        let (catalog, playlist) = fixture_catalog(source.path(), FixtureRevision::Original)
+            .map_err(|error| error as Box<dyn Error>)?;
+        let root = tempfile::tempdir()?;
+        export_managed_fixture(root.path(), false, FixtureRevision::Original)?;
+        let paths = [
+            "Contents/01 Intro.wav",
+            "PIONEER/rekordbox/export.pdb",
+            "PIONEER/rekordbox/exportLibrary.db",
+        ];
+        let before = paths.map(|path| fs::read(root.path().join(path)));
+
+        let intro = catalog_playlist_tracks(&catalog, playlist)
+            .map_err(|error| error as Box<dyn Error>)?[1]
+            .id;
+        let original = crate::catalog_track_preparation(&catalog, intro)
+            .map_err(|error| error as Box<dyn Error>)?
+            .marks;
+        let mut invalid = original.clone();
+        invalid[2].end_us = Some(8_001_000);
+        save_track_preparation(
+            &catalog,
+            intro,
+            PreparationEdit::Marks {
+                before: &original,
+                after: &invalid,
+            },
+        )
+        .map_err(|error| error as Box<dyn Error>)?;
+        let stage = |path: &Path| stage_fixture_playlist(&catalog, playlist, path, "PIONEER");
+        let fresh = tempfile::tempdir()?;
+        let error = write_fresh_export(fresh.path(), stage).unwrap_err();
+        assert!(error.to_string().contains("Intro: A saved loop"), "{error}");
+        assert_eq!(fs::read_dir(fresh.path())?.count(), 0);
+
+        let mut invalid_cue = original;
+        invalid_cue[0].start_us = 8_001_000;
+        save_track_preparation(
+            &catalog,
+            intro,
+            PreparationEdit::Marks {
+                before: &invalid,
+                after: &invalid_cue,
+            },
+        )
+        .map_err(|error| error as Box<dyn Error>)?;
+        let error = publish_managed_export(root.path(), "PIONEER", stage).unwrap_err();
+        assert!(error.to_string().contains("Intro: A cue"), "{error}");
+        for (path, expected) in paths.into_iter().zip(before) {
+            assert_eq!(fs::read(root.path().join(path))?, expected?);
+        }
         Ok(())
     }
 }

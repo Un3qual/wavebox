@@ -10,15 +10,13 @@ use rbox::devlib::{CreateOptions, DeviceSqlConnection, binary::DatabaseKind};
 use rbox::onelib::models::NewContent;
 use rbox::{DeviceLibrary, OneLibrary, anlz::Anlz, core::enums::PlaylistType};
 
-mod analysis;
-pub(crate) use analysis::Preparation;
-use analysis::write_analysis;
 pub(crate) mod managed;
 mod my_settings;
 mod onelibrary;
 mod playlist;
 pub use managed::adoption::{UsbLibraryFormat, UsbLibraryInventory, UsbPlaylistInventory};
 pub use my_settings::{UsbMySettingsProfile, UsbPlayerSetting, UsbTempoRange};
+pub(crate) use playlist::stage_fixture_playlist;
 pub use playlist::{BackedUpUsbAdoption, UsbAdoptionPreview, preview_usb_adoption};
 pub use playlist::{
     CatalogSyncAudioChange, CatalogSyncChangeKind, CatalogSyncChanges, CatalogSyncPlan,
@@ -43,27 +41,6 @@ struct LibraryPlaylist {
 
 const LIBRARY_ID: i64 = 4_262_010;
 const MY_TAG_LIBRARY_ID: u32 = 4_262_011;
-const EXPORT_DATE: &str = "2026-12-03";
-
-pub(crate) struct PreparedTrack {
-    pub id: i64,
-    pub title: &'static str,
-    pub file_name: &'static str,
-    pub file_size: i64,
-    pub duration_secs: i32,
-    pub sample_rate: i64,
-    pub bit_depth: i32,
-    pub bitrate: i64,
-    pub tone_hz: u16,
-    pub preparation: Preparation,
-}
-
-impl PreparedTrack {
-    fn audio_path(&self) -> String {
-        format!("/Contents/{}", self.file_name)
-    }
-}
-
 pub(crate) fn write_fresh_export(
     parent: &Path,
     write: impl FnOnce(&Path) -> Result<(), Box<dyn Error>>,
@@ -110,56 +87,6 @@ fn track_analysis_path(library_dir: &str, path: &str, slots: &mut AnlzSlots) -> 
         .strip_prefix("/PIONEER/")
         .ok_or_else(|| io::Error::other("Unexpected analysis directory from the path allocator"))?;
     Ok(format!("/{library_dir}/{directory}/ANLZ{slot:04}.DAT"))
-}
-
-pub(crate) fn write_libraries(
-    root: &Path,
-    library_dir: &str,
-    playlist_name: &str,
-    tracks: &[PreparedTrack],
-) -> Result<(), Box<dyn Error>> {
-    let mut slots = AnlzSlots::default();
-    let mut rows = Vec::with_capacity(tracks.len());
-    for (index, track) in tracks.iter().enumerate() {
-        let path = track.audio_path();
-        let analysis_path = track_analysis_path(library_dir, &path, &mut slots)?;
-        write_analysis(root, track, &path, &analysis_path)?;
-        rows.push(LibraryTrack {
-            master_id: track.id,
-            artist: None,
-            album: None,
-            genre: None,
-            row: TrackRow {
-                id: u32::try_from(index + 1)?,
-                title: track.title.into(),
-                filename: track.file_name.into(),
-                file_path: path,
-                file_type: pdb::rows::FILE_TYPE_WAV,
-                file_size: track.file_size.try_into()?,
-                duration_seconds: track.duration_secs.try_into()?,
-                sample_rate: track.sample_rate.try_into()?,
-                sample_depth: track.bit_depth.try_into()?,
-                bitrate: track.bitrate.try_into()?,
-                tempo: u32::from(track.preparation.bpm) * 100,
-                analyze_path: analysis_path,
-                date_added: EXPORT_DATE.into(),
-                analyze_date: EXPORT_DATE.into(),
-                ..TrackRow::default()
-            },
-        });
-    }
-    write_device_libraries(
-        root,
-        library_dir,
-        EXPORT_DATE,
-        rows,
-        &[LibraryPlaylist {
-            name: playlist_name.to_owned(),
-            parent: None,
-            entries: Some((0..tracks.len()).collect()),
-        }],
-        None,
-    )
 }
 
 fn write_device_libraries(

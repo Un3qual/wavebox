@@ -17,7 +17,7 @@ The `Wavebox USB Test` playlist contains these tracks in order.
 | 2 | Intro | `Contents/01 Intro.wav` |
 | 3 | Élan | `Contents/02 Élan.wav` |
 
-Each track is eight seconds of generated 44.1 kHz, 16-bit stereo PCM. The grid is 120 BPM with its first downbeat at 0.500 s. Hot cue A is at 1.000 s, the memory cue is at 1.500 s, and the active saved loop spans 2.000–4.000 s. The three waveform variants are derived from peaks in the generated audio.
+Each track is eight seconds of generated 44.1 kHz, 16-bit stereo PCM. The grid is 120 BPM with its first downbeat at 0.500 s. Hot cue A is at 1.000 s, the memory cue is at 1.500 s, and the saved loop spans 2.000–4.000 s. Wavebox generates the waveform variants with the same analysis writer used for catalog exports. Generate a fresh fixture for hardware testing.
 
 ## Software results
 
@@ -59,7 +59,7 @@ cues, loops, and history with a catalog and 75-second tracks.
 
 1. Use an empty spare USB that the RX3 recognizes. Choose the fixture for its filesystem and copy both top-level folders to the root. On HFS+, press Command–Shift–Period in Finder to show `.PIONEER`. Record the filesystem and the RX3 firmware version.
 2. Safely eject the drive, plug it into the RX3, and open `PLAYLIST`. Check that `Wavebox USB Test` appears, then load each track and check its title, BPM, and both waveforms.
-3. Check hot cue A, advance to the saved memory cue, verify the loop boundaries, and verify that the 120 BPM grid aligns with the pulses. Confirm that the active loop repeats and can be exited.
+3. Check hot cue A and the saved memory cue. Recall the saved loop, verify its boundaries, and confirm it repeats and can be exited. Verify that the 120 BPM grid aligns with the pulses.
 4. Safely eject and reinsert the USB. Reopen the playlist and repeat the checks. Record missing or incorrect fields with the track and firmware version.
 
 ## Check a managed re-export

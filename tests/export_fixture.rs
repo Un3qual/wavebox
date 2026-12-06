@@ -3,7 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use rbox::anlz::{Anlz, CueStatus, CueType};
+use rbox::anlz::{Anlz, CueType};
 use rbox::{DeviceLibrary, OneLibrary};
 use wavebox::export_fixture;
 
@@ -203,19 +203,13 @@ fn preserves_fixture_preparation() -> Result<(), Box<dyn Error>> {
         (hot.hot_cue, hot.time, &hot.cue_type),
         (1, 1_000, &CueType::Point)
     );
-    let memory = &dat.get_memory_cues()?.expect("memory cues").cues;
+    let [saved_loop, point] = dat.get_memory_cues()?.expect("memory cues").cues.as_slice() else {
+        return Err("expected a saved loop and a memory cue".into());
+    };
+    assert_eq!((point.time, &point.cue_type), (1_500, &CueType::Point));
     assert_eq!(
-        (memory[0].time, &memory[0].cue_type),
-        (1_500, &CueType::Point)
-    );
-    assert_eq!(
-        (
-            memory[1].time,
-            memory[1].loop_time,
-            &memory[1].cue_type,
-            &memory[1].status
-        ),
-        (2_000, 4_000, &CueType::Loop, &CueStatus::Active)
+        (saved_loop.time, saved_loop.loop_time, &saved_loop.cue_type),
+        (2_000, 4_000, &CueType::Loop)
     );
     let preview = &dat.get_waveform_preview()?.expect("preview").data;
     assert_eq!(preview.len(), 400);
@@ -229,7 +223,7 @@ fn preserves_fixture_preparation() -> Result<(), Box<dyn Error>> {
     let extended = &ext
         .get_extended_memory_cues()?
         .expect("extended memory")
-        .cues[1];
+        .cues[0];
     assert_eq!(
         (extended.time, extended.loop_time, extended.loop_numerator),
         (2_000, 4_000, 4)

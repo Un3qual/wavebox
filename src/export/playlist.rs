@@ -126,6 +126,27 @@ fn export_tree(
     .map_err(|error| io::Error::other(error.to_string()).into())
 }
 
+pub(crate) fn stage_fixture_playlist(
+    catalog: &Path,
+    playlist_id: i64,
+    root: &Path,
+    library_dir: &str,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let tree = ExportTree::load(
+        catalog,
+        &[CatalogExportSelection::Playlist(playlist_id)],
+        false,
+    )
+    .map_err(|error| error as Box<dyn std::error::Error>)?;
+    tree.build(root, library_dir, None, |source| {
+        // Keep the fixture's flat paths stable across revisions and scratch catalogs.
+        let path = format!("/Contents/{}", source.track.file_name());
+        let staged = root.join(transfer_path(&path)?);
+        copy_media(&source.path, &staged)?;
+        Ok((path, staged))
+    })
+}
+
 struct ExportTree {
     name: String,
     playlist_count: usize,
