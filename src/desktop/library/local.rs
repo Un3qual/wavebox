@@ -1,8 +1,8 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use gpui::{
-    Context, Div, ExternalPaths, IntoElement, ScrollStrategy, Stateful, Window, div, prelude::*,
-    rgb,
+    Context, Div, ExternalPaths, IntoElement, ScrollStrategy, Stateful, Window, assets::IconName,
+    div, prelude::*, rgb,
 };
 
 use crate::catalog::{
@@ -17,7 +17,7 @@ use super::{
     PreviewDeck, TrackSource, analysis::AnalysisScope, dialog, library_row, playlist_label,
     prepare_catalog,
 };
-use crate::desktop::{Icon, LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
+use crate::desktop::{LINE, MUTED, SELECTED, TrackId, header_button, icon_button};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -312,34 +312,35 @@ impl PreviewDeck {
         });
     }
 
-    pub(in crate::desktop) fn playlist_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_col()
-            .when(self.manual_playlist().is_some(), |row| {
-                row.child(self.toolbar_item(
-                    "add-local-audio",
-                    "Add files or folders…",
-                    |deck, _, cx| deck.choose_local_audio(cx),
-                    cx,
-                ))
-            })
-            .child(self.toolbar_toggle(
-                "organize-playlist",
+    pub(in crate::desktop) fn playlist_actions(
+        &self,
+        menu: gpui::component::menu::PopupMenu,
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenu {
+        menu.when(self.manual_playlist().is_some(), |menu| {
+            menu.item(Self::menu_item(
+                "Add files or folders…",
+                |deck, _, cx| deck.choose_local_audio(cx),
+                cx,
+            ))
+        })
+        .item(
+            Self::menu_item(
                 "Organize playlist",
-                self.library.organizer.open,
                 |deck, _, _| {
                     if deck.library.busy {
                         return;
                     }
-                    let open = !deck.library.organizer.open;
-                    deck.library.organizer.open = open;
-                    if !open {
-                        deck.library.organizer.destination = None;
+                    let organizer = &mut deck.library.organizer;
+                    organizer.open = !organizer.open;
+                    if !organizer.open {
+                        organizer.destination = None;
                     }
                 },
                 cx,
-            ))
+            )
+            .checked(self.library.organizer.open),
+        )
     }
 
     pub(in crate::desktop) fn playlist_organizer(
@@ -413,18 +414,24 @@ impl PreviewDeck {
                         .on_click(cx.listener(|deck, _, _, cx| deck.remove_tracks(cx))),
                 )
                 .child(
-                    icon_button("move-track-up", Icon::Up, "Move selected tracks up")
-                        .h_7()
-                        .on_click(
-                            cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Up, cx)),
-                        ),
+                    icon_button(
+                        "move-track-up",
+                        IconName::ChevronUp,
+                        "Move selected tracks up",
+                    )
+                    .h_7()
+                    .on_click(cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Up, cx))),
                 )
                 .child(
-                    icon_button("move-track-down", Icon::Down, "Move selected tracks down")
-                        .h_7()
-                        .on_click(
-                            cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Down, cx)),
-                        ),
+                    icon_button(
+                        "move-track-down",
+                        IconName::ChevronDown,
+                        "Move selected tracks down",
+                    )
+                    .h_7()
+                    .on_click(
+                        cx.listener(|deck, _, _, cx| deck.move_tracks(PlaylistMove::Down, cx)),
+                    ),
                 )
             })
     }
@@ -807,8 +814,12 @@ impl PreviewDeck {
                             }
                             let keep_workspace =
                                 matches!(kind, PlaylistWrite::Edit | PlaylistWrite::ImportPlaylist);
-                            let label =
-                                deck.select_playlist(change.active, change.folder, keep_workspace);
+                            let label = deck.select_playlist(
+                                change.active,
+                                change.folder,
+                                keep_workspace,
+                                cx,
+                            );
                             deck.refresh_split_browser(cx);
                             if let Some((tracks, rules)) = rows {
                                 deck.replace_tracks(

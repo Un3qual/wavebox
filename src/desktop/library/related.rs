@@ -387,7 +387,7 @@ impl PreviewDeck {
                     if related.ranked {
                         deck.main.browser.sort(None);
                     }
-                    deck.open_library_source(TrackSource::Related);
+                    deck.open_library_source(TrackSource::Related, cx);
                     deck.library.related = Some(related);
                     deck.replace_tracks("Related Tracks".into(), tracks, cx);
                 }

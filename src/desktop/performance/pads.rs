@@ -3,7 +3,7 @@ use gpui::{Context, Div, IntoElement, MouseButton, Window, div, prelude::*, px, 
 use crate::catalog::performance_pads::{self, Layout, PadOrders};
 use crate::desktop::{
     ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, audio::MAX_KEY_SHIFT, header_button,
-    preparation::HOT_SLOTS, style::ControlHint,
+    preparation::HOT_SLOTS, style::control_hint,
 };
 
 #[cfg(target_os = "macos")]
@@ -448,12 +448,9 @@ impl PreviewDeck {
                         .px_2()
                         .text_xs()
                         .when(edit.is_some(), |button| button.bg(rgb(SELECTED)))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| {
-                                ControlHint("Choose two pads to swap. Click again to cancel.")
-                            })
-                            .into()
-                        })
+                        .tooltip(control_hint(
+                            "Choose two pads to swap. Click again to cancel.",
+                        ))
                         .on_click(cx.listener(move |deck, _, window, cx| {
                             deck.performance.select_deck(side);
                             deck.performance.pad_edit = edit.is_none().then_some((side, None));
@@ -508,7 +505,7 @@ impl PreviewDeck {
                         playing_slice.is_some_and(|held| held.slot() == slot),
                         |pad| pad.bg(rgb(SELECTED)),
                     )
-                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .tooltip(control_hint(hint))
                     .when(!enabled, |pad| pad.opacity(0.45).cursor_default())
                     .when(enabled, |pad| {
                         pad.on_mouse_down(
@@ -582,7 +579,7 @@ impl PreviewDeck {
                                 .text_color(rgb(if enabled { ACCENT } else { MUTED }))
                                 .child(pad.label),
                         )
-                        .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                        .tooltip(control_hint(hint))
                         .when(enabled, |pad| {
                             pad.cursor_pointer()
                                 .hover(|pad| pad.border_color(rgb(ACCENT)))

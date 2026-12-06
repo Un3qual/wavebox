@@ -1,12 +1,12 @@
 use gpui::{
     Context, Div, IntoElement, ScrollStrategy, SharedString, Stateful, UniformListScrollHandle,
-    div, prelude::*, px, rgb, uniform_list,
+    assets::IconName, div, prelude::*, px, rgb, uniform_list,
 };
 
 use crate::catalog::catalog_track_by_id;
 use crate::desktop::{
-    Browser, Icon, LINE, LoadTrack, MUTED, NextTrack, PreviewDeck, PreviousTrack, SELECTED,
-    SURFACE, Side, TrackId, header_button, icon_button,
+    Browser, LINE, LoadTrack, MUTED, NextTrack, PreviewDeck, PreviousTrack, SELECTED, SURFACE,
+    Side, TrackId, header_button, icon_button,
 };
 
 use super::library_row;
@@ -205,10 +205,22 @@ impl PreviewDeck {
                                 }))
                             }),
                     )
-                    .child(self.queue_move_button("set-queue-up", Icon::Up, "Move up", -1, cx))
-                    .child(self.queue_move_button("set-queue-down", Icon::Down, "Move down", 1, cx))
+                    .child(self.queue_move_button(
+                        "set-queue-up",
+                        IconName::ChevronUp,
+                        "Move up",
+                        -1,
+                        cx,
+                    ))
+                    .child(self.queue_move_button(
+                        "set-queue-down",
+                        IconName::ChevronDown,
+                        "Move down",
+                        1,
+                        cx,
+                    ))
                     .child(
-                        icon_button("set-queue-remove", Icon::Close, "Remove from set queue")
+                        icon_button("set-queue-remove", IconName::Close, "Remove from set queue")
                             .h_7()
                             .when(!has_selection, |button| {
                                 button.opacity(0.4).cursor_default()
@@ -280,7 +292,7 @@ impl PreviewDeck {
     fn queue_move_button(
         &self,
         id: &'static str,
-        icon: Icon,
+        icon: IconName,
         label: &'static str,
         direction: isize,
         cx: &mut Context<Self>,

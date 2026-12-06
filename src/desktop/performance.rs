@@ -27,7 +27,7 @@ use std::{sync::Arc, time::Instant};
 
 use gpui::{
     Bounds, Context, DispatchPhase, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Window, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
+    Pixels, Window, assets::IconName, canvas, div, fill, point, prelude::*, px, rgb, rgba, size,
 };
 
 use crate::catalog::{
@@ -37,16 +37,16 @@ use crate::catalog::{
 use crate::{CueBankEntry, CueBankPoint, MusicalKey, TrackPreparation};
 
 use super::{
-    ACCENT, DeckState, FOREGROUND, Icon, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck,
+    ACCENT, DeckState, FOREGROUND, LINE, LoadStart, LoadedTrack, MUTED, Media, PreviewDeck,
     SELECTED, ToolbarMenu, TrackId, TrackRow, WARNING, WELL,
     artwork::artwork_thumbnail,
     audio::{HeadphoneMix, OutputRoute, PreviewAudio, SyncRate, Transport, WaveMotion},
     beatgrid::{Timeline, bpm_at, paint_timeline_grid},
     clock,
     cue_banks::{capture_bank_entry, play_bank_point},
-    glass, header_button, icon, icon_button, icon_label, play_button,
+    glass, header_button, icon_button, icon_label, play_button,
     preparation::{paint_censor_regions, paint_grid_anchors, paint_marks},
-    style::ControlHint,
+    style::{control_hint, wavebox_mark},
     track_update::{PendingLoad, TrackUpdate, decode_local_track, sorted_preparation},
     wave_colors::{WaveView, paint_playhead},
     wave_pointer::{WaveDeck, WaveDeckAudio, bind_wave_pointer},
@@ -69,7 +69,7 @@ fn hinted_control(
     let button = header_button(id, label)
         .h_6()
         .text_xs()
-        .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into());
+        .tooltip(control_hint(hint));
     if enabled {
         button.on_click(cx.listener(move |deck, _, _, cx| action(deck, cx)))
     } else {
@@ -1192,7 +1192,7 @@ impl PreviewDeck {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(icon(Icon::Wave, ACCENT))
+                    .child(wavebox_mark())
                     .child(
                         div()
                             .text_sm()
@@ -1209,15 +1209,19 @@ impl PreviewDeck {
                     .rounded_lg()
                     .bg(rgb(WELL))
                     .child(
-                        mode_button("preparation-mode", Icon::Sliders, "Preparation")
-                            .h_7()
-                            .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
-                            .on_click(cx.listener(|deck, _, window, cx| {
-                                deck.switch_performance(false, window, cx)
-                            })),
+                        mode_button(
+                            "preparation-mode",
+                            IconName::SlidersHorizontal,
+                            "Preparation",
+                        )
+                        .h_7()
+                        .when(!self.performance.active, |button| button.bg(rgb(SELECTED)))
+                        .on_click(cx.listener(|deck, _, window, cx| {
+                            deck.switch_performance(false, window, cx)
+                        })),
                     )
                     .child(
-                        mode_button("performance-mode", Icon::Mixer, "Performance")
+                        mode_button("performance-mode", IconName::SlidersVertical, "Performance")
                             .h_7()
                             .when(self.performance.active, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(|deck, _, window, cx| {
@@ -1227,7 +1231,7 @@ impl PreviewDeck {
             )
             .child(self.cue_bank_toggle(cx))
             .child(
-                icon_button("preferences", Icon::Sliders, "Preferences").on_click(
+                icon_button("preferences", IconName::SlidersHorizontal, "Preferences").on_click(
                     cx.listener(|deck, _, window, cx| deck.toggle_preferences(window, cx)),
                 ),
             )
@@ -1247,18 +1251,23 @@ impl PreviewDeck {
             ))
     }
 
-    pub(super) fn performance_layout_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
+    pub(super) fn performance_layout_menu(
+        &self,
+        menu: gpui::component::menu::PopupMenu,
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenu {
+        use gpui::component::menu::PopupMenuItem;
         let performance = &self.performance;
-        div()
-            .flex()
-            .flex_col()
-            .when(!performance.workspace.browse, |menu| {
-                menu.children(self.workspace_panel_buttons(cx))
-                    .when(performance.workspace.layout.four(), |menu| {
-                        menu.child(self.toolbar_toggle(
-                            "performance-all-decks",
+        let deck = cx.weak_entity();
+        menu.when(!performance.workspace.browse, |mut menu| {
+            for item in self.workspace_panel_buttons(cx) {
+                menu = menu.item(item);
+            }
+            menu = menu
+                .when(performance.workspace.layout.four(), |menu| {
+                    menu.item(
+                        Self::menu_item(
                             "Deck details",
-                            performance.workspace.details,
                             |deck, _, _| {
                                 deck.performance.cancel_interaction();
                                 deck.performance.workspace.details =
@@ -1266,39 +1275,48 @@ impl PreviewDeck {
                                 deck.save_performance_workspace();
                             },
                             cx,
-                        ))
-                    })
-                    .child(div().my_1().border_t_1().border_color(rgb(LINE)))
-                    .children(
-                        [
-                            (WaveAxis::Horizontal, "Horizontal waveforms"),
-                            (WaveAxis::Vertical, "Vertical waveforms"),
-                        ]
-                        .map(|(axis, label)| {
-                            self.toolbar_toggle(
-                                ("wave-axis", axis as usize),
-                                label,
-                                performance.workspace.axis == axis,
-                                move |deck, _, _| {
-                                    deck.finish_wave();
-                                    deck.performance.workspace.axis = axis;
-                                    deck.save_performance_workspace();
-                                },
-                                cx,
-                            )
-                        }),
+                        )
+                        .checked(performance.workspace.details),
                     )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_2()
-                    .py_1()
-                    .child(div().text_xs().text_color(rgb(MUTED)).child("Wave color"))
-                    .child(self.wave_color_controls(cx)),
-            )
+                })
+                .separator();
+            for (axis, label) in [
+                (WaveAxis::Horizontal, "Horizontal waveforms"),
+                (WaveAxis::Vertical, "Vertical waveforms"),
+            ] {
+                menu = menu.item(
+                    Self::menu_item(
+                        label,
+                        move |deck, _, _| {
+                            deck.finish_wave();
+                            deck.performance.workspace.axis = axis;
+                            deck.save_performance_workspace();
+                        },
+                        cx,
+                    )
+                    .checked(performance.workspace.axis == axis),
+                );
+            }
+            menu
+        })
+        .item(PopupMenuItem::element(move |_, cx| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_1()
+                .child(div().text_xs().text_color(rgb(MUTED)).child("Wave color"))
+                .children(
+                    deck.update(cx, |deck, cx| {
+                        deck.wave_color_controls(cx).into_any_element()
+                    })
+                    .ok(),
+                )
+        }))
+    }
+
+    pub(super) fn decks_visible(&self) -> bool {
+        self.performance.active && !self.performance.workspace.browse
     }
 
     fn render_performance_views(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1412,7 +1430,7 @@ impl PreviewDeck {
                                     cx,
                                 ))
                                 .child(
-                                    icon_button("load", Icon::Load, "Load selected track")
+                                    icon_button("load", IconName::Download, "Load selected track")
                                         .w_7()
                                         .on_click(cx.listener(move |deck, _, _, cx| {
                                             deck.load_performance(side, cx)
@@ -1792,7 +1810,7 @@ impl PreviewDeck {
                     .text_xs()
                     .text_color(rgb(if target { ACCENT } else { MUTED }))
                     .when(target, |button| button.bg(rgb(SELECTED)))
-                    .tooltip(move |_, cx| cx.new(|_| ControlHint(side.deck())).into())
+                    .tooltip(control_hint(side.deck()))
                     .on_click(cx.listener(move |deck, _, window, cx| {
                         deck.performance.select_deck(side);
                         deck.main.focus.focus(window, cx);
@@ -1952,14 +1970,14 @@ impl PreviewDeck {
                     .child(self.deck_cue_button(side, can_play, cx))
                     .child(self.instant_doubles_button(side, cx))
                     .child(
-                        icon_button("start-deck", Icon::Start, "Go to start")
+                        icon_button("start-deck", IconName::SkipBack, "Go to start")
                             .w_7()
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.seek_performance(side, 0.0, cx)
                             })),
                     )
                     .child(
-                        icon_button("vinyl-mode", Icon::Disc, "Vinyl mode")
+                        icon_button("vinyl-mode", IconName::Disc3, "Vinyl mode")
                             .w_7()
                             .when(channel.vinyl, |button| {
                                 button.bg(rgb(SELECTED)).border_1().border_color(rgb(MUTED))
@@ -2019,7 +2037,7 @@ impl PreviewDeck {
                             ),
                     )
                     .child(
-                        icon_button("reset-tempo", Icon::Reset, "Reset tempo")
+                        icon_button("reset-tempo", IconName::RotateCcw, "Reset tempo")
                             .w_6()
                             .h_6()
                             .when(following, |button| button.opacity(0.6).cursor_default())
@@ -2045,12 +2063,9 @@ impl PreviewDeck {
                             .text_xs()
                             .when(key_locked, |button| button.bg(rgb(SELECTED)))
                             .when(reverse, |button| {
-                                button.opacity(0.45).cursor_default().tooltip(|_, cx| {
-                                    cx.new(|_| {
-                                        ControlHint("Key Lock is available in forward playback")
-                                    })
-                                    .into()
-                                })
+                                button.opacity(0.45).cursor_default().tooltip(control_hint(
+                                    "Key Lock is available in forward playback",
+                                ))
                             })
                             .when(!reverse, |button| {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
@@ -2117,14 +2132,9 @@ impl PreviewDeck {
                         button.bg(rgb(SELECTED))
                     })
                     .when(!enabled, |button| button.opacity(0.45).cursor_default())
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            ControlHint(
-                                "Resume the underlying playhead after a loop, grab, or reverse",
-                            )
-                        })
-                        .into()
-                    })
+                    .tooltip(control_hint(
+                        "Resume the underlying playhead after a loop, grab, or reverse",
+                    ))
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
@@ -2146,12 +2156,9 @@ impl PreviewDeck {
                         button.bg(rgb(SELECTED))
                     })
                     .when(!enabled, |button| button.opacity(0.45).cursor_default())
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            ControlHint("Reverse playback · releases Beat Sync and Key Lock")
-                        })
-                        .into()
-                    })
+                    .tooltip(control_hint(
+                        "Reverse playback · releases Beat Sync and Key Lock",
+                    ))
                     .when(enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {
                             deck.finish_wave_for(WaveDeck::Performance(side));
@@ -2190,8 +2197,8 @@ impl PreviewDeck {
 
     fn bend_button(&self, side: Side, direction: Bend, cx: &mut Context<Self>) -> impl IntoElement {
         let (id, glyph, label) = match direction {
-            Bend::Slower => ("bend-slower", Icon::Minus, "Hold to bend slower"),
-            Bend::Faster => ("bend-faster", Icon::Plus, "Hold to bend faster"),
+            Bend::Slower => ("bend-slower", IconName::Minus, "Hold to bend slower"),
+            Bend::Faster => ("bend-faster", IconName::Plus, "Hold to bend faster"),
         };
         icon_button(id, glyph, label)
             .w_6()

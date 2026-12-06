@@ -199,8 +199,8 @@ impl PreviewDeck {
         self.preferences.open = !self.preferences.open;
         self.preferences.capture = None;
         if self.preferences.open {
-            self.library.track_menu = None;
-            self.toolbar_menu = None;
+            self.dismiss_track_menu(cx);
+            super::dismiss_menu(self.toolbar_menu.take(), cx);
             self.preferences.capture_focus.focus(window, cx);
         } else {
             self.main.focus.focus(window, cx);

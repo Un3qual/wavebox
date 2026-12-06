@@ -33,7 +33,8 @@ use gpui::{
     App, Bounds, Context, Entity, FontWeight, KeyBinding, KeyDownEvent, KeyUpEvent, MouseButton,
     Pixels, ScrollStrategy, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, actions,
-    component::{Theme, ThemeMode},
+    assets::IconName,
+    component::{Theme, ThemeMode, menu::PopupMenu},
     div, point,
     prelude::*,
     px, relative, rgb, rgba, size, uniform_list,
@@ -49,14 +50,14 @@ use performance::{DetailWave, Performance, Side};
 use preparation::Editor;
 use smart_rules::SmartRuleEditor;
 use text_field::TextField;
-use toolbar_menu::{OpenMenu, ToolbarMenu};
+use toolbar_menu::{ToolbarMenu, dismiss_menu};
 use track_update::PendingLoad;
 use wave_colors::WaveColors;
 use wave_pointer::{WaveDeck, WavePointer};
 use waveform::{WaveRange, Waveform};
 
 use style::{
-    ACCENT, FOREGROUND, HOVER, Icon, Icons, LINE, MUTED, SELECTED, SURFACE, WARNING, WELL, glass,
+    ACCENT, FOREGROUND, HOVER, Icons, LINE, MUTED, SELECTED, SURFACE, WARNING, WELL, glass,
     header_button, icon, icon_button, icon_label, play_button,
 };
 
@@ -160,7 +161,7 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                 let deck = cx.new(|cx| {
                     let deck = PreviewDeck::new(catalog, window, cx);
                     cx.observe_window_bounds(window, |deck, _, cx| {
-                        if deck.toolbar_menu.take().is_some() {
+                        if dismiss_menu(deck.toolbar_menu.take(), cx) {
                             cx.notify();
                         }
                     })
@@ -170,13 +171,14 @@ pub fn run_catalog_deck(catalog: PathBuf) -> ExitCode {
                         #[cfg(target_os = "macos")]
                         deck.midi.set_window_active(active);
                         if !active {
+                            deck.finish_column_resize(cx);
                             deck.finish_performance_resize();
                             deck.release_preferences_keys(cx);
                             let waveform = deck.finish_wave();
                             if deck.performance.cancel_interaction()
                                 | deck.release_held_fx()
                                 | waveform
-                                | deck.toolbar_menu.take().is_some()
+                                | dismiss_menu(deck.toolbar_menu.take(), cx)
                             {
                                 cx.notify();
                             }
@@ -636,7 +638,7 @@ struct PreviewDeck {
     library: Library,
     main: library::BrowserPane,
     split: library::BrowserPane,
-    toolbar_menu: Option<OpenMenu>,
+    toolbar_menu: Option<gpui::WeakEntity<PopupMenu>>,
     cue_banks: cue_banks::CueBanks,
     playlist: String,
     columns: TableColumns,
@@ -652,7 +654,7 @@ struct PreviewDeck {
     audio_settings: audio_settings::AudioSettings,
     performance: Performance,
     played: BTreeSet<TrackId>,
-    resizing_performance: bool,
+    resizing_performance: Option<Pixels>,
     preferences: preferences::Preferences,
     #[cfg(target_os = "macos")]
     midi: midi::Midi,
@@ -702,7 +704,7 @@ impl PreviewDeck {
             audio_settings,
             performance,
             played: BTreeSet::new(),
-            resizing_performance: false,
+            resizing_performance: None,
             preferences,
             recording: recording::Recording::default(),
             editor: Editor::new(window, cx),
@@ -1009,27 +1011,31 @@ impl PreviewDeck {
                     .on_click(cx.listener(|deck, _, _, cx| deck.toggle(cx))),
             )
             .child(
-                icon_button("to-start", Icon::Start, "Go to start")
+                icon_button("to-start", IconName::SkipBack, "Go to start")
                     .on_click(cx.listener(|deck, _, _, cx| deck.seek(0.0, cx))),
             )
             .when(preview.transport.loop_frames().is_some(), |bar| {
                 bar.child(
-                    icon_button("stop-preview-loop", Icon::ExitLoop, "Exit loop")
+                    icon_button("stop-preview-loop", IconName::LogOut, "Exit loop")
                         .text_color(rgb(ACCENT))
                         .on_click(cx.listener(|deck, _, _, cx| deck.leave_loop(cx))),
                 )
             })
             .child(self.wave_color_controls(cx))
             .child(
-                icon_button("toggle-preparation", Icon::Sliders, "Preparation tools")
-                    .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
-                    .on_click(cx.listener(|deck, _, _, cx| {
-                        deck.editor.open = !deck.editor.open;
-                        if !deck.editor.open {
-                            deck.set_grid_metronome(WaveDeck::Preview, 0);
-                        }
-                        cx.notify();
-                    })),
+                icon_button(
+                    "toggle-preparation",
+                    IconName::SlidersHorizontal,
+                    "Preparation tools",
+                )
+                .when(self.editor.open, |button| button.bg(rgb(SELECTED)))
+                .on_click(cx.listener(|deck, _, _, cx| {
+                    deck.editor.open = !deck.editor.open;
+                    if !deck.editor.open {
+                        deck.set_grid_metronome(WaveDeck::Preview, 0);
+                    }
+                    cx.notify();
+                })),
             );
 
         deck.child(header)
@@ -1253,22 +1259,22 @@ impl PreviewDeck {
             }))
     }
 
-    fn browser_view_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .child(self.split_browser_toggle(cx))
+    fn browser_view_menu(&self, menu: PopupMenu, cx: &Context<Self>) -> PopupMenu {
+        menu.item(self.split_browser_toggle(cx))
             .when(!self.performance.active, |menu| {
-                menu.child(self.track_inspector_toggle(cx))
+                menu.item(self.track_inspector_toggle(cx))
             })
-            .child(self.my_tag_toggle(cx))
-            .child(self.toolbar_toggle(
-                "track-columns",
-                "Track columns",
-                self.columns.open,
-                |deck, _, _| deck.columns.open = !deck.columns.open,
-                cx,
-            ))
+            .item(self.my_tag_toggle(cx))
+            .item(
+                Self::menu_item(
+                    "Track columns",
+                    |deck, _, _| {
+                        deck.columns.open = !deck.columns.open;
+                    },
+                    cx,
+                )
+                .checked(self.columns.open),
+            )
     }
 
     fn can_export_playlists(&self) -> bool {
@@ -1286,15 +1292,12 @@ impl PreviewDeck {
                     || self.can_export_playlists()))
     }
 
-    fn track_actions_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .when_some(self.key_reference(), |menu, key| {
-                menu.child(self.toolbar_toggle(
-                    "filter-harmonic",
+    fn track_actions_menu(&self, menu: PopupMenu, cx: &Context<Self>) -> PopupMenu {
+        let has_playlist = self.playlist_id().is_some();
+        menu.when_some(self.key_reference(), |menu, key| {
+            menu.item(
+                Self::menu_item(
                     format!("Mix in key {key}"),
-                    self.harmonic_enabled,
                     |deck, _, cx| {
                         deck.harmonic_enabled = !deck.harmonic_enabled;
                         if deck.harmonic_enabled {
@@ -1305,51 +1308,44 @@ impl PreviewDeck {
                         }
                     },
                     cx,
-                ))
-            })
-            .when(!self.performance.active, |menu| {
-                menu.when(self.playlist_id().is_some(), |menu| {
-                    menu.child(self.playlist_actions(cx))
-                })
+                )
+                .checked(self.harmonic_enabled),
+            )
+        })
+        .when(!self.performance.active, |menu| {
+            menu.when(has_playlist, |menu| self.playlist_actions(menu, cx))
                 .when(self.has_metadata_selection(), |menu| {
-                    menu.child(self.toolbar_item(
-                        "edit-track-metadata",
+                    menu.item(Self::menu_item(
                         "Edit track metadata…",
                         |deck, _, cx| deck.open_metadata(cx),
                         cx,
                     ))
                 })
                 .when(
-                    self.playlist_id().is_some() && self.main.browser.track_count() > 0,
+                    has_playlist && self.main.browser.track_count() > 0,
                     |menu| {
-                        menu.child(self.toolbar_item(
-                            "batch-analysis",
+                        menu.item(Self::menu_item(
                             "Analyze playlist…",
                             |deck, _, cx| deck.toggle_analysis_panel(cx),
                             cx,
                         ))
                     },
                 )
-                .when(
-                    self.playlist_id().is_some() && !self.has_native_playlist(),
-                    |menu| {
-                        menu.child(self.toolbar_item(
-                            "missing-media",
-                            "Find missing files…",
-                            |deck, _, cx| deck.show_missing_media(cx),
-                            cx,
-                        ))
-                    },
-                )
+                .when(has_playlist && !self.has_native_playlist(), |menu| {
+                    menu.item(Self::menu_item(
+                        "Find missing files…",
+                        |deck, _, cx| deck.show_missing_media(cx),
+                        cx,
+                    ))
+                })
                 .when(self.can_export_playlists(), |menu| {
-                    menu.child(self.toolbar_item(
-                        "export-usb",
+                    menu.item(Self::menu_item(
                         "Export or sync playlists…",
                         |deck, _, cx| deck.toggle_usb_options(cx),
                         cx,
                     ))
                 })
-            })
+        })
     }
 
     fn browser_load_controls(&self, compact: bool, cx: &mut Context<Self>) -> gpui::Div {
@@ -1606,12 +1602,7 @@ impl PreviewDeck {
             .text_xs()
             .text_color(rgb(MUTED))
             .bg(rgb(SURFACE))
-            .when(!split, |row| {
-                row.border_b_1()
-                    .border_color(rgb(LINE))
-                    .relative()
-                    .child(self.track_column_resize_events(cx))
-            })
+            .when(!split, |row| row.border_b_1().border_color(rgb(LINE)))
             .when(!split, |row| row.child(number(cx)))
             .when(preview, |row| row.child(div().w_6().flex_none()))
             .children(self.columns.table_columns(density).map(|column| {
@@ -1637,6 +1628,47 @@ impl PreviewDeck {
             })
             .when(split, |row| row.child(number(cx)))
             .when(!split, |row| row.child(div().w_6().flex_none()))
+    }
+
+    fn resize_pointer_events(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let deck = cx.weak_entity();
+        // Keep tracking when the pointer outruns the handle, including its release position.
+        let track = move |position, finish, window: &mut Window, cx: &mut App| {
+            if let Some(deck) = deck.upgrade()
+                && (deck.read(cx).resizing_track_column()
+                    || deck.read(cx).resizing_performance.is_some())
+            {
+                deck.update(cx, |deck, cx| {
+                    if let Some(gpui::Point { x, y }) = position {
+                        deck.drag_track_column(x, cx);
+                        deck.resize_performance_panel(y, window.viewport_size().height, cx);
+                    }
+                    if finish {
+                        deck.finish_column_resize(cx);
+                        deck.finish_performance_resize();
+                    }
+                });
+            }
+        };
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                let moved = track.clone();
+                window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, window, cx| {
+                    if phase.capture() {
+                        let dragging = event.dragging();
+                        moved(dragging.then_some(event.position), !dragging, window, cx);
+                    }
+                });
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                    if phase.capture() && event.button == MouseButton::Left {
+                        track(Some(event.position), true, window, cx);
+                    }
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
 
     fn render_track_list(
@@ -1723,7 +1755,7 @@ impl PreviewDeck {
         index: usize,
         density: TableDensity,
         cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    ) -> gpui::AnyElement {
         let pane = density.pane();
         let split = pane == TrackPane::Split;
         let browser = &self.pane(pane).browser;
@@ -1873,10 +1905,24 @@ impl Render for PreviewDeck {
         {
             self.main.reveal(ScrollStrategy::Top);
         }
+        self.dismiss_stale_track_menu(cx);
         let waveform_height = if window.viewport_size().height < px(600.0) {
             px(24.0)
         } else {
             px(43.0)
+        };
+        let release_pointer = |deck: &mut Self,
+                               event: &gpui::MouseUpEvent,
+                               _: &mut Window,
+                               cx: &mut Context<Self>| {
+            if event.button == MouseButton::Left
+                && (deck.performance.release_bend()
+                    | deck.performance.release_pointer_slices()
+                    | deck.performance.release_pointer_cues()
+                    | deck.release_held_fx())
+            {
+                cx.notify();
+            }
         };
         let view = div()
             .size_full()
@@ -1895,44 +1941,15 @@ impl Render for PreviewDeck {
             } else {
                 "PreviewDeck"
             })
-            .capture_any_mouse_up(cx.listener(|deck, event: &gpui::MouseUpEvent, _, cx| {
-                if event.button == MouseButton::Left {
-                    deck.finish_performance_resize();
-                }
-                if event.button == MouseButton::Left
-                    && (deck.performance.release_bend()
-                        | deck.performance.release_pointer_slices()
-                        | deck.performance.release_pointer_cues()
-                        | deck.release_held_fx())
-                {
-                    cx.notify();
-                }
-            }))
-            .on_mouse_move(
-                cx.listener(|deck, event: &gpui::MouseMoveEvent, window, cx| {
-                    if deck.resizing_performance {
-                        deck.resize_performance_panel(
-                            event.position.y,
-                            window.viewport_size().height,
-                        );
-                        cx.notify();
-                    }
-                }),
-            )
+            .child(self.resize_pointer_events(cx))
+            .capture_any_mouse_up(cx.listener(release_pointer))
             .on_action(
                 cx.listener(|deck, _: &ToggleMixerPanel, _, cx| deck.toggle_workspace_mixer(cx)),
             )
             .on_action(cx.listener(|deck, _: &ToggleWaveformPanel, _, cx| {
                 deck.toggle_workspace_waveforms(cx)
             }))
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|deck, _, _, cx| {
-                    if deck.performance.release_pointer_slices() {
-                        cx.notify();
-                    }
-                }),
-            )
+            .on_mouse_up_out(MouseButton::Left, cx.listener(release_pointer))
             .on_action(cx.listener(|deck, _: &TogglePlayback, window, cx| {
                 if deck
                     .visible_panes()
@@ -2008,14 +2025,6 @@ impl Render for PreviewDeck {
             .on_key_down(cx.listener(|deck, event: &KeyDownEvent, window, cx| {
                 if deck.preferences_key_down(event, window, cx) {
                     cx.stop_propagation();
-                    return;
-                }
-                if event.keystroke.key == "escape"
-                    && (deck.library.track_menu.take().is_some()
-                        | deck.toolbar_menu.take().is_some())
-                {
-                    cx.stop_propagation();
-                    cx.notify();
                 }
             }))
             .on_key_up(cx.listener(|deck, event: &KeyUpEvent, _, cx| {
@@ -2023,8 +2032,6 @@ impl Render for PreviewDeck {
                     cx.stop_propagation();
                 }
             }))
-            .children(self.render_track_menu(cx))
-            .children(self.render_toolbar_menu(window.viewport_size().height, cx))
             .child(self.render_mode_bar(window.viewport_size().width < px(960.0), cx));
         if self.preferences.open {
             return view.child(self.render_preferences(cx));

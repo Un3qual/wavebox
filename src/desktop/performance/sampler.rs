@@ -32,7 +32,7 @@ use super::{
             },
         },
         beatgrid::{BeatGrid, bpm_at},
-        style::ControlHint,
+        style::control_hint,
         wave_pointer::WaveDeck,
     },
     Fader, LoadedTrack, PendingLoad, Performance, PreviewDeck, Side, TrackId, TrackRow,
@@ -1481,7 +1481,7 @@ impl PreviewDeck {
             .when(pad.playing(), |button| {
                 button.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
             })
-            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+            .tooltip(control_hint(hint))
             .when(!can_play, |button| button.opacity(0.45))
             .when(can_play && mode == PlaybackMode::Gate, |button| {
                 button.on_mouse_down(

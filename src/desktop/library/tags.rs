@@ -208,17 +208,18 @@ impl PreviewDeck {
         );
     }
 
-    pub(in crate::desktop) fn my_tag_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(in crate::desktop) fn my_tag_toggle(
+        &self,
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenuItem {
         let state = &self.library.tags;
         let label = if state.filters.is_empty() {
             "My Tag".to_owned()
         } else {
             format!("My Tag · {}", state.filters.len())
         };
-        self.toolbar_toggle(
-            "toggle-my-tag",
+        Self::menu_item(
             label,
-            state.open || !state.filters.is_empty(),
             |deck, window, cx| {
                 let state = &mut deck.library.tags;
                 state.open = !state.open;
@@ -231,6 +232,7 @@ impl PreviewDeck {
             },
             cx,
         )
+        .checked(state.open || !state.filters.is_empty())
     }
 
     pub(in crate::desktop) fn render_my_tags(&self, cx: &mut Context<Self>) -> impl IntoElement {

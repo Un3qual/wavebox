@@ -1,20 +1,25 @@
 use gpui::{
-    Context, Div, IntoElement, MouseButton, Pixels, Point, Render, SharedString, Stateful, Window,
-    anchored, deferred, div, prelude::*, rgb,
+    AnyElement, App, Context, Div, MouseButton, Render, SharedString, Stateful, WeakEntity, Window,
+    component::{
+        button::{Button, ButtonVariants},
+        menu::{ContextMenuExt, DropdownMenu, PopupMenu},
+    },
+    div,
+    prelude::*,
+    rgb,
 };
 
 use crate::catalog::{PlaylistEntrySelection, PlaylistMove, append_catalog_tracks};
 
-use super::{PreviewDeck, library_row, playlist_label};
+use super::{PreviewDeck, playlist_label};
 use crate::desktop::{
-    LINE, Media, SELECTED, SURFACE, TrackId, TrackPane, browser::Browser, header_button,
+    LINE, Media, SELECTED, SURFACE, TrackId, TrackPane, browser::Browser, dismiss_menu,
 };
 
-#[derive(Clone, Copy)]
-pub(in crate::desktop) struct TrackMenu {
+pub(super) struct TrackMenu {
     index: usize,
     generation: u64,
-    position: Point<Pixels>,
+    popup: WeakEntity<PopupMenu>,
 }
 
 #[derive(Clone)]
@@ -117,17 +122,29 @@ impl Browser {
 }
 
 impl PreviewDeck {
+    pub(in crate::desktop) fn dismiss_stale_track_menu(&mut self, cx: &mut App) {
+        let browser = &self.main.browser;
+        if self.library.track_menu.as_ref().is_some_and(|menu| {
+            menu.generation != browser.generation || browser.selected != Some(menu.index)
+        }) {
+            self.dismiss_track_menu(cx);
+        }
+    }
+
+    pub(in crate::desktop) fn dismiss_track_menu(&mut self, cx: &mut App) {
+        dismiss_menu(self.library.track_menu.take().map(|menu| menu.popup), cx);
+    }
+
     pub(in crate::desktop) fn render_track_actions(
         &self,
         pane: TrackPane,
         row: Stateful<Div>,
         index: usize,
         cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> AnyElement {
         let browser = &self.pane(pane).browser;
-        let track = &browser.tracks[index];
+        let track_id = browser.tracks[index].id;
         let generation = browser.generation;
-        let track_id = track.id;
         let row = row.when(matches!(track_id, TrackId::Catalog(_)), |row| {
             let source = match pane {
                 TrackPane::Main => self.playlist_id(),
@@ -139,44 +156,65 @@ impl PreviewDeck {
             )
         });
         if pane == TrackPane::Split {
-            return row;
+            return row.into_any_element();
         }
-        let row = row
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |deck, event: &gpui::MouseDownEvent, window, cx| {
-                    cx.stop_propagation();
-                    deck.open_track_menu(index, generation, event.position, window, cx);
-                }),
-            )
-            .child(
-                header_button("track-actions", "⋯")
-                    .tooltip(|_, cx| {
-                        cx.new(|_| crate::desktop::style::ControlHint("Track actions"))
-                            .into()
-                    })
-                    .w_6()
-                    .h_5()
-                    .px_0()
-                    .flex_none()
-                    .on_click(
-                        cx.listener(move |deck, event: &gpui::ClickEvent, window, cx| {
-                            cx.stop_propagation();
-                            deck.open_track_menu(index, generation, event.position(), window, cx);
-                        }),
-                    ),
-            );
-        let TrackId::Catalog(track_id) = track_id else {
-            return row;
+
+        let deck = cx.weak_entity();
+        let open = move |menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>| {
+            let Some(deck) = deck.upgrade() else {
+                return menu;
+            };
+            let popup = cx.weak_entity();
+            deck.update(cx, |deck, cx| {
+                if !deck.main.browser.select_for_command(index, generation) {
+                    return menu;
+                }
+                dismiss_menu(deck.toolbar_menu.take(), cx);
+                deck.dismiss_track_menu(cx);
+                deck.library.track_menu = Some(TrackMenu {
+                    index,
+                    generation,
+                    popup,
+                });
+                deck.main.focus.focus(window, cx);
+                cx.notify();
+                deck.track_popup(menu, index, generation, cx)
+            })
         };
-        self.playlist_editor_drop_target(
-            row,
-            Some(PlaylistEntrySelection {
-                position: index,
-                track_id,
-            }),
-            cx,
-        )
+        let row = row.child(
+            Button::new(("track-actions", index))
+                .ghost()
+                .label("⋯")
+                .tooltip("Track actions")
+                .w_6()
+                .h_5()
+                .px_0()
+                .flex_none()
+                .tab_stop(false)
+                .dropdown_menu(open.clone()),
+        );
+        let row = if let TrackId::Catalog(track_id) = track_id {
+            self.playlist_editor_drop_target(
+                row,
+                Some(PlaylistEntrySelection {
+                    position: index,
+                    track_id,
+                }),
+                cx,
+            )
+        } else {
+            row
+        };
+        row.capture_any_mouse_down(cx.listener(
+            move |deck, event: &gpui::MouseDownEvent, window, cx| {
+                if event.button == MouseButton::Right && deck.main.browser.generation == generation
+                {
+                    deck.main.focus.focus(window, cx);
+                }
+            },
+        ))
+        .context_menu(open)
+        .into_any_element()
     }
 
     pub(in crate::desktop) fn track_list_footer(
@@ -352,126 +390,59 @@ impl PreviewDeck {
         });
     }
 
-    fn open_track_menu(
-        &mut self,
+    fn track_popup(
+        &self,
+        menu: PopupMenu,
         index: usize,
         generation: u64,
-        position: Point<Pixels>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.main.browser.select_for_command(index, generation) {
-            return;
-        }
-        self.library.track_menu = Some(TrackMenu {
-            index,
-            generation,
-            position,
-        });
-        self.main.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    pub(in crate::desktop) fn render_track_menu(
-        &self,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
-        let TrackMenu {
-            index,
-            generation,
-            position,
-        } = self.library.track_menu?;
-        if self.main.browser.generation != generation || self.main.browser.selected != Some(index) {
-            return None;
-        }
-        let track = self.main.browser.tracks.get(index)?;
-        let available = !matches!(track.media, Media::Unavailable { .. });
+        cx: &Context<Self>,
+    ) -> PopupMenu {
+        let track = &self.main.browser.tracks[index];
         let can_edit = !self.performance.active && !self.library.busy;
-        let can_copy = can_edit && self.can_copy_tracks();
-        let can_remove = can_edit && self.manual_playlist().is_some();
-        let entries = self.main.browser.selected_positions().count();
-        let load_label = if self.performance.active {
+        let load = if self.performance.active {
             format!("Load to {}", self.performance.target.label())
         } else {
-            "Load in Preparation".to_owned()
+            "Load in Preparation".into()
         };
-        let menu = div()
-            .id("track-context-menu")
-            .occlude()
-            .w(gpui::px(208.0))
-            .p_1()
-            .rounded_md()
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(SURFACE))
-            .shadow_lg()
-            .on_mouse_down_out(cx.listener(|deck, _, _, cx| {
-                deck.library.track_menu = None;
-                cx.notify();
-            }))
-            .when(available, |menu| {
-                menu.child(self.track_menu_item(0, load_label, Self::load_selected, cx))
+        let remove = if self.main.browser.selected_positions().count() > 1 {
+            "Remove selected entries"
+        } else {
+            "Remove from playlist"
+        };
+        let item = |label: &str, action: fn(&mut Self, &mut Context<Self>)| {
+            Self::menu_item(
+                label.to_owned(),
+                move |deck, window, cx| {
+                    if deck.main.browser.generation == generation
+                        && deck.main.browser.selected == Some(index)
+                    {
+                        deck.main.focus.focus(window, cx);
+                        action(deck, cx);
+                    }
+                },
+                cx,
+            )
+        };
+        menu.min_w(gpui::px(208.0))
+            .action_context(self.main.focus.clone())
+            .when(!matches!(track.media, Media::Unavailable { .. }), |menu| {
+                menu.item(item(&load, Self::load_selected))
             })
             .when(can_edit && self.has_metadata_selection(), |menu| {
-                menu.child(self.track_menu_item(1, "Edit metadata…", Self::open_metadata, cx))
+                menu.item(item("Edit metadata…", Self::open_metadata))
             })
-            .when(can_copy, |menu| {
-                menu.child(self.track_menu_item(
-                    2,
-                    "Copy to playlist…",
-                    Self::choose_track_copy,
-                    cx,
-                ))
+            .when(can_edit && self.can_copy_tracks(), |menu| {
+                menu.item(item("Copy to playlist…", Self::choose_track_copy))
             })
-            .when(can_remove, |menu| {
-                menu.child(self.track_menu_item(
-                    3,
-                    if entries > 1 {
-                        "Remove selected entries"
-                    } else {
-                        "Remove from playlist"
-                    },
-                    Self::remove_tracks,
-                    cx,
-                ))
-                .child(self.track_menu_item(
-                    4,
-                    "Move up in playlist",
-                    |deck, cx| deck.move_tracks(PlaylistMove::Up, cx),
-                    cx,
-                ))
-                .child(self.track_menu_item(
-                    5,
-                    "Move down in playlist",
-                    |deck, cx| deck.move_tracks(PlaylistMove::Down, cx),
-                    cx,
-                ))
-            });
-        Some(div().absolute().child(
-            deferred(anchored().position(position).snap_to_window().child(menu)).with_priority(1),
-        ))
-    }
-
-    fn track_menu_item(
-        &self,
-        id: usize,
-        label: impl Into<SharedString>,
-        action: fn(&mut Self, &mut Context<Self>),
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        library_row(("track-context-action", id), label.into())
-            .h_7()
-            .on_click(cx.listener(move |deck, _, _, cx| {
-                let Some(menu) = deck.library.track_menu.take() else {
-                    return;
-                };
-                if deck.main.browser.generation == menu.generation
-                    && deck.main.browser.selected == Some(menu.index)
-                {
-                    action(deck, cx);
-                }
-                cx.notify();
-            }))
+            .when(can_edit && self.manual_playlist().is_some(), |menu| {
+                menu.item(item(remove, Self::remove_tracks))
+                    .item(item("Move up in playlist", |deck, cx| {
+                        deck.move_tracks(PlaylistMove::Up, cx)
+                    }))
+                    .item(item("Move down in playlist", |deck, cx| {
+                        deck.move_tracks(PlaylistMove::Down, cx)
+                    }))
+            })
     }
 }
 

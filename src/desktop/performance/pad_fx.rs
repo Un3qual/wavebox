@@ -7,7 +7,7 @@ use crate::desktop::{
     LINE, MUTED, PreviewDeck, SELECTED, WARNING,
     audio::{EchoDivision, EffectKind, FxPreset, ReleaseFx, ReleaseId, ReleaseMode},
     header_button,
-    style::ControlHint,
+    style::control_hint,
 };
 
 use super::{
@@ -281,7 +281,7 @@ impl PreviewDeck {
                             .h_7()
                             .px_1()
                             .text_xs()
-                            .tooltip(move |_, cx| cx.new(|_| ControlHint(pad.label())).into())
+                            .tooltip(control_hint(pad.label()))
                             .when(held || editing == Some(slot), |button| {
                                 button.bg(rgb(SELECTED))
                             })

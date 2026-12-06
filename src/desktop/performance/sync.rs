@@ -249,14 +249,9 @@ impl PreviewDeck {
                         .h_6()
                         .px_1()
                         .text_xs()
-                        .tooltip(|_, cx| {
-                            cx.new(|_| {
-                                crate::desktop::style::ControlHint(
-                                    "Cycle Sync rate through normal, double, and half tempo",
-                                )
-                            })
-                            .into()
-                        })
+                        .tooltip(crate::desktop::style::control_hint(
+                            "Cycle Sync rate through normal, double, and half tempo",
+                        ))
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.set_sync_rate(side, rate.next());
                             cx.notify();

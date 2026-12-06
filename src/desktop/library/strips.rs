@@ -16,8 +16,8 @@ use rodio::{Decoder, Source as _};
 
 use super::PreviewDeck;
 use crate::desktop::{
-    ACCENT, Icon, LINE, LoadedTrack, MUTED, Media, SELECTED, TrackId, TrackPane, TrackRow, WELL,
-    artwork::artwork_thumbnail, audio::OutputRoute, header_button, icon_button,
+    ACCENT, LINE, LoadedTrack, MUTED, Media, SELECTED, TrackId, TrackPane, TrackRow, WELL,
+    artwork::artwork_thumbnail, audio::OutputRoute, header_button, style::inline_play_button,
     track_update::PendingLoad,
 };
 
@@ -206,21 +206,13 @@ impl PreviewDeck {
             .gap_1()
             .when(playable, |row| {
                 row.child(
-                    icon_button(
-                        "preview-track-inline",
-                        if playing { Icon::Pause } else { Icon::Play },
-                        if playing {
-                            "Pause preview"
-                        } else {
-                            "Play preview"
-                        },
-                    )
-                    .size_5()
-                    .flex_none()
-                    .on_click(cx.listener(move |deck, _, _, cx| {
-                        cx.stop_propagation();
-                        deck.audition_inline(index, generation, None, cx);
-                    })),
+                    inline_play_button(playing)
+                        .size_5()
+                        .flex_none()
+                        .on_click(cx.listener(move |deck, _, _, cx| {
+                            cx.stop_propagation();
+                            deck.audition_inline(index, generation, None, cx);
+                        })),
                 )
                 .child(
                     div()
@@ -234,14 +226,9 @@ impl PreviewDeck {
                         .when_some(strip, |surface, strip| {
                             surface
                                 .cursor_pointer()
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| {
-                                        crate::desktop::style::ControlHint(
-                                            "Play from this position",
-                                        )
-                                    })
-                                    .into()
-                                })
+                                .tooltip(crate::desktop::style::control_hint(
+                                    "Play from this position",
+                                ))
                                 .on_click(cx.listener(
                                     move |deck, event: &gpui::ClickEvent, _, cx| {
                                         cx.stop_propagation();

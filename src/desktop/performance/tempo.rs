@@ -8,7 +8,7 @@ use crate::{GridAnchor, PositionMark};
 use super::{Performance, Side};
 use crate::desktop::{
     PreviewDeck, beatgrid::BeatGrid, clock, header_button, preparation::HOT_SLOTS,
-    style::ControlHint,
+    style::control_hint,
 };
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -94,10 +94,7 @@ impl PreviewDeck {
             .flex_none()
             .px_1()
             .text_xs()
-            .tooltip(|_, cx| {
-                cx.new(|_| ControlHint("Tempo range · click to change"))
-                    .into()
-            })
+            .tooltip(control_hint("Tempo range · click to change"))
             .on_click(cx.listener(move |deck, _, _, cx| {
                 deck.performance.set_tempo_range(side, range.next());
                 deck.save_performance_workspace();

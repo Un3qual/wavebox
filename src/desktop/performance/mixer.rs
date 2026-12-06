@@ -1,8 +1,8 @@
-use gpui::{Context, div, prelude::*, px, relative, rgb};
+use gpui::{Context, assets::IconName, div, prelude::*, px, relative, rgb};
 
 use crate::desktop::{
-    ACCENT, FOREGROUND, Icon, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WARNING, WELL,
-    audio::EqBand, header_button, icon_button, style::ControlHint,
+    ACCENT, FOREGROUND, LINE, MUTED, PreviewDeck, SELECTED, SURFACE, WARNING, WELL, audio::EqBand,
+    header_button, icon_button, style::control_hint,
 };
 
 use super::{CrossfaderPreferences, Fader, Knob, Side};
@@ -171,12 +171,9 @@ impl PreviewDeck {
             .h_5()
             .px_1()
             .text_xs()
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    ControlHint("Cycle the deck’s crossfader assignment through A, THRU, and B")
-                })
-                .into()
-            })
+            .tooltip(control_hint(
+                "Cycle the deck’s crossfader assignment through A, THRU, and B",
+            ))
             .on_click(cx.listener(move |deck, _, _, cx| {
                 let current = deck.performance.crossfader_preferences.assignments[side as usize];
                 deck.performance.set_assignment(side, current.next());
@@ -196,14 +193,9 @@ impl PreviewDeck {
                     .h_5()
                     .px_1()
                     .text_xs()
-                    .tooltip(|_, cx| {
-                        cx.new(|_| {
-                            ControlHint(
-                                "Cycle the crossfader curve through Linear, Equal Power, and Cut",
-                            )
-                        })
-                        .into()
-                    })
+                    .tooltip(control_hint(
+                        "Cycle the crossfader curve through Linear, Equal Power, and Cut",
+                    ))
                     .on_click(cx.listener(|deck, _, _, cx| {
                         let curve = deck.performance.crossfader_preferences.curve;
                         deck.performance.set_curve(curve.next());
@@ -266,7 +258,7 @@ impl PreviewDeck {
                     .px_0()
                     .text_size(px(11.0))
                     .bg(rgb(WELL))
-                    .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Beat FX")).into())
+                    .tooltip(control_hint("Cycle Beat FX"))
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         for channel in &deck.performance.channels {
                             channel.deck.transport.set_effect_kind(kind.next());
@@ -301,7 +293,7 @@ impl PreviewDeck {
                         button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
                     })
                     .when(!available, |button| button.opacity(0.45))
-                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .tooltip(control_hint(hint))
                     .when(available || enabled, |button| {
                         button.on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.channels[side as usize]
@@ -320,10 +312,7 @@ impl PreviewDeck {
                         .px_0()
                         .text_size(px(11.0))
                         .bg(rgb(WELL))
-                        .tooltip(|_, cx| {
-                            cx.new(|_| ControlHint("Click to cycle the effect length in beats"))
-                                .into()
-                        })
+                        .tooltip(control_hint("Click to cycle the effect length in beats"))
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             for channel in &deck.performance.channels {
                                 channel.deck.transport.set_echo_division(division.next());
@@ -337,7 +326,7 @@ impl PreviewDeck {
                     .id("effect-wet-dry")
                     .flex_1()
                     .min_w_0()
-                    .tooltip(|_, cx| cx.new(|_| ControlHint("Effect wet/dry mix")).into())
+                    .tooltip(control_hint("Effect wet/dry mix"))
                     .child(self.mixer_slider(Fader::EffectMix, mix, cx)),
             )
             .child(
@@ -365,10 +354,7 @@ impl PreviewDeck {
                     .when(self.performance.auto_gain, |button| {
                         button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
                     })
-                    .tooltip(|_, cx| {
-                        cx.new(|_| ControlHint("Match deck levels with headroom for mixing"))
-                            .into()
-                    })
+                    .tooltip(control_hint("Match deck levels with headroom for mixing"))
                     .on_click(cx.listener(|deck, _, _, cx| {
                         deck.performance.set_auto_gain(!deck.performance.auto_gain);
                         cx.notify();
@@ -402,7 +388,7 @@ impl PreviewDeck {
                         button.bg(rgb(SELECTED)).text_color(rgb(FOREGROUND))
                     })
                     .when(!playing, |button| button.opacity(0.45))
-                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .tooltip(control_hint(hint))
                     .when(playing, |button| {
                         button.on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.channels[side as usize]
@@ -458,14 +444,9 @@ impl PreviewDeck {
                                 .when(channel.deck.transport.cue_selected(), |button| {
                                     button.bg(rgb(SELECTED)).text_color(rgb(ACCENT))
                                 })
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| {
-                                        ControlHint(
-                                            "Send this deck to headphones before the faders",
-                                        )
-                                    })
-                                    .into()
-                                })
+                                .tooltip(control_hint(
+                                    "Send this deck to headphones before the faders",
+                                ))
                                 .on_click(cx.listener(move |deck, _, _, cx| {
                                     deck.performance.channels[side as usize]
                                         .deck
@@ -476,7 +457,7 @@ impl PreviewDeck {
                         )
                     })
                     .child(
-                        icon_button("reset-eq", Icon::Reset, "Reset EQ")
+                        icon_button("reset-eq", IconName::RotateCcw, "Reset EQ")
                             .h_6()
                             .w_6()
                             .on_click(cx.listener(move |deck, _, _, cx| {

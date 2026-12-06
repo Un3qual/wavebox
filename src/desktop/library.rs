@@ -26,7 +26,7 @@ use std::{
 
 use gpui::{
     AsyncApp, Context, Div, Entity, FocusHandle, ScrollStrategy, SharedString, Stateful, Task,
-    UniformListScrollHandle, WeakEntity, Window, div, prelude::*, px, rgb,
+    UniformListScrollHandle, WeakEntity, Window, assets::IconName, div, prelude::*, px, rgb,
 };
 
 use crate::{
@@ -157,7 +157,7 @@ pub(super) struct Library {
     pub analysis: analysis::BatchAnalysis,
     pub(super) split_open: bool,
     pub(super) strips: strips::PreviewStrips,
-    pub(super) track_menu: Option<track_actions::TrackMenu>,
+    track_menu: Option<track_actions::TrackMenu>,
     collapsed_folders: HashMap<String, HashSet<Vec<String>>>,
 }
 
@@ -361,9 +361,9 @@ impl PreviewDeck {
             .find(|playlist| playlist.id == id)
     }
 
-    fn open_library_source(&mut self, source: TrackSource) {
+    fn open_library_source(&mut self, source: TrackSource, cx: &mut Context<Self>) {
         self.main.source = source;
-        self.library.track_menu = None;
+        self.dismiss_track_menu(cx);
         if source != TrackSource::Related {
             self.library.related = None;
         }
@@ -683,9 +683,9 @@ impl PreviewDeck {
 
     fn show_track_source(&mut self, source: TrackSource, rows: BrowseRows, cx: &mut Context<Self>) {
         let label = if let Some(id) = source.playlist_id() {
-            self.select_playlist(Some(id), None, false)
+            self.select_playlist(Some(id), None, false, cx)
         } else {
-            self.open_library_source(source);
+            self.open_library_source(source, cx);
             "All Tracks".into()
         };
         self.replace_tracks(label, rows, cx);
@@ -696,13 +696,14 @@ impl PreviewDeck {
         id: Option<i64>,
         folder: Option<Vec<String>>,
         editing: bool,
+        cx: &mut Context<Self>,
     ) -> String {
         if let Some(id) = id {
             let source = TrackSource::Playlist(id);
             if editing {
                 self.main.source = source;
             } else {
-                self.open_library_source(source);
+                self.open_library_source(source, cx);
             }
         }
         let library = &mut self.library;
@@ -736,44 +737,40 @@ impl PreviewDeck {
             .border_color(rgb(LINE))
     }
 
-    pub(super) fn library_tools_menu(&self, cx: &mut Context<Self>) -> gpui::Div {
-        div()
-            .flex()
-            .flex_col()
-            .child(self.toolbar_item(
-                "import-xml",
-                "Import Rekordbox…",
-                |deck, _, cx| deck.choose_rekordbox(cx),
+    pub(super) fn library_tools_menu(
+        &self,
+        menu: gpui::component::menu::PopupMenu,
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenu {
+        menu.item(Self::menu_item(
+            "Import Rekordbox…",
+            |deck, _, cx| deck.choose_rekordbox(cx),
+            cx,
+        ))
+        .when(!self.performance.active, |menu| {
+            menu.item(Self::menu_item(
+                "Import Apple Music XML…",
+                |deck, _, cx| deck.choose_apple_music_xml(cx),
                 cx,
             ))
-            .when(!self.performance.active, |menu| {
-                menu.child(self.toolbar_item(
-                    "import-apple-music-xml",
-                    "Import Apple Music XML…",
-                    |deck, _, cx| deck.choose_apple_music_xml(cx),
-                    cx,
-                ))
-                .child(self.toolbar_item(
-                    "import-m3u-playlist",
-                    "Import playlist file…",
-                    |deck, _, cx| deck.choose_import_playlist_file(cx),
-                    cx,
-                ))
-                .child(div().my_1().border_t_1().border_color(rgb(LINE)))
-                .child(self.toolbar_item(
-                    "export-rekordbox-xml",
-                    "Export Rekordbox XML…",
-                    |deck, _, cx| deck.choose_export_rekordbox_collection(cx),
-                    cx,
-                ))
-                .child(self.duplicate_review_button(cx))
-                .child(self.toolbar_item(
-                    "catalog-backup",
-                    "Catalog backup…",
-                    |deck, window, cx| deck.choose_catalog_backup(window, cx),
-                    cx,
-                ))
-            })
+            .item(Self::menu_item(
+                "Import playlist file…",
+                |deck, _, cx| deck.choose_import_playlist_file(cx),
+                cx,
+            ))
+            .separator()
+            .item(Self::menu_item(
+                "Export Rekordbox XML…",
+                |deck, _, cx| deck.choose_export_rekordbox_collection(cx),
+                cx,
+            ))
+            .item(self.duplicate_review_button(cx))
+            .item(Self::menu_item(
+                "Catalog backup…",
+                Self::choose_catalog_backup,
+                cx,
+            ))
+        })
     }
 
     fn open_pane_source(
@@ -984,7 +981,7 @@ impl PreviewDeck {
                         .gap_2()
                         .text_sm()
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(super::icon(super::Icon::Disc, MUTED))
+                        .child(super::icon(IconName::Disc3, MUTED))
                         .child(div().flex_1().child("Devices"))
                         .child(
                             super::header_button("close-devices", "Back")
@@ -1134,7 +1131,7 @@ impl PreviewDeck {
                     .gap_2()
                     .text_sm()
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(super::icon(super::Icon::Playlist, MUTED))
+                    .child(super::icon(IconName::ListMusic, MUTED))
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .when(
                         self.library.import.is_none()
@@ -1144,7 +1141,7 @@ impl PreviewDeck {
                                 .child(
                                     super::icon_button(
                                         "new-folder",
-                                        super::Icon::FolderPlus,
+                                        IconName::FolderPlus,
                                         "New Wavebox folder",
                                     )
                                     .on_click(cx.listener(
@@ -1154,7 +1151,7 @@ impl PreviewDeck {
                                 .child(
                                     super::icon_button(
                                         "new-playlist",
-                                        super::Icon::Plus,
+                                        IconName::Plus,
                                         "New playlist",
                                     )
                                     .on_click(cx.listener(
@@ -1184,7 +1181,7 @@ impl PreviewDeck {
                             search.child(
                                 super::icon_button(
                                     "clear-playlist-search",
-                                    super::Icon::Close,
+                                    IconName::Close,
                                     "Clear playlist search",
                                 )
                                 .on_click(cx.listener(
@@ -1217,7 +1214,7 @@ impl PreviewDeck {
                         footer
                             .when(!self.performance.active, |footer| {
                                 footer.child(
-                                    super::icon_label("devices", super::Icon::Disc, "Devices")
+                                    super::icon_label("devices", IconName::Disc3, "Devices")
                                         .w_full()
                                         .h_7()
                                         .px_2()
@@ -1231,17 +1228,13 @@ impl PreviewDeck {
                                         })),
                                 )
                             })
-                            .child(
-                                self.toolbar_menu_button(ToolbarMenu::LibraryTools, cx)
-                                    .w_full()
-                                    .justify_between(),
-                            )
+                            .child(self.toolbar_menu_button(ToolbarMenu::LibraryTools, cx))
                     })
                     .when(!show_search, |footer| {
                         footer.child(if self.library.organizer.destination.is_some() {
                             super::icon_label(
                                 "cancel-playlist-destination",
-                                super::Icon::Close,
+                                IconName::Close,
                                 "Cancel",
                             )
                             .w_full()
@@ -1252,7 +1245,7 @@ impl PreviewDeck {
                                 }
                             }))
                         } else if self.library.import.is_some() {
-                            super::icon_label("cancel-import", super::Icon::Close, "Cancel import")
+                            super::icon_label("cancel-import", IconName::Close, "Cancel import")
                                 .w_full()
                                 .on_click(cx.listener(|deck, _, _, cx| {
                                     if !deck.library.busy {
@@ -1263,7 +1256,7 @@ impl PreviewDeck {
                         } else {
                             super::icon_label(
                                 "dismiss-m3u-issues",
-                                super::Icon::Close,
+                                IconName::Close,
                                 "Back to playlists",
                             )
                             .w_full()

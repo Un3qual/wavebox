@@ -2,7 +2,7 @@ use gpui::{Context, IntoElement, div, prelude::*, rgb};
 
 use super::{
     super::{
-        MUTED, PreviewDeck, SELECTED, header_button, style::ControlHint, wave_pointer::WaveDeck,
+        MUTED, PreviewDeck, SELECTED, header_button, style::control_hint, wave_pointer::WaveDeck,
     },
     Performance, Side,
 };
@@ -120,16 +120,11 @@ impl PreviewDeck {
                 .px_2()
                 .text_xs()
                 .when(layout.four(), |button| button.bg(rgb(SELECTED)))
-                .tooltip(move |_, cx| {
-                    cx.new(|_| {
-                        ControlHint(if layout.four() {
-                            "Return to two decks and pause C and D"
-                        } else {
-                            "Switch to four decks"
-                        })
-                    })
-                    .into()
-                })
+                .tooltip(control_hint(if layout.four() {
+                    "Return to two decks and pause C and D"
+                } else {
+                    "Switch to four decks"
+                }))
                 .on_click(cx.listener(move |deck, _, _, cx| {
                     if layout.four() {
                         for side in Side::EXTRA {
@@ -164,7 +159,7 @@ impl PreviewDeck {
                             .text_xs()
                             .when(layout == pair, |button| button.bg(rgb(SELECTED)))
                             .when(layout != pair, |button| button.text_color(rgb(MUTED)))
-                            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                            .tooltip(control_hint(hint))
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.performance.select_control_pair(pair);
                                 deck.save_performance_workspace();

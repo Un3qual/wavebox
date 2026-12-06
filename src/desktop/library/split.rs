@@ -30,12 +30,10 @@ impl PreviewDeck {
 
     pub(in crate::desktop) fn split_browser_toggle(
         &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        self.toolbar_toggle(
-            "split-browser",
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenuItem {
+        Self::menu_item(
             "Split browser",
-            self.library.split_open,
             |deck, window, cx| {
                 if deck.library.split_open {
                     let split = &deck.split;
@@ -53,6 +51,7 @@ impl PreviewDeck {
             },
             cx,
         )
+        .checked(self.library.split_open)
     }
 
     pub(in crate::desktop) fn refresh_split_browser(&mut self, cx: &mut Context<Self>) {

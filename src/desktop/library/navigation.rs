@@ -219,16 +219,11 @@ impl PreviewDeck {
             .flex_none()
             .text_xs()
             .text_color(rgb(if pinned { ACCENT } else { MUTED }))
-            .tooltip(move |_, cx| {
-                cx.new(|_| {
-                    crate::desktop::style::ControlHint(if pinned {
-                        "Unpin"
-                    } else {
-                        "Pin to sidebar"
-                    })
-                })
-                .into()
-            })
+            .tooltip(crate::desktop::style::control_hint(if pinned {
+                "Unpin"
+            } else {
+                "Pin to sidebar"
+            }))
             .on_click(cx.listener(move |deck, _, _, cx| {
                 cx.stop_propagation();
                 let nav = &mut deck.library.navigation;

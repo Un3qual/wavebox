@@ -10,7 +10,7 @@ use super::{
         ACCENT, MUTED, PreviewDeck, TrackId, WARNING,
         audio::{AudioOutput, PreviewAudio},
         header_button,
-        style::ControlHint,
+        style::control_hint,
         track_update::{LocalTrackLoad, decode_local_track},
         wave_pointer::WaveDeck,
     },
@@ -518,7 +518,7 @@ impl PreviewDeck {
                     .h_7()
                     .text_xs()
                     .when(running, |button| button.text_color(rgb(ACCENT)))
-                    .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                    .tooltip(control_hint(hint))
                     .on_click(cx.listener(|deck, _, _, cx| deck.toggle_automix(cx))),
             )
             .when(
@@ -528,7 +528,7 @@ impl PreviewDeck {
                         header_button("automix-order", order.label())
                             .h_7()
                             .text_xs()
-                            .tooltip(|_, cx| cx.new(|_| ControlHint("Change Automix order")).into())
+                            .tooltip(control_hint("Change Automix order"))
                             .on_click(cx.listener(|deck, _, _, cx| {
                                 let mode = &mut deck.performance.automix.order;
                                 *mode = mode.next();

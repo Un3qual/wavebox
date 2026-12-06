@@ -1,7 +1,10 @@
-use gpui::{Context, MouseButton, Pixels, div, prelude::*, px, rgb};
+use gpui::{
+    Axis, Context, EmptyView, MouseButton, MouseDownEvent, Pixels, component::resize_handle, div,
+    prelude::*, px,
+};
 use serde::{Deserialize, Serialize};
 
-use crate::desktop::{PreviewDeck, SELECTED, preferences, wave_colors::Mode, waveform::WaveAxis};
+use crate::desktop::{PreviewDeck, preferences, wave_colors::Mode, waveform::WaveAxis};
 
 use super::{DeckLayout, Performance, Side, tempo::TempoRange};
 
@@ -70,13 +73,21 @@ impl PreviewDeck {
         &mut self,
         divider_y: Pixels,
         viewport: Pixels,
+        cx: &mut Context<Self>,
     ) {
-        let height = (divider_y - px(44.0)).clamp(px(112.0), (viewport - px(224.0)).max(px(112.0)));
-        self.performance.workspace.panel_height = Some(f32::from(height));
+        if let Some(last_y) = &mut self.resizing_performance
+            && *last_y != divider_y
+        {
+            *last_y = divider_y;
+            let height =
+                (divider_y - px(44.0)).clamp(px(112.0), (viewport - px(224.0)).max(px(112.0)));
+            self.performance.workspace.panel_height = Some(f32::from(height));
+            cx.notify();
+        }
     }
 
     pub(in crate::desktop) fn finish_performance_resize(&mut self) {
-        if std::mem::take(&mut self.resizing_performance) {
+        if self.resizing_performance.take().is_some() {
             self.save_performance_workspace();
         }
     }
@@ -85,36 +96,29 @@ impl PreviewDeck {
         &self,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        div()
-            .id("performance-library-divider")
-            .h_2()
-            .flex_none()
-            .flex()
-            .justify_center()
-            .items_center()
-            .cursor(gpui::CursorStyle::ResizeUpDown)
-            .hover(|surface| surface.bg(rgb(SELECTED)))
-            .child(div().w_8().h(px(1.0)).bg(rgb(crate::desktop::MUTED)))
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    crate::desktop::style::ControlHint("Resize Performance. Double-click to reset.")
-                })
-                .into()
-            })
+        let handle = resize_handle::<(), EmptyView>("performance-library-divider", Axis::Vertical)
+            .tooltip(crate::desktop::style::control_hint(
+                "Resize Performance. Double-click to reset.",
+            ))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|deck, event: &gpui::MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
+                cx.listener(|deck, event: &MouseDownEvent, _, cx| {
                     if event.click_count == 2 {
                         deck.performance.workspace.panel_height = None;
-                        deck.resizing_performance = false;
+                        deck.resizing_performance = None;
                         deck.save_performance_workspace();
+                        cx.notify();
                     } else {
-                        deck.resizing_performance = true;
+                        deck.resizing_performance = Some(event.position.y);
                     }
-                    cx.notify();
                 }),
-            )
+            );
+        div()
+            .h_2()
+            .flex_none()
+            .relative()
+            .overflow_hidden()
+            .child(div().absolute().top_1().left_0().w_full().child(handle))
     }
 
     pub(in crate::desktop) fn toggle_workspace_mixer(&mut self, cx: &mut Context<Self>) {
@@ -156,34 +160,18 @@ impl PreviewDeck {
 
     pub(super) fn workspace_panel_buttons(
         &self,
-        cx: &mut Context<Self>,
-    ) -> [gpui::Stateful<gpui::Div>; 3] {
+        cx: &Context<Self>,
+    ) -> [gpui::component::menu::PopupMenuItem; 3] {
         type Visibility = fn(&mut WorkspaceSettings) -> &mut bool;
-        let panels: [(&str, &str, bool, Visibility); 3] = [
-            (
-                "show-mixer",
-                "Show mixer",
-                self.performance.workspace.mixer,
-                |layout| &mut layout.mixer,
-            ),
-            (
-                "show-waveforms",
-                "Show waveforms",
-                self.performance.workspace.waveforms,
-                |layout| &mut layout.waveforms,
-            ),
-            (
-                "show-recording",
-                "Show recording panel",
-                self.performance.workspace.recording,
-                |layout| &mut layout.recording,
-            ),
+        let panels: [(&str, Visibility); 3] = [
+            ("Show mixer", |layout| &mut layout.mixer),
+            ("Show waveforms", |layout| &mut layout.waveforms),
+            ("Show recording panel", |layout| &mut layout.recording),
         ];
-        panels.map(|(id, label, visible, toggle)| {
-            self.toolbar_toggle(
-                id,
+        let mut workspace = self.performance.workspace;
+        panels.map(|(label, toggle)| {
+            Self::menu_item(
                 label,
-                visible,
                 move |deck, _, _| {
                     deck.finish_wave();
                     let visible = toggle(&mut deck.performance.workspace);
@@ -192,6 +180,7 @@ impl PreviewDeck {
                 },
                 cx,
             )
+            .checked(*toggle(&mut workspace))
         })
     }
 }

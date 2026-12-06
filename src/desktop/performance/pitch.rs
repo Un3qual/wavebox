@@ -1,10 +1,10 @@
-use gpui::{Context, div, prelude::*, px, rgb};
+use gpui::{Context, assets::IconName, div, prelude::*, px, rgb};
 
 use crate::{
     MusicalKey,
     desktop::{
-        ACCENT, Icon, MUTED, PreviewDeck, audio::MAX_KEY_SHIFT, header_button, icon_button,
-        style::ControlHint,
+        ACCENT, MUTED, PreviewDeck, audio::MAX_KEY_SHIFT, header_button, icon_button,
+        style::control_hint,
     },
 };
 
@@ -96,7 +96,7 @@ impl PreviewDeck {
             .child(div().text_xs().text_color(rgb(MUTED)).child("Key Shift"))
             .child(key_button(
                 "key-shift-down",
-                Icon::Minus,
+                IconName::Minus,
                 "Lower key one semitone",
                 enabled && shift > -MAX_KEY_SHIFT,
                 |shift| shift - 1,
@@ -114,14 +114,14 @@ impl PreviewDeck {
             )
             .child(key_button(
                 "key-shift-up",
-                Icon::Plus,
+                IconName::Plus,
                 "Raise key one semitone",
                 enabled && shift < MAX_KEY_SHIFT,
                 |shift| shift + 1,
             ))
             .child(key_button(
                 "key-shift-reset",
-                Icon::Reset,
+                IconName::RotateCcw,
                 "Reset key shift",
                 enabled && active.is_some(),
                 |_| 0,
@@ -131,16 +131,11 @@ impl PreviewDeck {
                     .h_6()
                     .px_1()
                     .text_xs()
-                    .tooltip(move |_, cx| {
-                        cx.new(|_| {
-                            ControlHint(if can_sync {
-                                "Match the other deck's key or relative key"
-                            } else {
-                                "Both decks need tracks with known keys"
-                            })
-                        })
-                        .into()
-                    })
+                    .tooltip(control_hint(if can_sync {
+                        "Match the other deck's key or relative key"
+                    } else {
+                        "Both decks need tracks with known keys"
+                    }))
                     .when(!can_sync, |button| button.opacity(0.45).cursor_default())
                     .when(can_sync, |button| {
                         button.on_click(cx.listener(move |deck, _, window, cx| {

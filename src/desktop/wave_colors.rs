@@ -14,7 +14,7 @@ use gpui::{
 
 use super::{
     LINE, PreviewDeck, SELECTED, WELL, WaveRange, Waveform, header_button,
-    preparation::paint_marks, style::ControlHint, wave_pointer::WaveDeck, waveform::WaveArea,
+    preparation::paint_marks, style::control_hint, wave_pointer::WaveDeck, waveform::WaveArea,
 };
 
 const BLUE: u32 = 0x579ff5;
@@ -248,10 +248,7 @@ impl PreviewDeck {
         let hit_bounds = Rc::new(Cell::new(Bounds::<Pixels>::default()));
         let paint_bounds = hit_bounds.clone();
         bar.cursor_pointer()
-            .tooltip(|_, cx| {
-                cx.new(|_| ControlHint("Full track waveform · click to seek"))
-                    .into()
-            })
+            .tooltip(control_hint("Full track waveform · click to seek"))
             .on_click(cx.listener(move |view, event: &gpui::ClickEvent, _, cx| {
                 let bounds = hit_bounds.get();
                 if bounds.size.width > px(0.0) && bounds.contains(&event.position()) {
@@ -341,8 +338,9 @@ impl PreviewDeck {
                     .px_1p5()
                     .text_xs()
                     .when(mode == selected, |button| button.bg(rgb(SELECTED)))
-                    .tooltip(|_, cx| cx.new(|_| ControlHint("Waveform color")).into())
+                    .tooltip(control_hint("Waveform color"))
                     .on_click(cx.listener(move |deck, _, _, cx| {
+                        cx.stop_propagation();
                         if deck.performance.wave_color_mode() == mode {
                             return;
                         }

@@ -10,7 +10,7 @@ use crate::desktop::{
         ReleaseMode,
     },
     header_button,
-    style::ControlHint,
+    style::control_hint,
 };
 
 use super::{Performance, Side, sampler::TransitionSound};
@@ -596,14 +596,9 @@ impl PreviewDeck {
                         fx_button(("transition-sound", stage), format!("{label} · {title}"))
                             .max_w_48()
                             .truncate()
-                            .tooltip(|_, cx| {
-                                cx.new(|_| {
-                                    ControlHint(
-                                        "Open Sampler and choose a one-shot from its active bank",
-                                    )
-                                })
-                                .into()
-                            })
+                            .tooltip(control_hint(
+                                "Open Sampler and choose a one-shot from its active bank",
+                            ))
                             .when(
                                 self.output.route().is_external() || next == sound,
                                 |button| button.opacity(0.45),
@@ -706,12 +701,9 @@ impl PreviewDeck {
                     "fx-unit-tap",
                     tapped_bpm.map_or_else(|| "Tap".into(), |bpm| format!("Tap {bpm:.1} BPM")),
                 )
-                .tooltip(|_, cx| {
-                    cx.new(|_| {
-                        ControlHint("Tap twice or more to set the FX tempo for this destination")
-                    })
-                    .into()
-                })
+                .tooltip(control_hint(
+                    "Tap twice or more to set the FX tempo for this destination",
+                ))
                 .when(!available, |button| button.opacity(0.45))
                 .when(available, |button| {
                     button.on_click(cx.listener(move |deck, _, _, cx| {

@@ -1,4 +1,6 @@
-use gpui::{App, ClickEvent, Context, Div, Stateful, Window, div, prelude::*, px, rgb};
+use gpui::{
+    App, ClickEvent, Context, Div, Stateful, Window, assets::IconName, div, prelude::*, px, rgb,
+};
 
 use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 
@@ -6,7 +8,7 @@ use crate::{MarkKind, PositionMark, PreparationEdit, save_track_preparation};
 use super::Performance;
 use super::{Channel, Side, pads::PadMode};
 use crate::desktop::{
-    ACCENT, Icon, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
+    ACCENT, LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WARNING,
     audio::{AudioOutput, LoopFrames},
     header_button, icon_button,
     preparation::HOT_SLOTS,
@@ -569,7 +571,7 @@ impl PreviewDeck {
                     .gap_1()
                     .child(loop_button(
                         "perf-previous-loop",
-                        Icon::Previous,
+                        IconName::ChevronLeft,
                         "Previous saved loop",
                         can_launch && index > 0,
                         cx.listener(move |deck, _, window, cx| {
@@ -588,7 +590,7 @@ impl PreviewDeck {
                     )
                     .child(loop_button(
                         "perf-next-loop",
-                        Icon::Next,
+                        IconName::ChevronRight,
                         "Next saved loop",
                         can_launch && index + 1 < count,
                         cx.listener(move |deck, _, window, cx| {
@@ -598,7 +600,7 @@ impl PreviewDeck {
                     ))
                     .child(loop_button(
                         "perf-engage-loop",
-                        Icon::Loop,
+                        IconName::Repeat,
                         "Engage saved loop",
                         can_engage,
                         cx.listener(move |deck, _, window, cx| {
@@ -621,13 +623,13 @@ impl PreviewDeck {
                         [
                             (
                                 "perf-previous-memory",
-                                Icon::Previous,
+                                IconName::ChevronLeft,
                                 "Previous memory cue",
                                 MemoryStep::Previous,
                             ),
                             (
                                 "perf-next-memory",
-                                Icon::Next,
+                                IconName::ChevronRight,
                                 "Next memory cue",
                                 MemoryStep::Next,
                             ),
@@ -652,7 +654,7 @@ impl PreviewDeck {
 
 pub(super) fn loop_button(
     id: &'static str,
-    glyph: Icon,
+    glyph: IconName,
     label: &'static str,
     enabled: bool,
     handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,

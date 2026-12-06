@@ -1,7 +1,7 @@
 use gpui::{Context, IntoElement, MouseButton, prelude::*, rgb};
 
 use crate::desktop::{
-    PreviewDeck, SELECTED, audio::AudioOutput, header_button, style::ControlHint,
+    PreviewDeck, SELECTED, audio::AudioOutput, header_button, style::control_hint,
     wave_pointer::WaveDeck,
 };
 
@@ -161,12 +161,9 @@ impl PreviewDeck {
             .text_xs()
             .when(held, |button| button.bg(rgb(SELECTED)))
             .when(!enabled, |button| button.opacity(0.45))
-            .tooltip(|_, cx| {
-                cx.new(|_| {
-                    ControlHint("Set or return to the deck cue. Hold at the cue to preview.")
-                })
-                .into()
-            })
+            .tooltip(control_hint(
+                "Set or return to the deck cue. Hold at the cue to preview.",
+            ))
             .when(enabled, |button| {
                 button.on_mouse_down(
                     MouseButton::Left,

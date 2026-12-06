@@ -214,14 +214,9 @@ impl PreviewDeck {
                                     .h_5()
                                     .px_1()
                                     .text_xs()
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| {
-                                            crate::desktop::style::ControlHint(
-                                                "Go to parent folder",
-                                            )
-                                        })
-                                        .into()
-                                    })
+                                    .tooltip(crate::desktop::style::control_hint(
+                                        "Go to parent folder",
+                                    ))
                                     .on_click(cx.listener(move |deck, _, _, cx| {
                                         deck.open_local_directory(parent.clone(), cx)
                                     })),

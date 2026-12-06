@@ -1,14 +1,14 @@
-use gpui::{Context, div, prelude::*, px, rgb};
+use gpui::{Context, assets::IconName, div, prelude::*, px, rgb};
 
 use crate::GridAnchor;
 
 use super::{Channel, Side, marks::loop_button};
 use crate::desktop::{
-    Icon, LoadedTrack, MUTED, PreviewDeck, SELECTED,
+    LoadedTrack, MUTED, PreviewDeck, SELECTED,
     audio::{AudioOutput, LoopFrames, PreviewAudio},
     beatgrid::BeatGrid,
     header_button,
-    style::ControlHint,
+    style::control_hint,
     wave_pointer::WaveDeck,
 };
 
@@ -347,19 +347,19 @@ impl PreviewDeck {
         for (id, icon, label, jump_direction) in [
             (
                 "beat-back",
-                Icon::Previous,
+                IconName::ChevronLeft,
                 "Jump backward by selected beats",
                 Some(-1),
             ),
             (
                 "beat-forward",
-                Icon::Next,
+                IconName::ChevronRight,
                 "Jump forward by selected beats",
                 Some(1),
             ),
             (
                 "beat-loop",
-                Icon::Loop,
+                IconName::Repeat,
                 "Loop the selected number of beats",
                 None,
             ),
@@ -416,7 +416,7 @@ impl PreviewDeck {
                                     && channel.manual_loop_in.is_some(),
                                 |button| button.bg(rgb(SELECTED)),
                             )
-                            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+                            .tooltip(control_hint(hint))
                             .when(!enabled, |button| button.opacity(0.45).cursor_default())
                             .when(enabled, |button| {
                                 button.on_click(cx.listener(move |deck, _, window, cx| {
@@ -429,7 +429,7 @@ impl PreviewDeck {
             .child(
                 loop_button(
                     "perf-exit-loop",
-                    Icon::ExitLoop,
+                    IconName::LogOut,
                     if exit_pending {
                         "Cancel queued loop exit"
                     } else {

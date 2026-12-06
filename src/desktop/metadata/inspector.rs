@@ -1,9 +1,16 @@
-use gpui::{Context, IntoElement, div, prelude::*, px, rgb};
+use gpui::{
+    Context, IntoElement,
+    base::{h_flex, v_flex},
+    div,
+    prelude::*,
+    px, rgb,
+};
 
 use crate::{
     catalog::reload_file_tags,
     desktop::{
         LINE, MUTED, Media, PreviewDeck, SortColumn, TrackId, TrackRow, WELL, header_button,
+        style::control_hint,
     },
 };
 
@@ -36,17 +43,16 @@ impl PreviewDeck {
 
     pub(in crate::desktop) fn track_inspector_toggle(
         &self,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        self.toolbar_toggle(
-            "track-inspector-toggle",
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenuItem {
+        Self::menu_item(
             "Track info",
-            self.track_inspector_visible(),
             |deck, _, _| {
                 deck.set_track_inspector(!deck.track_inspector_visible());
             },
             cx,
         )
+        .checked(self.track_inspector_visible())
     }
 
     pub(in crate::desktop) fn render_track_inspector(
@@ -61,48 +67,120 @@ impl PreviewDeck {
         });
         let reload_id =
             catalog_id.filter(|_| matches!(track.map(|track| &track.media), Some(Media::Local(_))));
-        div().w(px(crate::desktop::TRACK_INFO_WIDTH)).flex_none().min_h_0().flex().flex_col().bg(rgb(WELL)).border_l_1().border_color(rgb(LINE))
-            .child(div().h(px(41.0)).flex_none().flex().items_center().gap_1().px_2()
-                .border_b_1().border_color(rgb(LINE))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child("Track Info"))
-                .when_some(reload_id, |row, id| {
-                    let busy = inspector.pending == Some(id);
-                    let available = !self.library.busy && inspector.pending.is_none();
-                    row.child(header_button("inspector-reload-tags", if busy { "Reading…" } else { "Reload Tags" })
-                        .h_6().px_1().text_xs()
-                        .when(!available, |button| button.text_color(rgb(MUTED)))
-                        .tooltip(|_, cx| cx.new(|_| crate::desktop::style::ControlHint("Replace title, artist, album, genre and comments with file tags")).into())
-                        .when(available, |button| button.on_click(cx.listener(move |deck, _, _, cx| {
-                            deck.reload_track_tags(id, cx);
-                        }))))
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .text_sm()
+            .truncate()
+            .child("Track Info");
+        let close = header_button("close-track-inspector", "×")
+            .h_6()
+            .w_6()
+            .px_0()
+            .tooltip(control_hint("Close track inspector"))
+            .on_click(cx.listener(|deck, _, _, cx| {
+                deck.set_track_inspector(false);
+                cx.notify();
+            }));
+        let reload = reload_id.map(|id| {
+            let label = if inspector.pending == Some(id) {
+                "Reading…"
+            } else {
+                "Reload Tags"
+            };
+            let available = !self.library.busy && inspector.pending.is_none();
+            header_button("inspector-reload-tags", label)
+                .h_6()
+                .px_1()
+                .text_xs()
+                .when(!available, |button| button.text_color(rgb(MUTED)))
+                .tooltip(control_hint(
+                    "Replace title, artist, album, genre and comments with file tags",
+                ))
+                .when(available, |button| {
+                    button
+                        .on_click(cx.listener(move |deck, _, _, cx| deck.reload_track_tags(id, cx)))
                 })
-                .child(header_button("close-track-inspector", "×").h_6().w_6().px_0()
-                    .tooltip(|_, cx| cx.new(|_| crate::desktop::style::ControlHint("Close track inspector")).into())
-                    .on_click(cx.listener(|deck, _, _, cx| {
-                        deck.set_track_inspector(false);
-                        cx.notify();
-                    }))))
-            .when(track.is_none(), |pane| pane.child(div().p_3().text_xs().text_color(rgb(MUTED)).child("Select a track")))
-            .when_some(track, |pane, track| pane.child(
-                div().id("track-inspector-details").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2().p_3()
-                    .when_some(self.track_artwork(track.id), |detail, cover| detail.child(crate::desktop::artwork::artwork_thumbnail(cover, 56.0)))
-                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(track.title.clone()))
-                    .children([SortColumn::Artist, SortColumn::Album, SortColumn::Bpm, SortColumn::Key,
-                        SortColumn::Genre, SortColumn::Rating, SortColumn::DateAdded, SortColumn::Comment]
-                        .into_iter().filter_map(|column| {
-                            let value = column.text(track);
-                            (!value.is_empty()).then(|| detail_value(column.label(), value))
-                        }))
-                    .when(!track.my_tags.is_empty(), |detail| detail.child(detail_value("My Tag", track.my_tags.join(", "))))
-                    .when_some(match &track.media {
-                        Media::Local(path) => Some(path.display().to_string()),
-                        Media::Unavailable { location, .. } => Some(location.clone()),
-                        _ => None,
-                    }, |detail, path| detail.child(detail_value("File", path)))
-                    .when_some(inspector.message.as_ref().filter(|(id, _)| Some(*id) == catalog_id), |detail, (_, message)| {
-                        detail.child(div().border_t_1().border_color(rgb(LINE)).pt_2().text_xs().child(message.clone()))
-                    }),
-            ))
+        });
+        let header = h_flex()
+            .h(px(41.0))
+            .flex_none()
+            .gap_1()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(title)
+            .children(reload)
+            .child(close);
+        let pane = v_flex()
+            .w(px(crate::desktop::TRACK_INFO_WIDTH))
+            .flex_none()
+            .min_h_0()
+            .bg(rgb(WELL))
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .child(header);
+        let Some(track) = track else {
+            return pane.child(
+                div()
+                    .p_3()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child("Select a track"),
+            );
+        };
+        let fields = [
+            SortColumn::Artist,
+            SortColumn::Album,
+            SortColumn::Bpm,
+            SortColumn::Key,
+            SortColumn::Genre,
+            SortColumn::Rating,
+            SortColumn::DateAdded,
+            SortColumn::Comment,
+        ];
+        let file = match &track.media {
+            Media::Local(path) => Some(path.display().to_string()),
+            Media::Unavailable { location, .. } => Some(location.clone()),
+            _ => None,
+        };
+        let message = inspector
+            .message
+            .as_ref()
+            .filter(|(id, _)| Some(*id) == catalog_id);
+        let artwork = self
+            .track_artwork(track.id)
+            .map(|cover| crate::desktop::artwork::artwork_thumbnail(cover, 56.0));
+        let title = div()
+            .text_sm()
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .child(track.title.clone());
+        let details = v_flex()
+            .id("track-inspector-details")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .gap_2()
+            .p_3()
+            .children(artwork)
+            .child(title)
+            .children(fields.into_iter().filter_map(|column| {
+                let value = column.text(track);
+                (!value.is_empty()).then(|| detail_value(column.label(), value))
+            }))
+            .when(!track.my_tags.is_empty(), |detail| {
+                detail.child(detail_value("My Tag", track.my_tags.join(", ")))
+            })
+            .children(file.map(|path| detail_value("File", path)))
+            .children(message.map(|(_, message)| {
+                div()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
+                    .pt_2()
+                    .text_xs()
+                    .child(message.clone())
+            }));
+        pane.child(details)
     }
 
     fn reload_track_tags(&mut self, id: i64, cx: &mut Context<Self>) {

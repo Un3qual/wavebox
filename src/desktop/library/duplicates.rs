@@ -19,9 +19,11 @@ pub(in crate::desktop) struct DuplicateReview {
 }
 
 impl PreviewDeck {
-    pub(super) fn duplicate_review_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        self.toolbar_item(
-            "scan-duplicates",
+    pub(super) fn duplicate_review_button(
+        &self,
+        cx: &Context<Self>,
+    ) -> gpui::component::menu::PopupMenuItem {
+        Self::menu_item(
             "Find duplicates…",
             |deck, _, cx| deck.scan_duplicate_tracks(cx),
             cx,

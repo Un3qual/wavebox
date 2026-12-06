@@ -1,5 +1,6 @@
 use gpui::{
     Context, Entity, FocusHandle, Focusable, MouseButton, Window,
+    assets::IconName,
     component::input::{Input, InputState},
     div,
     prelude::*,
@@ -91,7 +92,7 @@ impl Render for TextField {
             .px_2()
             .overflow_hidden()
             .when(self.scope == "TrackSearch", |field| {
-                field.child(super::icon(super::Icon::Search, MUTED).size_4())
+                field.child(super::icon(IconName::Search, MUTED).size_4())
             })
             .on_mouse_down(
                 MouseButton::Left,

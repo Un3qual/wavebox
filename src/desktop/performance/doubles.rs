@@ -1,8 +1,8 @@
-use gpui::{Context, Div, Stateful, prelude::*};
+use gpui::{Context, Div, Stateful, assets::IconName, prelude::*};
 
 use crate::desktop::{LoadedTrack, PreviewDeck, audio::AudioOutput, wave_pointer::WaveDeck};
 
-use super::{Icon, Performance, Side, icon_button};
+use super::{Performance, Side, icon_button};
 
 impl Performance {
     fn double_source(&self, side: Side) -> Option<&LoadedTrack> {
@@ -73,7 +73,7 @@ impl PreviewDeck {
                 .is_playing();
         icon_button(
             "instant-doubles",
-            Icon::Copy,
+            IconName::Copy,
             "Instant Doubles · Copy the other deck's position",
         )
         .w_7()

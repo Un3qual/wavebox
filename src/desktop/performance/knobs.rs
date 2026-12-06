@@ -8,7 +8,7 @@ use crate::desktop::{
     FOREGROUND, LINE, MUTED, PreviewDeck, SELECTED, SURFACE,
     audio::{ColorKind, EqBand},
     header_button,
-    style::ControlHint,
+    style::control_hint,
 };
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -140,7 +140,7 @@ impl PreviewDeck {
                     .h(px(16.0))
                     .px_2()
                     .text_xs()
-                    .tooltip(|_, cx| cx.new(|_| ControlHint("Cycle Sound Color FX")).into())
+                    .tooltip(control_hint("Cycle Sound Color FX"))
                     .on_click(cx.listener(move |deck, _, _, cx| {
                         deck.performance.channels[side as usize]
                             .deck
@@ -236,7 +236,7 @@ impl PreviewDeck {
             .border_color(rgb(if position == 0.0 { LINE } else { MUTED }))
             .when(horizontal, |knob| knob.cursor_ew_resize())
             .when(!horizontal, |knob| knob.cursor_ns_resize())
-            .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
+            .tooltip(control_hint(hint))
             .child(
                 canvas(
                     |_, _, _| (),
