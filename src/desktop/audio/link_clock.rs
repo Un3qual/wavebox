@@ -278,7 +278,7 @@ mod tests {
         };
         let mut deck = Transport::for_performance(crate::desktop::performance::Side::A);
         deck.set_beat_sync(Some(BeatLink::output_link(preparation.into())), 1.1);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         let beats_per_frame = 132.0 / 60.0 / f64::from(output_rate.get());
         let mut onsets = Vec::new();
         let mut audible = false;

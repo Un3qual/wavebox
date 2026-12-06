@@ -115,6 +115,15 @@ impl FxTiming {
         }
     }
 
+    pub fn beat_position(self, rate: f64, tempo: &EffectTempo) -> Option<f64> {
+        match self {
+            Self::Deck { source_frame, .. } => {
+                tempo.beat_position(source_frame * 1_000_000.0 / rate)
+            }
+            Self::Tap { beat, .. } => Some(beat),
+        }
+    }
+
     pub fn release_bpm(self, rate: f64, tempo: &EffectTempo) -> f64 {
         self.bpm(rate, tempo)
             .filter(|bpm| bpm.is_finite() && *bpm > 0.0)
@@ -203,7 +212,7 @@ const PAD_MASK: u64 = (1 << PAD_BITS) - 1;
 const _: () = assert!(EffectKind::ALL.len() * PAD_BITS <= 64);
 const _: () = assert!(EchoDivision::ALL.len() << 7 <= 1 << PAD_BITS);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(super) struct FxFrame {
     manual: Option<ActiveFx>,
     pads: u64,
@@ -241,6 +250,10 @@ impl FxFrame {
             .or(self
                 .manual
                 .filter(|effect| matches!(effect.kind, EffectKind::Echo | EffectKind::PingPong)))
+    }
+
+    pub fn is_active(self) -> bool {
+        self.pads != 0 || self.manual.is_some()
     }
 }
 
@@ -389,8 +402,6 @@ pub(super) struct Echo {
     write: usize,
     valid: usize,
     until_update: u8,
-    tempo: EffectTempo,
-    tempo_revision: usize,
     mix: f32,
     target_mix: f32,
     ping_pong: f32,
@@ -417,8 +428,6 @@ impl Echo {
             write: 0,
             valid: 0,
             until_update: 0,
-            tempo: EffectTempo::default(),
-            tempo_revision: 0,
             mix: 0.0,
             target_mix: 0.0,
             ping_pong: 0.0,
@@ -437,7 +446,7 @@ impl Echo {
 
     fn update(
         &mut self,
-        control: &EffectControl,
+        tempo: &EffectTempo,
         active: Option<ActiveFx>,
         timing: FxTiming,
         release: Option<EchoRelease>,
@@ -463,12 +472,9 @@ impl Echo {
             return;
         }
 
-        if matches!(timing, FxTiming::Deck { .. }) {
-            control.refresh_tempo(&mut self.tempo_revision, &mut self.tempo);
-        }
         let rate = f64::from(self.rate);
         if let Some(release) = release {
-            let bpm = timing.release_bpm(rate, &self.tempo);
+            let bpm = timing.release_bpm(rate, tempo);
             let tap = (60.0 * release.division.beats() * rate / bpm).round() as usize;
             let tap = tap.clamp(1, self.capacity - 1);
             self.out = Some(EchoOut {
@@ -485,7 +491,7 @@ impl Echo {
             self.target_mix = 0.0;
             return;
         };
-        let delay = timing.bpm(rate, &self.tempo).and_then(|bpm| {
+        let delay = timing.bpm(rate, tempo).and_then(|bpm| {
             let frames = (60.0 * rate * active.division.beats() / bpm).round();
             (1.0..self.capacity as f64)
                 .contains(&frames)
@@ -501,13 +507,13 @@ impl Echo {
 
     pub fn begin_frame(
         &mut self,
-        control: &EffectControl,
+        tempo: &EffectTempo,
         active: Option<ActiveFx>,
         timing: FxTiming,
         release: Option<EchoRelease>,
     ) {
         if self.until_update == 0 || release.is_some() != self.out.is_some() {
-            self.update(control, active, timing, release);
+            self.update(tempo, active, timing, release);
             self.until_update = 64;
         }
         self.until_update -= 1;

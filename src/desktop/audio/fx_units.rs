@@ -220,17 +220,16 @@ impl FxProcessor {
 
     fn begin_frame(
         &mut self,
-        control: &EffectControl,
+        tempo: &EffectTempo,
         frame: FxFrame,
         timing: FxTiming,
         echo_out: Option<EchoRelease>,
     ) {
         self.reverb
             .begin_frame(frame.effect(EffectKind::Reverb).map_or(0.0, |fx| fx.mix()));
-        self.beat
-            .begin_frame(control, frame, timing, echo_out.is_some());
+        self.beat.begin_frame(tempo, frame, timing);
         self.echo
-            .begin_frame(control, frame.delay(), timing, echo_out);
+            .begin_frame(tempo, frame.delay(), timing, echo_out);
     }
 
     fn sample(&mut self, channel: usize, sample: f32) -> f32 {
@@ -316,6 +315,14 @@ impl FxChain {
             automatic
         };
         let packed = rack.presets.load(Ordering::Relaxed);
+        let manual = if release.is_some() {
+            FxFrame::default()
+        } else {
+            control.frame()
+        };
+        if packed != 0 || manual.is_active() || (release.is_some() && release != self.release) {
+            control.refresh_tempo(&mut self.revision, &mut self.tempo);
+        }
         if self.packed_presets != packed {
             self.packed_presets = packed;
             let mut packed = packed;
@@ -343,15 +350,10 @@ impl FxChain {
             if stage.active_frames > 0 || !self.initialized {
                 stage
                     .effects
-                    .begin_frame(control, FxFrame::single(preset), timing, None);
+                    .begin_frame(&self.tempo, FxFrame::single(preset), timing, None);
             }
         }
         self.initialized = true;
-        let manual = if release.is_some() {
-            FxFrame::single(None)
-        } else {
-            control.frame()
-        };
         // The mixer and Pad FX echoes follow deck tempo. FX Unit echoes can use tap tempo.
         let manual_timing = if release.is_some_and(|release| release.mode == ReleaseMode::Timed) {
             timing
@@ -362,7 +364,7 @@ impl FxChain {
             self.manual.echo.restart_tail();
         }
         self.manual
-            .begin_frame(control, manual, manual_timing, echo_out);
+            .begin_frame(&self.tempo, manual, manual_timing, echo_out);
         self.filter
             .set_position(f32::from_bits(rack.sweep.load(Ordering::Relaxed)));
         self.filter.begin_frame();
@@ -372,9 +374,6 @@ impl FxChain {
                 .map(|release| release.effect)
                 .filter(|fx| fx.kind != ReleaseKind::Echo)
             {
-                if matches!(timing, FxTiming::Deck { .. }) {
-                    control.refresh_tempo(&mut self.revision, &mut self.tempo);
-                }
                 let bpm = timing.release_bpm(self.rate, &self.tempo);
                 let frames = (fx.duration_seconds(bpm) * self.rate).max(1.0);
                 self.release_frames = (frames * 1.5).round() as usize;
@@ -616,6 +615,7 @@ mod tests {
         let super::super::MixOutput::Internal {
             master: mixer,
             decks: None,
+            ..
         } = output.mix_output().unwrap()
         else {
             panic!("Expected a stereo output")

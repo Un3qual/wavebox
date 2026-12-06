@@ -34,7 +34,7 @@ use std::{
     time::Duration,
 };
 
-use rodio::{Decoder, Player, Source, cpal::BufferSize, mixer::Mixer, nz};
+use rodio::{Decoder, Source, cpal::BufferSize, mixer::Mixer, nz};
 
 #[cfg(not(target_os = "macos"))]
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
@@ -200,6 +200,7 @@ impl PreviewAudio {
             applied_loop: INITIAL_LOOP,
             applied_slice: 0,
             step: 0.0,
+            fader: 1.0,
             gain: if control.command.load(Ordering::Relaxed) == 0 {
                 1.0
             } else {
@@ -308,6 +309,8 @@ impl<T> PlaybackInbox<T> {
 }
 
 struct PlaybackControl {
+    ended: AtomicBool,
+    fader: AtomicU32,
     phase: AtomicU64,
     slip_phase: AtomicU64,
     motion_modes: AtomicU8,
@@ -331,6 +334,8 @@ struct PlaybackControl {
 impl PlaybackControl {
     fn new(frame: usize, speed: f32) -> Self {
         Self {
+            ended: AtomicBool::new(false),
+            fader: AtomicU32::new(1.0_f32.to_bits()),
             phase: AtomicU64::new((frame as f64).to_bits()),
             slip_phase: AtomicU64::new(NO_SLIP_POSITION),
             motion_modes: AtomicU8::new(0),
@@ -451,6 +456,14 @@ impl PlaybackControl {
         self.command.store(STOP, Ordering::Relaxed);
     }
 
+    fn set_fader(&self, volume: f32) {
+        self.fader.store(volume.to_bits(), Ordering::Relaxed);
+    }
+
+    fn ended(&self) -> bool {
+        self.ended.load(Ordering::Relaxed)
+    }
+
     fn parking(&self) -> bool {
         self.command.load(Ordering::Relaxed) & COMMAND_MASK == PARK
     }
@@ -499,6 +512,7 @@ struct PlaybackSource {
     applied_loop: u64,
     applied_slice: u64,
     step: f64,
+    fader: f32,
     gain: f32,
     fade: Option<Fade>,
     processor: Option<DeckProcessor>,
@@ -840,6 +854,7 @@ impl Iterator for PlaybackSource {
     fn next(&mut self) -> Option<Self::Item> {
         // Latch the command at the start of each interleaved frame.
         if self.channel == 0 {
+            self.fader = f32::from_bits(self.control.fader.load(Ordering::Relaxed));
             // Match the source once, when this deck first enters the mixer.
             if let Some(source) = self
                 .double_source
@@ -996,7 +1011,13 @@ impl Iterator for PlaybackSource {
                 }
             }
         }
-        Some(sample)
+        Some(sample * self.fader)
+    }
+}
+
+impl Drop for PlaybackSource {
+    fn drop(&mut self) {
+        self.control.ended.store(true, Ordering::Relaxed);
     }
 }
 
@@ -1039,6 +1060,8 @@ enum MixOutput {
     Internal {
         master: Mixer,
         decks: Option<DeckOutput>,
+        sampler: Mixer,
+        recording: Option<(u32, mpsc::SyncSender<recording::Capture>)>,
     },
     External(Vec<Mixer>),
 }
@@ -1052,12 +1075,10 @@ pub(super) struct AudioOutput {
     headphones: Arc<HeadphoneMix>,
     master_fx: Arc<EffectControl>,
     sampler_fx: Arc<EffectControl>,
-    sampler_bus: Option<Mixer>,
     #[cfg(target_os = "macos")]
     link_clock: Arc<link_clock::LinkClock>,
     peak: Arc<Peak>,
     errors: Option<mpsc::Receiver<String>>,
-    record_port: Option<(u32, mpsc::SyncSender<recording::Capture>)>,
 }
 
 impl AudioOutput {
@@ -1065,8 +1086,10 @@ impl AudioOutput {
     pub(super) fn with_test_mixer(mixer: Mixer) -> Self {
         Self {
             test_mix: Some(MixOutput::Internal {
+                sampler: mixer.clone(),
                 master: mixer,
                 decks: None,
+                recording: None,
             }),
             ..Self::default()
         }
@@ -1123,21 +1146,10 @@ impl AudioOutput {
         if self.route().is_external() {
             return Err(NO_MASTER.into());
         }
-        self.mix_output()?;
-        if let Some(sampler) = &self.sampler_bus {
-            return Ok(sampler);
+        match self.mix_output()? {
+            MixOutput::Internal { sampler, .. } => Ok(sampler),
+            MixOutput::External(_) => Err(NO_MASTER.into()),
         }
-        #[cfg(test)]
-        if let Some(MixOutput::Internal { master, .. }) = self.test_mix.as_ref() {
-            return Ok(master);
-        }
-        Err(NO_MASTER.into())
-    }
-
-    fn attach_sampler(&mut self, master: &Mixer, rate: rodio::SampleRate) {
-        let (mixer, source) = rodio::mixer::mixer(nz!(2), rate);
-        master.add(RackSource::new(source, self.sampler_fx.clone()));
-        self.sampler_bus = Some(mixer);
     }
 
     pub fn master_fx(&self) -> &RackControl {
@@ -1160,7 +1172,7 @@ impl AudioOutput {
         cue: Option<&Arc<DeckCue>>,
     ) -> AudioResult<TransportOutput<'_>> {
         match self.mix_output()? {
-            MixOutput::Internal { master, decks } => Ok(match decks.as_ref().zip(cue) {
+            MixOutput::Internal { master, decks, .. } => Ok(match decks.as_ref().zip(cue) {
                 Some((decks, cue)) => TransportOutput::Headphones(decks, cue.clone()),
                 None => TransportOutput::Master(master),
             }),
@@ -1312,13 +1324,12 @@ impl AudioOutput {
     }
 
     fn create_mix(
-        &mut self,
+        &self,
         channels: rodio::ChannelCount,
         rate: rodio::SampleRate,
     ) -> AudioResult<(MixOutput, OutputMix)> {
         let route = self.route();
         if let Some(deck_count) = route.external_decks() {
-            self.record_port = None;
             return OutputMix::external(deck_count, channels, rate);
         }
         let headphones = (route == OutputRoute::Headphones).then(|| self.headphones.clone());
@@ -1329,9 +1340,18 @@ impl AudioOutput {
             Some(self.master_fx.clone()),
             headphones,
         )?;
-        self.attach_sampler(&master, rate);
-        self.record_port = Some((rate.get(), port));
-        Ok((MixOutput::Internal { master, decks }, source))
+        let (sampler, samples) = rodio::mixer::mixer(nz!(2), rate);
+        master.add(RackSource::new(samples, self.sampler_fx.clone()));
+        let recording = Some((rate.get(), port));
+        Ok((
+            MixOutput::Internal {
+                master,
+                decks,
+                sampler,
+                recording,
+            },
+            source,
+        ))
     }
 
     pub fn take_master_peak(&self) -> f32 {
@@ -1354,22 +1374,21 @@ impl AudioOutput {
             self.mix_output()?;
             return Ok(RecordingSource::External(input));
         }
-        self.mix_output()?;
-        let (rate, port) = self
-            .record_port
-            .as_ref()
-            .ok_or("Audio output unavailable")?;
-        Ok(RecordingSource::Master {
-            rate: *rate,
-            port: port.clone(),
-        })
+        match self.mix_output()? {
+            MixOutput::Internal {
+                recording: Some((rate, port)),
+                ..
+            } => Ok(RecordingSource::Master {
+                rate: *rate,
+                port: port.clone(),
+            }),
+            _ => Err("Audio output unavailable".into()),
+        }
     }
 
     pub fn take_error(&mut self) -> Option<String> {
         let error = self.errors.as_ref()?.try_recv().ok()?;
         self.errors = None;
-        self.record_port = None;
-        self.sampler_bus = None;
         self.stream = None;
         self.cancel_bus_releases();
         #[cfg(target_os = "macos")]
@@ -1440,8 +1459,16 @@ pub(super) struct DoublePlayback {
     loop_frames: Option<LoopFrames>,
 }
 
+struct DeckPlayback(Arc<PlaybackControl>);
+
+impl Drop for DeckPlayback {
+    fn drop(&mut self) {
+        self.0.stop();
+    }
+}
+
 pub(super) struct Transport {
-    playback: Option<(Player, Arc<PlaybackControl>)>,
+    playback: Option<DeckPlayback>,
     anchor: usize,
     loop_frames: Option<LoopFrames>,
     last_loop: Option<LoopFrames>,
@@ -1456,7 +1483,7 @@ pub(super) struct Transport {
     wave: Option<WaveDrag>,
     tone: Option<Arc<DeckTone>>,
     cue: Option<Arc<DeckCue>>,
-    player_uses_fader: bool,
+    uses_master_fader: bool,
     side: Side,
     censor_regions: Arc<[CensorFrames]>,
     metronome_grid: Arc<[GridAnchor]>,
@@ -1482,7 +1509,7 @@ impl Default for Transport {
             wave: None,
             tone: None,
             cue: None,
-            player_uses_fader: true,
+            uses_master_fader: true,
             side: Side::A,
             censor_regions: Arc::default(),
             metronome_grid: Arc::default(),
@@ -1606,7 +1633,7 @@ impl Transport {
 
     pub fn set_censor_regions(&mut self, audio: &PreviewAudio, regions: &[CensorRegion]) {
         self.censor_regions = audio.censor_frames(regions);
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.censor_inbox.send(self.censor_regions.clone());
         }
     }
@@ -1622,7 +1649,7 @@ impl Transport {
         } else {
             Arc::from(grid)
         };
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.metronome_grid.send(self.metronome_grid.clone());
             control.metronome_level.store(level, Ordering::Release);
         }
@@ -1694,7 +1721,7 @@ impl Transport {
         }
         self.playback
             .as_ref()
-            .is_some_and(|(player, control)| !player.empty() && !control.parking())
+            .is_some_and(|DeckPlayback(control)| !control.ended() && !control.parking())
     }
 
     pub fn frame(&self) -> usize {
@@ -1703,7 +1730,7 @@ impl Transport {
         }
         self.playback
             .as_ref()
-            .map_or(self.anchor, |(_, control)| control.frame())
+            .map_or(self.anchor, |DeckPlayback(control)| control.frame())
     }
 
     pub fn can_double(&self) -> bool {
@@ -1714,12 +1741,14 @@ impl Transport {
         let phase = self
             .playback
             .as_ref()
-            .map_or(self.anchor as f64, |(_, control)| control.position());
+            .map_or(self.anchor as f64, |DeckPlayback(control)| {
+                control.position()
+            });
         let leader = self
             .playback
             .as_ref()
             .filter(|_| self.is_playing() && (0.0..frames as f64).contains(&phase))
-            .map(|(_, control)| control);
+            .map(|DeckPlayback(control)| control);
         let corrected_speed = leader
             .filter(|_| self.is_synced())
             .map(|control| f32::from_bits(control.corrected_speed.load(Ordering::Relaxed)))
@@ -1753,7 +1782,7 @@ impl Transport {
             control
                 .phase
                 .store(playback.phase.to_bits(), Ordering::Relaxed);
-            self.start_player_with(destination, audio, control, Some(leader));
+            self.start_source_with_control(destination, audio, control, Some(leader));
         }
         Ok(())
     }
@@ -1771,25 +1800,25 @@ impl Transport {
             && self
                 .playback
                 .as_ref()
-                .is_some_and(|(_, control)| control.set_slice(Some(range)))
+                .is_some_and(|DeckPlayback(control)| control.set_slice(Some(range)))
     }
 
     pub fn stop_slice(&mut self) -> bool {
         self.playback
             .as_ref()
-            .is_some_and(|(_, control)| control.set_slice(None))
+            .is_some_and(|DeckPlayback(control)| control.set_slice(None))
     }
 
     pub fn is_slicing(&self) -> bool {
         self.playback
             .as_ref()
-            .is_some_and(|(_, control)| control.slice_bounds.load(Ordering::Acquire) != 0)
+            .is_some_and(|DeckPlayback(control)| control.slice_bounds.load(Ordering::Acquire) != 0)
     }
 
     pub fn slicer_frame(&self) -> usize {
         self.playback
             .as_ref()
-            .and_then(|(_, control)| control.slip_position())
+            .and_then(|DeckPlayback(control)| control.slip_position())
             .map_or_else(|| self.frame(), |position| position as usize)
     }
 
@@ -1824,7 +1853,7 @@ impl Transport {
             self.stop_at(self.frame());
             let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
             control.move_to(motion, frame);
-            self.start_player_with(output, audio, control, None);
+            self.start_source_with_control(output, audio, control, None);
         }
         self.wave = Some(WaveDrag {
             frame,
@@ -1835,7 +1864,7 @@ impl Transport {
     }
 
     pub fn move_wave(&mut self, motion: WaveMotion, frame: usize) {
-        if let (Some(wave), Some((_, control))) = (&mut self.wave, &self.playback) {
+        if let (Some(wave), Some(DeckPlayback(control))) = (&mut self.wave, &self.playback) {
             wave.dirty |= wave.frame != frame;
             wave.frame = frame;
             if self.loop_frames.is_some_and(|range| !range.contains(frame)) {
@@ -1847,7 +1876,7 @@ impl Transport {
     }
 
     pub fn finish_wave(&mut self) {
-        if let (Some(wave), Some((_, control))) = (self.wave.take(), &self.playback) {
+        if let (Some(wave), Some(DeckPlayback(control))) = (self.wave.take(), &self.playback) {
             if wave.resume {
                 control.resume_at(wave.frame);
             } else {
@@ -1983,7 +2012,7 @@ impl Transport {
 
     pub fn exit_loop(&mut self) {
         if self.loop_frames.take().is_some()
-            && let Some((_, control)) = &self.playback
+            && let Some(DeckPlayback(control)) = &self.playback
         {
             control.set_loop(None);
         }
@@ -1995,7 +2024,7 @@ impl Transport {
             && self.is_playing()
             && let Some(range) = self.loop_frames()
             && (range.start..=range.end).contains(&frame)
-            && let Some((_, control)) = &self.playback
+            && let Some(DeckPlayback(control)) = &self.playback
         {
             return control
                 .loop_exit
@@ -2006,15 +2035,15 @@ impl Transport {
     }
 
     pub fn loop_exit_pending(&self) -> bool {
-        self.playback
-            .as_ref()
-            .is_some_and(|(_, control)| control.loop_exit.load(Ordering::Acquire) < LOOP_EXITED)
+        self.playback.as_ref().is_some_and(|DeckPlayback(control)| {
+            control.loop_exit.load(Ordering::Acquire) < LOOP_EXITED
+        })
     }
 
     pub fn cancel_loop_exit(&self) -> bool {
         self.playback
             .as_ref()
-            .is_some_and(|(_, control)| control.cancel_loop_exit())
+            .is_some_and(|DeckPlayback(control)| control.cancel_loop_exit())
     }
 
     fn play_from(
@@ -2027,7 +2056,7 @@ impl Transport {
     ) -> AudioResult<()> {
         self.stop_slice();
         if self.is_playing()
-            && let Some((_, control)) = &self.playback
+            && let Some(DeckPlayback(control)) = &self.playback
             && match frame {
                 Some(frame) => control.move_loop(range, frame, command),
                 None => control.set_loop(range),
@@ -2040,13 +2069,13 @@ impl Transport {
         let destination = output.transport_output(self.side, self.cue.as_ref())?;
         self.stop_at(frame.unwrap_or_else(|| self.frame()));
         self.remember_loop(range);
-        self.start_player(destination, audio);
+        self.start_source(destination, audio);
         Ok(())
     }
 
     pub fn loop_frames(&self) -> Option<LoopFrames> {
         self.loop_frames.filter(|_| {
-            !self.playback.as_ref().is_some_and(|(_, control)| {
+            !self.playback.as_ref().is_some_and(|DeckPlayback(control)| {
                 control.loop_exit.load(Ordering::Acquire) == LOOP_EXITED
             })
         })
@@ -2061,7 +2090,7 @@ impl Transport {
         let slip = self
             .playback
             .as_ref()
-            .and_then(|(_, control)| control.slip_position())
+            .and_then(|DeckPlayback(control)| control.slip_position())
             .or(self.paused_slip);
         self.stop_at(self.frame());
         self.paused_slip = slip;
@@ -2084,12 +2113,10 @@ impl Transport {
     fn stop_at(&mut self, frame: usize) {
         self.wave = None;
         self.paused_slip = None;
-        if let Some((player, control)) = self.playback.take() {
-            control.stop();
-            if control.loop_exit.swap(NO_LOOP_EXIT, Ordering::AcqRel) == LOOP_EXITED {
-                self.loop_frames = None;
-            }
-            player.stop();
+        if let Some(playback) = self.playback.take()
+            && playback.0.loop_exit.swap(NO_LOOP_EXIT, Ordering::AcqRel) == LOOP_EXITED
+        {
+            self.loop_frames = None;
         }
         self.cancel_release_fx();
         self.anchor = frame;
@@ -2099,11 +2126,11 @@ impl Transport {
         if let Some(wave) = &mut self.wave {
             return std::mem::take(&mut wave.dirty);
         }
-        let Some((player, control)) = &self.playback else {
+        let Some(DeckPlayback(control)) = &self.playback else {
             return false;
         };
         if control.parking() {
-            if player.empty() {
+            if control.ended() {
                 self.stop_at(self.anchor);
             }
             return false;
@@ -2112,7 +2139,7 @@ impl Transport {
             .rack_control()
             .and_then(RackControl::release)
             .is_some_and(|release| release.effect.kind == ReleaseKind::Echo);
-        if player.empty() || (control.finished(frames) && !draining_echo) {
+        if control.ended() || (control.finished(frames) && !draining_echo) {
             let end = if self.reverse { 0 } else { frames };
             self.stop_at(self.loop_frames().map_or(end, |range| range.start));
         }
@@ -2124,10 +2151,10 @@ impl Transport {
         if let Some(cue) = &self.cue {
             cue.set_gain(self.volume);
         }
-        if self.player_uses_fader
-            && let Some((player, _)) = &self.playback
+        if self.uses_master_fader
+            && let Some(DeckPlayback(control)) = &self.playback
         {
-            player.set_volume(self.volume);
+            control.set_fader(self.volume);
         }
     }
 
@@ -2137,7 +2164,7 @@ impl Transport {
         master_grid: Arc<TrackPreparation>,
         follower_grid: Arc<TrackPreparation>,
     ) -> Option<BeatLink> {
-        let (_, control) = self.playback.as_ref()?;
+        let DeckPlayback(control) = self.playback.as_ref()?;
         (self.is_playing() && !self.reverse && !self.is_slicing()).then(|| {
             BeatLink::new(
                 control,
@@ -2154,7 +2181,7 @@ impl Transport {
             self.stop_slice();
         }
         self.set_speed(speed);
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.corrected_speed.store(0, Ordering::Relaxed);
             control.sync_inbox.send(link.clone().map(Follower::new));
         }
@@ -2165,7 +2192,7 @@ impl Transport {
         self.beat_link
             .as_ref()
             .zip(master.playback.as_ref())
-            .is_some_and(|(link, (_, control))| link.points_to(control))
+            .is_some_and(|(link, DeckPlayback(control))| link.points_to(control))
     }
 
     pub fn is_synced(&self) -> bool {
@@ -2174,14 +2201,14 @@ impl Transport {
 
     pub fn synced_speed(&self) -> Option<f32> {
         self.beat_link.as_ref()?;
-        let (_, control) = self.playback.as_ref()?;
+        let DeckPlayback(control) = self.playback.as_ref()?;
         let speed = f32::from_bits(control.follow_speed.load(Ordering::Relaxed));
         (speed != 0.0).then_some(speed.abs())
     }
 
     pub fn sync_limited(&self) -> Option<bool> {
         self.beat_link.as_ref()?;
-        let (_, control) = self.playback.as_ref()?;
+        let DeckPlayback(control) = self.playback.as_ref()?;
         let speed = f32::from_bits(control.follow_speed.load(Ordering::Relaxed));
         (speed != 0.0).then_some(speed.is_sign_negative())
     }
@@ -2192,7 +2219,7 @@ impl Transport {
 
     pub fn set_key_lock(&mut self, enabled: bool) {
         self.key_lock = enabled && !self.reverse;
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.set_key_lock(self.key_lock);
         }
     }
@@ -2203,7 +2230,7 @@ impl Transport {
 
     pub fn set_key_shift(&mut self, semitones: Option<i8>) {
         self.key_shift = semitones.map(|shift| shift.clamp(-MAX_KEY_SHIFT, MAX_KEY_SHIFT));
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.set_key_shift(self.key_shift);
         }
     }
@@ -2236,7 +2263,7 @@ impl Transport {
     }
 
     fn update_motion_modes(&self) {
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.set_motion_modes(self.slip, self.reverse);
         }
     }
@@ -2252,30 +2279,29 @@ impl Transport {
 
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
-        if let Some((_, control)) = &self.playback {
+        if let Some(DeckPlayback(control)) = &self.playback {
             control.set_speed(speed);
         }
     }
 
     fn play(&mut self, audio: &PreviewAudio, output: &mut AudioOutput) -> AudioResult<()> {
         let destination = output.transport_output(self.side, self.cue.as_ref())?;
-        self.start_player(destination, audio);
+        self.start_source(destination, audio);
         Ok(())
     }
 
-    fn start_player<'a>(&mut self, output: impl Into<TransportOutput<'a>>, audio: &PreviewAudio) {
+    fn start_source<'a>(&mut self, output: impl Into<TransportOutput<'a>>, audio: &PreviewAudio) {
         let control = Arc::new(PlaybackControl::new(self.anchor, self.speed));
-        self.start_player_with(output.into(), audio, control, None);
+        self.start_source_with_control(output.into(), audio, control, None);
     }
 
-    fn start_player_with(
+    fn start_source_with_control(
         &mut self,
         output: TransportOutput<'_>,
         audio: &PreviewAudio,
         control: Arc<PlaybackControl>,
         double_source: Option<Weak<PlaybackControl>>,
     ) {
-        let (player, source) = Player::new();
         control.set_key_lock(self.key_lock);
         control.set_key_shift(self.key_shift);
         if control.command.load(Ordering::Relaxed) == 0 {
@@ -2303,24 +2329,22 @@ impl Transport {
                 usize::from(audio.channels.get()),
             )
         });
-        self.player_uses_fader = matches!(&output, TransportOutput::Master(_));
+        self.uses_master_fader = matches!(&output, TransportOutput::Master(_));
         match output {
-            TransportOutput::Master(mixer) => {
-                player.set_volume(self.volume);
-                player.append(playback);
-                mixer.add(source);
-            }
             TransportOutput::Headphones(output, cue) => {
                 cue.set_gain(self.volume);
-                player.append(DeckSource::new(playback, output.rate, cue));
-                output.mixer.add(source);
+                output
+                    .mixer
+                    .add(DeckSource::new(playback, output.rate, cue));
             }
-            TransportOutput::External(mixer) => {
-                player.append(playback);
-                mixer.add(source);
+            TransportOutput::Master(mixer) | TransportOutput::External(mixer) => {
+                if self.uses_master_fader {
+                    control.set_fader(self.volume);
+                }
+                mixer.add(playback);
             }
         }
-        self.playback = Some((player, control));
+        self.playback = Some(DeckPlayback(control));
     }
 }
 
@@ -2379,7 +2403,7 @@ mod tests {
         assert!(port.try_send(capture).is_ok());
         let mut deck = Transport::for_performance(Side::A);
         let audio = PreviewAudio::new(vec![0.0; 4_000], nz!(2), rate);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         let mut heard = mix.by_ref().take(200).collect::<Vec<_>>();
         deck.set_metronome(
             2,
@@ -2462,7 +2486,7 @@ mod tests {
         assert!(port.try_send(capture).is_ok());
         let mut deck = Transport::for_performance(Side::A);
         let audio = PreviewAudio::new([0.25, -0.5].repeat(16), nz!(2), rate);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         let mut heard = mix.by_ref().take(4).collect::<Vec<_>>();
         deck.set_censor_regions(
             &audio,
@@ -2678,10 +2702,10 @@ mod tests {
         let (mixer, mut mixed) = rodio::mixer::mixer(nz!(1), rate);
         let mut master = Transport::default();
         let mut follower = Transport::default();
-        master.start_player(&mixer, &tone(110.0));
+        master.start_source(&mixer, &tone(110.0));
         follower.set_speed(0.94);
-        follower.start_player(&mixer, &tone(440.0));
-        let control = follower.playback.as_ref().unwrap().1.clone();
+        follower.start_source(&mixer, &tone(440.0));
+        let control = follower.playback.as_ref().unwrap().0.clone();
 
         let mut previous = mixed.by_ref().nth(4_799).unwrap();
         for enabled in [true, false] {
@@ -2695,7 +2719,7 @@ mod tests {
             }
             assert!(Arc::ptr_eq(
                 &control,
-                &follower.playback.as_ref().unwrap().1
+                &follower.playback.as_ref().unwrap().0
             ));
         }
         assert_eq!(master.frame(), 28_800);
@@ -2969,8 +2993,8 @@ mod tests {
         left.set_volume(0.5);
         right.set_volume(0.5);
         right.set_speed(matched * 0.98);
-        left.start_player(&mixer, &a);
-        right.start_player(&mixer, &b);
+        left.start_source(&mixer, &a);
+        right.start_source(&mixer, &b);
         assert_eq!(output.by_ref().take(48_000).count(), 48_000);
         assert_eq!(left.frame(), 24_000);
         assert!(right.frame().abs_diff(23_226) <= 1);
@@ -3207,7 +3231,7 @@ mod tests {
         )
         .unwrap();
         mix.by_ref().take(24).for_each(drop);
-        let resume = deck.playback.as_ref().unwrap().1.slip_position().unwrap();
+        let resume = deck.playback.as_ref().unwrap().0.slip_position().unwrap();
         assert!(resume > 20.0 && resume < 80.0);
         deck.park();
         assert!(!deck.is_playing());
@@ -3275,9 +3299,9 @@ mod tests {
         assert_eq!(samples.by_ref().take(120).count(), 120);
 
         let range = LoopFrames::new(1_000, 1_400, b.frames).unwrap();
-        let incoming = b_deck.playback.as_ref().unwrap().1.clone();
+        let incoming = b_deck.playback.as_ref().unwrap().0.clone();
         b_deck.engage_loop(range, &b, &mut output).unwrap();
-        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().1));
+        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().0));
         assert_eq!(b_deck.frame(), 1_020);
         let looped: Vec<_> = samples.by_ref().take(430).collect();
         for (offset, sample) in looped.into_iter().enumerate() {
@@ -3302,7 +3326,7 @@ mod tests {
         assert_eq!(b_deck.frame(), range.start);
         assert_eq!(samples.by_ref().take(430).count(), 430);
         assert_eq!(b_deck.frame(), range.start + 30);
-        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().1));
+        assert!(Arc::ptr_eq(&incoming, &b_deck.playback.as_ref().unwrap().0));
     }
 
     #[test]
@@ -3327,13 +3351,13 @@ mod tests {
         let initial = LoopFrames::new(36 * beat, 40 * beat, frames).unwrap();
         b_deck.audition(initial, &b, &mut output).unwrap();
         assert_eq!(samples.by_ref().take(beat + 500).count(), beat + 500);
-        let source = b_deck.playback.as_ref().unwrap().1.clone();
+        let source = b_deck.playback.as_ref().unwrap().0.clone();
 
         let shifted = LoopFrames::new(4 * beat, 8 * beat, frames).unwrap();
         b_deck
             .beat_jump(5 * beat + 500, Some(shifted), &b, &mut output)
             .unwrap();
-        assert!(Arc::ptr_eq(&source, &b_deck.playback.as_ref().unwrap().1));
+        assert!(Arc::ptr_eq(&source, &b_deck.playback.as_ref().unwrap().0));
         assert_eq!(b_deck.loop_frames(), Some(shifted));
         assert!(b_deck.queue_loop_exit(6 * beat));
         assert!(b_deck.cancel_loop_exit());
@@ -3370,12 +3394,12 @@ mod tests {
         let range = LoopFrames::new(1_000, 1_400, audio.frames).unwrap();
         deck.audition(range, &audio, &mut output).unwrap();
         assert_eq!(samples.by_ref().take(235).count(), 235);
-        let control = deck.playback.as_ref().unwrap().1.clone();
+        let control = deck.playback.as_ref().unwrap().0.clone();
 
         deck.launch(3_000, &audio, &mut output).unwrap();
         assert_eq!(deck.frame(), 3_000);
         assert_eq!(deck.loop_frames(), None);
-        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().1));
+        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().0));
         assert_eq!(samples.by_ref().take(600).count(), 600);
         assert_eq!(deck.frame(), 3_600);
     }
@@ -3387,7 +3411,7 @@ mod tests {
             let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
             let audio = PreviewAudio::new(vec![0.2; 10_000], nz!(1), rate);
             let mut deck = Transport::default();
-            deck.start_player(&mixer, &audio);
+            deck.start_source(&mixer, &audio);
             assert_eq!(output.by_ref().take(500).count(), 500);
             let anchor = deck.frame();
 
@@ -3418,16 +3442,37 @@ mod tests {
     }
 
     #[test]
+    fn deck_resampling_keeps_its_phase_after_the_first_callback() {
+        let rate = nz!(11_025);
+        let audio = PreviewAudio::new(
+            (0..4_000)
+                .flat_map(|frame| {
+                    let sample = frame as f32 / 4_000.0;
+                    [sample, -sample]
+                })
+                .collect(),
+            nz!(2),
+            nz!(8_000),
+        );
+        let (reference_mixer, mut reference) = rodio::mixer::mixer(nz!(2), rate);
+        reference_mixer.add(audio.source(0, None, Arc::new(PlaybackControl::new(0, 1.0))));
+        let (mixer, samples) = rodio::mixer::mixer(nz!(2), rate);
+        let mut deck = Transport::default();
+        deck.start_source(&mixer, &audio);
+        assert!(samples.take(1_500).eq(reference.by_ref().take(1_500)));
+    }
+
+    #[test]
     fn drag_reuses_a_playing_source_and_preserves_the_other_deck() {
         let rate = nz!(48_000);
         let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.25; 64_000], nz!(1), rate);
         let mut a = Transport::default();
         let mut b = Transport::default();
-        a.start_player(&mixer, &audio);
-        b.start_player(&mixer, &audio);
+        a.start_source(&mixer, &audio);
+        b.start_source(&mixer, &audio);
         assert_eq!(output.by_ref().take(200).count(), 200);
-        let control = a.playback.as_ref().unwrap().1.clone();
+        let control = a.playback.as_ref().unwrap().0.clone();
 
         a.begin_wave_on(&audio, WaveMotion::Scrub, 8_000, None);
         a.move_wave(WaveMotion::Scrub, 16_000);
@@ -3437,7 +3482,7 @@ mod tests {
         assert!(audition.iter().any(|&sample| sample > 0.4));
         assert_eq!(b.frame(), 1_400);
         a.finish_wave();
-        assert!(Arc::ptr_eq(&a.playback.as_ref().unwrap().1, &control));
+        assert!(Arc::ptr_eq(&a.playback.as_ref().unwrap().0, &control));
         assert_eq!(output.by_ref().take(400).count(), 400);
         assert_eq!(a.frame(), 16_400);
         assert_eq!(b.frame(), 1_800);
@@ -3446,7 +3491,7 @@ mod tests {
     #[test]
     fn paused_drag_parks_and_leaving_a_loop_disengages_it() {
         let rate = nz!(48_000);
-        let (mixer, mut output) = rodio::mixer::mixer(nz!(1), rate);
+        let (mixer, mut output, _) = metered_mixer(nz!(1), rate, Arc::default());
         let audio = PreviewAudio::new(vec![0.2; 6_000], nz!(1), rate);
         let range = LoopFrames::new(1_000, 2_000, audio.frames).unwrap();
         let mut deck = Transport {
@@ -3460,11 +3505,11 @@ mod tests {
         deck.finish_wave();
         assert_eq!(deck.frame(), 1_400);
         assert_eq!(deck.loop_frames(), Some(range));
-        assert_eq!(output.by_ref().take(240).count(), 240);
+        assert_eq!(output.by_ref().nth(239), Some(0.0));
         deck.tick(audio.frames);
         assert!(deck.playback.is_none());
 
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         deck.begin_wave_on(&audio, WaveMotion::Scratch, 2_100, None);
         deck.finish_wave();
         // A second pointer gesture can supersede the first release
@@ -3481,7 +3526,7 @@ mod tests {
         let (mixer, output) = rodio::mixer::mixer(nz!(2), nz!(48_000));
         let audio = PreviewAudio::new(vec![0.1, 0.2, 0.3, 0.4, 0.5, 0.6], nz!(2), nz!(48_000));
         let mut transport = Transport::default();
-        transport.start_player(&mixer, &audio);
+        transport.start_source(&mixer, &audio);
         assert_eq!(
             output.take(6).collect::<Vec<_>>(),
             [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
@@ -3511,8 +3556,8 @@ mod tests {
         let mut a_deck = Transport::for_performance(Side::A);
         let mut b_deck = Transport::for_performance(Side::B);
         a_deck.set_eq(EqBand::Low, -6.0);
-        a_deck.start_player(&mixer, &a);
-        b_deck.start_player(&mixer, &b);
+        a_deck.start_source(&mixer, &a);
+        b_deck.start_source(&mixer, &b);
 
         let levels = |samples: &[f32]| {
             [80.0, 700.0, 4_000.0].map(|hz| tone_level(samples.iter().copied(), rate.get(), hz))
@@ -3568,7 +3613,7 @@ mod tests {
         deck.set_effect_mix(0.25);
         deck.set_effect_enabled(true);
         deck.set_speed(1.25);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         // One half beat at an effective 150 BPM is exactly 1,600 frames.
         let output: Vec<_> = mix.by_ref().take(6_402).collect();
@@ -3581,7 +3626,7 @@ mod tests {
 
         deck.reset();
         let silent = PreviewAudio::new(vec![0.0; 16_000], nz!(2), rate);
-        deck.start_player(&mixer, &silent);
+        deck.start_source(&mixer, &silent);
         assert!(mix.by_ref().take(6_402).all(|sample| sample == 0.0));
     }
 
@@ -3599,7 +3644,7 @@ mod tests {
         deck.set_effect_mix(0.5);
         deck.set_effect_enabled(true);
         deck.set_speed(1.25);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(9_602).collect();
         let stereo = |frame: usize| &output[frame * 2..frame * 2 + 2];
@@ -3626,7 +3671,7 @@ mod tests {
         deck.set_effect_kind(EffectKind::PingPong);
         deck.set_effect_mix(0.5);
         deck.set_effect_enabled(true);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(2_001).collect();
         assert_eq!(output[0], 0.4);
@@ -3658,7 +3703,7 @@ mod tests {
         deck.set_effect_mix(1.0);
         deck.set_effect_enabled(true);
         deck.set_speed(1.25);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(5_400).collect();
         let stereo = |frame: usize| &output[frame * 2..frame * 2 + 2];
@@ -3684,7 +3729,7 @@ mod tests {
         deck.set_effect_kind(EffectKind::Flanger);
         deck.set_effect_mix(1.0);
         deck.set_effect_enabled(true);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(1_000).collect();
         assert_eq!(output[0], 0.4);
@@ -3721,7 +3766,7 @@ mod tests {
         let mut deck = Transport::for_performance(Side::A);
         deck.set_color_kind(ColorKind::Crush);
         deck.set_filter(-1.0);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let held: Vec<_> = mix.by_ref().take(66).collect();
         assert!(held[..64].chunks_exact(2).all(|pair| pair == [0.3, -0.15]));
@@ -3767,7 +3812,7 @@ mod tests {
         );
         deck.set_effect_enabled(true);
         deck.set_effect_mix(0.5);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output: Vec<_> = mix.by_ref().take(11_600).collect();
         assert_eq!(output[4_000], 0.5);
@@ -3789,11 +3834,11 @@ mod tests {
         let mut known_tempo = Transport::for_performance(Side::A);
         known_tempo.set_echo_preparation(None, Some(120.0));
         known_tempo.set_effect_mix(1.0);
-        known_tempo.start_player(&mixer, &audio);
+        known_tempo.start_source(&mixer, &audio);
         let mut unknown_tempo = Transport::for_performance(Side::A);
         unknown_tempo.set_effect_enabled(true);
         unknown_tempo.set_effect_mix(1.0);
-        unknown_tempo.start_player(&mixer, &audio);
+        unknown_tempo.start_source(&mixer, &audio);
         assert!(mix.take(4_000).all(|sample| sample == 1.6));
     }
 
@@ -3810,7 +3855,7 @@ mod tests {
         deck.set_effect_kind(EffectKind::Reverb);
         deck.set_effect_enabled(true);
         deck.set_effect_mix(1.0);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
 
         let output = mix.by_ref().take(12_000).collect::<Vec<_>>();
         assert_eq!(&output[..2], &[0.0, 0.0]);
@@ -3839,7 +3884,7 @@ mod tests {
         let range = LoopFrames { start: 0, end: 720 };
         deck.loop_frames = Some(range);
         deck.set_echo_preparation(None, Some(120.0));
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         assert_eq!(mix.by_ref().nth(199), Some(0.4));
 
         deck.toggle_echo_out();
@@ -3858,7 +3903,7 @@ mod tests {
         mix.by_ref().take(2_400).for_each(drop);
         deck.park();
         assert!(!deck.echo_out_active());
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         assert_eq!(mix.by_ref().nth(119), Some(0.4));
     }
 
@@ -3869,14 +3914,14 @@ mod tests {
         let mut output = AudioOutput::with_test_mixer(mixer.clone());
         let audio = PreviewAudio::new(vec![0.4; 8_000], nz!(1), rate);
         let mut deck = Transport::for_performance(Side::A);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         deck.toggle_echo_out();
         assert!(mix.by_ref().nth(2_200).unwrap() < 0.3);
-        let control = deck.playback.as_ref().unwrap().1.clone();
+        let control = deck.playback.as_ref().unwrap().0.clone();
 
         deck.launch(500, &audio, &mut output).unwrap();
         assert!(!deck.echo_out_active());
-        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().1));
+        assert!(Arc::ptr_eq(&control, &deck.playback.as_ref().unwrap().0));
         assert_eq!(mix.by_ref().nth(599), Some(0.4));
         assert_eq!(deck.frame(), 1_100);
     }
@@ -3887,7 +3932,7 @@ mod tests {
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.4; 1_200], nz!(1), rate);
         let mut deck = Transport::for_performance(Side::A);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         mix.by_ref().take(200).for_each(drop);
         deck.toggle_echo_out();
         mix.by_ref().take(1_100).for_each(drop);
@@ -3906,7 +3951,7 @@ mod tests {
         let (mixer, mut mix) = rodio::mixer::mixer(nz!(1), rate);
         let audio = PreviewAudio::new(vec![0.4; 1_200], nz!(1), rate);
         let mut deck = Transport::for_performance(Side::A);
-        deck.start_player(&mixer, &audio);
+        deck.start_source(&mixer, &audio);
         mix.by_ref().take(200).for_each(drop);
         deck.rack_control()
             .unwrap()
@@ -3946,8 +3991,8 @@ mod tests {
         let mut a_deck = Transport::for_performance(Side::A);
         let mut b_deck = Transport::for_performance(Side::B);
         b_deck.set_volume(0.0);
-        a_deck.start_player(&mixer, &a);
-        b_deck.start_player(&mixer, &b);
+        a_deck.start_source(&mixer, &a);
+        b_deck.start_source(&mixer, &b);
 
         assert_eq!(mix.by_ref().take(4_800).count(), 4_800);
         assert!(a_deck.take_peak() > 0.6);
@@ -4053,8 +4098,8 @@ mod tests {
         );
         let mut a = Transport::for_performance(Side::A);
         let mut b = Transport::for_performance(Side::B);
-        a.start_player(&mixer, &audio);
-        b.start_player(&mixer, &audio);
+        a.start_source(&mixer, &audio);
+        b.start_source(&mixer, &audio);
 
         let mixed: Vec<_> = samples.by_ref().take(768).collect();
         assert!(mixed.chunks_exact(2).all(|frame| frame == [0.7, -1.3]));
@@ -4073,8 +4118,8 @@ mod tests {
         let mut right = Transport::default();
         left.set_volume(1.0);
         right.set_volume(0.0);
-        left.start_player(&mixer, &a);
-        right.start_player(&mixer, &b);
+        left.start_source(&mixer, &a);
+        right.start_source(&mixer, &b);
 
         let mut sample_after_update = || output.by_ref().nth(1_999).unwrap();
         assert!((sample_after_update() - 0.2).abs() < 0.0001);
@@ -4148,7 +4193,7 @@ mod tests {
             loop_frames: Some(loop_frames),
             ..Transport::default()
         };
-        transport.start_player(&mixer, &audio);
+        transport.start_source(&mixer, &audio);
         assert_eq!(output.take(captured.len()).collect::<Vec<_>>(), captured);
         assert!(LoopFrames::new(3, 3, audio.frames).is_none());
         assert!(LoopFrames::new(3, 5, audio.frames).is_none());
@@ -4195,7 +4240,7 @@ mod tests {
         transport.set_volume(0.5);
         transport.toggle_cue();
         let cue = transport.cue.clone().unwrap();
-        transport.start_player(TransportOutput::Headphones(&decks.unwrap(), cue), &audio);
+        transport.start_source(TransportOutput::Headphones(&decks.unwrap(), cue), &audio);
         let mut next_frame = || std::array::from_fn::<_, 4, _>(|_| routed.next().unwrap());
         assert_eq!(next_frame(), [0.25, -0.125, 0.5, -0.25]);
         transport.set_volume(0.0);
@@ -4214,7 +4259,12 @@ mod tests {
         let (master, decks, mut routed, _) =
             OutputMix::internal(nz!(4), rate, Arc::default(), None, Some(controls)).unwrap();
         let mut output = AudioOutput {
-            test_mix: Some(MixOutput::Internal { master, decks }),
+            test_mix: Some(MixOutput::Internal {
+                sampler: master.clone(),
+                master,
+                decks,
+                recording: None,
+            }),
             ..Default::default()
         };
         let mut deck = Transport::for_performance(Side::A);
