@@ -112,7 +112,11 @@ fn read_track_in(connection: &mut SqliteConnection, id: i64) -> Result<SampleTra
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) fn read_bank(path: &Path, bank: usize, only_pads: &[usize]) -> Result<BankTracks> {
+pub(crate) fn read_bank(
+    path: &Path,
+    bank: usize,
+    selected: impl Fn(usize) -> bool,
+) -> Result<BankTracks> {
     let bank = bank_index(bank)?;
     if !path.try_exists()? {
         return Ok(std::array::from_fn(|_| None));
@@ -120,8 +124,7 @@ pub(crate) fn read_bank(path: &Path, bank: usize, only_pads: &[usize]) -> Result
     open_read_only(path)?.transaction(|connection| {
         let pads = read_assignments(connection, bank)?;
         Ok(std::array::from_fn(|index| {
-            let assignment =
-                pads[index].filter(|_| only_pads.is_empty() || only_pads.contains(&index))?;
+            let assignment = pads[index].filter(|_| selected(index))?;
             Some((assignment, read_track_in(connection, assignment.track_id)))
         }))
     })
@@ -174,25 +177,7 @@ pub(crate) fn assign(
     let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
         if let Some(assignment) = assignment {
-            let track_id =
-                super::duplicates::resolve_duplicate_id(connection, assignment.track_id)?;
-            let changed = sql_query(
-                "INSERT INTO sampler_bank_pads (bank, pad, track_id, playback_mode, start_us, end_us, gain, beat_sync)
-                 SELECT ?, ?, id, ?, ?, ?, ?, ? FROM tracks WHERE id = ? AND local_path IS NOT NULL
-                 ON CONFLICT (bank, pad) DO UPDATE SET track_id = excluded.track_id,
-                     playback_mode = excluded.playback_mode, start_us = excluded.start_us,
-                     end_us = excluded.end_us, gain = excluded.gain, beat_sync = excluded.beat_sync",
-            )
-            .bind::<BigInt, _>(bank)
-            .bind::<BigInt, _>(pad)
-            .bind::<BigInt, _>(assignment.mode as i64)
-            .bind::<BigInt, _>(assignment.region.map_or(0, |region| region.start_us))
-            .bind::<Nullable<BigInt>, _>(assignment.region.map(|region| region.end_us))
-            .bind::<BigInt, _>(i64::from(assignment.mix.gain))
-            .bind::<BigInt, _>(i64::from(assignment.mix.sync))
-            .bind::<BigInt, _>(track_id)
-            .execute(connection)?;
-            if changed == 0 {
+            if write_assignment(connection, bank, pad, assignment)? == 0 {
                 return Err(invalid("Sampler pads require a local catalog track").into());
             }
         } else {
@@ -203,6 +188,31 @@ pub(crate) fn assign(
         }
         Ok(())
     })
+}
+
+fn write_assignment(
+    connection: &mut SqliteConnection,
+    bank: i64,
+    pad: i64,
+    assignment: PadAssignment,
+) -> Result<usize> {
+    let track_id = super::duplicates::resolve_duplicate_id(connection, assignment.track_id)?;
+    sql_query(
+        "INSERT INTO sampler_bank_pads (bank, pad, track_id, playback_mode, start_us, end_us, gain, beat_sync)
+         SELECT ?, ?, id, ?, ?, ?, ?, ? FROM tracks WHERE id = ? AND local_path IS NOT NULL
+         ON CONFLICT (bank, pad) DO UPDATE SET track_id = excluded.track_id,
+             playback_mode = excluded.playback_mode, start_us = excluded.start_us,
+             end_us = excluded.end_us, gain = excluded.gain, beat_sync = excluded.beat_sync",
+    )
+    .bind::<BigInt, _>(bank)
+    .bind::<BigInt, _>(pad)
+    .bind::<BigInt, _>(assignment.mode as i64)
+    .bind::<BigInt, _>(assignment.region.map_or(0, |region| region.start_us))
+    .bind::<Nullable<BigInt>, _>(assignment.region.map(|region| region.end_us))
+    .bind::<BigInt, _>(i64::from(assignment.mix.gain))
+    .bind::<BigInt, _>(i64::from(assignment.mix.sync))
+    .bind::<BigInt, _>(track_id)
+    .execute(connection).map_err(Into::into)
 }
 
 pub(crate) fn assign_empty(path: &Path, bank: usize, ids: &[i64]) -> Result<Vec<(usize, i64)>> {
@@ -220,16 +230,7 @@ pub(crate) fn assign_empty(path: &Path, bank: usize, ids: &[i64]) -> Result<Vec<
         let mut slot = available.next();
         for &id in ids {
             let Some(pad) = slot else { break };
-            let track = super::duplicates::resolve_duplicate_id(connection, id)?;
-            let change = sql_query(
-                "INSERT INTO sampler_bank_pads (bank, pad, track_id)
-                 SELECT ?, ?, id FROM tracks WHERE id = ? AND local_path IS NOT NULL",
-            )
-            .bind::<BigInt, _>(bank)
-            .bind::<BigInt, _>(pad as i64)
-            .bind::<BigInt, _>(track)
-            .execute(connection)?;
-            if change > 0 {
+            if write_assignment(connection, bank, pad as i64, PadAssignment::one_shot(id))? > 0 {
                 assigned.push((pad, id));
                 slot = available.next();
             }
@@ -238,39 +239,30 @@ pub(crate) fn assign_empty(path: &Path, bank: usize, ids: &[i64]) -> Result<Vec<
     })
 }
 
-#[cfg(any(test, feature = "desktop"))]
-pub(crate) fn set_mode(path: &Path, bank: usize, pad: usize, mode: PlaybackMode) -> Result<()> {
-    let bank = bank_index(bank)?;
-    let pad = pad_index(pad)?;
-    update_catalog(path, |connection| {
-        let changed =
-            sql_query("UPDATE sampler_bank_pads SET playback_mode = ? WHERE bank = ? AND pad = ?")
-                .bind::<BigInt, _>(mode as i64)
-                .bind::<BigInt, _>(bank)
-                .bind::<BigInt, _>(pad)
-                .execute(connection)?;
-        if changed == 0 {
-            return Err(invalid("Assign a track before changing the sampler mode").into());
-        }
-        Ok(())
-    })
-}
-
-#[cfg(any(test, feature = "desktop"))]
-pub(crate) fn set_mix(path: &Path, bank: usize, pad: usize, mix: PadMix) -> Result<()> {
+pub(crate) fn set_controls(
+    path: &Path,
+    bank: usize,
+    pad: usize,
+    mode: Option<PlaybackMode>,
+    mix: Option<PadMix>,
+) -> Result<()> {
     let bank = bank_index(bank)?;
     let pad = pad_index(pad)?;
     update_catalog(path, |connection| {
         let changed = sql_query(
-            "UPDATE sampler_bank_pads SET gain = ?, beat_sync = ? WHERE bank = ? AND pad = ?",
+            "UPDATE sampler_bank_pads
+             SET playback_mode = coalesce(?, playback_mode),
+                 gain = coalesce(?, gain), beat_sync = coalesce(?, beat_sync)
+             WHERE bank = ? AND pad = ?",
         )
-        .bind::<BigInt, _>(i64::from(mix.gain))
-        .bind::<BigInt, _>(i64::from(mix.sync))
+        .bind::<Nullable<BigInt>, _>(mode.map(|mode| mode as i64))
+        .bind::<Nullable<BigInt>, _>(mix.map(|mix| i64::from(mix.gain)))
+        .bind::<Nullable<BigInt>, _>(mix.map(|mix| i64::from(mix.sync)))
         .bind::<BigInt, _>(bank)
         .bind::<BigInt, _>(pad)
         .execute(connection)?;
         if changed == 0 {
-            return Err(invalid("Assign a track before changing the sampler slot mix").into());
+            return Err(invalid("Assign a track before changing the sampler controls").into());
         }
         Ok(())
     })
@@ -485,11 +477,11 @@ mod tests {
             gain: 60,
             sync: true,
         };
-        set_mix(&path, 0, 15, settings).unwrap();
+        set_controls(&path, 0, 15, None, Some(settings)).unwrap();
         let pads = read(&path, 0).unwrap();
         assert_eq!(pads[2], Some(legacy));
         assert_eq!(pads[15].unwrap().mix, settings);
-        assert!(set_mix(&path, 0, 16, settings).is_err());
+        assert!(set_controls(&path, 0, 16, None, Some(settings)).is_err());
     }
 
     #[test]
@@ -563,10 +555,10 @@ mod tests {
 
         let shot = PadAssignment::one_shot(11);
         assert_eq!(read(&path, 0).unwrap()[0], Some(shot));
-        set_mode(&path, 0, 0, PlaybackMode::Gate).unwrap();
+        set_controls(&path, 0, 0, Some(PlaybackMode::Gate), None).unwrap();
         assert_eq!(read(&path, 0).unwrap()[0].unwrap().mode, PlaybackMode::Gate);
         assert_eq!(read(&path, 1).unwrap()[0], Some(shot));
-        assert!(set_mode(&path, 1, 3, PlaybackMode::Loop).is_err());
+        assert!(set_controls(&path, 1, 3, Some(PlaybackMode::Loop), None).is_err());
 
         let captured = PadAssignment {
             track_id: 11,
@@ -579,7 +571,7 @@ mod tests {
         };
         assign(&path, 3, 2, Some(captured)).unwrap();
         assert_eq!(read(&path, 3).unwrap()[2], Some(captured));
-        set_mode(&path, 3, 2, PlaybackMode::Gate).unwrap();
+        set_controls(&path, 3, 2, Some(PlaybackMode::Gate), None).unwrap();
         assert_eq!(read(&path, 3).unwrap()[2].unwrap().region, captured.region);
         assign(&path, 3, 2, Some(shot)).unwrap();
         assert_eq!(read(&path, 3).unwrap()[2], Some(shot));

@@ -118,13 +118,14 @@ impl Sequencer {
 impl PreviewDeck {
     fn toggle_pattern_playback(&mut self, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
+        let ready = sampler.ready();
         let sequence = &mut sampler.sequence;
         if sequence.playing() {
             sequence.stop_playback();
             cx.notify();
             return;
         }
-        if !sampler.restored || sequence.recording() || sequence.catalog_busy {
+        if !ready || sequence.recording() || sequence.catalog_busy {
             return;
         }
         let clips = std::array::from_fn(|i| {
@@ -177,7 +178,7 @@ impl PreviewDeck {
     }
 
     fn toggle_pattern_capture(&mut self, cx: &mut Context<Self>) {
-        if !self.performance.sampler.restored {
+        if !self.performance.sampler.ready() {
             return;
         }
         let sequence = &mut self.performance.sampler.sequence;
@@ -339,7 +340,7 @@ impl PreviewDeck {
                             "pattern-record",
                             if recording { "Finish" } else if playing { "Overdub" } else { "Record" },
                             "Record pad hits on the sixteenth-note grid. During playback, add hits to the current pattern.",
-                            sampler.restored && !sequence.catalog_busy && sequence.preparing.is_none(),
+                            sampler.ready() && !sequence.catalog_busy && sequence.preparing.is_none(),
                             |deck, cx| deck.toggle_pattern_capture(cx),
                             cx,
                         ))
@@ -347,7 +348,7 @@ impl PreviewDeck {
                             "pattern-play",
                             if playing { "Stop" } else { "Play" },
                             "Loop the current pattern using pads in the active bank",
-                            playing || (sampler.restored && used && editable),
+                            playing || (sampler.ready() && used && editable),
                             |deck, cx| deck.toggle_pattern_playback(cx),
                             cx,
                         ))

@@ -1,12 +1,9 @@
 mod sequence;
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    future::{Future, poll_fn},
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    pin::Pin,
     sync::Arc,
-    task::Poll,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -18,7 +15,7 @@ use crate::catalog::{
     Result, import_audio_sources,
     sampler::{
         BANK_COUNT, PAD_COUNT, PadAssignment, PadMix, PlaybackMode, SampleRegion, SampleTrack,
-        assign, assign_empty, read_bank, read_track, set_mix, set_mode,
+        assign, assign_empty, read_bank, read_track, set_controls,
     },
 };
 
@@ -42,7 +39,7 @@ use super::{
     header_button,
 };
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SampleOrigin {
     track_id: i64,
     region: Option<SampleRegion>,
@@ -66,65 +63,55 @@ struct Assignment {
     clip: std::result::Result<SamplesBuffer, String>,
 }
 
-fn file_stamp(path: &str) -> Option<(SystemTime, u64)> {
+fn file_stamp(path: &str) -> Option<(String, SystemTime, u64)> {
     let metadata = std::fs::metadata(path).ok()?;
-    Some((metadata.modified().ok()?, metadata.len()))
+    Some((path.to_owned(), metadata.modified().ok()?, metadata.len()))
 }
 
 fn decode_assignment(
     assignment: PadAssignment,
     track: Result<SampleTrack>,
-    reuse: Option<&Assignment>,
+    cached: &[Assignment],
 ) -> Assignment {
-    let (title, file, bpm, censor_regions, clip) = match track {
+    let mut source = SampleOrigin {
+        track_id: assignment.track_id,
+        region: assignment.region,
+        censor_regions: Arc::default(),
+    };
+    let (title, file, bpm, clip) = match track {
         Ok((track, preparation)) => {
             let bpm = bpm_at(
                 &preparation.grid,
-                assignment.region.map_or(0, |region| region.start_us),
+                source.region.map_or(0, |region| region.start_us),
             )
             .or(track.bpm);
-            let regions: Arc<[CensorRegion]> = preparation.censor_regions.into();
-            let file = track.local_path.as_ref().and_then(|path| {
-                let (modified, size) = file_stamp(path)?;
-                Some((path.clone(), modified, size))
+            source.censor_regions = preparation.censor_regions.into();
+            let path = track.local_path.as_deref();
+            let file = path.and_then(file_stamp);
+            let reuse = cached.iter().find_map(|old| {
+                (file.is_some() && file == old.file && source == old.source)
+                    .then_some(&old.clip)
+                    .and_then(|clip| clip.as_ref().ok())
             });
-            let clip = if let Some(clip) = reuse
-                .filter(|decoded| {
-                    decoded.source.track_id == assignment.track_id
-                        && decoded.source.region == assignment.region
-                        && decoded.source.censor_regions == regions
-                        && file.is_some()
-                        && file == decoded.file
-                })
-                .and_then(|decoded| decoded.clip.as_ref().ok())
-            {
-                Ok(clip.clone())
-            } else {
-                track
-                    .local_path
-                    .as_deref()
-                    .ok_or_else(|| "Catalog track has no local audio".to_owned())
-                    .and_then(|path| {
-                        decode_with_censor(Path::new(path), assignment.region, &regions)
-                            .map_err(|error| error.to_string())
-                    })
-            };
-            (track.display_title().to_owned(), file, bpm, regions, clip)
+            let clip = reuse.cloned().map_or_else(
+                || {
+                    let path = path.ok_or("Catalog track has no local audio")?;
+                    decode_with_censor(Path::new(path), source.region, &source.censor_regions)
+                        .map_err(|error| error.to_string())
+                },
+                Ok,
+            );
+            (track.display_title().to_owned(), file, bpm, clip)
         }
         Err(error) => (
             "Unavailable track".into(),
             None,
             None,
-            Arc::default(),
             Err(error.to_string()),
         ),
     };
     Assignment {
-        source: SampleOrigin {
-            track_id: assignment.track_id,
-            region: assignment.region,
-            censor_regions,
-        },
+        source,
         title,
         file,
         mode: assignment.mode,
@@ -138,25 +125,18 @@ fn load_assignment(path: &Path, assignment: PadAssignment) -> Result<Assignment>
     Ok(decode_assignment(
         assignment,
         Ok(read_track(path, assignment.track_id)?),
-        None,
+        &[],
     ))
 }
 
 fn restore(
     path: &Path,
     bank: usize,
-    only_pads: &[usize],
-    reuse: &[(usize, Assignment)],
+    selected: impl Fn(usize) -> bool,
+    cached: &[Assignment],
 ) -> Result<[Option<Assignment>; PAD_COUNT]> {
-    let mut pads = read_bank(path, bank, only_pads)?;
-    Ok(std::array::from_fn(|index| {
-        let (assignment, track) = pads[index].take()?;
-        let cached = reuse
-            .iter()
-            .find(|(pad, _)| *pad == index)
-            .map(|(_, cached)| cached);
-        Some(decode_assignment(assignment, track, cached))
-    }))
+    Ok(read_bank(path, bank, selected)?
+        .map(|pad| pad.map(|(assignment, track)| decode_assignment(assignment, track, cached))))
 }
 
 struct BulkLoad {
@@ -215,8 +195,7 @@ fn add_to_sampler(
 struct Pad {
     assignment: Option<Assignment>,
     voice: Option<Player>,
-    busy: bool,
-    loading_track: Option<i64>,
+    edit: Option<PadEdit>,
     clock: Option<(f64, LoopTempo)>,
 }
 
@@ -361,22 +340,28 @@ impl TransitionSlot {
 pub(super) struct Sampler {
     pads: [Pad; PAD_COUNT],
     bank: usize,
-    bank_generation: usize,
-    load: Option<Task<()>>,
+    bank_state: BankState,
+    loads: [Option<Task<()>>; BANK_COUNT],
     load_generation: usize,
     next_sample_id: u64,
     scratch_origins: Vec<(TrackId, SampleOrigin)>,
-    reload_censored_bank: bool,
     censor_edit: bool,
     sequence: sequence::Sequencer,
     transitions: [TransitionSlot; 2],
     level: f32,
     pub(super) open: bool,
-    restored: bool,
-    restoring: bool,
     bulk_loading: bool,
     exporting_loop: bool,
     message: Option<String>,
+}
+
+#[derive(Default, PartialEq)]
+enum BankState {
+    #[default]
+    Unloaded,
+    Loading,
+    Ready,
+    Reload,
 }
 
 impl Default for Sampler {
@@ -384,19 +369,16 @@ impl Default for Sampler {
         Self {
             pads: Default::default(),
             bank: 0,
-            bank_generation: 0,
-            load: None,
+            bank_state: BankState::Unloaded,
+            loads: Default::default(),
             load_generation: 0,
             next_sample_id: 0,
             scratch_origins: Vec::new(),
-            reload_censored_bank: false,
             censor_edit: false,
             sequence: sequence::Sequencer::default(),
             transitions: Default::default(),
             level: 0.5,
             open: false,
-            restored: false,
-            restoring: false,
             bulk_loading: false,
             exporting_loop: false,
             message: None,
@@ -405,6 +387,10 @@ impl Default for Sampler {
 }
 
 impl Sampler {
+    fn ready(&self) -> bool {
+        self.bank_state == BankState::Ready
+    }
+
     pub(super) fn uses_output(&self) -> bool {
         self.sequence.playing()
             || self.pads.iter().any(Pad::playing)
@@ -418,7 +404,7 @@ impl Sampler {
     fn transition_sound(&self, index: usize) -> Option<&Assignment> {
         let pad = self.pads.get(index)?;
         let assignment = pad.assignment.as_ref()?;
-        (self.restored && !pad.busy && assignment.clip.is_ok()).then_some(assignment)
+        (self.ready() && pad.edit.is_none() && assignment.clip.is_ok()).then_some(assignment)
     }
 
     pub(super) fn transition_sound_label(
@@ -492,6 +478,9 @@ impl Sampler {
             if stage.sound != sound {
                 stage.sound = sound;
                 stage.invalidate();
+                if sound.is_some_and(|sound| sound.bank >= BANK_COUNT || sound.pad >= PAD_COUNT) {
+                    stage.assignment = Some(Err("Invalid sampler pad or bank".into()));
+                }
                 changed = true;
             }
         }
@@ -502,22 +491,27 @@ impl Sampler {
 
     fn cancel_load(&mut self) {
         self.load_generation = self.load_generation.wrapping_add(1);
-        self.load = None;
+        self.loads = Default::default();
     }
 
     fn can_load_bank(&self, bank: usize) -> bool {
         !self.censor_edit
             && !self.bulk_loading
             && bank < BANK_COUNT
-            && (bank != self.bank || (!self.restored && !self.restoring))
-            && self.pads.iter().all(|pad| !pad.busy)
+            && (bank != self.bank
+                || matches!(self.bank_state, BankState::Unloaded | BankState::Reload))
+            && self.pads.iter().all(|pad| pad.edit.is_none())
+    }
+
+    fn can_edit_pad(&self, index: usize) -> bool {
+        self.ready() && !self.censor_edit && !self.bulk_loading && self.pads[index].edit.is_none()
     }
 
     fn bulk_capacity(&self) -> usize {
         if self.censor_edit
             || self.bulk_loading
-            || !self.restored
-            || self.pads.iter().any(|pad| pad.busy)
+            || !self.ready()
+            || self.pads.iter().any(|pad| pad.edit.is_some())
         {
             return 0;
         }
@@ -535,10 +529,7 @@ impl Sampler {
         self.cancel_load();
         self.pads = Default::default();
         self.bank = bank;
-        self.bank_generation = self.bank_generation.wrapping_add(1);
-        self.restored = false;
-        self.restoring = true;
-        self.reload_censored_bank = false;
+        self.bank_state = BankState::Loading;
         self.message = None;
         Some(self.load_generation)
     }
@@ -559,10 +550,10 @@ impl Sampler {
             }
         }
         if visible {
-            self.restoring = false;
+            self.bank_state = BankState::Unloaded;
             match result {
                 Ok(assignments) => {
-                    self.restored = true;
+                    self.bank_state = BankState::Ready;
                     for (pad, assignment) in self.pads.iter_mut().zip(assignments) {
                         pad.assignment = assignment;
                     }
@@ -584,10 +575,10 @@ impl Sampler {
                 stage.invalidate();
             }
         }
-        if self.restoring
+        if self.bank_state == BankState::Loading
             || self.bulk_loading
             || self.pads.iter().any(|pad| {
-                pad.loading_track == Some(track_id)
+                matches!(pad.edit, Some(PadEdit::Assignment(Some(value))) if value.track_id == track_id)
                     || pad
                         .assignment
                         .as_ref()
@@ -595,9 +586,7 @@ impl Sampler {
             })
         {
             self.park_bank();
-            self.restored = false;
-            self.restoring = false;
-            self.reload_censored_bank = true;
+            self.bank_state = BankState::Reload;
         }
     }
 
@@ -758,7 +747,7 @@ impl Performance {
             return None;
         }
         let pad = self.sampler.pads.get(index)?;
-        if !self.sampler.restored || pad.busy {
+        if !self.sampler.ready() || pad.edit.is_some() {
             return None;
         }
         let assignment = pad.assignment.as_ref()?;
@@ -877,7 +866,7 @@ impl PreviewDeck {
     }
 
     pub(in crate::desktop) fn reload_censored_sampler(&mut self, cx: &mut Context<Self>) {
-        if self.performance.sampler.reload_censored_bank {
+        if self.performance.sampler.bank_state == BankState::Reload {
             self.load_sampler_bank(self.performance.sampler.bank, cx);
         }
         self.prepare_transition_sounds(cx);
@@ -935,7 +924,9 @@ impl PreviewDeck {
         sampler.open = !sampler.open;
         let bank = sampler.bank;
         if sampler.open {
-            sampler.reload_censored_bank |= sampler.censor_edit;
+            if sampler.censor_edit && sampler.bank_state == BankState::Unloaded {
+                sampler.bank_state = BankState::Reload;
+            }
             self.load_sampler_bank(bank, cx);
         } else {
             sampler.release_gates();
@@ -947,91 +938,68 @@ impl PreviewDeck {
         let sounds = self.performance.fx_units.transition_sounds();
         let sampler = &mut self.performance.sampler;
         sampler.select_transitions(sounds);
-        if sampler.censor_edit || sampler.load.is_some() {
+        if sampler.censor_edit {
             return;
         }
-        let visible = sampler.restoring.then_some(sampler.bank);
-        let mut banks = BTreeMap::new();
-        if let Some(bank) = visible {
-            banks.insert((false, bank), [None; 2]);
-        }
-        for (index, sound) in sounds.into_iter().enumerate() {
-            let Some(sound) = sound else { continue };
-            if Some(sound.bank) != visible && sampler.transitions[index].assignment.is_some()
-                || sound.bank == sampler.bank
-                    && sampler.pads.get(sound.pad).is_some_and(|pad| pad.busy)
-            {
+        let mut cache = None;
+        for bank in 0..BANK_COUNT {
+            if sampler.loads[bank].is_some() {
                 continue;
             }
-            banks
-                .entry((Some(sound.bank) != visible, sound.bank))
-                .or_default()[index] = Some(sound.pad);
-        }
-        if banks.is_empty() {
-            return;
-        }
-        let generation = sampler.load_generation;
-        let mut jobs: Vec<_> = banks
-            .into_iter()
-            .map(|((only_transitions, bank), stages)| {
-                let only_pads = stages
-                    .into_iter()
-                    .flatten()
-                    .filter(|_| only_transitions)
-                    .collect::<Vec<_>>();
-                let mut reuse = sampler
-                    .transitions
+            let visible = bank == sampler.bank && sampler.bank_state == BankState::Loading;
+            let stages = std::array::from_fn(|index| {
+                let sound = sounds[index].filter(|sound| sound.bank == bank)?;
+                let busy = bank == sampler.bank
+                    && sampler
+                        .pads
+                        .get(sound.pad)
+                        .is_some_and(|pad| pad.edit.is_some());
+                (sound.pad < PAD_COUNT
+                    && !busy
+                    && (visible || sampler.transitions[index].assignment.is_none()))
+                .then_some(sound.pad)
+            });
+            if !visible && stages == [None; 2] {
+                continue;
+            }
+            let cached = Arc::clone(cache.get_or_insert_with(|| {
+                sampler
+                    .pads
                     .iter()
-                    .filter_map(|stage| {
-                        let sound = stage.sound.filter(|sound| sound.bank == bank)?;
-                        Some((sound.pad, stage.assignment.as_ref()?.as_ref().ok()?.clone()))
-                    })
-                    .collect::<Vec<_>>();
-                if sampler.restored && sampler.bank == bank {
-                    reuse.extend(only_pads.iter().filter_map(|&pad| {
-                        Some((pad, sampler.pads.get(pad)?.assignment.as_ref()?.clone()))
-                    }));
-                }
-                let catalog = self.library.path.clone();
-                let task = cx
+                    .filter_map(|pad| pad.assignment.as_ref())
+                    .chain(
+                        sampler
+                            .transitions
+                            .iter()
+                            .filter_map(|stage| stage.assignment.as_ref()?.as_ref().ok()),
+                    )
+                    .cloned()
+                    .collect::<Arc<[_]>>()
+            }));
+            let generation = sampler.load_generation;
+            let catalog = self.library.path.clone();
+            sampler.loads[bank] = Some(cx.spawn(async move |view, cx| {
+                let result = cx
                     .background_executor()
-                    .spawn(async move { restore(&catalog, bank, &only_pads, &reuse) });
-                (!only_transitions, stages, task)
-            })
-            .collect();
-        sampler.load = Some(cx.spawn(async move |view, cx| {
-            while !jobs.is_empty() {
-                let (index, result) = poll_fn(|cx| {
-                    for (index, (_, _, task)) in jobs.iter_mut().enumerate() {
-                        if let Poll::Ready(result) = Pin::new(task).poll(cx) {
-                            return Poll::Ready((index, result));
-                        }
-                    }
-                    Poll::Pending
-                })
-                .await;
-                let (visible, stages, _) = jobs.swap_remove(index);
-                let accepted = view.update(cx, |deck, cx| {
-                    let accepted = deck
-                        .performance
-                        .sampler
-                        .finish_sampler_load(generation, visible, stages, result);
-                    if accepted {
+                    .spawn(async move {
+                        restore(
+                            &catalog,
+                            bank,
+                            |pad| visible || stages.contains(&Some(pad)),
+                            &cached,
+                        )
+                    })
+                    .await;
+                let _ = view.update(cx, |deck, cx| {
+                    let sampler = &mut deck.performance.sampler;
+                    if sampler.finish_sampler_load(generation, visible, stages, result) {
+                        sampler.loads[bank] = None;
+                        deck.prepare_transition_sounds(cx);
                         cx.notify();
                     }
-                    accepted
                 });
-                if !accepted.unwrap_or(false) {
-                    return;
-                }
-            }
-            let _ = view.update(cx, |deck, _| {
-                let sampler = &mut deck.performance.sampler;
-                if sampler.load_generation == generation {
-                    sampler.load = None;
-                }
-            });
-        }));
+            }));
+        }
     }
 
     fn load_sampler_bank(&mut self, bank: usize, cx: &mut Context<Self>) {
@@ -1041,28 +1009,17 @@ impl PreviewDeck {
         }
     }
 
-    fn sampler_selection(&self) -> Option<i64> {
-        match self.selected_track()? {
-            TrackRow {
-                id: TrackId::Catalog(id),
-                media: Media::Local(_),
-                ..
-            } => Some(id),
+    fn local_track_id(track: &TrackRow) -> Option<i64> {
+        match (&track.id, &track.media) {
+            (TrackId::Catalog(id), Media::Local(_)) => Some(*id),
             _ => None,
         }
     }
 
     fn sampler_selected_ids(&self) -> impl Iterator<Item = i64> + '_ {
-        self.browser.selected_positions().filter_map(|position| {
-            match self.browser.tracks.get(position)? {
-                TrackRow {
-                    id: TrackId::Catalog(id),
-                    media: Media::Local(_),
-                    ..
-                } => Some(*id),
-                _ => None,
-            }
-        })
+        self.browser
+            .selected_positions()
+            .filter_map(|position| Self::local_track_id(self.browser.tracks.get(position)?))
     }
 
     fn bulk_sampler_pads(&mut self, import: bool, cx: &mut Context<Self>) {
@@ -1084,28 +1041,22 @@ impl PreviewDeck {
         }
         let sampler = &mut self.performance.sampler;
         let bank = sampler.bank;
-        let generation = sampler.bank_generation;
         sampler.bulk_loading = true;
         sampler.message = Some(format!("Adding samples to Bank {}…", bank + 1));
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result: Result<Option<BulkLoad>> = async {
+        self.run_task(
+            async move |_, cx: &mut gpui::AsyncApp| -> Result<_> {
                 let files = if let Some(chooser) = chooser {
-                    match chooser.await? {
-                        Some(paths) => Some(paths),
-                        None => return Ok(None),
-                    }
+                    let Some(paths) = chooser.await? else { return Ok(None) };
+                    Some(paths)
                 } else {
                     None
                 };
                 cx.background_executor()
-                        .spawn(async move {
-                            add_to_sampler(&catalog, bank, capacity, ids, files).map(Some)
-                        })
-                        .await
-            }
-            .await;
-            let _ = view.update(cx, |deck, cx| {
+                    .spawn(async move { add_to_sampler(&catalog, bank, capacity, ids, files).map(Some) })
+                    .await
+            },
+            move |deck, result, cx| {
                 if import {
                     deck.library.busy = false;
                 }
@@ -1119,7 +1070,7 @@ impl PreviewDeck {
                         for (index, _) in &result.pads {
                             sampler.invalidate_transition_pad(bank, *index);
                         }
-                        if sampler.bank_generation == generation && sampler.restored {
+                        if sampler.ready() {
                             for (index, assignment) in result.pads {
                                 sampler.pads[index].assignment = Some(assignment);
                             }
@@ -1146,16 +1097,14 @@ impl PreviewDeck {
                 if refresh_library {
                     deck.refresh_sampler_import(cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn export_sampler_loop(&mut self, index: usize, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
-        if sampler.exporting_loop || !sampler.restored {
+        if sampler.exporting_loop || !sampler.ready() {
             return;
         }
         let Some(assignment) = sampler
@@ -1221,57 +1170,44 @@ impl PreviewDeck {
     fn edit_sampler_pad(&mut self, index: usize, edit: PadEdit, cx: &mut Context<Self>) {
         let sampler = &mut self.performance.sampler;
         let bank = sampler.bank;
-        let generation = sampler.bank_generation;
-        let pad = &mut sampler.pads[index];
-        if sampler.censor_edit || sampler.bulk_loading || !sampler.restored || pad.busy {
+        if !sampler.can_edit_pad(index) {
             return;
         }
-        pad.busy = true;
-        pad.loading_track = match edit {
-            PadEdit::Assignment(Some(assignment)) => Some(assignment.track_id),
-            _ => None,
-        };
+        sampler.pads[index].edit = Some(edit);
         if !matches!(edit, PadEdit::Mode(_)) {
             sampler.invalidate_transition_pad(bank, index);
         }
         sampler.message = None;
         let catalog = self.library.path.clone();
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match edit {
-                        PadEdit::Assignment(assignment) => {
-                            let decoded = assignment
-                                .map(|assignment| load_assignment(&catalog, assignment))
-                                .transpose()?;
-                            if let Some(ref decoded) = decoded {
-                                decoded.clip.as_ref().map_err(|error| {
-                                    format!("Could not decode {}: {error}", decoded.title)
-                                })?;
-                            }
-                            assign(&catalog, bank, index, assignment)?;
-                            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(decoded)
+        self.run_task(
+            dialog::background(move || -> Result<_> {
+                match edit {
+                    PadEdit::Assignment(assignment) => {
+                        let decoded = assignment
+                            .map(|assignment| load_assignment(&catalog, assignment))
+                            .transpose()?;
+                        if let Some(ref decoded) = decoded {
+                            decoded.clip.as_ref().map_err(|error| {
+                                format!("Could not decode {}: {error}", decoded.title)
+                            })?;
                         }
-                        PadEdit::Mode(mode) => {
-                            set_mode(&catalog, bank, index, mode)?;
-                            Ok(None)
-                        }
-                        PadEdit::Mix(mix) => {
-                            set_mix(&catalog, bank, index, mix)?;
-                            Ok(None)
-                        }
+                        assign(&catalog, bank, index, assignment)?;
+                        Ok(decoded)
                     }
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
-                let sampler = &mut deck.performance.sampler;
-                if sampler.bank_generation != generation {
-                    return;
+                    PadEdit::Mode(mode) => {
+                        set_controls(&catalog, bank, index, Some(mode), None)?;
+                        Ok(None)
+                    }
+                    PadEdit::Mix(mix) => {
+                        set_controls(&catalog, bank, index, None, Some(mix))?;
+                        Ok(None)
+                    }
                 }
+            }),
+            move |deck, result, cx| {
+                let sampler = &mut deck.performance.sampler;
                 let pad = &mut sampler.pads[index];
-                pad.busy = false;
-                pad.loading_track = None;
+                pad.edit = None;
                 match result {
                     Ok(assignment) => match edit {
                         PadEdit::Assignment(_) => {
@@ -1301,21 +1237,18 @@ impl PreviewDeck {
                     }
                 }
                 deck.reload_censored_sampler(cx);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     fn play_sampler_pad(&mut self, index: usize, cx: &mut Context<Self>) {
         let clock = self.performance.sampler_clock();
         let sampler = &mut self.performance.sampler;
-        let pad = &mut sampler.pads[index];
-        if !sampler.restored || pad.busy {
+        if !sampler.ready() || sampler.pads[index].edit.is_some() {
             return;
         }
-        match pad.trigger(&mut self.output, sampler.level, clock) {
+        match sampler.pads[index].trigger(&mut self.output, sampler.level, clock) {
             Ok(started) => {
                 if started {
                     sampler.sequence.hit(index, Instant::now());
@@ -1356,10 +1289,14 @@ impl PreviewDeck {
     pub(super) fn render_sampler(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let sampler = &self.performance.sampler;
         let has_master = !self.output.route().is_external();
-        let has_selection = self.sampler_selection().is_some();
+        let has_selection = self
+            .selected_track()
+            .as_ref()
+            .and_then(Self::local_track_id)
+            .is_some();
         let has_loop = self.sampler_loop_selection().is_some();
         let bulk_ready = sampler.bulk_capacity() > 0;
-        let message = if sampler.restoring {
+        let message = if sampler.bank_state == BankState::Loading {
             Some(format!("Loading Bank {}…", sampler.bank + 1))
         } else {
             sampler.message.clone()
@@ -1489,8 +1426,8 @@ impl PreviewDeck {
         let sampler = &self.performance.sampler;
         let pad = &sampler.pads[index];
         let assigned = pad.assignment.is_some();
-        let ready = sampler.restored && !pad.busy;
-        let editable = ready && !sampler.censor_edit && !sampler.bulk_loading;
+        let ready = sampler.ready() && pad.edit.is_none();
+        let editable = sampler.can_edit_pad(index);
         let playable = pad
             .assignment
             .as_ref()
@@ -1502,7 +1439,7 @@ impl PreviewDeck {
         let target = self.performance.target;
         let scratch_ready = self.performance.scratch_clip(target, index).is_some();
         let name = match &pad.assignment {
-            _ if pad.busy => "Loading…",
+            _ if pad.edit.is_some() => "Loading…",
             Some(assignment) => assignment.title.as_str(),
             None => "Empty",
         };
@@ -1587,7 +1524,7 @@ impl PreviewDeck {
                         "Assign the selected local catalog track",
                         editable && has_selection,
                         move |deck, cx| {
-                            if let Some(track) = deck.sampler_selection() {
+                            if let Some(track) = deck.selected_track().as_ref().and_then(Self::local_track_id) {
                                 let assignment = PadAssignment::one_shot(track);
                                 deck.edit_sampler_pad(
                                     index,
@@ -1705,7 +1642,7 @@ mod tests {
         let saved = TransitionSound { bank: 2, pad: 0 };
         let mut sampler = Sampler::default();
         sampler.select_transitions([Some(saved), None]);
-        let load = || restore(&catalog, saved.bank, &[saved.pad], &[]);
+        let load = || restore(&catalog, saved.bank, |pad| pad == saved.pad, &[]);
         let stages = [Some(saved.pad), None];
         assert!(sampler.finish_sampler_load(sampler.load_generation, false, stages, load()));
         let (mut output, mut master) =
@@ -1740,7 +1677,7 @@ mod tests {
         let tracks = crate::catalog_tracks(&catalog).unwrap();
         assert_eq!(tracks.len(), 2);
         let mut sampler = Sampler {
-            restored: true,
+            bank_state: BankState::Ready,
             ..Sampler::default()
         };
         for (index, assignment) in bulk.pads {
@@ -1754,10 +1691,9 @@ mod tests {
         let reuse = sampler
             .pads
             .iter()
-            .enumerate()
-            .filter_map(|(pad, value)| Some((pad, value.assignment.as_ref()?.clone())))
+            .filter_map(|pad| pad.assignment.clone())
             .collect::<Vec<_>>();
-        let prepared = restore(&catalog, 0, &[0, 1], &reuse);
+        let prepared = restore(&catalog, 0, |pad| pad < 2, &reuse);
         assert!(sampler.finish_sampler_load(
             sampler.load_generation,
             false,
@@ -1792,7 +1728,7 @@ mod tests {
         export_loop_wav(replacement, &replacement_path).unwrap();
         std::fs::rename(replacement_path, build).unwrap();
         sampler.select_transitions([None; 2]);
-        let reloaded = restore(&catalog, 0, &[0], &reuse);
+        let reloaded = restore(&catalog, 0, |pad| pad == 0, &reuse);
         assert_eq!(
             transition_from_bank(&reloaded, 0)
                 .unwrap()
@@ -1889,7 +1825,7 @@ mod tests {
             active: true,
             ..Performance::default()
         };
-        performance.sampler.restored = true;
+        performance.sampler.bank_state = BankState::Ready;
         performance.sampler.pads[0].assignment = Some(Assignment {
             source: origin.clone(),
             title: "Source".into(),
@@ -1928,7 +1864,7 @@ mod tests {
         performance.sampler.invalidate_censor(7, Some(&current));
         assert!(!performance.sampler.pads[0].playing());
         assert!(performance.scratch_clip(Side::B, 0).is_none());
-        assert!(performance.sampler.reload_censored_bank);
+        assert!(performance.sampler.bank_state == BankState::Reload);
         assert!(performance.sampler.begin_bank_load(0).is_none());
         assert_eq!(
             performance.discard_stale_scratch(7, Some(&current)),
@@ -1960,7 +1896,7 @@ mod tests {
             ..Performance::default()
         };
         let side = performance.target;
-        performance.sampler.restored = true;
+        performance.sampler.bank_state = BankState::Ready;
         performance.sampler.pads[0].assignment = Some(Assignment {
             source: SampleOrigin {
                 track_id: 1,
@@ -2048,7 +1984,7 @@ mod tests {
             active: true,
             ..Performance::default()
         };
-        performance.sampler.restored = true;
+        performance.sampler.bank_state = BankState::Ready;
         assert!(performance.scratch_clip(Side::A, 0).is_none());
         performance.sampler.pads[0].assignment = Some(Assignment {
             source: SampleOrigin {
@@ -2071,9 +2007,9 @@ mod tests {
             .unwrap()
             .clip = Ok(clip.clone());
         assert!(performance.scratch_clip(Side::C, 0).is_none());
-        performance.sampler.pads[0].busy = true;
+        performance.sampler.pads[0].edit = Some(PadEdit::Mode(PlaybackMode::Gate));
         assert!(performance.scratch_clip(Side::A, 0).is_none());
-        performance.sampler.pads[0].busy = false;
+        performance.sampler.pads[0].edit = None;
         assert!(performance.scratch_clip(Side::A, 0).is_some());
         performance.channels[0].deck.load =
             Some(PendingLoad::new(Task::ready(()), TrackId::Sample(7)));
@@ -2200,10 +2136,10 @@ mod tests {
         let mut sampler = Sampler::default();
         let (voice, _source) = Player::new();
         sampler.pads[0].voice = Some(voice);
-        sampler.pads[0].busy = true;
+        sampler.pads[0].edit = Some(PadEdit::Mode(PlaybackMode::Gate));
         assert!(sampler.begin_bank_load(1).is_none());
         assert!(sampler.pads[0].voice.is_some());
-        sampler.pads[0].busy = false;
+        sampler.pads[0].edit = None;
         let second_bank = sampler.begin_bank_load(1).unwrap();
         let fourth_bank = sampler.begin_bank_load(3).unwrap();
         assert!(sampler.pads[0].voice.is_none());
@@ -2219,7 +2155,7 @@ mod tests {
             [None; 2],
             Ok(std::array::from_fn(|_| None))
         ));
-        assert!(sampler.restoring);
+        assert!(sampler.bank_state == BankState::Loading);
         assert!(sampler.message.is_none());
         let mut pads = std::array::from_fn(|_| None);
         pads[0] = Some(Assignment {
@@ -2241,7 +2177,6 @@ mod tests {
             "Fourth bank clip"
         );
         assert_eq!(sampler.bank, 3);
-        assert!(sampler.restored);
-        assert!(!sampler.restoring);
+        assert!(sampler.ready());
     }
 }
