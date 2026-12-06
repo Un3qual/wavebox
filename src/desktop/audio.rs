@@ -5,7 +5,6 @@ mod censor;
 mod device;
 mod echo;
 mod eq;
-mod external;
 mod filter;
 mod fx_units;
 mod headphones;
@@ -15,6 +14,7 @@ mod key_lock;
 mod link_clock;
 mod meter;
 mod metronome;
+mod mix;
 pub(super) mod recording;
 mod reverb;
 pub(super) mod sampler;
@@ -66,8 +66,11 @@ pub(super) use input::{InputDevice, RecordingStream, scan_inputs};
 use key_lock::{KeyLock, StretchInput, StretchRead};
 #[cfg(target_os = "macos")]
 pub(super) use link_clock::LinkStatus;
-use meter::{Peak, metered_mixer};
+use meter::Peak;
 use metronome::Metronome;
+use mix::OutputMix;
+#[cfg(test)]
+use mix::metered_mixer;
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
@@ -1003,8 +1006,10 @@ struct OutputStream {
 }
 
 enum MixOutput {
-    Stereo(Mixer),
-    Headphones { master: Mixer, decks: DeckOutput },
+    Internal {
+        master: Mixer,
+        decks: Option<DeckOutput>,
+    },
     External(Vec<Mixer>),
 }
 
@@ -1029,7 +1034,10 @@ impl AudioOutput {
     #[cfg(test)]
     pub(super) fn with_test_mixer(mixer: Mixer) -> Self {
         Self {
-            test_mix: Some(MixOutput::Stereo(mixer)),
+            test_mix: Some(MixOutput::Internal {
+                master: mixer,
+                decks: None,
+            }),
             ..Self::default()
         }
     }
@@ -1039,16 +1047,10 @@ impl AudioOutput {
         channels: rodio::ChannelCount,
         rate: rodio::SampleRate,
     ) -> (Self, impl Iterator<Item = f32>) {
-        let (mixer, measured) = metered_mixer(channels, rate, Arc::default());
         let mut output = Self::default();
-        output.attach_sampler(&mixer, rate);
-        let mut measured = measured.with_fx(output.master_fx.clone());
-        let output = Self {
-            test_mix: Some(MixOutput::Stereo(mixer)),
-            record_port: Some((rate.get(), measured.recording_port())),
-            ..output
-        };
-        (output, measured)
+        let (mix, source) = output.create_mix(channels, rate).unwrap();
+        output.test_mix = Some(mix);
+        (output, source)
     }
 
     #[cfg(test)]
@@ -1057,21 +1059,15 @@ impl AudioOutput {
         channels: rodio::ChannelCount,
         rate: rodio::SampleRate,
     ) -> AudioResult<(Self, impl Iterator<Item = f32>)> {
-        let (mixers, source) = external::mix(
-            route
-                .external_decks()
-                .ok_or("Expected external mixer routing")?,
-            channels,
-            rate,
-        )?;
-        let output = Self {
-            test_mix: Some(MixOutput::External(mixers)),
+        let mut output = Self {
             preferences: OutputPreferences {
                 route,
                 ..OutputPreferences::default()
             },
             ..Self::default()
         };
+        let (mix, source) = output.create_mix(channels, rate)?;
+        output.test_mix = Some(mix);
         Ok((output, source))
     }
 
@@ -1102,9 +1098,7 @@ impl AudioOutput {
             return Ok(sampler);
         }
         #[cfg(test)]
-        if let Some(MixOutput::Stereo(master) | MixOutput::Headphones { master, .. }) =
-            self.test_mix.as_ref()
-        {
+        if let Some(MixOutput::Internal { master, .. }) = self.test_mix.as_ref() {
             return Ok(master);
         }
         Err(NO_MASTER.into())
@@ -1136,9 +1130,8 @@ impl AudioOutput {
         cue: Option<&Arc<DeckCue>>,
     ) -> AudioResult<TransportOutput<'_>> {
         match self.mix_output()? {
-            MixOutput::Stereo(master) => Ok(TransportOutput::Master(master)),
-            MixOutput::Headphones { master, decks } => Ok(match cue {
-                Some(cue) => TransportOutput::Headphones(decks, cue.clone()),
+            MixOutput::Internal { master, decks } => Ok(match decks.as_ref().zip(cue) {
+                Some((decks, cue)) => TransportOutput::Headphones(decks, cue.clone()),
                 None => TransportOutput::Master(master),
             }),
             MixOutput::External(mixers) => {
@@ -1277,31 +1270,8 @@ impl AudioOutput {
             using_default_fallback,
             route,
         };
-        let (mix, recording) = if let Some(deck_count) = route.external_decks() {
-            let (mixers, source) = external::mix(deck_count, channels, rate)?;
-            output.add(source);
-            (MixOutput::External(mixers), None)
-        } else if route == OutputRoute::Headphones {
-            let (mixer, decks, source, recording) =
-                headphones::mix(channels, rate, self.peak.clone(), self.headphones.clone())?;
-            self.attach_sampler(&mixer, rate);
-            output.add(source.with_fx(self.master_fx.clone()));
-            (
-                MixOutput::Headphones {
-                    master: mixer,
-                    decks,
-                },
-                Some(recording),
-            )
-        } else {
-            let (mixer, measured) = metered_mixer(channels, rate, self.peak.clone());
-            self.attach_sampler(&mixer, rate);
-            let mut measured = measured.with_fx(self.master_fx.clone());
-            let recording = measured.recording_port();
-            output.add(measured);
-            (MixOutput::Stereo(mixer), Some(recording))
-        };
-        self.record_port = recording.map(|port| (rate.get(), port));
+        let (mix, source) = self.create_mix(channels, rate)?;
+        output.add(source);
         self.stream = Some(OutputStream {
             _sink: sink,
             mix,
@@ -1309,6 +1279,29 @@ impl AudioOutput {
         });
         self.errors = Some(errors);
         Ok(())
+    }
+
+    fn create_mix(
+        &mut self,
+        channels: rodio::ChannelCount,
+        rate: rodio::SampleRate,
+    ) -> AudioResult<(MixOutput, OutputMix)> {
+        let route = self.route();
+        if let Some(deck_count) = route.external_decks() {
+            self.record_port = None;
+            return OutputMix::external(deck_count, channels, rate);
+        }
+        let headphones = (route == OutputRoute::Headphones).then(|| self.headphones.clone());
+        let (master, decks, source, port) = OutputMix::internal(
+            channels,
+            rate,
+            self.peak.clone(),
+            Some(self.master_fx.clone()),
+            headphones,
+        )?;
+        self.attach_sampler(&master, rate);
+        self.record_port = Some((rate.get(), port));
+        Ok((MixOutput::Internal { master, decks }, source))
     }
 
     pub fn take_master_peak(&self) -> f32 {
@@ -2338,9 +2331,9 @@ mod tests {
     #[test]
     fn metronome_uses_the_live_grid_and_is_present_in_the_master_recording() {
         let rate = nz!(8_000);
-        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
+        let (mixer, mut mix, port) = metered_mixer(nz!(2), rate, Arc::default());
         let (capture, progress, blocks) = recording::capture();
-        assert!(mix.recording_port().try_send(capture).is_ok());
+        assert!(port.try_send(capture).is_ok());
         let mut deck = Transport::for_performance(Side::A);
         let audio = PreviewAudio::new(vec![0.0; 4_000], nz!(2), rate);
         deck.start_player(&mixer, &audio);
@@ -2421,9 +2414,9 @@ mod tests {
     #[test]
     fn active_censor_mutes_both_channels_in_the_master_recording_after_a_live_edit() {
         let rate = nz!(8_000);
-        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
+        let (mixer, mut mix, port) = metered_mixer(nz!(2), rate, Arc::default());
         let (capture, progress, blocks) = recording::capture();
-        assert!(mix.recording_port().try_send(capture).is_ok());
+        assert!(port.try_send(capture).is_ok());
         let mut deck = Transport::for_performance(Side::A);
         let audio = PreviewAudio::new([0.25, -0.5].repeat(16), nz!(2), rate);
         deck.start_player(&mixer, &audio);
@@ -3471,7 +3464,7 @@ mod tests {
             rate,
         );
         let peak = Arc::new(meter::Peak::default());
-        let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
+        let (mixer, mut mix, _) = metered_mixer(nz!(1), rate, peak.clone());
         let mut a_deck = Transport::for_performance(Side::A);
         let mut b_deck = Transport::for_performance(Side::B);
         a_deck.set_eq(EqBand::Low, -6.0);
@@ -3906,7 +3899,7 @@ mod tests {
         let a = tone(60.0);
         let b = tone(100.0);
         let peak = Arc::new(meter::Peak::default());
-        let (mixer, mut mix) = metered_mixer(nz!(1), rate, peak.clone());
+        let (mixer, mut mix, _) = metered_mixer(nz!(1), rate, peak.clone());
         let mut a_deck = Transport::for_performance(Side::A);
         let mut b_deck = Transport::for_performance(Side::B);
         b_deck.set_volume(0.0);
@@ -4018,7 +4011,7 @@ mod tests {
         let rate = nz!(48_000);
         let peak = Arc::new(Peak::default());
         let (output, mut samples) = rodio::mixer::mixer(nz!(2), rate);
-        let (mixer, measured) = metered_mixer(nz!(2), rate, peak.clone());
+        let (mixer, measured, _) = metered_mixer(nz!(2), rate, peak.clone());
         output.add(measured);
         assert_eq!(samples.by_ref().take(384).sum::<f32>(), 0.0);
 
@@ -4173,13 +4166,13 @@ mod tests {
         let controls = Arc::new(HeadphoneMix::default());
         controls.set_level(1.0);
         let (_, decks, mut routed, _) =
-            headphones::mix(nz!(4), rate, Arc::default(), controls).unwrap();
+            OutputMix::internal(nz!(4), rate, Arc::default(), None, Some(controls)).unwrap();
         let audio = PreviewAudio::new([0.5, -0.25].repeat(256), nz!(2), rate);
         let mut transport = Transport::for_performance(Side::A);
         transport.set_volume(0.5);
         transport.toggle_cue();
         let cue = transport.cue.clone().unwrap();
-        transport.start_player(TransportOutput::Headphones(&decks, cue), &audio);
+        transport.start_player(TransportOutput::Headphones(&decks.unwrap(), cue), &audio);
         let mut next_frame = || std::array::from_fn::<_, 4, _>(|_| routed.next().unwrap());
         assert_eq!(next_frame(), [0.25, -0.125, 0.5, -0.25]);
         transport.set_volume(0.0);
@@ -4196,9 +4189,9 @@ mod tests {
         let controls = Arc::new(HeadphoneMix::default());
         controls.set_level(1.0);
         let (master, decks, mut routed, _) =
-            headphones::mix(nz!(4), rate, Arc::default(), controls).unwrap();
+            OutputMix::internal(nz!(4), rate, Arc::default(), None, Some(controls)).unwrap();
         let mut output = AudioOutput {
-            test_mix: Some(MixOutput::Headphones { master, decks }),
+            test_mix: Some(MixOutput::Internal { master, decks }),
             ..Default::default()
         };
         let mut deck = Transport::for_performance(Side::A);

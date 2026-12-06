@@ -621,10 +621,10 @@ mod tests {
         let clip = decode_with_censor(&path, None, &[]).unwrap();
 
         let rate = nz!(8_000);
-        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Default::default());
+        let (mixer, mut mix, port) = metered_mixer(nz!(2), rate, Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer.clone());
         let (capture, progress, blocks) = recording::capture();
-        assert!(mix.recording_port().try_send(capture).is_ok());
+        assert!(port.try_send(capture).is_ok());
         mixer.add(SamplesBuffer::new(nz!(2), rate, [0.125; 6]));
         let voice = play(&clip, &mut output, 0.5, PlaybackMode::OneShot).unwrap();
         let expected = [0.25, -0.125, 0.375, -0.25, 0.125, 0.125];
@@ -658,10 +658,10 @@ mod tests {
             .is_err()
         );
 
-        let (mixer, mut mix) = metered_mixer(nz!(2), nz!(8_000), Default::default());
+        let (mixer, mut mix, port) = metered_mixer(nz!(2), nz!(8_000), Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer);
         let (capture, progress, blocks) = recording::capture();
-        assert!(mix.recording_port().try_send(capture).is_ok());
+        assert!(port.try_send(capture).is_ok());
         let voice = play(&clip, &mut output, 0.5, PlaybackMode::Loop).unwrap();
         let expected = [0.125, -0.25, 0.25, -0.375];
         for _ in 0..160 {
@@ -683,7 +683,7 @@ mod tests {
 
         let clip = SamplesBuffer::new(nz!(2), nz!(8_000), [0.5, -0.5, 0.25, -0.25]);
         let rate = nz!(11_025);
-        let (mixer, mix) = metered_mixer(nz!(2), rate, Default::default());
+        let (mixer, mix, _) = metered_mixer(nz!(2), rate, Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer);
         let _voice = play(&clip, &mut output, 1.0, PlaybackMode::Loop).unwrap();
         let expected = UniformSourceIterator::new(

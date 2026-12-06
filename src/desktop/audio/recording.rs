@@ -170,23 +170,34 @@ mod tests {
 
     use rodio::{buffer::SamplesBuffer, nz};
 
-    use super::super::meter::metered_mixer;
+    use super::super::metered_mixer;
     use super::*;
 
     #[test]
-    fn capture_taps_the_mixed_master_and_flushes_complete_stereo_frames() {
+    fn capture_taps_the_first_pair_of_a_wide_master_and_flushes_complete_frames() {
         let rate = nz!(48_000);
-        let (mixer, mut mix) = metered_mixer(nz!(2), rate, Arc::default());
+        let channels = nz!(4);
+        let (mixer, mut mix, port) = metered_mixer(channels, rate, Arc::default());
         let (capture, progress, blocks) = capture();
-        assert!(mix.recording_port().try_send(capture).is_ok());
-        mixer.add(SamplesBuffer::new(nz!(2), rate, [0.25, -0.5, 0.5, -0.75]));
-        mixer.add(SamplesBuffer::new(nz!(2), rate, [0.125, 0.25, -0.25, 0.5]));
-        let expected = [0.375, -0.25, 0.25, -0.25];
-        assert_eq!(mix.by_ref().take(4).collect::<Vec<_>>(), expected);
+        assert!(port.try_send(capture).is_ok());
+        mixer.add(SamplesBuffer::new(
+            channels,
+            rate,
+            [0.25, -0.5, 0.5, -0.75].repeat(2),
+        ));
+        mixer.add(SamplesBuffer::new(
+            channels,
+            rate,
+            [0.125, 0.25, -0.25, 0.5].repeat(2),
+        ));
+        assert_eq!(
+            mix.by_ref().take(8).collect::<Vec<_>>(),
+            [0.375, -0.25, 0.25, -0.25].repeat(2)
+        );
         progress.stop();
         assert_eq!(mix.next(), Some(0.0));
         let block = blocks.recv().unwrap();
-        assert_eq!(block.samples(), &expected);
+        assert_eq!(block.samples(), &[0.375, -0.25, 0.375, -0.25]);
         assert!(blocks.recv().is_err());
         assert_eq!(progress.frames(), 2);
     }

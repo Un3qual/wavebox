@@ -199,10 +199,10 @@ mod tests {
             SamplesBuffer::new(CHANNELS, RATE, [0.25, -0.25]),
         );
         let source = PatternSource::compile(pattern, clips, [1.0; PAD_COUNT]).unwrap();
-        let (mixer, mut master) = metered_mixer(CHANNELS, RATE, Default::default());
+        let (mixer, mut master, port) = metered_mixer(CHANNELS, RATE, Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer);
         let (capture, progress, blocks) = recording::capture();
-        master.recording_port().try_send(capture).ok().unwrap();
+        port.try_send(capture).ok().unwrap();
         let _voice = play_source(source, &mut output, 0.5).unwrap();
         // Four beats at 137 BPM take 84,087.591... frames at 48 kHz.
         let expected = [

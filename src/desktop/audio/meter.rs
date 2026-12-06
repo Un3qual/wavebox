@@ -1,21 +1,6 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-        mpsc::SyncSender,
-    },
-    time::Duration,
-};
-
-use super::{
-    echo::EffectControl,
-    fx_units::RackStream,
-    recording::{Capture, Recorder},
-};
-
-use rodio::{
-    ChannelCount, SampleRate, Source,
-    mixer::{Mixer, MixerSource, mixer},
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
 };
 
 #[derive(Default)]
@@ -71,82 +56,5 @@ impl PeakCapture {
 impl Drop for PeakCapture {
     fn drop(&mut self) {
         self.publish();
-    }
-}
-
-pub(super) struct MeteredMix {
-    source: MixerSource,
-    capture: PeakCapture,
-    recorder: Option<Recorder>,
-    effects: Option<RackStream>,
-}
-
-impl MeteredMix {
-    pub fn with_fx(mut self, effects: Arc<EffectControl>) -> Self {
-        self.effects = Some(RackStream::new(
-            effects,
-            self.sample_rate().get(),
-            usize::from(self.channels().get()),
-        ));
-        self
-    }
-
-    pub fn recording_port(&mut self) -> SyncSender<Capture> {
-        let (recorder, port) = Recorder::new(self.source.channels().get());
-        self.recorder = Some(recorder);
-        port
-    }
-}
-
-pub(super) fn metered_mixer(
-    channels: ChannelCount,
-    rate: SampleRate,
-    peak: Arc<Peak>,
-) -> (Mixer, MeteredMix) {
-    let (mixer, source) = mixer(channels, rate);
-    let capture = PeakCapture::new(peak, rate.get(), usize::from(channels.get()));
-    (
-        mixer,
-        MeteredMix {
-            source,
-            capture,
-            recorder: None,
-            effects: None,
-        },
-    )
-}
-
-impl Iterator for MeteredMix {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        // Stay connected to the output even when there are no active decks.
-        let mut sample = self.source.next().unwrap_or(0.0);
-        if let Some(effects) = &mut self.effects {
-            sample = effects.sample(sample);
-        }
-        self.capture.push(sample);
-        if let Some(recorder) = &mut self.recorder {
-            recorder.push(sample);
-        }
-        Some(sample)
-    }
-}
-
-impl Source for MeteredMix {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.source.channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.source.sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
     }
 }

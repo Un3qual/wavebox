@@ -613,7 +613,11 @@ mod tests {
             1.0,
         )
         .unwrap();
-        let super::super::MixOutput::Stereo(mixer) = output.mix_output().unwrap() else {
+        let super::super::MixOutput::Internal {
+            master: mixer,
+            decks: None,
+        } = output.mix_output().unwrap()
+        else {
             panic!("Expected a stereo output")
         };
         mixer.add(SamplesBuffer::new(nz!(2), rate, vec![0.5; 8_000]));

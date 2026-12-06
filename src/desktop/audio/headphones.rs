@@ -2,7 +2,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU32, Ordering},
-        mpsc::SyncSender,
     },
     time::Duration,
 };
@@ -10,22 +9,12 @@ use std::{
 use rodio::{
     ChannelCount, SampleRate, Source,
     conversions::{ChannelCountConverter, SampleRateConverter},
-    mixer::{Mixer, MixerSource, mixer},
+    mixer::Mixer,
     nz,
-};
-
-use super::{
-    AudioResult,
-    echo::EffectControl,
-    fx_units::RackStream,
-    meter::{Peak, PeakCapture},
-    recording::{Capture, Recorder},
 };
 
 const STEREO: ChannelCount = nz!(2);
 const FOUR_CHANNELS: ChannelCount = nz!(4);
-const NO_HEADPHONE_FORMAT: &str =
-    "This device has no usable output configuration with four or more channels";
 
 pub(in crate::desktop) struct HeadphoneMix {
     blend: AtomicU32,
@@ -152,114 +141,9 @@ pub(super) struct DeckOutput {
     pub rate: SampleRate,
 }
 
-pub(super) struct RoutedMix {
-    master_only: MixerSource,
-    decks: MixerSource,
-    rate: SampleRate,
-    channels: ChannelCount,
-    channel: usize,
-    frame: [f32; 4],
-    controls: Arc<HeadphoneMix>,
-    peak: PeakCapture,
-    recording: Recorder,
-    effects: Option<RackStream>,
-}
-
-pub(super) fn mix(
-    channels: ChannelCount,
-    rate: SampleRate,
-    peak: Arc<Peak>,
-    controls: Arc<HeadphoneMix>,
-) -> AudioResult<(Mixer, DeckOutput, RoutedMix, SyncSender<Capture>)> {
-    if channels < FOUR_CHANNELS {
-        return Err(NO_HEADPHONE_FORMAT.into());
-    }
-    let (master, master_only) = mixer(STEREO, rate);
-    let (deck_mixer, decks) = mixer(FOUR_CHANNELS, rate);
-    let (recording, port) = Recorder::new(STEREO.get());
-    let routed = RoutedMix {
-        master_only,
-        decks,
-        rate,
-        channels,
-        channel: 0,
-        frame: [0.0; 4],
-        controls,
-        peak: PeakCapture::new(peak, rate.get(), usize::from(STEREO.get())),
-        recording,
-        effects: None,
-    };
-    Ok((
-        master,
-        DeckOutput {
-            mixer: deck_mixer,
-            rate,
-        },
-        routed,
-        port,
-    ))
-}
-
-impl RoutedMix {
-    pub fn with_fx(mut self, effects: Arc<EffectControl>) -> Self {
-        self.effects = Some(RackStream::new(effects, self.rate.get(), 2));
-        self
-    }
-}
-
-impl Iterator for RoutedMix {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
-        if self.channel == 0 {
-            let [deck_left, deck_right, cue_left, cue_right] =
-                std::array::from_fn(|_| self.decks.next().unwrap_or(0.0));
-            let mut left = deck_left + self.master_only.next().unwrap_or(0.0);
-            let mut right = deck_right + self.master_only.next().unwrap_or(0.0);
-            if let Some(effects) = &mut self.effects {
-                left = effects.sample(left);
-                right = effects.sample(right);
-            }
-            let blend = self.controls.blend();
-            let level = self.controls.level();
-            self.frame = [
-                left,
-                right,
-                (cue_left * (1.0 - blend) + left * blend) * level,
-                (cue_right * (1.0 - blend) + right * blend) * level,
-            ];
-            // The WAV and master meter follow the stereo master before output routing.
-            for sample in [left, right] {
-                self.peak.push(sample);
-                self.recording.push(sample);
-            }
-        }
-        let sample = self.frame.get(self.channel).copied().unwrap_or(0.0);
-        self.channel = (self.channel + 1) % usize::from(self.channels.get());
-        Some(sample)
-    }
-}
-
-impl Source for RoutedMix {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.channels
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::mix::OutputMix;
     use super::*;
     use rodio::{buffer::SamplesBuffer, nz};
 
@@ -269,9 +153,11 @@ mod tests {
         let controls = Arc::new(HeadphoneMix::default());
         controls.set_level(1.0);
         let (master, decks, mut routed, port) =
-            mix(nz!(16), rate, Arc::default(), controls.clone()).unwrap();
+            OutputMix::internal(nz!(16), rate, Arc::default(), None, Some(controls.clone()))
+                .unwrap();
         let (capture, progress, blocks) = super::super::recording::capture();
         port.try_send(capture).ok().unwrap();
+        let decks = decks.unwrap();
         let a = Arc::new(DeckCue::default());
         let b = Arc::new(DeckCue::default());
         a.set_selected(true);
@@ -308,12 +194,16 @@ mod tests {
         let device_rate = nz!(11_025);
         let controls = Arc::new(HeadphoneMix::default());
         controls.set_level(1.0);
-        let (_, decks, mut routed, _) = mix(nz!(4), device_rate, Arc::default(), controls).unwrap();
+        let (_, decks, mut routed, _) =
+            OutputMix::internal(nz!(4), device_rate, Arc::default(), None, Some(controls)).unwrap();
         let cue = Arc::new(DeckCue::default());
         cue.set_selected(true);
         cue.set_gain(0.5);
         let clip = SamplesBuffer::new(nz!(1), nz!(8_000), [0.5, 0.25, 0.125].repeat(1024));
-        decks.mixer.add(DeckSource::new(clip, device_rate, cue));
+        decks
+            .unwrap()
+            .mixer
+            .add(DeckSource::new(clip, device_rate, cue));
         for _ in 0..1_024 {
             let [left, right, cue_left, cue_right] =
                 std::array::from_fn(|_| routed.next().unwrap());
@@ -326,7 +216,13 @@ mod tests {
 
     #[test]
     fn headphone_output_rejects_a_three_channel_stream() {
-        let result = mix(nz!(3), nz!(8_000), Arc::default(), Arc::default());
+        let result = OutputMix::internal(
+            nz!(3),
+            nz!(8_000),
+            Arc::default(),
+            None,
+            Some(Arc::default()),
+        );
         assert!(result.is_err());
     }
 }
