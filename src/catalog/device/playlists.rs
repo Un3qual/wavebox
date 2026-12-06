@@ -1,13 +1,13 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, HashSet, hash_map::Entry},
+    collections::{BTreeMap, HashMap, hash_map::Entry},
     fs::File,
     io,
     ops::Range,
     path::{Path, PathBuf},
 };
 
-use diesel::{Connection, prelude::*};
+use diesel::prelude::*;
 use rbox::{
     Track,
     core::enums::HistoryType,
@@ -31,11 +31,10 @@ use crate::{
 };
 
 use super::{
-    CatalogMedia, DeviceCueReview, DeviceImportReport, MarkKind, MediaMatch, MediaMatcher,
-    PlayerEdits, PositionMark, Result, apply_reviewed_marks, catalog_outside_usb, check_catalog,
-    find_usb_library_file, import_playlist_id, import_source, invalid, open_read_only,
-    read_device_marks, read_fingerprint, replace_playlist_entries, review_marks, rooted_file,
-    track_title,
+    CatalogMedia, CueReview, DeviceCueReview, DeviceImportReport, MarkKind, MediaMatch,
+    MediaMatcher, PlayerEdits, PositionMark, Result, apply_reviewed_marks, catalog_outside_usb,
+    check_catalog, find_usb_library_file, import_playlist_id, import_source, invalid,
+    open_review_catalog, read_fingerprint, replace_playlist_entries, rooted_file, track_title,
 };
 
 mod reconciliation;
@@ -464,11 +463,7 @@ fn preview_usb_playlists(
             }
         }
     }
-    let mut conn = if catalog.try_exists()? {
-        Some(open_read_only(&catalog)?)
-    } else {
-        None
-    };
+    let mut conn = open_review_catalog(&catalog)?;
     let source = snapshot.generation.as_ref().map_or_else(
         || format!("path:{}", browse.root.display()),
         |generation| format!("generation:{generation}"),
@@ -491,9 +486,11 @@ fn preview_usb_playlists(
     };
     let mut matcher = MediaMatcher::new(conn.as_mut())?;
     let mut track_entries = HashMap::new();
-    let mut cues_by_track = BTreeMap::new();
-    let mut inconsistent_cues = HashSet::new();
-    let mut modern_cues = group_modern_cues(modern_cues);
+    let mut cues = CueReview::new(
+        &browse.root,
+        snapshot.layout,
+        group_modern_cues(modern_cues),
+    );
     for track in tracks {
         let device_id = track
             .id
@@ -511,21 +508,8 @@ fn preview_usb_playlists(
             Ok(MediaMatch::Exact(media, fingerprint)) => {
                 let id = media.id;
                 review.matched.insert(id, (media, fingerprint));
-                let (marks, analysis_issue) = track_marks(
-                    &browse.root,
-                    snapshot.layout,
-                    &track,
-                    modern_cues.remove(&device_id).unwrap_or_default(),
-                );
-                review.analysis_issues += usize::from(analysis_issue);
-                if !marks.is_empty() {
-                    let previous = cues_by_track
-                        .entry(id)
-                        .or_insert_with(|| (title.clone(), marks.clone()));
-                    if previous.1 != marks {
-                        inconsistent_cues.insert(id);
-                    }
-                }
+                let marks = cues.read(device_id, &track);
+                cues.add(id, &title, marks);
                 (Some(id), UsbPlaylistLink::Matched)
             }
             Ok(MediaMatch::Unlinked)
@@ -534,13 +518,7 @@ fn preview_usb_playlists(
                 (None, UsbPlaylistLink::UnsupportedAudio)
             }
             Ok(MediaMatch::Unlinked) => {
-                let (marks, analysis_issue) = track_marks(
-                    &browse.root,
-                    snapshot.layout,
-                    &track,
-                    modern_cues.remove(&device_id).unwrap_or_default(),
-                );
-                review.analysis_issues += usize::from(analysis_issue);
+                let marks = cues.read(device_id, &track);
                 if let (Ok(digest), Ok(metadata)) =
                     (read_fingerprint(&display_path), display_path.metadata())
                 {
@@ -613,21 +591,9 @@ fn preview_usb_playlists(
             rows: start..review.entries.len(),
         });
     }
-    if let Some(connection) = conn.as_mut() {
-        connection.transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|connection| {
-            let version = check_catalog(connection)?;
-            for (id, (title, marks)) in cues_by_track {
-                if inconsistent_cues.contains(&id) {
-                    review.analysis_issues += 1;
-                    continue;
-                }
-                if let Some(cues) = review_marks(connection, version, id, title, marks)? {
-                    review.cues.push(cues);
-                }
-            }
-            Ok(())
-        })?;
-    }
+    let (edits, issues) = cues.finish(conn.as_mut())?;
+    review.cues = edits;
+    review.analysis_issues += issues;
     snapshot.verify(&browse.root)?;
     Ok(review)
 }
@@ -705,39 +671,6 @@ fn group_modern_cues(cues: Vec<Cue>) -> HashMap<i64, Vec<PositionMark>> {
         marks.sort_by_key(|mark| (mark.slot, mark.start_us, mark.end_us));
     }
     grouped
-}
-
-pub(super) fn track_marks(
-    root: &Path,
-    layout: &str,
-    track: &Track,
-    mut modern: Vec<PositionMark>,
-) -> (Vec<PositionMark>, bool) {
-    modern.retain(|mark| {
-        track.length.is_none_or(|seconds| {
-            mark.end_us.unwrap_or(mark.start_us) as f64 <= (seconds + 1.0) * 1_000_000.0
-        })
-    });
-    let Some(path) = &track.analysis_data_path else {
-        return (modern, false);
-    };
-    match read_device_marks(root, path, layout, track.length) {
-        Ok(legacy) => {
-            for mark in &mut modern {
-                if let Some(other) = legacy.iter().find(|other| super::same_mark(mark, other)) {
-                    mark.color = mark.color.or(other.color);
-                }
-            }
-            let modern_slots: HashSet<_> = modern.iter().map(|mark| mark.slot).collect();
-            modern.extend(
-                legacy
-                    .into_iter()
-                    .filter(|mark| !modern_slots.contains(&mark.slot)),
-            );
-            (modern, false)
-        }
-        Err(_) => (modern, true),
-    }
 }
 
 fn fixed_usb_grid(root: &Path, layout: &str, track: &Track) -> Option<Vec<GridAnchor>> {

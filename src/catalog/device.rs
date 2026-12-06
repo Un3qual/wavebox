@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
     fs::{self, File},
     io,
     path::{Component, Path, PathBuf},
@@ -29,7 +29,7 @@ use crate::UsbLibraryFormat;
 
 mod playlists;
 pub(crate) mod reader;
-use playlists::{DatabaseSnapshot, read_one_library_player_edits, track_marks};
+use playlists::{DatabaseSnapshot, read_one_library_player_edits};
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
     UsbPlaylists, browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
@@ -362,7 +362,7 @@ pub fn inspect_usb_device_format(
         .map(|_| alternate);
     let PlayerEdits {
         tracks,
-        mut marks,
+        marks,
         histories,
     } = snapshot.read_library(format, |database| match database {
         LibraryReader::Device(database) => {
@@ -399,15 +399,10 @@ pub fn inspect_usb_device_format(
         history_source: PathBuf::from(history_source),
         matched: HashMap::new(),
     };
-    let mut connection = if review.catalog.try_exists()? {
-        Some(open_read_only(&review.catalog)?)
-    } else {
-        None
-    };
+    let mut connection = open_review_catalog(&review.catalog)?;
     let mut matcher = MediaMatcher::new(connection.as_mut())?;
     let mut track_data = HashMap::new();
-    let mut cue_tracks: BTreeMap<i64, (String, Vec<PositionMark>)> = BTreeMap::new();
-    let mut conflicted_cue_tracks = HashSet::new();
+    let mut cues = CueReview::new(&review.root, library, marks);
     for track in tracks {
         let Some(device_id) = track.id.as_deref().and_then(|id| id.parse::<i64>().ok()) else {
             continue;
@@ -423,28 +418,14 @@ pub fn inspect_usb_device_format(
             device_id,
             (title.clone(), local.as_ref().map(|local| local.id)),
         );
-        if let Some(local) = &local {
-            review.matched.insert(local.id, local.clone());
+        let marks = cues.read(device_id, &track);
+        if let Some(local) = local {
+            cues.add(local.id, &title, marks);
+            review.matched.insert(local.id, local);
         } else {
             review.unmatched_tracks += 1;
-        }
-        let (track_marks, issue) = track_marks(
-            &review.root,
-            library,
-            &track,
-            marks.remove(&device_id).unwrap_or_default(),
-        );
-        review.missing_analysis += usize::from(issue);
-        if !track_marks.is_empty() {
-            if let Some(local) = local {
-                let entry = cue_tracks
-                    .entry(local.id)
-                    .or_insert_with(|| (title, track_marks.clone()));
-                if entry.1 != track_marks {
-                    conflicted_cue_tracks.insert(local.id);
-                }
-            } else {
-                review.unmatched_cues.push((title, track_marks));
+            if !marks.is_empty() {
+                review.unmatched_cues.push((title, marks));
             }
         }
     }
@@ -467,21 +448,7 @@ pub fn inspect_usb_device_format(
             .histories
             .push(DeviceHistoryReview { id, name, plays });
     }
-    if let Some(conn) = connection.as_mut() {
-        conn.transaction::<_, Box<dyn std::error::Error + Send + Sync>, _>(|conn| {
-            let version = check_catalog(conn)?;
-            for (id, (title, marks)) in cue_tracks {
-                if conflicted_cue_tracks.contains(&id) {
-                    review.missing_analysis += 1;
-                    continue;
-                }
-                if let Some(cues) = review_marks(conn, version, id, title, marks)? {
-                    review.cues.push(cues);
-                }
-            }
-            Ok(())
-        })?;
-    }
+    (review.cues, review.missing_analysis) = cues.finish(connection.as_mut())?;
     snapshot.verify(&review.root)?;
     Ok(review)
 }
@@ -519,24 +486,107 @@ fn find_usb_library_file(root: &Path, relative: &str) -> Result<Option<(&'static
     Ok(library)
 }
 
-fn review_marks(
-    connection: &mut SqliteConnection,
-    version: i64,
-    id: i64,
-    title: String,
-    marks: Vec<PositionMark>,
-) -> Result<Option<DeviceCueReview>> {
-    let before = read_preparation(connection, id, version)?.marks;
-    let (additions, conflicts) = compare_marks(&before, marks);
-    Ok(
-        (!additions.is_empty() || !conflicts.is_empty()).then_some(DeviceCueReview {
-            title,
-            additions,
-            conflicts,
-            catalog_id: id,
-            before,
-        }),
-    )
+fn open_review_catalog(path: &Path) -> Result<Option<SqliteConnection>> {
+    path.try_exists()?.then(|| open_read_only(path)).transpose()
+}
+
+struct CueReview<'a> {
+    root: &'a Path,
+    layout: &'a str,
+    modern: HashMap<i64, Vec<PositionMark>>,
+    // A conflicting pair leaves a tombstone so a third copy cannot replace it.
+    tracks: BTreeMap<i64, Option<(String, Vec<PositionMark>)>>,
+    issues: usize,
+}
+
+impl<'a> CueReview<'a> {
+    fn new(root: &'a Path, layout: &'a str, modern: HashMap<i64, Vec<PositionMark>>) -> Self {
+        Self {
+            root,
+            layout,
+            modern,
+            tracks: BTreeMap::new(),
+            issues: 0,
+        }
+    }
+
+    fn read(&mut self, id: i64, track: &Track) -> Vec<PositionMark> {
+        let mut modern = self.modern.remove(&id).unwrap_or_default();
+        modern.retain(|mark| {
+            track.length.is_none_or(|seconds| {
+                mark.end_us.unwrap_or(mark.start_us) as f64 <= (seconds + 1.0) * 1_000_000.0
+            })
+        });
+        let Some(path) = &track.analysis_data_path else {
+            return modern;
+        };
+        match read_device_marks(self.root, path, self.layout, track.length) {
+            Ok(legacy) => {
+                for mark in &mut modern {
+                    if let Some(other) = legacy.iter().find(|other| same_mark(mark, other)) {
+                        mark.color = mark.color.or(other.color);
+                    }
+                }
+                let modern_slots: HashSet<_> = modern.iter().map(|mark| mark.slot).collect();
+                modern.extend(
+                    legacy
+                        .into_iter()
+                        .filter(|mark| !modern_slots.contains(&mark.slot)),
+                );
+            }
+            Err(_) => self.issues += 1,
+        }
+        modern
+    }
+
+    fn add(&mut self, id: i64, title: &str, marks: Vec<PositionMark>) {
+        if marks.is_empty() {
+            return;
+        }
+        match self.tracks.entry(id) {
+            Entry::Vacant(entry) => {
+                entry.insert(Some((title.to_owned(), marks)));
+            }
+            Entry::Occupied(mut entry) => {
+                if let Some((_, existing)) = entry.get()
+                    && existing != &marks
+                {
+                    entry.insert(None);
+                    self.issues += 1;
+                }
+            }
+        }
+    }
+
+    fn finish(
+        self,
+        connection: Option<&mut SqliteConnection>,
+    ) -> Result<(Vec<DeviceCueReview>, usize)> {
+        let mut cues = Vec::new();
+        if let Some(conn) = connection {
+            conn.transaction::<_, _, _>(|conn| -> Result<()> {
+                let version = check_catalog(conn)?;
+                for (id, track) in self.tracks {
+                    let Some((title, marks)) = track else {
+                        continue;
+                    };
+                    let before = read_preparation(conn, id, version)?.marks;
+                    let (additions, conflicts) = compare_marks(&before, marks);
+                    if !additions.is_empty() || !conflicts.is_empty() {
+                        cues.push(DeviceCueReview {
+                            title,
+                            additions,
+                            conflicts,
+                            catalog_id: id,
+                            before,
+                        });
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok((cues, self.issues))
+    }
 }
 
 fn read_device_marks(
