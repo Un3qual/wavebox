@@ -18,9 +18,7 @@ use super::{
     native::native_folders_in,
     preparation::read_preparation,
     rekordbox_xml::local_file_path,
-    sqlite::{
-        catalog_playlists_in, catalog_tracks_in, check_catalog, open_read_only, playlist_tracks_in,
-    },
+    sqlite::{catalog_playlists_in, catalog_tracks_in, open_read_only, playlist_tracks_in},
 };
 
 /// Counts for the published Rekordbox XML file and values requiring attention.
@@ -83,8 +81,7 @@ fn write_snapshot(
     connection: &mut SqliteConnection,
     xml: &mut Writer<impl Write>,
 ) -> Result<RekordboxExportReport> {
-    let version = check_catalog(connection)?;
-    let tracks = catalog_tracks_in(connection, version)?;
+    let tracks = catalog_tracks_in(connection)?;
     let entries = i32::try_from(tracks.len())?.to_string();
     let mut report = RekordboxExportReport {
         tracks: tracks.len(),
@@ -106,7 +103,7 @@ fn write_snapshot(
     for (index, track) in tracks.iter().enumerate() {
         let id = i32::try_from(index + 1)?;
         track_ids.insert(track.id, id);
-        let preparation = read_preparation(connection, track.id, version)?;
+        let preparation = read_preparation(connection, track.id)?;
         report.omitted_censor_regions += preparation.censor_regions.len();
         write_track(xml, track, id, &preparation, &mut report)?;
     }
@@ -130,7 +127,7 @@ fn write_snapshot(
                 .map(|track| track.id)
                 .collect()
         } else {
-            playlist_tracks_in(connection, playlist.id, version)?
+            playlist_tracks_in(connection, playlist.id)?
                 .into_iter()
                 .map(|track| track.id)
                 .collect()

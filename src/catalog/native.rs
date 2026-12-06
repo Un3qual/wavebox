@@ -55,14 +55,6 @@ struct FolderPath {
     path_json: String,
 }
 
-fn folder_table(connection: &mut SqliteConnection) -> Result<bool> {
-    let found = sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'native_playlist_folders') AS id",
-    )
-    .get_result::<Id>(connection)?;
-    Ok(found.id != 0)
-}
-
 /// Read the Wavebox folder hierarchy, including folders that do not contain any playlists.
 pub fn catalog_native_folders(path: &Path) -> Result<Vec<Vec<String>>> {
     let mut connection = open_read_only(path)?;
@@ -70,9 +62,6 @@ pub fn catalog_native_folders(path: &Path) -> Result<Vec<Vec<String>>> {
 }
 
 pub(super) fn native_folders_in(connection: &mut SqliteConnection) -> Result<Vec<Vec<String>>> {
-    if !folder_table(connection)? {
-        return Ok(Vec::new());
-    }
     let mut folders = sql_query("SELECT path_json FROM native_playlist_folders")
         .load::<FolderPath>(connection)?
         .into_iter()
@@ -84,12 +73,11 @@ pub(super) fn native_folders_in(connection: &mut SqliteConnection) -> Result<Vec
 
 fn ensure_folder(connection: &mut SqliteConnection, folder: &[String]) -> Result<()> {
     if !folder.is_empty()
-        && (!folder_table(connection)?
-            || sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
-                .bind::<Text, _>(serde_json::to_string(folder)?)
-                .get_result::<Id>(connection)
-                .optional()?
-                .is_none())
+        && sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
+            .bind::<Text, _>(serde_json::to_string(folder)?)
+            .get_result::<Id>(connection)
+            .optional()?
+            .is_none()
     {
         return Err(invalid("The destination folder no longer exists").into());
     }
@@ -132,12 +120,11 @@ pub fn create_native_folder(path: &Path, name: &str, parent: &[String]) -> Resul
 }
 
 fn ensure_name_is_not_folder(connection: &mut SqliteConnection, path: &str) -> Result<()> {
-    if folder_table(connection)?
-        && sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
-            .bind::<Text, _>(path)
-            .get_result::<Id>(connection)
-            .optional()?
-            .is_some()
+    if sql_query("SELECT 1 AS id FROM native_playlist_folders WHERE path_json = ?")
+        .bind::<Text, _>(path)
+        .get_result::<Id>(connection)
+        .optional()?
+        .is_some()
     {
         return Err(invalid("This folder already contains that name").into());
     }

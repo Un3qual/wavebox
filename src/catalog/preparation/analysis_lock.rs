@@ -20,26 +20,17 @@ pub(crate) fn ensure_analysis_unlocked(locked: bool) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::catalog) fn analysis_lock_table_exists(
-    connection: &mut SqliteConnection,
-) -> Result<bool> {
-    Ok(sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_analysis_locks') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0)
-}
-
 pub(in crate::catalog) fn track_analysis_locked(
     connection: &mut SqliteConnection,
     id: i64,
 ) -> Result<bool> {
-    Ok(analysis_lock_table_exists(connection)?
-        && sql_query("SELECT EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = ?) AS id")
+    Ok(
+        sql_query("SELECT EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = ?) AS id")
             .bind::<BigInt, _>(id)
             .get_result::<Id>(connection)?
             .id
-            != 0)
+            != 0,
+    )
 }
 
 pub(super) fn write_analysis_lock(

@@ -10,7 +10,7 @@ use crate::export::CatalogExportSelection;
 use super::{
     CatalogPlaylist, CatalogTrack, Result, TrackPreparation, invalid,
     preparation::read_preparation,
-    sqlite::{catalog_playlists_in, check_catalog, open_read_only, playlist_tracks_in},
+    sqlite::{catalog_playlists_in, open_read_only, playlist_tracks_in},
 };
 
 pub(crate) struct ExportSnapshot {
@@ -34,7 +34,6 @@ pub(crate) fn export_snapshot(
     }
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
         let catalog = catalog_playlists_in(connection)?;
         let mut ids = HashSet::new();
         for choice in selection {
@@ -57,11 +56,11 @@ pub(crate) fn export_snapshot(
         let mut indices = HashMap::new();
         for playlist in catalog.into_iter().filter(|item| ids.contains(&item.id)) {
             let mut entries = Vec::new();
-            for track in playlist_tracks_in(connection, playlist.id, version)? {
+            for track in playlist_tracks_in(connection, playlist.id)? {
                 let index = match indices.entry(track.id) {
                     std::collections::hash_map::Entry::Occupied(entry) => *entry.get(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
-                        let prep = read_preparation(connection, track.id, version)?;
+                        let prep = read_preparation(connection, track.id)?;
                         if !prep.censor_regions.is_empty() {
                             let name = track.title.as_deref().unwrap_or(&track.location);
                             return Err(invalid(format!(

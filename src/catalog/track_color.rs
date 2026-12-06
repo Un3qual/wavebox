@@ -4,7 +4,7 @@ use diesel::{
     sql_types::{BigInt, Integer, Nullable},
 };
 
-use super::{Result, metadata::table_exists};
+use super::Result;
 use serde::{Deserialize, Serialize};
 
 /// A color in the track palette shared by Device Library and OneLibrary.
@@ -124,9 +124,6 @@ pub(super) fn load_track_color_edit(
         #[diesel(sql_type = Nullable<Integer>)]
         edited_id: Option<i32>,
     }
-    if !table_exists(connection, "track_colors")? {
-        return Ok(None);
-    }
     Ok(
         sql_query("SELECT edited_id FROM track_colors WHERE track_id = ?")
             .bind::<BigInt, _>(id)
@@ -135,21 +132,4 @@ pub(super) fn load_track_color_edit(
             .and_then(|color| color.edited_id)
             .map(|id| u8::try_from(id).ok().and_then(TrackColor::from_device_id)),
     )
-}
-
-pub(super) fn track_color_projection(
-    connection: &mut SqliteConnection,
-    aliases: bool,
-) -> Result<(&'static str, &'static str)> {
-    if !table_exists(connection, "track_colors")? {
-        return Ok(("NULL AS color_id", ""));
-    }
-    let field = if aliases {
-        "nullif(coalesce(tc.edited_id, tc.source_id, (
-            SELECT ac.source_id FROM duplicate_track_aliases a JOIN track_colors ac ON ac.track_id = a.alias_id
-            WHERE a.canonical_id = t.id AND ac.source_id IS NOT NULL ORDER BY a.alias_id LIMIT 1)), 0) AS color_id"
-    } else {
-        "nullif(coalesce(tc.edited_id, tc.source_id), 0) AS color_id"
-    };
-    Ok((field, " LEFT JOIN track_colors tc ON tc.track_id = t.id"))
 }

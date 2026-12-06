@@ -3,7 +3,7 @@ use diesel::{
     sql_types::{BigInt, Text},
 };
 
-use crate::catalog::{CensorRegion, Result, invalid, sqlite::Id};
+use crate::catalog::{CensorRegion, Result, invalid};
 
 #[derive(QueryableByName)]
 struct Regions {
@@ -11,21 +11,10 @@ struct Regions {
     regions_json: String,
 }
 
-fn table_exists(connection: &mut SqliteConnection) -> Result<bool> {
-    Ok(sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_censor_regions') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0)
-}
-
 pub(in crate::catalog) fn read(
     connection: &mut SqliteConnection,
     id: i64,
 ) -> Result<Vec<CensorRegion>> {
-    if !table_exists(connection)? {
-        return Ok(Vec::new());
-    }
     match sql_query("SELECT regions_json FROM track_censor_regions WHERE track_id = ?")
         .bind::<BigInt, _>(id)
         .get_result::<Regions>(connection)

@@ -520,10 +520,6 @@ pub(super) fn refresh_imported_rules(
     id: i64,
     rules: Option<&SmartPlaylistRules>,
 ) -> Result<()> {
-    if rules.is_none() && !super::metadata::table_exists(connection, "rekordbox_smart_rules")? {
-        return Ok(());
-    }
-
     let next = rules.map(serde_json::to_string).transpose()?;
     // Keep edits when the current rules differ from the last source version.
     if let Some(next) = &next {
@@ -556,9 +552,6 @@ pub(super) fn imported_rules_scope(
     connection: &mut SqliteConnection,
     id: i64,
 ) -> Result<Option<i64>> {
-    if !super::metadata::table_exists(connection, "rekordbox_smart_rules")? {
-        return Ok(None);
-    }
     Ok(sql_query(
         "SELECT c.id FROM rekordbox_smart_rules r
                  JOIN playlists p ON p.id = r.playlist_id
@@ -580,25 +573,16 @@ pub fn save_smart_playlist_rules(
     rules.validate()?;
     let rules = serde_json::to_string(rules)?;
     update_catalog(catalog, |connection| {
-        if !rules_table_exists(connection)?
-            || sql_query("UPDATE smart_playlist_rules SET rules_json = ? WHERE playlist_id = ?")
-                .bind::<Text, _>(&rules)
-                .bind::<BigInt, _>(id)
-                .execute(connection)?
-                == 0
+        if sql_query("UPDATE smart_playlist_rules SET rules_json = ? WHERE playlist_id = ?")
+            .bind::<Text, _>(&rules)
+            .bind::<BigInt, _>(id)
+            .execute(connection)?
+            == 0
         {
             return Err(invalid("The smart playlist no longer exists").into());
         }
         Ok(())
     })
-}
-
-pub(super) fn rules_table_exists(connection: &mut SqliteConnection) -> Result<bool> {
-    let table = sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'smart_playlist_rules') AS id",
-    )
-    .get_result::<Id>(connection)?;
-    Ok(table.id != 0)
 }
 
 pub(super) fn parse_rules(json: &str) -> Result<SmartPlaylistRules> {
@@ -617,9 +601,6 @@ pub(super) fn read_rules(
         rules_json: String,
     }
 
-    if !rules_table_exists(connection)? {
-        return Ok(None);
-    }
     sql_query("SELECT rules_json FROM smart_playlist_rules WHERE playlist_id = ?")
         .bind::<BigInt, _>(playlist)
         .get_result::<Row>(connection)

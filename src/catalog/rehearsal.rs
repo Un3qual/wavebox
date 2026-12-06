@@ -4,7 +4,7 @@ use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query, sql_typ
 
 use super::{
     Result,
-    sqlite::{Id, open_read_only, update_catalog},
+    sqlite::{open_read_only, update_catalog},
 };
 
 #[derive(QueryableByName)]
@@ -19,16 +19,7 @@ pub(crate) fn read_rehearsal(
     path: &Path,
     [outgoing, incoming]: [i64; 2],
 ) -> Result<Option<[i64; 2]>> {
-    let connection = &mut open_read_only(path)?;
-    let exists = sql_query(
-        "SELECT EXISTS(
-            SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'rehearsal_cues'
-        ) AS id",
-    )
-    .get_result::<Id>(connection)?;
-    if exists.id == 0 {
-        return Ok(None);
-    }
+    let connection = &mut *open_read_only(path)?;
     Ok(sql_query(
         "SELECT exit_us, entry_us FROM rehearsal_cues WHERE outgoing_id = ? AND incoming_id = ?",
     )

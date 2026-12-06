@@ -11,7 +11,7 @@ use super::{
     Result, invalid,
     native::{LocalTrack, create_local_playlist_from_audio},
     rekordbox_xml::local_file_path,
-    sqlite::{Id, check_catalog, open_read_only, playlist_tracks_in},
+    sqlite::{Id, open_read_only, playlist_tracks_in},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -228,14 +228,13 @@ pub fn export_m3u_playlist(
     playlist_extension(destination)?;
     let mut connection = open_read_only(catalog)?;
     let tracks = connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
         let exists = sql_query("SELECT EXISTS(SELECT 1 FROM playlists WHERE id = ?) AS id")
             .bind::<BigInt, _>(playlist)
             .get_result::<Id>(connection)?;
         if exists.id == 0 {
             return Err(invalid("The playlist no longer exists").into());
         }
-        playlist_tracks_in(connection, playlist, version)
+        playlist_tracks_in(connection, playlist)
     })?;
 
     let entries = tracks.len();

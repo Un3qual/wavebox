@@ -1,4 +1,9 @@
-use std::{collections::HashMap, io::ErrorKind, path::Path};
+use std::{
+    collections::HashMap,
+    io::ErrorKind,
+    ops::{Deref, DerefMut},
+    path::Path,
+};
 
 use diesel::{
     Connection, QueryableByName, RunQueryDsl, SqliteConnection,
@@ -9,18 +14,17 @@ use diesel::{
 
 use super::{
     ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
-    duplicates::{active_tracks_filter, check_duplicate_source},
+    duplicates::check_duplicate_source,
     invalid,
     my_tags::MyTagNames,
-    preparation::{analysis_lock_table_exists, save_source_cue_colors},
-    smart::{parse_rules, read_rules, rules_table_exists},
+    preparation::save_source_cue_colors,
+    smart::{parse_rules, read_rules},
 };
 
 pub(super) mod migrations;
 
 const APPLICATION_ID: i64 = 0x5756_4258; // WVBX
 const SCHEMA_VERSION: i64 = 1;
-pub(super) const PREPARATION_VERSION: i64 = 2;
 const CURRENT_VERSION: i64 = 3;
 
 #[derive(QueryableByName)]
@@ -44,7 +48,7 @@ fn catalog_version(connection: &mut SqliteConnection) -> Result<(i64, i64)> {
     Ok((app, version))
 }
 
-pub(super) fn check_catalog(connection: &mut SqliteConnection) -> Result<i64> {
+fn check_catalog(connection: &mut SqliteConnection) -> Result<i64> {
     match catalog_version(connection)? {
         (APPLICATION_ID, version @ SCHEMA_VERSION..=CURRENT_VERSION) => Ok(version),
         (APPLICATION_ID, version) => {
@@ -54,12 +58,65 @@ pub(super) fn check_catalog(connection: &mut SqliteConnection) -> Result<i64> {
     }
 }
 
-pub(super) fn open_read_only(path: &Path) -> Result<SqliteConnection> {
+pub(super) fn open_catalog_file(path: &Path) -> Result<(SqliteConnection, i64)> {
     let mut url = catalog_url(path)?;
     url.set_query(Some("mode=ro"));
     let mut connection = SqliteConnection::establish(url.as_str())?;
-    check_catalog(&mut connection)?;
-    Ok(connection)
+    let version = check_catalog(&mut connection)?;
+    Ok((connection, version))
+}
+
+pub(super) fn vacuum_into(connection: &mut SqliteConnection, path: &Path) -> Result<()> {
+    connection.batch_execute("PRAGMA busy_timeout = 5000;")?;
+    sql_query("VACUUM INTO ?")
+        .bind::<Text, _>(path.to_str().ok_or("Choose a UTF-8 catalog path")?)
+        .execute(connection)?;
+    Ok(())
+}
+
+pub(super) struct ReadCatalog {
+    connection: SqliteConnection,
+    _scratch: Option<tempfile::TempDir>,
+}
+
+impl Deref for ReadCatalog {
+    type Target = SqliteConnection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.connection
+    }
+}
+
+impl DerefMut for ReadCatalog {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.connection
+    }
+}
+
+pub(super) fn open_read_only(path: &Path) -> Result<ReadCatalog> {
+    let (mut connection, version) = open_catalog_file(path)?;
+    if version == CURRENT_VERSION {
+        return Ok(ReadCatalog {
+            connection,
+            _scratch: None,
+        });
+    }
+
+    // Use the same migration as the write path without changing the original catalog.
+    let scratch = tempfile::tempdir()?;
+    let path = scratch.path().join("catalog.sqlite");
+    vacuum_into(&mut connection, &path)?;
+    let mut snapshot = open_for_write(&path)?;
+    snapshot.immediate_transaction(|connection| {
+        let version = check_catalog(connection)?;
+        migrations::migrate(connection, version)
+    })?;
+    drop(snapshot);
+    let (connection, _) = open_catalog_file(&path)?;
+    Ok(ReadCatalog {
+        connection,
+        _scratch: Some(scratch),
+    })
 }
 
 pub(super) fn open_for_write(path: &Path) -> Result<SqliteConnection> {
@@ -100,41 +157,17 @@ pub(super) fn catalog_playlists_in(
         rules_json: Option<String>,
     }
 
-    let current = check_catalog(connection)? == CURRENT_VERSION;
-    let has_collection_order = current || sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'rekordbox_playlist_order') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0;
-    let (rules, smart_join) = if current || rules_table_exists(connection)? {
-        (
-            "r.rules_json",
-            "LEFT JOIN smart_playlist_rules r ON r.playlist_id = p.id",
-        )
-    } else {
-        ("NULL", "")
-    };
-    let select = format!(
-        "SELECT p.id, p.path_json, s.xml_path AS source, {rules} AS rules_json
-         FROM playlists p JOIN sources s ON s.id = p.source_id {smart_join}"
-    );
-    let query = if has_collection_order {
-        let order = if current {
-            "CASE WHEN EXISTS (SELECT 1 FROM rekordbox_playlist_order)
-                  THEN coalesce(c.id, p.id) ELSE p.id END"
-        } else {
-            "coalesce(c.id, p.id)"
-        };
-        format!(
-            "{select}
+    let rows = sql_query(
+        "SELECT p.id, p.path_json, s.xml_path AS source, r.rules_json
+         FROM playlists p JOIN sources s ON s.id = p.source_id
+         LEFT JOIN smart_playlist_rules r ON r.playlist_id = p.id
          LEFT JOIN rekordbox_playlist_order o ON o.playlist_id = p.id
          LEFT JOIN playlists c ON c.source_id = p.source_id AND c.path_json = '[]'
-         ORDER BY {order}, o.position IS NULL, o.position, p.id"
-        )
-    } else {
-        format!("{select} ORDER BY p.id")
-    };
-    let rows = sql_query(query).load::<Row>(connection)?;
+         ORDER BY CASE WHEN EXISTS (SELECT 1 FROM rekordbox_playlist_order)
+                       THEN coalesce(c.id, p.id) ELSE p.id END,
+                  o.position IS NULL, o.position, p.id",
+    )
+    .load::<Row>(connection)?;
     rows.into_iter()
         .map(|row| {
             Ok(CatalogPlaylist {
@@ -202,35 +235,24 @@ impl CatalogTrack {
 /// Read each track in an existing catalog once, including tracks outside of playlists.
 pub fn catalog_tracks(path: &Path) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
-        catalog_tracks_in(connection, version)
-    })
+    connection.transaction(catalog_tracks_in)
 }
 
-pub(super) fn catalog_tracks_in(
-    connection: &mut SqliteConnection,
-    version: i64,
-) -> Result<Vec<CatalogTrack>> {
-    let query = track_query(connection, version, "")?;
-    Ok(sql_query(format!("{query} ORDER BY t.id")).load(connection)?)
+pub(super) fn catalog_tracks_in(connection: &mut SqliteConnection) -> Result<Vec<CatalogTrack>> {
+    Ok(sql_query("SELECT * FROM catalog_track_rows ORDER BY id").load(connection)?)
 }
 
 /// Read tracks in playlist order, including repeated entries, from the saved catalog.
 pub fn catalog_playlist_tracks(path: &Path, id: i64) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
-        playlist_tracks_in(connection, id, version)
-    })
+    connection.transaction(|connection| playlist_tracks_in(connection, id))
 }
 
 pub(super) fn playlist_tracks_in(
     connection: &mut SqliteConnection,
     id: i64,
-    version: i64,
 ) -> Result<Vec<CatalogTrack>> {
-    let (mut tracks, rules) = playlist_candidates_in(connection, id, version)?;
+    let (mut tracks, rules) = playlist_candidates_in(connection, id)?;
     if let Some(rules) = rules {
         let matcher = rules.matcher();
         tracks.retain(|track| matcher.matches_catalog_track(track));
@@ -244,16 +266,12 @@ pub(crate) fn catalog_playlist_candidates(
     id: i64,
 ) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
     let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
-        playlist_candidates_in(connection, id, version)
-    })
+    connection.transaction(|connection| playlist_candidates_in(connection, id))
 }
 
 fn playlist_candidates_in(
     connection: &mut SqliteConnection,
     id: i64,
-    version: i64,
 ) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
     let rules = read_rules(connection, id)?;
     let entries_id = if rules.is_some() {
@@ -262,113 +280,24 @@ fn playlist_candidates_in(
         Some(id)
     };
     let Some(entries_id) = entries_id else {
-        return Ok((catalog_tracks_in(connection, version)?, rules));
+        return Ok((catalog_tracks_in(connection)?, rules));
     };
-    let query = track_query(
-        connection,
-        version,
-        "JOIN playlist_entries e ON e.track_id = t.id",
-    )?;
-    let tracks = sql_query(format!(
-        "{query} WHERE e.playlist_id = ? ORDER BY e.position"
-    ))
+    let tracks = sql_query(
+        "SELECT t.* FROM catalog_track_rows t JOIN playlist_entries e ON e.track_id = t.id
+         WHERE e.playlist_id = ? ORDER BY e.position",
+    )
     .bind::<BigInt, _>(entries_id)
     .load(connection)?;
     Ok((tracks, rules))
 }
 
-fn track_query(
-    connection: &mut SqliteConnection,
-    version: i64,
-    entry_join: &str,
-) -> Result<String> {
-    if version == CURRENT_VERSION {
-        return Ok(format!("SELECT t.* FROM catalog_track_rows t {entry_join}"));
-    }
-    let projection = track_projection(connection, version)?;
-    let active = active_tracks_filter(connection)?;
-    Ok(format!(
-        "SELECT t.* FROM ({projection} WHERE 1 = 1 {active}) t {entry_join}"
-    ))
-}
-
-// Legacy readers and the migration use the same effective metadata rules.
-fn track_projection(connection: &mut SqliteConnection, version: i64) -> Result<String> {
-    let source_bpm =
-        "(SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)";
-    let (bpm, edits) = if version >= PREPARATION_VERSION {
-        (
-            format!(
-                "CASE WHEN ep.grid_json IS NULL THEN {source_bpm}
-                ELSE json_extract(ep.grid_json, '$[0].bpm') END"
-            ),
-            "LEFT JOIN preparation_edits ep ON ep.track_id = t.id",
-        )
-    } else {
-        (source_bpm.to_owned(), "")
-    };
-    let tagged_bpm = if super::metadata::table_exists(connection, "track_source_tempos")? {
-        "(SELECT bpm FROM track_source_tempos WHERE track_id = t.id)"
-    } else {
-        "NULL"
-    };
-    let has_keys =
-        sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_keys') AS id")
-            .get_result::<Id>(connection)?
-            .id
-            != 0;
-    let key = if has_keys {
-        "(SELECT code FROM track_keys WHERE track_id = t.id)"
-    } else {
-        "NULL"
-    };
-    let (metadata, metadata_joins) = super::metadata::metadata_projection(connection)?;
-    let has_dates = sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'track_added_dates') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0;
-    let (date, date_join) = if has_dates {
-        (
-            "added.day",
-            "LEFT JOIN track_added_dates added ON added.track_id = t.id",
-        )
-    } else {
-        ("NULL", "")
-    };
-    let (date, label, plays, rb_join) =
-        if super::metadata::table_exists(connection, "rekordbox_track_metadata")? {
-            (
-                format!("CASE WHEN rb.track_id IS NULL THEN {date} ELSE rb.date_added END"),
-                "rb.label",
-                "rb.play_count",
-                "LEFT JOIN rekordbox_track_metadata rb ON rb.track_id = t.id",
-            )
-        } else {
-            (date.to_owned(), "NULL", "NULL", "")
-        };
-    let locked = if analysis_lock_table_exists(connection)? {
-        "EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = t.id)"
-    } else {
-        "0"
-    };
-    Ok(format!(
-        "SELECT t.id, {metadata}, t.location, t.local_path, coalesce({bpm}, {tagged_bpm}) AS bpm,
-          {tagged_bpm} AS source_bpm, {key} AS key_code, {date} AS date_added, {locked} AS analysis_locked,
-          {label} AS label, {plays} AS play_count
-         FROM tracks t {edits} {metadata_joins} {date_join} {rb_join}"
-    ))
-}
-
 pub(super) fn catalog_rows_in(
     connection: &mut SqliteConnection,
     ids: &[i64],
-    version: i64,
 ) -> Result<Vec<CatalogTrack>> {
-    let query = track_query(connection, version, "")?;
-    Ok(sql_query(format!(
-        "{query} WHERE t.id IN (SELECT value FROM json_each(?)) ORDER BY t.id"
-    ))
+    Ok(sql_query(
+        "SELECT * FROM catalog_track_rows WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id",
+    )
     .bind::<Text, _>(serde_json::to_string(ids)?)
     .load(connection)?)
 }
@@ -376,19 +305,15 @@ pub(super) fn catalog_rows_in(
 #[cfg(feature = "desktop")]
 pub(crate) fn catalog_metadata_rows(path: &Path, ids: &[i64]) -> Result<Vec<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
-        catalog_rows_in(connection, ids, version)
-    })
+    connection.transaction(|connection| catalog_rows_in(connection, ids))
 }
 
 #[cfg(feature = "desktop")]
 pub(crate) fn catalog_track_by_id(path: &Path, id: i64) -> Result<Option<CatalogTrack>> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
         let id = super::duplicates::resolve_duplicate_id(connection, id)?;
-        Ok(catalog_rows_in(connection, &[id], version)?.pop())
+        Ok(catalog_rows_in(connection, &[id])?.pop())
     })
 }
 
@@ -718,7 +643,7 @@ mod schema_tests {
                 Err::<(), _>(invalid("Abort after migration").into())
             });
             assert!(failed.is_err());
-            assert_eq!(check_catalog(&mut open_read_only(&path)?)?, version);
+            assert_eq!(open_catalog_file(&path)?.1, version);
 
             update_catalog(&path, |_| Ok(()))?;
             update_catalog(&path, |connection| {

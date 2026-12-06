@@ -9,8 +9,7 @@ use diesel::{
 
 use super::{
     Result, invalid,
-    metadata::table_exists,
-    sqlite::{Id, migrations::has_column, open_read_only, update_catalog},
+    sqlite::{Id, open_read_only, update_catalog},
 };
 
 pub(crate) const PAD_COUNT: usize = 16;
@@ -89,21 +88,12 @@ pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<PadAssignment>; P
         return Ok(pads);
     }
     open_read_only(path)?.transaction(|connection| {
-        let assignments = if table_exists(connection, "sampler_bank_pads")? {
-            let query = if has_column(connection, "sampler_bank_pads", "gain")? {
-                "SELECT pad, track_id, playback_mode, start_us, end_us, gain, beat_sync FROM sampler_bank_pads WHERE bank = ?"
-            } else if has_column(connection, "sampler_bank_pads", "playback_mode")? {
-                "SELECT pad, track_id, playback_mode, start_us, end_us, 100 AS gain, 0 AS beat_sync FROM sampler_bank_pads WHERE bank = ?"
-            } else {
-                "SELECT pad, track_id, 0 AS playback_mode, 0 AS start_us, NULL AS end_us, 100 AS gain, 0 AS beat_sync FROM sampler_bank_pads WHERE bank = ?"
-            };
-            sql_query(query).bind::<BigInt, _>(bank).load::<AssignmentRow>(connection)?
-        } else if bank == 0 && table_exists(connection, "sampler_pads")? {
-            sql_query("SELECT pad, track_id, 0 AS playback_mode, 0 AS start_us, NULL AS end_us, 100 AS gain, 0 AS beat_sync FROM sampler_pads")
-                .load::<AssignmentRow>(connection)?
-        } else {
-            return Ok(pads);
-        };
+        let assignments = sql_query(
+            "SELECT pad, track_id, playback_mode, start_us, end_us, gain, beat_sync
+             FROM sampler_bank_pads WHERE bank = ?",
+        )
+        .bind::<BigInt, _>(bank)
+        .load::<AssignmentRow>(connection)?;
         for assignment in assignments {
             let slot = pads
                 .get_mut(usize::try_from(assignment.pad)?)
@@ -121,7 +111,10 @@ pub(crate) fn read(path: &Path, bank: usize) -> Result<[Option<PadAssignment>; P
                     start_us: assignment.start_us,
                     end_us,
                 }),
-                mix: PadMix { gain: u8::try_from(assignment.gain)?, sync: assignment.beat_sync != 0 },
+                mix: PadMix {
+                    gain: u8::try_from(assignment.gain)?,
+                    sync: assignment.beat_sync != 0,
+                },
             });
         }
         Ok(pads)
@@ -317,22 +310,8 @@ pub(crate) fn read_pattern(path: &Path, slot: usize) -> Result<Option<Pattern>> 
     if !path.try_exists()? {
         return Ok(None);
     }
-    let connection = &mut open_read_only(path)?;
-    let exists = sql_query(
-        "SELECT EXISTS(
-            SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'sampler_patterns'
-        ) AS id",
-    )
-    .get_result::<Id>(connection)?;
-    if exists.id == 0 {
-        return Ok(None);
-    }
-    let query = if has_column(connection, "sampler_patterns", "bars")? {
-        "SELECT tempo, steps, bars FROM sampler_patterns WHERE slot = ?"
-    } else {
-        "SELECT tempo, steps, 1 AS bars FROM sampler_patterns WHERE slot = ?"
-    };
-    let saved = sql_query(query)
+    let connection = &mut *open_read_only(path)?;
+    let saved = sql_query("SELECT tempo, steps, bars FROM sampler_patterns WHERE slot = ?")
         .bind::<BigInt, _>(slot)
         .get_result::<SavedPattern>(connection)
         .optional()?;

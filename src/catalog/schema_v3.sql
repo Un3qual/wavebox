@@ -180,3 +180,56 @@ CREATE TABLE IF NOT EXISTS sampler_patterns (
     bars INTEGER NOT NULL CHECK (bars IN (1, 2, 4)),
     steps BLOB NOT NULL CHECK (length(steps) = bars * 32 OR (bars = 1 AND length(steps) = 16))
 );
+
+CREATE VIEW catalog_track_rows AS
+SELECT t.id,
+    nullif(coalesce(me.title, nullif(t.title, ''), (
+        SELECT alt.title FROM duplicate_track_aliases a JOIN tracks alt ON alt.id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(alt.title, '') IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), '') AS title,
+    nullif(coalesce(me.artist, nullif(t.artist, ''), (
+        SELECT alt.artist FROM duplicate_track_aliases a JOIN tracks alt ON alt.id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(alt.artist, '') IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), '') AS artist,
+    nullif(coalesce(me.album, nullif(t.album, ''), (
+        SELECT alt.album FROM duplicate_track_aliases a JOIN tracks alt ON alt.id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(alt.album, '') IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), '') AS album,
+    nullif(coalesce(me.genre, nullif(sm.genre, ''), (
+        SELECT asm.genre FROM duplicate_track_aliases a JOIN track_source_metadata asm ON asm.track_id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(asm.genre, '') IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), '') AS genre,
+    nullif(coalesce(me.comment, nullif(sm.comment, ''), (
+        SELECT asm.comment FROM duplicate_track_aliases a JOIN track_source_metadata asm ON asm.track_id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(asm.comment, '') IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), '') AS comment,
+    nullif(coalesce(me.rating, nullif(sm.rating, 0), (
+        SELECT asm.rating FROM duplicate_track_aliases a JOIN track_source_metadata asm ON asm.track_id = a.alias_id
+        WHERE a.canonical_id = t.id AND nullif(asm.rating, 0) IS NOT NULL
+        ORDER BY a.alias_id LIMIT 1)), 0) AS rating,
+    nullif(coalesce(tc.edited_id, tc.source_id, (
+        SELECT ac.source_id FROM duplicate_track_aliases a JOIN track_colors ac ON ac.track_id = a.alias_id
+        WHERE a.canonical_id = t.id AND ac.source_id IS NOT NULL ORDER BY a.alias_id LIMIT 1)), 0) AS color_id,
+    (SELECT json_group_array(name) FROM (
+        SELECT mt.name FROM track_my_tags tt JOIN my_tags mt ON mt.id = tt.tag_id
+        WHERE tt.track_id = t.id ORDER BY mt.folded)) AS my_tags,
+    t.location,
+    t.local_path,
+    coalesce(CASE WHEN ep.grid_json IS NULL THEN
+        (SELECT bpm FROM grid_anchors WHERE track_id = t.id ORDER BY ordinal LIMIT 1)
+        ELSE json_extract(ep.grid_json, '$[0].bpm') END, tempo.bpm) AS bpm,
+    tempo.bpm AS source_bpm,
+    (SELECT code FROM track_keys WHERE track_id = t.id) AS key_code,
+    CASE WHEN rb.track_id IS NULL THEN added.day ELSE rb.date_added END AS date_added,
+    EXISTS(SELECT 1 FROM track_analysis_locks WHERE track_id = t.id) AS analysis_locked,
+    rb.label,
+    rb.play_count
+FROM tracks t
+LEFT JOIN preparation_edits ep ON ep.track_id = t.id
+LEFT JOIN track_source_metadata sm ON sm.track_id = t.id
+LEFT JOIN track_metadata_edits me ON me.track_id = t.id
+LEFT JOIN track_colors tc ON tc.track_id = t.id
+LEFT JOIN track_source_tempos tempo ON tempo.track_id = t.id
+LEFT JOIN track_added_dates added ON added.track_id = t.id
+LEFT JOIN rekordbox_track_metadata rb ON rb.track_id = t.id
+WHERE NOT EXISTS (SELECT 1 FROM duplicate_track_aliases WHERE alias_id = t.id);

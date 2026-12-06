@@ -1,13 +1,13 @@
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap, hash_map::Entry},
+    collections::{BTreeMap, HashMap, btree_map, hash_map::Entry},
     fs::File,
     io,
     ops::Range,
     path::{Path, PathBuf},
 };
 
-use diesel::prelude::*;
+use diesel::{SqliteConnection, prelude::*};
 use rbox::{
     Track,
     core::enums::HistoryType,
@@ -33,8 +33,8 @@ use crate::{
 use super::{
     CatalogMedia, CueReview, DeviceCueReview, DeviceImportReport, MarkKind, MediaMatch,
     MediaMatcher, PlayerEdits, PositionMark, Result, apply_reviewed_marks, catalog_outside_usb,
-    check_catalog, find_usb_library_file, import_playlist_id, import_source, invalid,
-    open_review_catalog, read_fingerprint, replace_playlist_entries, rooted_file, track_title,
+    find_usb_library_file, import_playlist_id, import_source, invalid, open_review_catalog,
+    read_fingerprint, replace_playlist_entries, rooted_file, track_title,
 };
 
 mod reconciliation;
@@ -383,7 +383,13 @@ pub fn preview_usb_playlist(
     catalog: &Path,
 ) -> Result<UsbPlaylistReview> {
     let choice = browse.choices.get(choice).ok_or("Choose a USB playlist")?;
-    preview_usb_playlists(browse, std::slice::from_ref(&choice), &choice.path, catalog)
+    preview_usb_playlists(
+        browse,
+        std::slice::from_ref(&choice),
+        &choice.path,
+        catalog,
+        None,
+    )
 }
 
 /// Review all playlists under one USB folder together in the selected format.
@@ -405,7 +411,7 @@ pub fn preview_usb_folder(
                 && choice.path.starts_with(folder)
         })
         .collect();
-    preview_usb_playlists(browse, &choices, folder, catalog)
+    preview_usb_playlists(browse, &choices, folder, catalog, None)
 }
 
 fn preview_usb_playlists(
@@ -413,38 +419,87 @@ fn preview_usb_playlists(
     choices: &[&UsbPlaylistChoice],
     path: &[String],
     catalog: &Path,
+    preferred: Option<UsbLibraryFormat>,
 ) -> Result<UsbPlaylistReview> {
     let first = choices.first().ok_or("No playlists in this USB folder")?;
-    let snapshot = &browse.databases[first.source];
-    snapshot.verify(&browse.root)?;
     let catalog = catalog_outside_usb(&browse.root, catalog)?;
-    let (playlists, tracks, modern_cues) =
-        snapshot.read_library(first.format, |mut database| {
-            let mut playlists = Vec::with_capacity(choices.len());
-            for choice in choices {
-                playlists.push(
-                    database
-                        .entries(Some(choice.id))?
-                        .into_iter()
-                        .map(|(_, content)| content)
-                        .collect(),
+    let mut connection = open_review_catalog(&catalog)?;
+    let mut review = UsbPlaylistReview {
+        format: preferred.unwrap_or(first.format),
+        path: path.to_vec(),
+        is_folder: preferred.is_some() || path != first.path,
+        entries: Vec::new(),
+        cues: Vec::new(),
+        analysis_issues: 0,
+        duplicate_playlists: 0,
+        root: browse.root.clone(),
+        catalog,
+        playlists: Vec::with_capacity(choices.len()),
+        layout: browse.databases[first.source].layout,
+        copies: BTreeMap::new(),
+        matched: HashMap::new(),
+        reconciliation_sources: preferred.map_or_else(Vec::new, |_| browse.databases.clone()),
+    };
+    let mut read = |mut connection: Option<&mut SqliteConnection>| -> Result<()> {
+        let mut matcher = MediaMatcher::new(connection.as_deref_mut())?;
+        for (index, choices) in choices.chunk_by(|a, b| a.source == b.source).enumerate() {
+            append_library_review(
+                &mut review,
+                &browse.databases[choices[0].source],
+                choices,
+                index > 0,
+                &mut matcher,
+                connection.as_deref_mut(),
+            )?;
+        }
+        Ok(())
+    };
+    if let Some(connection) = connection.as_deref_mut() {
+        connection.transaction(|connection| read(Some(connection)))?;
+    } else {
+        read(None)?;
+    }
+    review.verify_reconciliation_sources()?;
+    Ok(review)
+}
+
+fn append_library_review(
+    review: &mut UsbPlaylistReview,
+    snapshot: &DatabaseSnapshot,
+    choices: &[&UsbPlaylistChoice],
+    alternate: bool,
+    matcher: &mut MediaMatcher,
+    connection: Option<&mut SqliteConnection>,
+) -> Result<()> {
+    let format = choices[0].format;
+    let root = &review.root;
+    snapshot.verify(root)?;
+    let (playlists, tracks, modern_cues) = snapshot.read_library(format, |mut database| {
+        let mut playlists = Vec::with_capacity(choices.len());
+        for choice in choices {
+            playlists.push(
+                database
+                    .entries(Some(choice.id))?
+                    .into_iter()
+                    .map(|(_, content)| content)
+                    .collect(),
+            );
+        }
+        let ids = unique_ids(&playlists);
+        let tracks = database.tracks(Some(&ids))?;
+        let mut cues = Vec::new();
+        if let LibraryReader::OneLibrary(database) = database {
+            for ids in ids.chunks(500) {
+                cues.extend(
+                    Cue::query()
+                        .filter(cue::content_id.eq_any(ids))
+                        .load::<Cue>(&mut database.connection)?,
                 );
             }
-            let ids = unique_ids(&playlists);
-            let tracks = database.tracks(Some(&ids))?;
-            let mut cues = Vec::new();
-            if let LibraryReader::OneLibrary(database) = database {
-                for ids in ids.chunks(500) {
-                    cues.extend(
-                        Cue::query()
-                            .filter(cue::content_id.eq_any(ids))
-                            .load::<Cue>(&mut database.connection)?,
-                    );
-                }
-            }
-            Ok((playlists, tracks, cues))
-        })?;
-    snapshot.verify(&browse.root)?;
+        }
+        Ok((playlists, tracks, cues))
+    })?;
+    snapshot.verify(root)?;
     let mut seen_paths = HashMap::<&[String], &[i64]>::new();
     let mut distinct = Vec::with_capacity(playlists.len());
     for (choice, entries) in choices.iter().zip(&playlists) {
@@ -463,34 +518,17 @@ fn preview_usb_playlists(
             }
         }
     }
-    let mut conn = open_review_catalog(&catalog)?;
-    let source = snapshot.generation.as_ref().map_or_else(
-        || format!("path:{}", browse.root.display()),
-        |generation| format!("generation:{generation}"),
-    );
-    let mut review = UsbPlaylistReview {
-        format: first.format,
-        path: path.to_vec(),
-        is_folder: path != first.path,
-        entries: Vec::with_capacity(distinct.iter().map(|(_, entries)| entries.len()).sum()),
-        cues: Vec::new(),
-        analysis_issues: 0,
-        duplicate_playlists: choices.len() - distinct.len(),
-        root: browse.root.clone(),
-        catalog,
-        playlists: Vec::with_capacity(distinct.len()),
-        layout: snapshot.layout,
-        copies: BTreeMap::new(),
-        matched: HashMap::new(),
-        reconciliation_sources: Vec::new(),
+    review.duplicate_playlists += choices.len() - distinct.len();
+    // Conflicting copies in one library block the entry. Across formats the earlier
+    // library's reviewed copy takes precedence, so check alternates among themselves first.
+    let mut alternate_copies = BTreeMap::new();
+    let copies = if alternate {
+        &mut alternate_copies
+    } else {
+        &mut review.copies
     };
-    let mut matcher = MediaMatcher::new(conn.as_mut())?;
     let mut track_entries = HashMap::new();
-    let mut cues = CueReview::new(
-        &browse.root,
-        snapshot.layout,
-        group_modern_cues(modern_cues),
-    );
+    let mut cues = CueReview::new(root, snapshot.layout, group_modern_cues(modern_cues));
     for track in tracks {
         let device_id = track
             .id
@@ -498,7 +536,7 @@ fn preview_usb_playlists(
             .ok_or("Missing USB track ID")?
             .parse::<i64>()?;
         let title = track_title(&track);
-        let audio = rooted_file(&browse.root, &track.path, snapshot.layout, true);
+        let audio = rooted_file(root, &track.path, snapshot.layout, true);
         let display_path = audio
             .as_ref()
             .cloned()
@@ -507,7 +545,12 @@ fn preview_usb_playlists(
         let (catalog_id, link) = match audio.as_ref().map(|audio| matcher.find(audio.clone())) {
             Ok(MediaMatch::Exact(media, fingerprint)) => {
                 let id = media.id;
-                review.matched.insert(id, (media, fingerprint));
+                if let Some((_, previous)) = review.matched.insert(id, (media, fingerprint))
+                    && alternate
+                    && previous != fingerprint
+                {
+                    return Err(invalid("Catalog audio changed during USB review").into());
+                }
                 let marks = cues.read(device_id, &track);
                 cues.add(id, &title, marks);
                 (Some(id), UsbPlaylistLink::Matched)
@@ -522,30 +565,19 @@ fn preview_usb_playlists(
                 if let (Ok(digest), Ok(metadata)) =
                     (read_fingerprint(&display_path), display_path.metadata())
                 {
-                    let grid =
-                        fixed_usb_grid(&browse.root, snapshot.layout, &track).unwrap_or_default();
-                    use std::collections::btree_map::Entry;
-                    match review.copies.entry(digest) {
-                        Entry::Vacant(entry) => {
-                            entry.insert(UsbAudioCopy {
-                                device_path: track.path.clone(),
-                                metadata: track,
-                                marks,
-                                grid,
-                                bytes: metadata.len(),
-                            });
-                            copy = Some(digest);
-                        }
-                        Entry::Occupied(entry) if entry.get().matches(&track, &marks, &grid) => {
-                            copy = Some(digest);
-                        }
-                        Entry::Occupied(_) => {
-                            review.analysis_issues += 1;
-                        }
-                    }
-                    let link = if copy.is_some() {
+                    let grid = fixed_usb_grid(root, snapshot.layout, &track).unwrap_or_default();
+                    let item = UsbAudioCopy {
+                        device_path: track.path.clone(),
+                        metadata: track,
+                        marks,
+                        grid,
+                        bytes: metadata.len(),
+                    };
+                    let link = if include_copy(copies, digest, item) {
+                        copy = Some(digest);
                         UsbPlaylistLink::NoCatalogMatch
                     } else {
+                        review.analysis_issues += 1;
                         UsbPlaylistLink::ConflictingUsbAudio
                     };
                     (None, link)
@@ -567,6 +599,16 @@ fn preview_usb_playlists(
             },
         );
     }
+    for (digest, copy) in alternate_copies {
+        review.analysis_issues += usize::from(!include_copy(&mut review.copies, digest, copy));
+    }
+    let source = snapshot.generation.as_ref().map_or_else(
+        || format!("path:{}", root.display()),
+        |generation| format!("generation:{generation}"),
+    );
+    let reconciliation_source = review
+        .is_reconciliation()
+        .then(|| PathBuf::from(format!("wavebox-usb-reconciliation:{}", root.display())));
     for (choice, entries) in distinct {
         let start = review.entries.len();
         review.entries.extend(entries.iter().map(|id| {
@@ -582,20 +624,51 @@ fn preview_usb_playlists(
                 })
         }));
         review.playlists.push(ReviewedPlaylist {
-            source: PathBuf::from(format!(
-                "wavebox-usb-playlist:{source}:{}:{}",
-                choice.format.label(),
-                choice.id,
-            )),
+            source: reconciliation_source.clone().unwrap_or_else(|| {
+                PathBuf::from(format!(
+                    "wavebox-usb-playlist:{source}:{}:{}",
+                    format.label(),
+                    choice.id
+                ))
+            }),
             path: choice.path.clone(),
             rows: start..review.entries.len(),
         });
     }
-    let (edits, issues) = cues.finish(conn.as_mut())?;
-    review.cues = edits;
+    let (edits, issues) = cues.finish(connection)?;
     review.analysis_issues += issues;
-    snapshot.verify(&browse.root)?;
-    Ok(review)
+    if alternate {
+        for incoming in edits {
+            let Some(existing) = review
+                .cues
+                .iter_mut()
+                .find(|item| item.catalog_id == incoming.catalog_id)
+            else {
+                review.cues.push(incoming);
+                continue;
+            };
+            for (marks, additions) in [
+                (&mut existing.additions, incoming.additions),
+                (&mut existing.conflicts, incoming.conflicts),
+            ] {
+                for mark in additions {
+                    if marks.contains(&mark) {
+                        continue;
+                    }
+                    if mark.slot.is_some()
+                        && marks.iter().any(|previous| previous.slot == mark.slot)
+                    {
+                        review.analysis_issues += 1;
+                    } else {
+                        marks.push(mark);
+                    }
+                }
+            }
+        }
+    } else {
+        review.cues = edits;
+    }
+    snapshot.verify(root)
 }
 
 fn unique_ids(playlists: &[Vec<i64>]) -> Vec<i64> {
@@ -679,11 +752,26 @@ fn fixed_usb_grid(root: &Path, layout: &str, track: &Track) -> Option<Vec<GridAn
     Some(vec![anchor])
 }
 
+fn include_copy(
+    copies: &mut BTreeMap<[u8; 32], UsbAudioCopy>,
+    digest: [u8; 32],
+    copy: UsbAudioCopy,
+) -> bool {
+    match copies.entry(digest) {
+        btree_map::Entry::Vacant(entry) => {
+            entry.insert(copy);
+            true
+        }
+        btree_map::Entry::Occupied(entry) => entry.get().matches(&copy),
+    }
+}
+
 impl UsbAudioCopy {
-    fn matches(&self, track: &Track, marks: &[PositionMark], grid: &[GridAnchor]) -> bool {
+    fn matches(&self, copy: &Self) -> bool {
         let existing = &self.metadata;
-        self.marks == marks
-            && self.grid == grid
+        let track = &copy.metadata;
+        self.marks == copy.marks
+            && self.grid == copy.grid
             && existing.title == track.title
             && existing.artist == track.artist
             && existing.album == track.album
@@ -857,7 +945,6 @@ fn import_reviewed_playlist(
                 );
             }
         }
-        let version = check_catalog(connection)?;
         let mut report = DeviceImportReport {
             playlist_ids: Vec::with_capacity(review.playlists.len()),
             plays: review.entries.len(),
@@ -920,13 +1007,7 @@ fn import_reviewed_playlist(
             report.playlist_ids.push(id);
         }
         for edits in &review.cues {
-            apply_reviewed_marks(
-                connection,
-                version,
-                edits,
-                replace_conflicting_hot_cues,
-                &mut report,
-            )?;
+            apply_reviewed_marks(connection, edits, replace_conflicting_hot_cues, &mut report)?;
         }
         Ok(report)
     })

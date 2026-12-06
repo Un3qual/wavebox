@@ -10,7 +10,6 @@ use super::{
     Result,
     duplicates::ensure_active_track,
     invalid,
-    metadata::table_exists,
     sqlite::{open_read_only, update_catalog},
 };
 
@@ -57,9 +56,6 @@ pub(crate) fn save(
 }
 
 fn read(connection: &mut SqliteConnection, id: i64) -> Result<Vec<StructureLabel>> {
-    if !table_exists(connection, "track_structure_labels")? {
-        return Ok(Vec::new());
-    }
     #[derive(QueryableByName)]
     struct Row {
         #[diesel(sql_type = Text)]

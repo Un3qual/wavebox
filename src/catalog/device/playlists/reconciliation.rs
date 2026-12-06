@@ -16,38 +16,19 @@ pub fn preview_usb_reconciliation(
         return Err(invalid("Choose a USB containing both library formats together").into());
     }
     let (choices, duplicates) = plan_playlists(browse, preferred)?;
-    let preferred_choices: Vec<_> = choices
-        .iter()
-        .filter(|choice| choice.format == preferred)
-        .collect();
-    let other_choices: Vec<_> = choices
-        .iter()
-        .filter(|choice| choice.format != preferred)
-        .collect();
-    let heading = ["Reconcile USB playlists".to_owned()];
-    let mut reviews = [preferred_choices, other_choices]
-        .into_iter()
-        .filter(|choices| !choices.is_empty())
-        .map(|choices| preview_usb_playlists(browse, &choices, &heading, catalog));
-    let mut review = reviews
-        .next()
-        .ok_or("The USB libraries contain no playlists")??;
-    for other in reviews {
-        combine_reviews(&mut review, other?)?;
+    if choices.is_empty() {
+        return Err("The USB libraries contain no playlists".into());
     }
-    review.format = preferred;
+    let choices: Vec<_> = choices.iter().collect();
+    let mut review = preview_usb_playlists(
+        browse,
+        &choices,
+        &["Reconcile USB playlists".into()],
+        catalog,
+        Some(preferred),
+    )?;
     review.duplicate_playlists += duplicates;
-    review.is_folder = true;
-    review.reconciliation_sources.clone_from(&browse.databases);
-    let source = PathBuf::from(format!(
-        "wavebox-usb-reconciliation:{}",
-        browse.root.display()
-    ));
-    for playlist in &mut review.playlists {
-        playlist.source.clone_from(&source);
-    }
     review.playlists.sort_by(|a, b| a.path.cmp(&b.path));
-    review.verify_reconciliation_sources()?;
     Ok(review)
 }
 
@@ -155,69 +136,4 @@ fn plan_playlists(
     }
     let duplicates = browse.choices.len() - reconciled.len();
     Ok((reconciled, duplicates))
-}
-
-fn combine_reviews(review: &mut UsbPlaylistReview, other: UsbPlaylistReview) -> Result<()> {
-    let offset = review.entries.len();
-    review.entries.extend(other.entries);
-    review
-        .playlists
-        .extend(other.playlists.into_iter().map(|mut playlist| {
-            playlist.rows = (playlist.rows.start + offset)..(playlist.rows.end + offset);
-            playlist
-        }));
-    review.analysis_issues += other.analysis_issues;
-    review.duplicate_playlists += other.duplicate_playlists;
-    for (digest, copy) in other.copies {
-        match review.copies.entry(digest) {
-            std::collections::btree_map::Entry::Vacant(entry) => {
-                entry.insert(copy);
-            }
-            std::collections::btree_map::Entry::Occupied(entry) => {
-                if !entry.get().matches(&copy.metadata, &copy.marks, &copy.grid) {
-                    review.analysis_issues += 1;
-                }
-            }
-        }
-    }
-    for (id, matched) in other.matched {
-        match review.matched.entry(id) {
-            Entry::Vacant(entry) => {
-                entry.insert(matched);
-            }
-            Entry::Occupied(entry) if entry.get().1 == matched.1 => {}
-            Entry::Occupied(_) => {
-                return Err(invalid("Catalog audio changed during USB review").into());
-            }
-        }
-    }
-    for incoming in other.cues {
-        let Some(existing) = review
-            .cues
-            .iter_mut()
-            .find(|item| item.catalog_id == incoming.catalog_id)
-        else {
-            review.cues.push(incoming);
-            continue;
-        };
-        if existing.before != incoming.before {
-            return Err(invalid("Catalog preparation changed during USB review").into());
-        }
-        for (marks, additions) in [
-            (&mut existing.additions, incoming.additions),
-            (&mut existing.conflicts, incoming.conflicts),
-        ] {
-            for mark in additions {
-                if marks.contains(&mark) {
-                    continue;
-                }
-                if mark.slot.is_some() && marks.iter().any(|item| item.slot == mark.slot) {
-                    review.analysis_issues += 1;
-                } else {
-                    marks.push(mark);
-                }
-            }
-        }
-    }
-    Ok(())
 }

@@ -4,7 +4,6 @@ use diesel::{OptionalExtension, QueryableByName, RunQueryDsl, sql_query, sql_typ
 
 use super::{
     Result,
-    metadata::table_exists,
     sqlite::{open_read_only, update_catalog},
 };
 
@@ -13,9 +12,6 @@ pub(crate) fn load(path: &Path, volume: &str) -> Result<Option<HashSet<i64>>> {
         return Ok(None);
     }
     let mut connection = open_read_only(path)?;
-    if !table_exists(&mut connection, "usb_playlist_selections")? {
-        return Ok(None);
-    }
     #[derive(QueryableByName)]
     struct Stored {
         #[diesel(sql_type = Text)]
@@ -23,7 +19,7 @@ pub(crate) fn load(path: &Path, volume: &str) -> Result<Option<HashSet<i64>>> {
     }
     sql_query("SELECT playlist_ids FROM usb_playlist_selections WHERE volume_uuid = ?")
         .bind::<Text, _>(volume)
-        .get_result::<Stored>(&mut connection)
+        .get_result::<Stored>(&mut *connection)
         .optional()?
         .map(|stored| Ok(serde_json::from_str(&stored.playlist_ids)?))
         .transpose()

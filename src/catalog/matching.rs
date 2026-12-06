@@ -8,7 +8,6 @@ use super::{
     Result,
     duplicates::resolve_duplicate_id,
     invalid,
-    metadata::table_exists,
     sqlite::{open_read_only, update_catalog},
 };
 
@@ -32,9 +31,6 @@ fn normalize(connection: &mut SqliteConnection, [a, b]: [i64; 2]) -> Result<Opti
 }
 
 fn stored_pairs(connection: &mut SqliteConnection) -> Result<Vec<Pair>> {
-    if !table_exists(connection, "matching_tracks")? {
-        return Ok(Vec::new());
-    }
     Ok(sql_query("SELECT low_id, high_id FROM matching_tracks").load(connection)?)
 }
 

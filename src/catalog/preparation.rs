@@ -9,7 +9,7 @@ use super::{
     CensorRegion, GridAnchor, MarkKind, PositionMark, Result, TrackPreparation,
     duplicates::ensure_active_track,
     invalid,
-    sqlite::{Id, PREPARATION_VERSION, check_catalog, open_read_only, update_catalog},
+    sqlite::{open_read_only, update_catalog},
 };
 
 mod analysis_lock;
@@ -17,8 +17,8 @@ pub(super) mod censor;
 #[cfg(feature = "desktop")]
 pub(crate) use analysis_lock::AnalysisLocked;
 pub(crate) use analysis_lock::ensure_analysis_unlocked;
+pub(super) use analysis_lock::track_analysis_locked;
 use analysis_lock::write_analysis_lock;
-pub(super) use analysis_lock::{analysis_lock_table_exists, track_analysis_locked};
 
 #[derive(Default, QueryableByName)]
 struct Overrides {
@@ -101,10 +101,7 @@ pub enum PreparationEdit<'a> {
 /// Read the effective cues, saved loops, beatgrid, and censor regions for a Wavebox track.
 pub fn catalog_track_preparation(path: &Path, id: i64) -> Result<TrackPreparation> {
     let mut connection = open_read_only(path)?;
-    connection.transaction(|connection| {
-        let version = check_catalog(connection)?;
-        read_preparation(connection, id, version)
-    })
+    connection.transaction(|connection| read_preparation(connection, id))
 }
 
 pub(super) fn read_fixed_anlz_grid(path: &Path) -> Result<Option<GridAnchor>> {
@@ -139,15 +136,13 @@ pub(super) fn read_fixed_anlz_grid(path: &Path) -> Result<Option<GridAnchor>> {
 pub(super) fn read_preparation(
     connection: &mut SqliteConnection,
     id: i64,
-    version: i64,
 ) -> Result<TrackPreparation> {
-    read_preparation_with_overrides(connection, id, version).map(|(preparation, _)| preparation)
+    read_preparation_with_overrides(connection, id).map(|(preparation, _)| preparation)
 }
 
 pub(super) fn read_preparation_with_overrides(
     connection: &mut SqliteConnection,
     id: i64,
-    version: i64,
 ) -> Result<(TrackPreparation, PreparationOverrideFlags)> {
     ensure_active_track(connection, id)?;
     let ExistingTrack { id } = sql_query("SELECT id FROM tracks WHERE id = ?")
@@ -155,15 +150,11 @@ pub(super) fn read_preparation_with_overrides(
         .get_result::<ExistingTrack>(connection)
         .optional()?
         .ok_or_else(|| invalid(format!("Track {id} is no longer in the catalog")))?;
-    let edits = if version >= PREPARATION_VERSION {
-        sql_query("SELECT marks_json, grid_json FROM preparation_edits WHERE track_id = ?")
-            .bind::<BigInt, _>(id)
-            .get_result::<Overrides>(connection)
-            .optional()?
-            .unwrap_or_default()
-    } else {
-        Overrides::default()
-    };
+    let edits = sql_query("SELECT marks_json, grid_json FROM preparation_edits WHERE track_id = ?")
+        .bind::<BigInt, _>(id)
+        .get_result::<Overrides>(connection)
+        .optional()?
+        .unwrap_or_default();
 
     let flags = PreparationOverrideFlags {
         marks: edits.marks_json.is_some(),
@@ -172,18 +163,12 @@ pub(super) fn read_preparation_with_overrides(
     let marks = if let Some(edited) = edits.marks_json {
         serde_json::from_str(&edited)?
     } else {
-        let (color, join) = if source_mark_colors_exist(connection)? {
-            (
-                "c.color_json",
-                "LEFT JOIN source_mark_colors c ON c.track_id = m.track_id AND c.ordinal = m.ordinal",
-            )
-        } else {
-            ("NULL", "")
-        };
-        sql_query(format!(
-            "SELECT m.name, m.kind, m.slot, m.start_us, m.end_us, {color} AS color_json
-                           FROM position_marks m {join} WHERE m.track_id = ? ORDER BY m.ordinal"
-        ))
+        sql_query(
+            "SELECT m.name, m.kind, m.slot, m.start_us, m.end_us, c.color_json
+             FROM position_marks m LEFT JOIN source_mark_colors c
+             ON c.track_id = m.track_id AND c.ordinal = m.ordinal
+             WHERE m.track_id = ? ORDER BY m.ordinal",
+        )
         .bind::<BigInt, _>(id)
         .load::<ImportedMark>(connection)?
         .into_iter()
@@ -228,14 +213,6 @@ pub(super) fn read_preparation_with_overrides(
         },
         flags,
     ))
-}
-
-fn source_mark_colors_exist(connection: &mut SqliteConnection) -> Result<bool> {
-    Ok(sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'source_mark_colors') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0)
 }
 
 pub(super) fn save_source_cue_colors(
@@ -286,8 +263,7 @@ pub(super) fn save_preparation_in_with_override(
     edit: PreparationEdit<'_>,
     keep_equal_override: bool,
 ) -> Result<TrackPreparation> {
-    let version = check_catalog(connection)?;
-    let mut current = read_preparation(connection, id, version)?;
+    let mut current = read_preparation(connection, id)?;
     let stale = || {
         invalid("This track's preparation changed. Review the current values before editing again.")
     };

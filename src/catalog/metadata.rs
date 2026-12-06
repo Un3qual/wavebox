@@ -7,11 +7,11 @@ use diesel::{
 
 use super::{
     MyTagEdit, Result, TrackColor,
-    duplicates::{alias_table_exists, ensure_active_track},
+    duplicates::ensure_active_track,
     invalid,
-    my_tags::{edit_my_tag_in, my_tag_projection},
+    my_tags::edit_my_tag_in,
     sqlite::{Id, update_catalog},
-    track_color::{load_track_color_edit, save_track_color, track_color_projection},
+    track_color::{load_track_color_edit, save_track_color},
 };
 
 /// A batch edit. Absent fields keep their values. Empty text and zero stars
@@ -150,8 +150,7 @@ pub(super) fn load_metadata_edit(
         #[diesel(sql_type = Nullable<Integer>)]
         rating: Option<i32>,
     }
-    if table_exists(connection, "track_metadata_edits")?
-        && let Some(row) = sql_query(
+    if let Some(row) = sql_query(
             "SELECT title, artist, album, genre, comment, rating FROM track_metadata_edits WHERE track_id = ?",
         )
         .bind::<BigInt, _>(id)
@@ -199,70 +198,6 @@ pub(super) fn table_exists(connection: &mut SqliteConnection, name: &str) -> Res
             .id
             != 0,
     )
-}
-
-pub(super) fn metadata_projection(connection: &mut SqliteConnection) -> Result<(String, String)> {
-    let source = table_exists(connection, "track_source_metadata")?;
-    let edited = table_exists(connection, "track_metadata_edits")?;
-    let aliases = alias_table_exists(connection)?;
-    let mut joins = String::new();
-    if source {
-        joins.push_str(" LEFT JOIN track_source_metadata sm ON sm.track_id = t.id");
-    }
-    if edited {
-        joins.push_str(" LEFT JOIN track_metadata_edits me ON me.track_id = t.id");
-    }
-    let mut fields = Vec::new();
-    for (name, inherited, alias, empty) in [
-        ("title", "t.title", "alt.title", "''"),
-        ("artist", "t.artist", "alt.artist", "''"),
-        ("album", "t.album", "alt.album", "''"),
-        (
-            "genre",
-            if source { "sm.genre" } else { "NULL" },
-            "asm.genre",
-            "''",
-        ),
-        (
-            "comment",
-            if source { "sm.comment" } else { "NULL" },
-            "asm.comment",
-            "''",
-        ),
-        (
-            "rating",
-            if source { "sm.rating" } else { "NULL" },
-            "asm.rating",
-            "0",
-        ),
-    ] {
-        let inherited = if aliases && inherited != "NULL" {
-            let source_join = if alias.starts_with("asm.") {
-                "JOIN track_source_metadata asm ON asm.track_id = a.alias_id"
-            } else {
-                "JOIN tracks alt ON alt.id = a.alias_id"
-            };
-            format!(
-                "coalesce(nullif({inherited}, {empty}), (
-                SELECT {alias} FROM duplicate_track_aliases a {source_join}
-                WHERE a.canonical_id = t.id AND nullif({alias}, {empty}) IS NOT NULL
-                ORDER BY a.alias_id LIMIT 1))"
-            )
-        } else {
-            inherited.to_owned()
-        };
-        let effective = if edited {
-            format!("coalesce(me.{name}, {inherited})")
-        } else {
-            inherited
-        };
-        fields.push(format!("nullif({effective}, {empty}) AS {name}"));
-    }
-    let (color, color_join) = track_color_projection(connection, aliases)?;
-    fields.push(color.to_owned());
-    fields.push(my_tag_projection(connection)?.to_owned());
-    joins.push_str(color_join);
-    Ok((fields.join(", "), joins))
 }
 
 #[cfg(test)]

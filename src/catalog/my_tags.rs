@@ -10,7 +10,6 @@ use diesel::{
 
 use super::{
     Result, invalid,
-    metadata::table_exists,
     sqlite::{Id, open_read_only, write_catalog},
 };
 
@@ -158,22 +157,13 @@ fn group_tag(connection: &mut SqliteConnection, tag: i64, category: Option<i64>)
 }
 
 fn read_library_in(connection: &mut SqliteConnection) -> Result<MyTagLibrary> {
-    if !table_exists(connection, "my_tags")? {
-        return Ok(MyTagLibrary::default());
-    }
-    let grouped = table_exists(connection, "my_tag_categories")?;
-    let categories = if grouped {
-        sql_query("SELECT id, name FROM my_tag_categories ORDER BY folded").load(connection)?
-    } else {
-        Vec::new()
-    };
-    let query = if grouped {
+    let categories =
+        sql_query("SELECT id, name FROM my_tag_categories ORDER BY folded").load(connection)?;
+    let tags = sql_query(
         "SELECT t.id, t.name, g.category_id AS category FROM my_tags t
-         LEFT JOIN my_tag_groups g ON g.tag_id = t.id ORDER BY t.folded"
-    } else {
-        "SELECT id, name, NULL AS category FROM my_tags ORDER BY folded"
-    };
-    let tags = sql_query(query).load(connection)?;
+         LEFT JOIN my_tag_groups g ON g.tag_id = t.id ORDER BY t.folded",
+    )
+    .load(connection)?;
     Ok(MyTagLibrary { categories, tags })
 }
 
@@ -185,17 +175,6 @@ impl FromSql<Text, diesel::sqlite::Sqlite> for MyTagNames {
         let json = <String as FromSql<Text, diesel::sqlite::Sqlite>>::from_sql(value)?;
         Ok(Self(serde_json::from_str(&json)?))
     }
-}
-
-pub(super) fn my_tag_projection(connection: &mut SqliteConnection) -> Result<&'static str> {
-    Ok(if table_exists(connection, "track_my_tags")? {
-        "(SELECT json_group_array(name) FROM (
-            SELECT mt.name FROM track_my_tags tt JOIN my_tags mt ON mt.id = tt.tag_id
-            WHERE tt.track_id = t.id ORDER BY mt.folded
-        )) AS my_tags"
-    } else {
-        "'[]' AS my_tags"
-    })
 }
 
 pub(super) fn edit_my_tag_in(

@@ -20,7 +20,7 @@ use super::{
     invalid,
     preparation::{read_preparation, save_preparation_in},
     sqlite::{
-        Id, check_catalog, import_playlist_id, import_source, open_read_only,
+        Id, ReadCatalog, import_playlist_id, import_source, open_read_only,
         replace_playlist_entries, update_catalog,
     },
 };
@@ -108,7 +108,7 @@ impl DeviceReview {
                     .ok_or("USB path is not UTF-8")?,
             )
             .bind::<Text, _>(serde_json::to_string(&history_path(self.format, history))?)
-            .load::<Id>(&mut connection)?;
+            .load::<Id>(&mut *connection)?;
             if !history
                 .plays
                 .iter()
@@ -182,10 +182,9 @@ impl MediaMatcher {
     fn new(connection: Option<&mut SqliteConnection>) -> Result<Self> {
         let mut matcher = Self::default();
         if let Some(connection) = connection {
-            let active = super::duplicates::active_tracks_filter(connection)?;
-            for media in sql_query(format!(
-                "SELECT t.id, t.local_path FROM tracks t WHERE t.local_path IS NOT NULL{active}"
-            ))
+            for media in sql_query(
+                "SELECT id, local_path FROM catalog_track_rows WHERE local_path IS NOT NULL",
+            )
             .load::<CatalogMedia>(connection)?
             {
                 if let Some(path) = &media.local_path
@@ -400,7 +399,7 @@ pub fn inspect_usb_device_format(
         matched: HashMap::new(),
     };
     let mut connection = open_review_catalog(&review.catalog)?;
-    let mut matcher = MediaMatcher::new(connection.as_mut())?;
+    let mut matcher = MediaMatcher::new(connection.as_deref_mut())?;
     let mut track_data = HashMap::new();
     let mut cues = CueReview::new(&review.root, library, marks);
     for track in tracks {
@@ -448,7 +447,7 @@ pub fn inspect_usb_device_format(
             .histories
             .push(DeviceHistoryReview { id, name, plays });
     }
-    (review.cues, review.missing_analysis) = cues.finish(connection.as_mut())?;
+    (review.cues, review.missing_analysis) = cues.finish(connection.as_deref_mut())?;
     snapshot.verify(&review.root)?;
     Ok(review)
 }
@@ -486,7 +485,7 @@ fn find_usb_library_file(root: &Path, relative: &str) -> Result<Option<(&'static
     Ok(library)
 }
 
-fn open_review_catalog(path: &Path) -> Result<Option<SqliteConnection>> {
+fn open_review_catalog(path: &Path) -> Result<Option<ReadCatalog>> {
     path.try_exists()?.then(|| open_read_only(path)).transpose()
 }
 
@@ -565,12 +564,11 @@ impl<'a> CueReview<'a> {
         let mut cues = Vec::new();
         if let Some(conn) = connection {
             conn.transaction::<_, _, _>(|conn| -> Result<()> {
-                let version = check_catalog(conn)?;
                 for (id, track) in self.tracks {
                     let Some((title, marks)) = track else {
                         continue;
                     };
-                    let before = read_preparation(conn, id, version)?.marks;
+                    let before = read_preparation(conn, id)?.marks;
                     let (additions, conflicts) = compare_marks(&before, marks);
                     if !additions.is_empty() || !conflicts.is_empty() {
                         cues.push(DeviceCueReview {
@@ -783,16 +781,9 @@ pub fn import_usb_device(
             replace_playlist_entries(connection, playlist, entries)?;
             report.playlist_ids.push(playlist);
         }
-        let version = check_catalog(connection)?;
         for edits in &review.cues {
             if still_matches.contains(&edits.catalog_id) {
-                apply_reviewed_marks(
-                    connection,
-                    version,
-                    edits,
-                    replace_conflicting_hot_cues,
-                    &mut report,
-                )?;
+                apply_reviewed_marks(connection, edits, replace_conflicting_hot_cues, &mut report)?;
             } else {
                 report.skipped_conflicts += edits.additions.len() + edits.conflicts.len();
             }
@@ -803,25 +794,21 @@ pub fn import_usb_device(
 
 impl CatalogMedia {
     fn still_points_to_same_track(&self, connection: &mut SqliteConnection) -> Result<bool> {
-        let active = super::duplicates::active_tracks_filter(connection)?;
-        let row = sql_query(format!(
-            "SELECT t.id, t.local_path FROM tracks t WHERE t.id = ?{active}"
-        ))
-        .bind::<BigInt, _>(self.id)
-        .get_result::<CatalogMedia>(connection)
-        .optional()?;
+        let row = sql_query("SELECT id, local_path FROM catalog_track_rows WHERE id = ?")
+            .bind::<BigInt, _>(self.id)
+            .get_result::<CatalogMedia>(connection)
+            .optional()?;
         Ok(row.is_some_and(|row| row.local_path == self.local_path))
     }
 }
 
 fn apply_reviewed_marks(
     connection: &mut SqliteConnection,
-    version: i64,
     edits: &DeviceCueReview,
     replace_conflicting_hot_cues: bool,
     report: &mut DeviceImportReport,
 ) -> Result<()> {
-    let current = read_preparation(connection, edits.catalog_id, version)?;
+    let current = read_preparation(connection, edits.catalog_id)?;
     if current.marks != edits.before {
         report.skipped_conflicts += edits.additions.len() + edits.conflicts.len();
         return Ok(());

@@ -3,13 +3,11 @@ pub use portable::{backup_catalog_with_audio, restore_catalog_with_audio};
 
 use std::path::{Path, PathBuf};
 
-use diesel::{
-    QueryableByName, RunQueryDsl, connection::SimpleConnection, sql_query, sql_types::Text,
-};
+use diesel::{QueryableByName, RunQueryDsl, sql_query, sql_types::Text};
 
 use super::{
     Result, invalid,
-    sqlite::{catalog_destination, open_read_only},
+    sqlite::{catalog_destination, open_catalog_file, vacuum_into},
 };
 
 /// Create a verified SQLite copy of a Wavebox catalog at a new location.
@@ -17,21 +15,14 @@ use super::{
 /// The copy includes committed WAL state and keeps existing media references.
 pub fn copy_catalog(source: &Path, destination: &Path) -> Result<PathBuf> {
     let destination = catalog_destination(destination)?;
-    let mut source = open_read_only(source)?;
+    let (mut source, _) = open_catalog_file(source)?;
     check_destination(&destination)?;
     let parent = destination.parent().ok_or("Choose a catalog directory")?;
     let staged = tempfile::NamedTempFile::new_in(parent)?;
-    let staged_path = staged
-        .path()
-        .to_str()
-        .ok_or("Choose a UTF-8 catalog path")?;
-    source.batch_execute("PRAGMA busy_timeout = 5000;")?;
-    sql_query("VACUUM INTO ?")
-        .bind::<Text, _>(staged_path)
-        .execute(&mut source)?;
+    vacuum_into(&mut source, staged.path())?;
     drop(source);
 
-    let mut copied = open_read_only(staged.path())?;
+    let (mut copied, _) = open_catalog_file(staged.path())?;
     #[derive(QueryableByName)]
     struct Check {
         #[diesel(sql_type = Text)]
@@ -90,7 +81,7 @@ mod tests {
         let original_id = create_native_playlist(&live, "Original")?;
         let mut writer = super::super::sqlite::open_for_write(&live)?;
         writer.batch_execute("PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")?;
-        let mut reader = super::super::sqlite::open_read_only(&live)?;
+        let (mut reader, _) = open_catalog_file(&live)?;
         reader.batch_execute("BEGIN")?;
         sql_query("SELECT COUNT(*) AS id FROM playlists")
             .get_result::<super::super::sqlite::Id>(&mut reader)?;

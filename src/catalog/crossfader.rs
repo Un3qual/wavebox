@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     Result,
-    metadata::table_exists,
     sqlite::{open_read_only, update_catalog},
 };
 
@@ -49,16 +48,13 @@ impl CrossfaderPreferences {
             return Ok(Self::default());
         }
         let mut connection = open_read_only(path)?;
-        if !table_exists(&mut connection, "crossfader_preferences")? {
-            return Ok(Self::default());
-        }
         #[derive(QueryableByName)]
         struct Stored {
             #[diesel(sql_type = Text)]
             preferences_json: String,
         }
         match sql_query("SELECT preferences_json FROM crossfader_preferences WHERE id = 1")
-            .get_result::<Stored>(&mut connection)
+            .get_result::<Stored>(&mut *connection)
             .optional()?
         {
             Some(row) => Ok(serde_json::from_str(&row.preferences_json)?),

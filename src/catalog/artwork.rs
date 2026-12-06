@@ -10,7 +10,6 @@ use super::{
     Result,
     duplicates::resolve_duplicate_id,
     invalid,
-    metadata::table_exists,
     native::probe_container,
     sqlite::{Id, open_read_only, update_catalog},
 };
@@ -96,14 +95,10 @@ pub fn catalog_track_artwork(catalog: &Path, id: i64) -> Result<Option<ArtworkIm
         let media = sql_query("SELECT local_path FROM tracks WHERE id = ?")
             .bind::<BigInt, _>(id)
             .get_result::<Media>(connection)?;
-        let artwork = if table_exists(connection, "track_artwork")? {
-            sql_query("SELECT image FROM track_artwork WHERE track_id = ?")
-                .bind::<BigInt, _>(id)
-                .get_result::<StoredArtwork>(connection)
-                .optional()?
-        } else {
-            None
-        };
+        let artwork = sql_query("SELECT image FROM track_artwork WHERE track_id = ?")
+            .bind::<BigInt, _>(id)
+            .get_result::<StoredArtwork>(connection)
+            .optional()?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((media, artwork))
     })?;
     if let Some(artwork) = artwork {

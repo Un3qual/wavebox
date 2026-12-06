@@ -21,7 +21,7 @@ use super::{
         PreparationOverrideFlags, censor::ordered_regions, read_preparation_with_overrides,
         save_preparation_in, save_preparation_in_with_override,
     },
-    sqlite::{Id, catalog_rows_in, check_catalog, open_read_only, update_catalog},
+    sqlite::{Id, catalog_rows_in, open_read_only, update_catalog},
 };
 
 type Fingerprint = [u8; 32];
@@ -286,7 +286,6 @@ fn load_members(connection: &mut SqliteConnection, ids: &[i64]) -> Result<Vec<Du
         #[diesel(sql_type = BigInt)]
         entries: i64,
     }
-    let version = check_catalog(connection)?;
     let mut sources = sql_query(
         "WITH candidates AS (SELECT value FROM json_each(?)),
           entry_counts AS (SELECT track_id, count(*) AS entries FROM playlist_entries
@@ -300,12 +299,11 @@ fn load_members(connection: &mut SqliteConnection, ids: &[i64]) -> Result<Vec<Du
     .into_iter()
     .map(|row| (row.id, row))
     .collect::<HashMap<_, _>>();
-    catalog_rows_in(connection, ids, version)?
+    catalog_rows_in(connection, ids)?
         .into_iter()
         .map(|row| {
             let source = sources.remove(&row.id).ok_or_else(stale_review)?;
-            let (preparation, overrides) =
-                read_preparation_with_overrides(connection, row.id, version)?;
+            let (preparation, overrides) = read_preparation_with_overrides(connection, row.id)?;
             let cues = preparation
                 .marks
                 .iter()
@@ -409,22 +407,6 @@ fn merge_value<T: Clone + PartialEq>(
     Ok(())
 }
 
-pub(super) fn alias_table_exists(connection: &mut SqliteConnection) -> Result<bool> {
-    Ok(sql_query(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'duplicate_track_aliases') AS id",
-    )
-    .get_result::<Id>(connection)?
-    .id != 0)
-}
-
-pub(super) fn active_tracks_filter(connection: &mut SqliteConnection) -> Result<&'static str> {
-    Ok(if alias_table_exists(connection)? {
-        " AND NOT EXISTS (SELECT 1 FROM duplicate_track_aliases WHERE alias_id = t.id)"
-    } else {
-        ""
-    })
-}
-
 pub(super) fn ensure_active_track(connection: &mut SqliteConnection, id: i64) -> Result<()> {
     if resolve_duplicate_id(connection, id)? != id {
         return Err(
@@ -435,15 +417,12 @@ pub(super) fn ensure_active_track(connection: &mut SqliteConnection, id: i64) ->
 }
 
 pub(super) fn resolve_duplicate_id(connection: &mut SqliteConnection, id: i64) -> Result<i64> {
-    if alias_table_exists(connection)? {
-        let canonical =
-            sql_query("SELECT canonical_id AS id FROM duplicate_track_aliases WHERE alias_id = ?")
-                .bind::<BigInt, _>(id)
-                .get_result::<Id>(connection)
-                .optional()?;
-        return Ok(canonical.map_or(id, |row| row.id));
-    }
-    Ok(id)
+    let canonical =
+        sql_query("SELECT canonical_id AS id FROM duplicate_track_aliases WHERE alias_id = ?")
+            .bind::<BigInt, _>(id)
+            .get_result::<Id>(connection)
+            .optional()?;
+    Ok(canonical.map_or(id, |row| row.id))
 }
 
 /// A collection refresh can update the original source record, then route membership to the kept row.
@@ -465,9 +444,6 @@ pub(super) fn check_duplicate_source(
         local_path: Option<String>,
         #[diesel(sql_type = Binary)]
         fingerprint: Vec<u8>,
-    }
-    if !alias_table_exists(connection)? {
-        return Ok(None);
     }
     let merged = sql_query(
         "SELECT a.canonical_id AS id, t.location, t.local_path, a.fingerprint
@@ -507,13 +483,11 @@ pub(super) fn verify_relinked_audio(
         #[diesel(sql_type = Binary)]
         fingerprint: Vec<u8>,
     }
-    if alias_table_exists(connection)?
-        && let Some(link) = sql_query(
-            "SELECT fingerprint FROM duplicate_track_aliases WHERE canonical_id = ? LIMIT 1",
-        )
-        .bind::<BigInt, _>(track)
-        .get_result::<MergeFingerprint>(connection)
-        .optional()?
+    if let Some(link) =
+        sql_query("SELECT fingerprint FROM duplicate_track_aliases WHERE canonical_id = ? LIMIT 1")
+            .bind::<BigInt, _>(track)
+            .get_result::<MergeFingerprint>(connection)
+            .optional()?
         && read_fingerprint(path)?.as_slice() != link.fingerprint
     {
         return Err(invalid(format!(
@@ -535,9 +509,6 @@ pub(super) fn lookup_merged_local_path(
         id: i64,
         #[diesel(sql_type = Binary)]
         fingerprint: Vec<u8>,
-    }
-    if !alias_table_exists(connection)? {
-        return Ok(None);
     }
     let found = sql_query(
         "SELECT a.canonical_id AS id, a.fingerprint

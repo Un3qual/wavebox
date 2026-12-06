@@ -3,8 +3,8 @@ use diesel::{
     sql_types::Text,
 };
 
-use super::{CURRENT_VERSION, Id, Result, track_projection};
-use crate::catalog::{duplicates::active_tracks_filter, metadata::table_exists};
+use super::{CURRENT_VERSION, Id, Result};
+use crate::catalog::metadata::table_exists;
 
 pub(super) fn migrate(connection: &mut SqliteConnection, version: i64) -> Result<()> {
     if version == CURRENT_VERSION {
@@ -50,12 +50,7 @@ pub(super) fn migrate(connection: &mut SqliteConnection, version: i64) -> Result
         )?;
     }
 
-    let projection = track_projection(connection, CURRENT_VERSION)?;
-    let active = active_tracks_filter(connection)?;
-    connection.batch_execute(&format!(
-        "CREATE VIEW catalog_track_rows AS {projection} WHERE 1 = 1 {active};
-         PRAGMA user_version = {CURRENT_VERSION};"
-    ))?;
+    connection.batch_execute(&format!("PRAGMA user_version = {CURRENT_VERSION};"))?;
     Ok(())
 }
 

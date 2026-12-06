@@ -7,7 +7,6 @@ use diesel::{
 
 use super::{
     HOT_CUE_COUNT, Result, invalid,
-    metadata::table_exists,
     sqlite::{open_read_only, write_catalog},
 };
 
@@ -24,14 +23,11 @@ pub(crate) fn read(path: &Path) -> Result<PadOrders> {
     if !path.try_exists()? {
         return Ok([DEFAULT_ORDER; 2]);
     }
-    read_orders(&mut open_read_only(path)?)
+    read_orders(&mut *open_read_only(path)?)
 }
 
 fn read_orders(connection: &mut SqliteConnection) -> Result<PadOrders> {
     let mut orders = [DEFAULT_ORDER; 2];
-    if !table_exists(connection, "performance_pad_order")? {
-        return Ok(orders);
-    }
     #[derive(QueryableByName)]
     struct StoredOrder {
         #[diesel(sql_type = Integer)]

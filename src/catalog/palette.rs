@@ -7,7 +7,6 @@ use diesel::{
 
 use super::{
     Result, invalid,
-    metadata::table_exists,
     sqlite::{open_read_only, update_catalog},
 };
 
@@ -18,30 +17,28 @@ pub(crate) fn playlist_palettes(path: &Path) -> Result<PlaylistPalettes> {
     if !path.try_exists()? {
         return Ok(PlaylistPalettes::default());
     }
-    palettes_in(&mut open_read_only(path)?)
+    palettes_in(&mut *open_read_only(path)?)
 }
 
 fn palettes_in(connection: &mut SqliteConnection) -> Result<PlaylistPalettes> {
     let mut palettes = PlaylistPalettes::default();
-    if table_exists(connection, "playlist_palette_slots")? {
-        #[derive(QueryableByName)]
-        struct Slot {
-            #[diesel(sql_type = Integer)]
-            palette: i32,
-            #[diesel(sql_type = Integer)]
-            slot: i32,
-            #[diesel(sql_type = BigInt)]
-            playlist_id: i64,
-        }
-        let slots = sql_query("SELECT palette, slot, playlist_id FROM playlist_palette_slots")
-            .load::<Slot>(connection)?;
-        for slot in slots {
-            let target = palettes
-                .get_mut(usize::try_from(slot.palette)?)
-                .and_then(|palette| palette.get_mut(usize::try_from(slot.slot).ok()?))
-                .ok_or_else(|| invalid("Invalid playlist palette slot"))?;
-            *target = Some(slot.playlist_id);
-        }
+    #[derive(QueryableByName)]
+    struct Slot {
+        #[diesel(sql_type = Integer)]
+        palette: i32,
+        #[diesel(sql_type = Integer)]
+        slot: i32,
+        #[diesel(sql_type = BigInt)]
+        playlist_id: i64,
+    }
+    let slots = sql_query("SELECT palette, slot, playlist_id FROM playlist_palette_slots")
+        .load::<Slot>(connection)?;
+    for slot in slots {
+        let target = palettes
+            .get_mut(usize::try_from(slot.palette)?)
+            .and_then(|palette| palette.get_mut(usize::try_from(slot.slot).ok()?))
+            .ok_or_else(|| invalid("Invalid playlist palette slot"))?;
+        *target = Some(slot.playlist_id);
     }
     Ok(palettes)
 }

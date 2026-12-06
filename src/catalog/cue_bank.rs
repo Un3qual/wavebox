@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, sql_query,
     sql_types::{BigInt, Text},
 };
 use serde::{Deserialize, Serialize};
@@ -52,24 +52,12 @@ impl StoredBank {
     }
 }
 
-fn banks_exist(connection: &mut SqliteConnection) -> Result<bool> {
-    Ok(
-        sql_query("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name = 'cue_banks') AS id")
-            .get_result::<Id>(connection)?
-            .id
-            != 0,
-    )
-}
-
 /// Read named cue banks in creation order. An earlier catalog has no cue banks.
 pub fn catalog_cue_banks(path: &Path) -> Result<Vec<CueBank>> {
     if !path.try_exists()? {
         return Ok(Vec::new());
     }
     open_read_only(path)?.transaction(|connection| {
-        if !banks_exist(connection)? {
-            return Ok(Vec::new());
-        }
         sql_query("SELECT id, name, slots_json FROM cue_banks ORDER BY id")
             .load::<StoredBank>(connection)?
             .into_iter()
@@ -118,9 +106,6 @@ pub fn save_cue_bank_slot(
     }
     update_catalog(path, |connection| {
         let missing = || invalid("This cue bank is no longer in the catalog");
-        if !banks_exist(connection)? {
-            return Err(missing().into());
-        }
         let mut bank = sql_query("SELECT id, name, slots_json FROM cue_banks WHERE id = ?")
             .bind::<BigInt, _>(bank_id)
             .get_result::<StoredBank>(connection)
