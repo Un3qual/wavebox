@@ -10,7 +10,11 @@ use crate::desktop::{
     style::ControlHint,
 };
 
-use super::{Channel, LoadedTrack, Performance, Side, pads::SlicerHold};
+use super::{
+    Channel, LoadedTrack, Performance, Side,
+    fx_units::{EffectField, effect_buttons, fx_button},
+    pads::SlicerHold,
+};
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,7 +194,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn trigger_fx_pad(&mut self, side: Side, hold: SlicerHold, cx: &mut Context<Self>) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         self.performance.select_deck(side);
@@ -238,10 +242,7 @@ impl PreviewDeck {
                     .gap_1()
                     .text_xs()
                     .children([0, 1].map(|index| {
-                        header_button(("fx-bank", index), format!("Bank {}", index + 1))
-                            .h_5()
-                            .px_1()
-                            .text_xs()
+                        fx_button(("fx-bank", index), format!("Bank {}", index + 1))
                             .when(bank == index, |button| button.bg(rgb(SELECTED)))
                             .on_click(cx.listener(move |deck, _, _, cx| {
                                 deck.performance.clear_fx_editor(side);
@@ -250,13 +251,10 @@ impl PreviewDeck {
                             }))
                     }))
                     .child(
-                        header_button(
+                        fx_button(
                             "edit-fx-slots",
                             if editing.is_some() { "Done" } else { "Edit FX" },
                         )
-                        .h_5()
-                        .px_1()
-                        .text_xs()
                         .on_click(cx.listener(move |deck, _, _, cx| {
                             deck.performance.clear_fx_editor(side);
                             deck.performance.channels[side as usize].fx.editor =
@@ -307,69 +305,40 @@ impl PreviewDeck {
             )
             .when_some(editing, |panel, slot| {
                 let pad = pads[slot];
-                let editor = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .text_xs()
-                    .child(
-                        div()
-                            .text_color(rgb(MUTED))
-                            .child(format!("Pad {}", slot + 1)),
-                    )
-                    .child(
-                        header_button("fx-preset-kind", pad.label())
-                            .h_5()
-                            .px_1()
-                            .text_xs()
-                            .on_click(cx.listener(move |deck, _, _, cx| {
-                                deck.edit_fx_pad(bank, slot, FxPad::next);
-                                cx.notify();
-                            })),
-                    );
-                let mut editor = editor;
-                if let FxPad::Effect(effect) = pad {
-                    editor = editor
+                let effect = match pad {
+                    FxPad::Effect(effect) => Some(effect),
+                    FxPad::Release => None,
+                };
+                panel.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_1()
+                        .text_xs()
                         .child(
-                            header_button(
-                                "fx-preset-beats",
-                                format!("{} beat", effect.division.label()),
-                            )
-                            .h_5()
-                            .px_1()
-                            .text_xs()
-                            .on_click(cx.listener(
-                                move |deck, _, _, cx| {
-                                    deck.edit_fx_pad(bank, slot, |_| {
-                                        FxPad::Effect(FxPreset {
-                                            division: effect.division.next(),
-                                            ..effect
-                                        })
-                                    });
-                                    cx.notify();
-                                },
-                            )),
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child(format!("Pad {}", slot + 1)),
                         )
-                        .child(
-                            header_button("fx-preset-depth", format!("{}%", effect.depth))
-                                .h_5()
-                                .px_1()
-                                .text_xs()
-                                .on_click(cx.listener(move |deck, _, _, cx| {
-                                    let depth = if effect.depth >= 100 {
-                                        25
-                                    } else {
-                                        (effect.depth + 25).min(100)
-                                    };
-                                    deck.edit_fx_pad(bank, slot, |_| {
-                                        FxPad::Effect(FxPreset { depth, ..effect })
-                                    });
-                                    cx.notify();
-                                })),
-                        );
-                }
-                panel.child(editor.border_t_1().border_color(rgb(LINE)))
+                        .children(effect_buttons(
+                            ["fx-preset-kind", "fx-preset-beats", "fx-preset-depth"],
+                            pad.label(),
+                            effect,
+                            move |deck, field| {
+                                deck.edit_fx_pad(bank, slot, |pad| match (field, pad) {
+                                    (EffectField::Kind, _) => pad.next(),
+                                    (_, FxPad::Effect(effect)) => {
+                                        FxPad::Effect(field.cycle(effect, 25))
+                                    }
+                                    (_, FxPad::Release) => pad,
+                                })
+                            },
+                            cx,
+                        ))
+                        .border_t_1()
+                        .border_color(rgb(LINE)),
+                )
             })
             .when_some(self.performance.fx_error.clone(), |panel, error| {
                 panel.child(

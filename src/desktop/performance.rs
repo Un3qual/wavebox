@@ -58,6 +58,25 @@ pub(super) enum DetailWave {
     Performance(Side, WaveAxis),
 }
 
+fn hinted_control(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    hint: &'static str,
+    enabled: bool,
+    action: impl Fn(&mut PreviewDeck, &mut Context<PreviewDeck>) + 'static,
+    cx: &Context<PreviewDeck>,
+) -> gpui::Stateful<gpui::Div> {
+    let button = header_button(id, label)
+        .h_6()
+        .text_xs()
+        .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into());
+    if enabled {
+        button.on_click(cx.listener(move |deck, _, _, cx| action(deck, cx)))
+    } else {
+        button.opacity(0.45)
+    }
+}
+
 const BEND_RANGE: f32 = 0.02;
 use decks::DeckLayout;
 use knobs::{Knob, KnobDrag};
@@ -211,10 +230,6 @@ pub(super) struct Performance {
     pub active: bool,
     pub target: Side,
     channels: [Channel; Side::ALL.len()],
-    layout: DeckLayout,
-    wave_axis: WaveAxis,
-    browse_view: bool,
-    all_deck_controls: bool,
     workspace: workspace_settings::WorkspaceSettings,
     workspace_error: Option<String>,
     crossfader: f32,
@@ -246,10 +261,6 @@ impl Default for Performance {
             active: false,
             target: Side::A,
             channels: Side::ALL.map(Channel::new),
-            layout: DeckLayout::default(),
-            wave_axis: WaveAxis::default(),
-            browse_view: false,
-            all_deck_controls: false,
             workspace: workspace_settings::WorkspaceSettings::default(),
             workspace_error: None,
             crossfader: 0.5,
@@ -299,7 +310,7 @@ impl Performance {
     }
 
     pub fn wave_audio(&mut self, side: Side) -> Option<WaveDeckAudio<'_>> {
-        if !self.layout.enables(side) {
+        if !self.workspace.layout.enables(side) {
             return None;
         }
         self.handoff_automix();
@@ -442,7 +453,7 @@ impl Performance {
                 .loaded
                 .as_ref()
                 .filter(|_| {
-                    self.layout.enables(side)
+                    self.workspace.layout.enables(side)
                         && channel.deck.transport.is_playing()
                         && peak > 0.0001
                 })
@@ -610,7 +621,7 @@ impl Performance {
                 return;
             }
             Fader::Tempo(side) => {
-                if self.layout.pair().contains(&side) {
+                if self.workspace.layout.pair().contains(&side) {
                     self.target = side;
                 }
                 if !self.following(side) {
@@ -644,7 +655,7 @@ impl PreviewDeck {
         match target {
             WaveDeck::Preview if self.performance.active => return None,
             WaveDeck::Performance(side)
-                if !self.performance.active || !self.performance.layout.enables(side) =>
+                if !self.performance.active || !self.performance.workspace.layout.enables(side) =>
             {
                 return None;
             }
@@ -743,7 +754,7 @@ impl PreviewDeck {
         point: Option<CueBankPoint>,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         self.performance.select_deck(side);
@@ -930,7 +941,7 @@ impl PreviewDeck {
     }
 
     pub(super) fn toggle_performance(&mut self, side: Side, cx: &mut Context<Self>) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         self.performance.handoff_automix();
@@ -973,7 +984,7 @@ impl PreviewDeck {
         if !self.performance.active
             || action
                 .side()
-                .is_some_and(|side| !self.performance.layout.enables(side))
+                .is_some_and(|side| !self.performance.workspace.layout.enables(side))
         {
             return;
         }
@@ -1078,7 +1089,7 @@ impl PreviewDeck {
     #[cfg(target_os = "macos")]
     fn press_midi_jog(&mut self, side: Side, cx: &mut Context<Self>) {
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || self.waveform_grabbed(WaveDeck::Performance(side))
             || self.performance.channels[side as usize].deck.load.is_some()
             || self.performance.channels[side as usize]
@@ -1130,7 +1141,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
         frame: impl FnOnce(&Transport, &PreviewAudio) -> usize,
     ) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         self.performance.handoff_automix();
@@ -1241,17 +1252,17 @@ impl PreviewDeck {
         div()
             .flex()
             .flex_col()
-            .when(!performance.browse_view, |menu| {
+            .when(!performance.workspace.browse, |menu| {
                 menu.children(self.workspace_panel_buttons(cx))
-                    .when(performance.layout.four(), |menu| {
+                    .when(performance.workspace.layout.four(), |menu| {
                         menu.child(self.toolbar_toggle(
                             "performance-all-decks",
                             "Deck details",
-                            performance.all_deck_controls,
+                            performance.workspace.details,
                             |deck, _, _| {
                                 deck.performance.cancel_interaction();
-                                deck.performance.all_deck_controls =
-                                    !deck.performance.all_deck_controls;
+                                deck.performance.workspace.details =
+                                    !deck.performance.workspace.details;
                                 deck.save_performance_workspace();
                             },
                             cx,
@@ -1267,10 +1278,10 @@ impl PreviewDeck {
                             self.toolbar_toggle(
                                 ("wave-axis", axis as usize),
                                 label,
-                                performance.wave_axis == axis,
+                                performance.workspace.axis == axis,
                                 move |deck, _, _| {
                                     deck.finish_wave();
-                                    deck.performance.wave_axis = axis;
+                                    deck.performance.workspace.axis = axis;
                                     deck.save_performance_workspace();
                                 },
                                 cx,
@@ -1305,7 +1316,7 @@ impl PreviewDeck {
             .child(
                 header_button(
                     "performance-browser-view",
-                    if performance.browse_view {
+                    if performance.workspace.browse {
                         "Show decks"
                     } else {
                         "Browse"
@@ -1314,12 +1325,14 @@ impl PreviewDeck {
                 .h_7()
                 .px_2()
                 .text_xs()
-                .when(performance.browse_view, |button| button.bg(rgb(SELECTED)))
+                .when(performance.workspace.browse, |button| {
+                    button.bg(rgb(SELECTED))
+                })
                 .on_click(cx.listener(|deck, _, _, cx| {
                     deck.finish_wave();
                     deck.performance.cancel_interaction();
-                    deck.performance.browse_view = !deck.performance.browse_view;
-                    if deck.performance.browse_view {
+                    deck.performance.workspace.browse = !deck.performance.workspace.browse;
+                    if deck.performance.workspace.browse {
                         deck.close_deck_grid();
                     }
                     deck.save_performance_workspace();
@@ -1330,11 +1343,11 @@ impl PreviewDeck {
                 row.child(self.render_deck_layout_controls(cx))
             })
             .child(div().flex_1())
-            .when(!performance.browse_view, |row| {
+            .when(!performance.workspace.browse, |row| {
                 row.child(self.fx_units_toggle(cx))
             })
             .when(
-                performance.layout.four() && !performance.browse_view,
+                performance.workspace.layout.four() && !performance.workspace.browse,
                 |row| {
                     let side = self
                         .editor
@@ -1467,8 +1480,8 @@ impl PreviewDeck {
     ) -> impl IntoElement {
         let performance = &self.performance;
         let [left, right] = performance.shown_decks();
-        let four_decks = performance.layout.four();
-        let all_controls = four_decks && performance.all_deck_controls;
+        let four_decks = performance.workspace.layout.four();
+        let all_controls = four_decks && performance.workspace.details;
         let lane_height = if four_decks {
             waveform_height.min(px(22.0))
         } else {
@@ -1481,14 +1494,14 @@ impl PreviewDeck {
             .flex_col()
             .bg(glass())
             .child(self.render_performance_views(cx));
-        if performance.browse_view {
+        if performance.workspace.browse {
             return panel
                 .child(self.render_browse_decks(cx))
                 .when(!self.output.route().is_external(), |panel| {
                     panel.child(self.render_automix_status())
                 });
         }
-        let axis = performance.wave_axis;
+        let axis = performance.workspace.axis;
         let lanes = div()
             .flex()
             .px_3()
@@ -1538,7 +1551,7 @@ impl PreviewDeck {
                     )
                 })
                 .when(performance.workspace.mixer, |panel| {
-                    panel.child(self.render_mixer_strips(performance.mixer_decks(), cx))
+                    panel.child(self.render_mixer_strips(performance.available_decks(), cx))
                 })
                 .when(all_controls, |panel| {
                     panel.child(
@@ -1846,7 +1859,7 @@ impl PreviewDeck {
             return panel
                 .child(title.h(px(36.0)))
                 .when(
-                    !self.performance.layout.four()
+                    !self.performance.workspace.layout.four()
                         && state.load.is_none()
                         && self.browser.selected.is_some(),
                     |panel| {
@@ -1882,8 +1895,8 @@ impl PreviewDeck {
         };
         let playing = state.transport.is_playing();
         let following = self.performance.following(side);
-        let editing_grid =
-            !self.performance.layout.four() && self.editor.grid_tools.live_side == Some(side);
+        let editing_grid = !self.performance.workspace.layout.four()
+            && self.editor.grid_tools.live_side == Some(side);
         let key_locked = state.transport.key_locked();
         let reverse = state.transport.reversing();
         let speed = self.performance.speed(side);
@@ -1919,7 +1932,7 @@ impl PreviewDeck {
 
         panel
             .child(title)
-            .when(!self.performance.layout.four(), |panel| {
+            .when(!self.performance.workspace.layout.four(), |panel| {
                 panel.child(self.render_deck_overview(side, cx))
             })
             .child(
@@ -2055,7 +2068,7 @@ impl PreviewDeck {
                     .child(div().text_xs().text_color(rgb(MUTED)).child("Bend"))
                     .child(self.bend_button(side, Bend::Slower, cx))
                     .child(self.bend_button(side, Bend::Faster, cx))
-                    .when(!self.performance.layout.four(), |row| {
+                    .when(!self.performance.workspace.layout.four(), |row| {
                         row.child(self.deck_grid_button(side, "Grid", cx))
                     }),
             )
@@ -2299,11 +2312,11 @@ mod tests {
     #[test]
     fn mixer_channels_follow_the_active_deck_count() {
         let mut performance = Performance::default();
-        assert_eq!(performance.mixer_decks(), &[Side::A, Side::B]);
+        assert_eq!(performance.available_decks(), &[Side::A, Side::B]);
         performance.set_four_decks(true);
         performance.select_deck(Side::D);
         assert_eq!(
-            performance.mixer_decks(),
+            performance.available_decks(),
             &[Side::A, Side::B, Side::C, Side::D]
         );
     }

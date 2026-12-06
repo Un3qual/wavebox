@@ -54,7 +54,7 @@ impl Channel {
 
 impl Performance {
     fn set_pad_mode(&mut self, side: Side, mode: PadMode) -> bool {
-        if !self.active || !self.layout.enables(side) {
+        if !self.active || !self.workspace.layout.enables(side) {
             return false;
         }
         self.select_deck(side);
@@ -329,7 +329,7 @@ impl PreviewDeck {
     }
 
     fn start_slicer(&mut self, side: Side, hold: SlicerHold, cx: &mut Context<Self>) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         let channel = &self.performance.channels[side as usize];
@@ -364,7 +364,7 @@ impl PreviewDeck {
         slot: usize,
         cx: &mut Context<Self>,
     ) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         let channel = &self.performance.channels[side as usize];

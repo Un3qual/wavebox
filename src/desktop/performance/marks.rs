@@ -133,26 +133,28 @@ impl Performance {
 
         match action {
             Action::Play(side) => {
-                self.layout.enables(side)
+                self.workspace.layout.enables(side)
                     && self.channels[side as usize].deck.transport.is_playing()
             }
             Action::DeckCue(side) => self.deck_cue_lit(side),
             Action::Load(side) => {
                 let channel = &self.channels[side as usize];
-                self.layout.enables(side) && channel.deck.ready_track().is_some()
+                self.workspace.layout.enables(side) && channel.deck.ready_track().is_some()
             }
             Action::HotCue(side, slot) => {
                 let channel = &self.channels[side as usize];
-                self.layout.enables(side)
+                self.workspace.layout.enables(side)
                     && channel.deck.load.is_none()
                     && channel.deck.loaded.as_ref().is_some_and(|loaded| {
                         matches!(hot_pad(loaded, usize::from(slot)), HotPad::Assigned(_))
                     })
             }
-            Action::Sync(side) => self.layout.enables(side) && self.following(side),
-            Action::Master(side) => self.layout.enables(side) && self.sync_master == Some(side),
+            Action::Sync(side) => self.workspace.layout.enables(side) && self.following(side),
+            Action::Master(side) => {
+                self.workspace.layout.enables(side) && self.sync_master == Some(side)
+            }
             Action::SetPadMode(side, mode) => {
-                self.layout.enables(side) && self.channels[side as usize].pad_mode == mode
+                self.workspace.layout.enables(side) && self.channels[side as usize].pad_mode == mode
             }
             _ => false,
         }
@@ -168,7 +170,7 @@ impl PreviewDeck {
     ) {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || channel.deck.load.is_some()
             || channel.memory_cue_target(step).is_none()
         {
@@ -193,7 +195,7 @@ impl PreviewDeck {
         cx: &mut Context<Self>,
     ) {
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || slot >= HOT_SLOTS.len()
         {
             return;

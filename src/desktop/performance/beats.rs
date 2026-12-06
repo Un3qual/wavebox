@@ -212,7 +212,7 @@ impl PreviewDeck {
     ) {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || channel.deck.loaded.is_none()
             || !action.enabled(channel)
         {
@@ -237,7 +237,7 @@ impl PreviewDeck {
     ) {
         let channel = &self.performance.channels[side as usize];
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || channel.deck.ready_track().is_none()
         {
             return;
@@ -255,7 +255,7 @@ impl PreviewDeck {
 
     pub(super) fn exit_performance_loop(&mut self, side: Side, cx: &mut Context<Self>) {
         if !self.performance.active
-            || !self.performance.layout.enables(side)
+            || !self.performance.workspace.layout.enables(side)
             || self.performance.channels[side as usize]
                 .deck
                 .transport
@@ -553,10 +553,8 @@ mod tests {
             pads::{PadAction, PadMode},
         };
 
-        let mut performance = Performance {
-            layout: DeckLayout::FourExtra,
-            ..Default::default()
-        };
+        let mut performance = Performance::default();
+        performance.workspace.layout = DeckLayout::FourExtra;
         let preparation = Arc::new(TrackPreparation {
             grid: vec![GridAnchor {
                 start_us: 0,

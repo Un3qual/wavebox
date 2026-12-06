@@ -1,16 +1,16 @@
 use std::time::Duration;
 
-use gpui::{Context, IntoElement, SharedString, div, prelude::*, rgb};
+use gpui::{Context, IntoElement, div, prelude::*, rgb};
 
 use crate::{
     catalog::rehearsal::{read_rehearsal, save_rehearsal},
     desktop::{
-        LINE, LoadedTrack, MUTED, PreviewDeck, SELECTED, TrackId, WELL, audio::AudioOutput, clock,
-        header_button, style::ControlHint, wave_pointer::WaveDeck,
+        LINE, MUTED, PreviewDeck, SELECTED, TrackId, WELL, audio::AudioOutput, clock, dialog,
+        header_button, wave_pointer::WaveDeck,
     },
 };
 
-use super::{Channel, Performance, Side};
+use super::{Channel, Performance, Side, hinted_control};
 
 const PREROLL_SECONDS: usize = 4;
 
@@ -45,12 +45,8 @@ impl Rehearsal {
 }
 
 impl Channel {
-    fn rehearsal_track(&self) -> Option<&LoadedTrack> {
-        self.deck.ready_track()
-    }
-
     fn capture_position(&self) -> Option<Point> {
-        let loaded = self.rehearsal_track()?;
+        let loaded = self.deck.ready_track()?;
         let frame = self.deck.transport.frame();
         if self.deck.transport.is_playing() || frame >= loaded.audio.frames {
             return None;
@@ -62,7 +58,7 @@ impl Channel {
     }
 
     fn rehearsal_frame(&self, time_us: i64) -> Option<usize> {
-        let audio = &self.rehearsal_track()?.audio;
+        let audio = &self.deck.ready_track()?.audio;
         let frame = audio.frame_at_us(time_us);
         (time_us >= 0 && frame < audio.frames).then_some(frame)
     }
@@ -72,7 +68,7 @@ impl Performance {
     fn rehearsal_pair(&self) -> [Side; 2] {
         self.rehearsal
             .pair
-            .filter(|pair| pair.iter().all(|&side| self.layout.enables(side)))
+            .filter(|pair| pair.iter().all(|&side| self.workspace.layout.enables(side)))
             .unwrap_or_else(|| self.shown_decks())
     }
 
@@ -94,7 +90,7 @@ impl Performance {
 
     fn rehearsal_point(&self, side: Side) -> Option<Point> {
         let i = side as usize;
-        let track = self.channels[i].rehearsal_track()?.track.id;
+        let track = self.channels[i].deck.ready_track()?.track.id;
         self.rehearsal.points[i].filter(|point| point.track == track)
     }
 
@@ -122,7 +118,8 @@ impl Performance {
     fn rehearsal_catalog_pair(&self) -> Option<[i64; 2]> {
         let [a, b] = self.rehearsal_pair().map(|side| {
             self.channels[side as usize]
-                .rehearsal_track()
+                .deck
+                .ready_track()
                 .map(|loaded| loaded.track.id)
         });
         match (a?, b?) {
@@ -134,8 +131,8 @@ impl Performance {
     fn rehearsal_decks_ready(&self, pair: [Side; 2]) -> bool {
         pair.iter().all(|&side| {
             let channel = &self.channels[side as usize];
-            self.layout.enables(side)
-                && channel.rehearsal_track().is_some()
+            self.workspace.layout.enables(side)
+                && channel.deck.ready_track().is_some()
                 && !channel.deck.transport.reversing()
                 && !channel.deck.transport.is_synced()
         })
@@ -150,42 +147,40 @@ impl Performance {
     }
 
     fn planned_entry(&self) -> Result<PendingEntry, &'static str> {
-        let positions = self
-            .rehearsal_positions()
-            .ok_or("Set an exit and an entry on the selected decks")?;
-        let [exit_frame, entry_frame] = self
-            .rehearsal_frames(positions)
-            .ok_or("A mix point is outside the loaded audio")?;
         let pair = self.rehearsal_pair();
-        let [outgoing, incoming] = pair.map(|side| self.channels[side as usize].rehearsal_track());
+        let [Some(exit), Some(entry)] = pair.map(|side| self.rehearsal_point(side)) else {
+            return Err("Set an exit and an entry on the selected decks");
+        };
+        let [exit_frame, entry_frame] = self
+            .rehearsal_frames([exit.time_us, entry.time_us])
+            .ok_or("A mix point is outside the loaded audio")?;
         Ok(PendingEntry {
             pair,
-            tracks: [
-                outgoing.ok_or("Load the outgoing deck")?.track.id,
-                incoming.ok_or("Load the incoming deck")?.track.id,
-            ],
+            tracks: [exit.track, entry.track],
             exit_frame,
             entry_frame,
         })
     }
 
-    fn live_entry_ready(&self) -> bool {
+    fn live_entry(&self) -> Option<PendingEntry> {
         let pair = self.rehearsal_pair();
         let [outgoing, incoming] = pair.map(|side| &self.channels[side as usize].deck.transport);
-        self.rehearsal_decks_ready(pair)
-            && outgoing.is_playing()
-            && !incoming.is_playing()
-            && outgoing.loop_frames().is_none()
-            && self
-                .planned_entry()
-                .is_ok_and(|entry| entry.exit_frame > outgoing.frame())
+        if !self.rehearsal_decks_ready(pair)
+            || !outgoing.is_playing()
+            || incoming.is_playing()
+            || outgoing.loop_frames().is_some()
+        {
+            return None;
+        }
+        self.planned_entry()
+            .ok()
+            .filter(|entry| entry.exit_frame > outgoing.frame())
     }
 
     fn arm_live_entry(&mut self) -> Result<(), &'static str> {
-        if self.rehearsal.entry.is_some() || !self.live_entry_ready() {
+        let Some(entry) = self.live_entry().filter(|_| !self.rehearsal.active()) else {
             return Err("Play toward the exit in forward mode and pause the incoming deck");
-        }
-        let entry = self.planned_entry()?;
+        };
         self.handoff_automix();
         self.rehearsal.entry = Some(entry);
         self.rehearsal.message = None;
@@ -240,7 +235,8 @@ impl Performance {
                 .into_iter()
                 .zip(entry.tracks)
                 .any(|(deck, id)| {
-                    deck.rehearsal_track()
+                    deck.deck
+                        .ready_track()
                         .is_none_or(|loaded| loaded.track.id != id)
                 })
         {
@@ -315,17 +311,12 @@ impl PreviewDeck {
         let path = self.library.path.clone();
         performance.rehearsal.catalog_busy = true;
         performance.rehearsal.message = None;
-        cx.spawn(async move |view, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    match positions {
-                        Some(points) => save_rehearsal(&path, pair, points).map(|()| None),
-                        None => read_rehearsal(&path, pair),
-                    }
-                })
-                .await;
-            let _ = view.update(cx, |deck, cx| {
+        self.run_task(
+            dialog::background(move || match positions {
+                Some(points) => save_rehearsal(&path, pair, points).map(|()| None),
+                None => read_rehearsal(&path, pair),
+            }),
+            move |deck, result, _| {
                 let performance = &mut deck.performance;
                 performance.rehearsal.catalog_busy = false;
                 if performance.rehearsal_pair() == sides
@@ -351,11 +342,9 @@ impl PreviewDeck {
                         Err(error) => format!("Could not access saved mix points: {error}"),
                     });
                 }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+            },
+            cx,
+        );
     }
 
     pub(super) fn render_rehearsal(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -393,7 +382,7 @@ impl PreviewDeck {
             .when(rehearsal.open, |row| {
                 row.children(pair.into_iter().enumerate().map(|(role, side)| {
                     let direction = ["Out", "In"][role];
-                    let side_button = rehearsal_button(
+                    let side_button = hinted_control(
                         ["rehearsal-outgoing-deck", "rehearsal-incoming-deck"][role],
                         format!("{direction} {}", side.label()),
                         "Choose the deck for this mix point",
@@ -412,7 +401,7 @@ impl PreviewDeck {
                         .flex()
                         .gap_1()
                         .child(side_button)
-                        .child(rehearsal_button(
+                        .child(hinted_control(
                             ["rehearsal-exit", "rehearsal-entry"][role],
                             label,
                             "Use the paused deck’s current position",
@@ -432,7 +421,7 @@ impl PreviewDeck {
                             cx,
                         ))
                 }))
-                .child(rehearsal_button(
+                .child(hinted_control(
                     "rehearsal-audition",
                     if waiting { "Cancel entry" } else { "Audition" },
                     if waiting {
@@ -454,11 +443,11 @@ impl PreviewDeck {
                     },
                     cx,
                 ))
-                .child(rehearsal_button(
+                .child(hinted_control(
                     "rehearsal-arm-live",
                     "Arm live entry",
                     "Launch the incoming deck while the outgoing deck keeps playing",
-                    ready && performance.live_entry_ready(),
+                    ready && performance.live_entry().is_some(),
                     |deck, cx| {
                         if let Err(error) = deck.performance.arm_live_entry() {
                             deck.performance.rehearsal.message = Some(error.into());
@@ -467,7 +456,7 @@ impl PreviewDeck {
                     },
                     cx,
                 ))
-                .child(rehearsal_button(
+                .child(hinted_control(
                     "rehearsal-save",
                     "Save",
                     "Save mix points for these catalog tracks",
@@ -475,7 +464,7 @@ impl PreviewDeck {
                     |deck, cx| deck.save_or_recall_rehearsal(true, cx),
                     cx,
                 ))
-                .child(rehearsal_button(
+                .child(hinted_control(
                     "rehearsal-recall",
                     "Recall",
                     "Recall mix points for these catalog tracks",
@@ -503,24 +492,6 @@ impl PreviewDeck {
                 },
             )
     }
-}
-
-fn rehearsal_button(
-    id: &'static str,
-    label: impl Into<SharedString>,
-    hint: &'static str,
-    enabled: bool,
-    on_click: impl Fn(&mut PreviewDeck, &mut Context<PreviewDeck>) + 'static,
-    cx: &Context<PreviewDeck>,
-) -> impl IntoElement {
-    header_button(id, label)
-        .h_6()
-        .text_xs()
-        .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
-        .when(!enabled, |button| button.opacity(0.45))
-        .when(enabled, |button| {
-            button.on_click(cx.listener(move |deck, _, _, cx| on_click(deck, cx)))
-        })
 }
 
 #[cfg(test)]
@@ -562,7 +533,7 @@ mod tests {
         let (mixer, mut samples) = rodio::mixer::mixer(nz!(1), nz!(44_100));
         let mut output = AudioOutput::with_test_mixer(mixer);
         let mut performance = rehearsal_fixture(&mut output);
-        performance.layout = super::super::DeckLayout::FourMain;
+        performance.workspace.layout = super::super::DeckLayout::FourMain;
         performance.rehearsal.pair = Some([Side::A, Side::C]);
         let fixture = FIXTURE_TRACKS[1];
         performance.replace_track(

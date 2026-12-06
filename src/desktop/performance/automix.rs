@@ -183,7 +183,7 @@ enum Step {
 
 impl Performance {
     fn start_automix(&mut self, mut queue: Vec<i64>) -> Result<(), &'static str> {
-        if self.layout.four() {
+        if self.workspace.layout.four() {
             return Err("Switch to two decks to start Automix");
         }
         if queue.is_empty() {
@@ -521,19 +521,22 @@ impl PreviewDeck {
                     .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
                     .on_click(cx.listener(|deck, _, _, cx| deck.toggle_automix(cx))),
             )
-            .when(!running && !self.performance.layout.four(), |row| {
-                row.child(
-                    header_button("automix-order", order.label())
-                        .h_7()
-                        .text_xs()
-                        .tooltip(|_, cx| cx.new(|_| ControlHint("Change Automix order")).into())
-                        .on_click(cx.listener(|deck, _, _, cx| {
-                            let mode = &mut deck.performance.automix.order;
-                            *mode = mode.next();
-                            cx.notify();
-                        })),
-                )
-            })
+            .when(
+                !running && !self.performance.workspace.layout.four(),
+                |row| {
+                    row.child(
+                        header_button("automix-order", order.label())
+                            .h_7()
+                            .text_xs()
+                            .tooltip(|_, cx| cx.new(|_| ControlHint("Change Automix order")).into())
+                            .on_click(cx.listener(|deck, _, _, cx| {
+                                let mode = &mut deck.performance.automix.order;
+                                *mode = mode.next();
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
     }
 
     pub(super) fn render_automix_status(&self) -> impl IntoElement {

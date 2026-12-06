@@ -8,7 +8,7 @@ impl Performance {
     fn double_source(&self, side: Side) -> Option<&LoadedTrack> {
         let source = &self.channels[side.other() as usize];
         if self.active
-            && self.layout.enables(side)
+            && self.workspace.layout.enables(side)
             && source.deck.load.is_none()
             && source.deck.transport.can_double()
             && self.channels[side as usize].deck.load.is_none()

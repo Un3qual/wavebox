@@ -10,10 +10,10 @@ const FILE: &str = "workspace.json";
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(default)]
 pub(super) struct WorkspaceSettings {
-    layout: DeckLayout,
-    axis: WaveAxis,
-    browse: bool,
-    details: bool,
+    pub(super) layout: DeckLayout,
+    pub(super) axis: WaveAxis,
+    pub(super) browse: bool,
+    pub(super) details: bool,
     color: Mode,
     pub(super) tempo_ranges: [TempoRange; Side::ALL.len()],
     pub(super) mixer: bool,
@@ -47,27 +47,12 @@ impl Performance {
         self.workspace.recording
     }
 
-    fn restore_workspace(&mut self, settings: WorkspaceSettings, four_allowed: bool) {
-        self.layout = if four_allowed {
-            settings.layout
-        } else {
-            DeckLayout::Two
-        };
-        self.target = self.layout.pair()[0];
-        self.wave_axis = settings.axis;
-        self.browse_view = settings.browse;
-        self.all_deck_controls = settings.details;
-        self.workspace = settings;
-    }
-
-    fn workspace_settings(&self) -> WorkspaceSettings {
-        WorkspaceSettings {
-            layout: self.layout,
-            axis: self.wave_axis,
-            browse: self.browse_view,
-            details: self.all_deck_controls,
-            ..self.workspace
+    fn restore_workspace(&mut self, mut settings: WorkspaceSettings, four_allowed: bool) {
+        if !four_allowed {
+            settings.layout = DeckLayout::Two;
         }
+        self.target = settings.layout.pair()[0];
+        self.workspace = settings;
     }
 }
 
@@ -163,13 +148,10 @@ impl PreviewDeck {
     }
 
     pub(super) fn save_performance_workspace(&mut self) {
-        self.performance.workspace_error = preferences::write(
-            &self.library.path,
-            FILE,
-            &self.performance.workspace_settings(),
-        )
-        .err()
-        .map(|error| format!("Could not save workspace: {error}"));
+        self.performance.workspace_error =
+            preferences::write(&self.library.path, FILE, &self.performance.workspace)
+                .err()
+                .map(|error| format!("Could not save workspace: {error}"));
     }
 
     pub(super) fn workspace_panel_buttons(
@@ -227,17 +209,17 @@ mod tests {
         let mut original = Performance::default();
         original.set_four_decks(true);
         original.select_deck(Side::D);
-        original.wave_axis = WaveAxis::Vertical;
+        original.workspace.axis = WaveAxis::Vertical;
         original.workspace.mixer = false;
-        preferences::write(&path, FILE, &original.workspace_settings()).unwrap();
+        preferences::write(&path, FILE, &original.workspace).unwrap();
 
         let settings: WorkspaceSettings = preferences::read(&path, FILE).unwrap();
         let mut restored = Performance::default();
         restored.restore_workspace(settings, true);
         assert_eq!(restored.shown_decks(), [Side::C, Side::D]);
-        assert!(restored.wave_axis == WaveAxis::Vertical);
+        assert!(restored.workspace.axis == WaveAxis::Vertical);
         assert!(!restored.workspace.mixer);
         restored.restore_workspace(settings, false);
-        assert_eq!(restored.mixer_decks(), &[Side::A, Side::B]);
+        assert_eq!(restored.available_decks(), &[Side::A, Side::B]);
     }
 }

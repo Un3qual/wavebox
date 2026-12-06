@@ -740,7 +740,7 @@ impl Performance {
     ) -> Option<(&SampleOrigin, &str, &SamplesBuffer)> {
         let channel = &self.channels[side as usize];
         if !self.active
-            || !self.layout.enables(side)
+            || !self.workspace.layout.enables(side)
             || channel.deck.load.is_some()
             || channel.deck.transport.is_playing()
         {
@@ -892,7 +892,7 @@ impl PreviewDeck {
             move || scratch_audio(clip, origin.region, &origin.censor_regions),
             move |deck| Some(&mut deck.performance.channels[side as usize].deck.load),
             move |deck, _, audio, cx| {
-                if deck.performance.active && deck.performance.layout.enables(side) {
+                if deck.performance.active && deck.performance.workspace.layout.enables(side) {
                     match audio {
                         Ok(audio) => {
                             deck.accept_deck_track(
@@ -1613,16 +1613,7 @@ fn pad_button(
     on_click: impl Fn(&mut PreviewDeck, &mut Context<PreviewDeck>) + 'static,
     cx: &Context<PreviewDeck>,
 ) -> impl IntoElement {
-    header_button(id, label)
-        .h_6()
-        .px_1p5()
-        .flex_none()
-        .text_xs()
-        .tooltip(move |_, cx| cx.new(|_| ControlHint(hint)).into())
-        .when(!enabled, |button| button.opacity(0.45))
-        .when(enabled, |button| {
-            button.on_click(cx.listener(move |deck, _, _, cx| on_click(deck, cx)))
-        })
+    super::hinted_control(id, label, hint, enabled, on_click, cx).px_1p5()
 }
 
 #[cfg(test)]

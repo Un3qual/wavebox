@@ -86,7 +86,7 @@ impl Performance {
     pub(in crate::desktop) fn deck_cue_lit(&self, side: Side) -> bool {
         let channel = &self.channels[side as usize];
         self.active
-            && self.layout.enables(side)
+            && self.workspace.layout.enables(side)
             && channel.deck.ready_track().is_some()
             && (channel.cue.held.is_some()
                 || (!channel.deck.transport.is_playing()
@@ -112,7 +112,7 @@ impl Performance {
 
 impl PreviewDeck {
     fn press_cue(&mut self, side: Side, input: CueInput, cx: &mut Context<Self>) {
-        if !self.performance.active || !self.performance.layout.enables(side) {
+        if !self.performance.active || !self.performance.workspace.layout.enables(side) {
             return;
         }
         self.performance.handoff_automix();

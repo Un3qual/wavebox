@@ -39,23 +39,19 @@ impl DeckLayout {
 
 impl Performance {
     pub(in crate::desktop) fn shown_decks(&self) -> [Side; 2] {
-        self.layout.pair()
+        self.workspace.layout.pair()
     }
 
     pub(in crate::desktop) fn available_decks(&self) -> &'static [Side] {
-        self.layout.decks()
-    }
-
-    pub(super) fn mixer_decks(&self) -> &'static [Side] {
-        self.layout.decks()
+        self.workspace.layout.decks()
     }
 
     pub(super) fn select_control_pair(&mut self, layout: DeckLayout) {
-        if !self.layout.four() || !layout.four() {
+        if !self.workspace.layout.four() || !layout.four() {
             return;
         }
         self.cancel_interaction();
-        self.layout = layout;
+        self.workspace.layout = layout;
         let pair = layout.pair();
         if !pair.contains(&self.target) {
             self.target = pair[0];
@@ -63,9 +59,9 @@ impl Performance {
     }
 
     pub(in crate::desktop) fn select_deck(&mut self, side: Side) {
-        if self.layout.enables(side) {
-            if self.layout.four() && !self.layout.pair().contains(&side) {
-                self.layout = if Side::MAIN.contains(&side) {
+        if self.workspace.layout.enables(side) {
+            if self.workspace.layout.four() && !self.workspace.layout.pair().contains(&side) {
+                self.workspace.layout = if Side::MAIN.contains(&side) {
                     DeckLayout::FourMain
                 } else {
                     DeckLayout::FourExtra
@@ -76,13 +72,13 @@ impl Performance {
     }
 
     pub(in crate::desktop) fn set_four_decks(&mut self, enabled: bool) {
-        if enabled == self.layout.four() {
+        if enabled == self.workspace.layout.four() {
             return;
         }
         self.cancel_interaction();
         if enabled {
             self.handoff_automix();
-            self.layout = DeckLayout::FourMain;
+            self.workspace.layout = DeckLayout::FourMain;
         } else {
             for side in Side::EXTRA {
                 self.release_sync(side);
@@ -100,8 +96,8 @@ impl Performance {
                 self.release_all_sync();
                 self.sync_master = None;
             }
-            self.layout = DeckLayout::Two;
-            if !self.layout.enables(self.target) {
+            self.workspace.layout = DeckLayout::Two;
+            if !self.workspace.layout.enables(self.target) {
                 self.target = Side::A;
             }
         }
@@ -110,7 +106,7 @@ impl Performance {
 
 impl PreviewDeck {
     pub(super) fn render_deck_layout_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let layout = self.performance.layout;
+        let layout = self.performance.workspace.layout;
         div()
             .flex()
             .items_center()

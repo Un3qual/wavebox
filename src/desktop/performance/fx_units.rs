@@ -1,6 +1,6 @@
 use std::{io, path::Path, time::Instant};
 
-use gpui::{Context, Div, MouseButton, div, prelude::*, rgb};
+use gpui::{Context, Div, ElementId, MouseButton, SharedString, Stateful, div, prelude::*, rgb};
 use serde::{Deserialize, Serialize};
 
 use crate::desktop::{
@@ -546,31 +546,24 @@ impl PreviewDeck {
                     .child(format!("Transition · {}", side.deck())),
             )
             .child(
-                header_button("transition-program", settings.program.label())
-                    .h_5()
-                    .px_1()
-                    .text_xs()
-                    .when(!active, |button| {
-                        button.on_click(cx.listener(|deck, _, _, cx| {
-                            deck.change_fx_settings(|settings| {
-                                let settings = &mut settings.transition;
-                                let program = settings.program.next();
-                                settings.program = program;
-                                settings.build = program.effect();
-                                settings.release = program.release();
-                            });
-                            cx.notify();
-                        }))
-                    }),
+                fx_button("transition-program", settings.program.label()).when(!active, |button| {
+                    button.on_click(cx.listener(|deck, _, _, cx| {
+                        deck.change_fx_settings(|settings| {
+                            let settings = &mut settings.transition;
+                            let program = settings.program.next();
+                            settings.program = program;
+                            settings.build = program.effect();
+                            settings.release = program.release();
+                        });
+                        cx.notify();
+                    }))
+                }),
             )
             .child(
-                header_button(
+                fx_button(
                     "transition-trigger",
                     if active { "Release" } else { "Build" },
                 )
-                .h_5()
-                .px_1()
-                .text_xs()
                 .when(active, |button| button.bg(rgb(SELECTED)))
                 .when(!ready && !active, |button| button.opacity(0.45))
                 .when(ready || active, |button| {
@@ -600,10 +593,7 @@ impl PreviewDeck {
                         let sampler = &self.performance.sampler;
                         let title = sampler.transition_sound_label(stage, sound);
                         let next = sampler.next_transition_sound(sound);
-                        header_button(("transition-sound", stage), format!("{label} · {title}"))
-                            .h_5()
-                            .px_1()
-                            .text_xs()
+                        fx_button(("transition-sound", stage), format!("{label} · {title}"))
                             .max_w_48()
                             .truncate()
                             .tooltip(|_, cx| {
@@ -640,10 +630,7 @@ impl PreviewDeck {
             })
             .when(active, |row| {
                 row.child(
-                    header_button("transition-less", "−")
-                        .h_5()
-                        .px_1()
-                        .text_xs()
+                    fx_button("transition-less", "−")
                         .on_click(cx.listener(|deck, _, _, cx| deck.adjust_fx_build(-25, cx))),
                 )
                 .child(
@@ -652,21 +639,16 @@ impl PreviewDeck {
                         .child(format!("{}%", transition.amount)),
                 )
                 .child(
-                    header_button("transition-more", "+")
-                        .h_5()
-                        .px_1()
-                        .text_xs()
+                    fx_button("transition-more", "+")
                         .on_click(cx.listener(|deck, _, _, cx| deck.adjust_fx_build(25, cx))),
                 )
                 .child(
-                    header_button("transition-cancel", "Cancel")
-                        .h_5()
-                        .px_1()
-                        .text_xs()
-                        .on_click(cx.listener(|deck, _, _, cx| {
+                    fx_button("transition-cancel", "Cancel").on_click(cx.listener(
+                        |deck, _, _, cx| {
                             deck.performance.cancel_fx_transition(None);
                             cx.notify();
-                        })),
+                        },
+                    )),
                 )
             })
     }
@@ -687,9 +669,8 @@ impl PreviewDeck {
         let available = target
             .deck()
             .map_or(!self.output.route().is_external(), |side| {
-                self.performance.layout.enables(side)
+                self.performance.workspace.layout.enables(side)
             });
-        let setting = |name, label: String| header_button(name, label).h_5().px_1().text_xs();
         div()
             .id(("fx-unit", index))
             .flex()
@@ -702,18 +683,14 @@ impl PreviewDeck {
                     .text_color(rgb(MUTED))
                     .child(format!("FX {}", index + 1)),
             )
+            .child(setting_button(
+                "fx-unit-target",
+                target.label(),
+                move |settings| settings.units[index].target = target.next(),
+                cx,
+            ))
             .child(
-                setting("fx-unit-target", target.label().into()).on_click(cx.listener(
-                    move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.units[index].target = target.next()
-                        });
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                setting("fx-unit-active", if enabled { "On" } else { "Off" }.into())
+                fx_button("fx-unit-active", if enabled { "On" } else { "Off" })
                     .when(enabled, |button| button.bg(rgb(SELECTED)))
                     .when(!available, |button| button.opacity(0.45))
                     .when(available, |button| {
@@ -725,7 +702,7 @@ impl PreviewDeck {
                     }),
             )
             .child(
-                setting(
+                fx_button(
                     "fx-unit-tap",
                     tapped_bpm.map_or_else(|| "Tap".into(), |bpm| format!("Tap {bpm:.1} BPM")),
                 )
@@ -746,7 +723,7 @@ impl PreviewDeck {
             )
             .when(tapped_bpm.is_some(), |row| {
                 row.child(
-                    setting("fx-unit-auto-tempo", "Auto BPM".into()).on_click(cx.listener(
+                    fx_button("fx-unit-auto-tempo", "Auto BPM").on_click(cx.listener(
                         move |deck, _, _, cx| {
                             deck.performance.fx_units.taps[target as usize] = TapTempo::default();
                             deck.update_fx_routing();
@@ -769,55 +746,46 @@ impl PreviewDeck {
                         move |settings| settings.units[index].preset.second.as_mut(),
                         cx,
                     ))
-                    .child(
-                        setting("fx-unit-reorder", "Swap effects".into()).on_click(cx.listener(
-                            move |deck, _, _, cx| {
-                                deck.change_fx_settings(|settings| {
-                                    let preset = &mut settings.units[index].preset;
-                                    if let Some(second) = &mut preset.second {
-                                        std::mem::swap(&mut preset.effect, second);
-                                    }
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    )
+                    .child(setting_button(
+                        "fx-unit-reorder",
+                        "Swap effects",
+                        move |settings| {
+                            let preset = &mut settings.units[index].preset;
+                            if let Some(second) = &mut preset.second {
+                                std::mem::swap(&mut preset.effect, second);
+                            }
+                        },
+                        cx,
+                    ))
             })
-            .child(
-                setting(
-                    "fx-unit-second",
-                    if preset.second.is_some() {
-                        "Remove effect"
-                    } else {
-                        "Add effect"
-                    }
-                    .into(),
-                )
-                .on_click(cx.listener(move |deck, _, _, cx| {
-                    deck.change_fx_settings(|settings| {
-                        let preset = &mut settings.units[index].preset;
-                        preset.second = preset
-                            .second
-                            .is_none()
-                            .then(|| FxPreset::new(EffectKind::Reverb, EchoDivision::One, 35));
-                    });
-                    cx.notify();
-                })),
-            )
+            .child(setting_button(
+                "fx-unit-second",
+                if preset.second.is_some() {
+                    "Remove effect"
+                } else {
+                    "Add effect"
+                },
+                move |settings| {
+                    let second = &mut settings.units[index].preset.second;
+                    *second = second
+                        .is_none()
+                        .then(|| FxPreset::new(EffectKind::Reverb, EchoDivision::One, 35));
+                },
+                cx,
+            ))
             .child(self.release_editor(
                 preset.release,
                 move |settings| &mut settings.units[index].preset.release,
                 cx,
             ))
             .child(
-                setting(
+                fx_button(
                     "fx-unit-release",
                     if held_release {
                         "Hold brake"
                     } else {
                         "Release FX"
-                    }
-                    .into(),
+                    },
                 )
                 .when(held_release && brake_active, |button| {
                     button.bg(rgb(SELECTED))
@@ -838,33 +806,25 @@ impl PreviewDeck {
                 }),
             )
             .child(
-                setting("fx-unit-preset", format!("Preset {}", slot + 1)).on_click(cx.listener(
+                fx_button("fx-unit-preset", format!("Preset {}", slot + 1)).on_click(cx.listener(
                     move |deck, _, _, cx| {
                         deck.performance.fx_units.preset_slot[index] = (slot + 1) % 3;
                         cx.notify();
                     },
                 )),
             )
-            .child(
-                setting("fx-unit-recall", "Recall".into()).on_click(cx.listener(
-                    move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.units[index].preset = settings.presets[slot]
-                        });
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(
-                setting("fx-unit-store", "Save preset".into()).on_click(cx.listener(
-                    move |deck, _, _, cx| {
-                        deck.change_fx_settings(|settings| {
-                            settings.presets[slot] = settings.units[index].preset
-                        });
-                        cx.notify();
-                    },
-                )),
-            )
+            .child(setting_button(
+                "fx-unit-recall",
+                "Recall",
+                move |settings| settings.units[index].preset = settings.presets[slot],
+                cx,
+            ))
+            .child(setting_button(
+                "fx-unit-store",
+                "Save preset",
+                move |settings| settings.presets[slot] = settings.units[index].preset,
+                cx,
+            ))
     }
     fn effect_editor(
         &self,
@@ -873,39 +833,24 @@ impl PreviewDeck {
         get: impl Fn(&mut Settings) -> Option<&mut FxPreset> + Copy + 'static,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
-        let controls = [
-            ("fx-kind", effect.kind.label().into(), 0),
-            ("fx-beats", format!("{} beat", effect.division.label()), 1),
-            ("fx-depth", format!("{}%", effect.depth), 2),
-        ];
         div()
             .id(editor)
             .flex()
             .items_center()
             .gap_1()
-            .children(controls.map(|(id, label, field)| {
-                header_button(id, label)
-                    .h_5()
-                    .px_1()
-                    .text_xs()
-                    .on_click(cx.listener(move |deck, _, _, cx| {
-                        deck.change_fx_settings(move |settings| {
-                            let Some(effect) = get(settings) else { return };
-                            match field {
-                                0 => effect.kind = effect.kind.next(),
-                                1 => effect.division = effect.division.next(),
-                                _ => {
-                                    effect.depth = if effect.depth >= 100 {
-                                        10
-                                    } else {
-                                        (effect.depth + 10).min(100)
-                                    }
-                                }
-                            }
-                        });
-                        cx.notify();
-                    }))
-            }))
+            .children(effect_buttons(
+                ["fx-kind", "fx-beats", "fx-depth"],
+                effect.kind.label(),
+                Some(effect),
+                move |deck, field| {
+                    deck.change_fx_settings(move |settings| {
+                        if let Some(effect) = get(settings) {
+                            *effect = field.cycle(*effect, 10);
+                        }
+                    });
+                },
+                cx,
+            ))
     }
 
     fn release_editor(
@@ -914,42 +859,96 @@ impl PreviewDeck {
         get: impl Fn(&mut Settings) -> &mut ReleaseFx + Copy + 'static,
         cx: &Context<Self>,
     ) -> Div {
+        let length = if release.kind == ReleaseKind::VinylBrake {
+            "stop"
+        } else {
+            "tail"
+        };
         div()
             .flex()
             .items_center()
             .gap_1()
-            .child(
-                header_button("fx-unit-release-kind", release.kind.label())
-                    .h_5()
-                    .px_1()
-                    .text_xs()
-                    .on_click(cx.listener(move |deck, _, _, cx| {
-                        deck.change_fx_settings(move |settings| {
-                            get(settings).kind = release.kind.next()
-                        });
-                        cx.notify();
-                    })),
-            )
-            .child(
-                header_button(
-                    "fx-unit-release-beats",
-                    if release.kind == ReleaseKind::VinylBrake {
-                        format!("{} beat stop", release.beats.label())
-                    } else {
-                        format!("{} beat tail", release.beats.label())
-                    },
-                )
-                .h_5()
-                .px_1()
-                .text_xs()
-                .on_click(cx.listener(move |deck, _, _, cx| {
-                    deck.change_fx_settings(move |settings| {
-                        get(settings).beats = release.beats.next()
-                    });
-                    cx.notify();
-                })),
-            )
+            .child(setting_button(
+                "fx-unit-release-kind",
+                release.kind.label(),
+                move |settings| {
+                    get(settings).kind = release.kind.next();
+                },
+                cx,
+            ))
+            .child(setting_button(
+                "fx-unit-release-beats",
+                format!("{} beat {length}", release.beats.label()),
+                move |settings| get(settings).beats = release.beats.next(),
+                cx,
+            ))
     }
+}
+
+pub(super) fn fx_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    header_button(id, label).h_5().px_1().text_xs()
+}
+
+fn setting_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    edit: impl Fn(&mut Settings) + 'static,
+    cx: &Context<PreviewDeck>,
+) -> Stateful<Div> {
+    fx_button(id, label).on_click(cx.listener(move |deck, _, _, cx| {
+        deck.change_fx_settings(&edit);
+        cx.notify();
+    }))
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum EffectField {
+    Kind,
+    Beats,
+    Depth,
+}
+
+impl EffectField {
+    pub(super) fn cycle(self, mut effect: FxPreset, depth_step: u8) -> FxPreset {
+        match self {
+            Self::Kind => effect.kind = effect.kind.next(),
+            Self::Beats => effect.division = effect.division.next(),
+            Self::Depth => {
+                effect.depth = if effect.depth >= 100 {
+                    depth_step
+                } else {
+                    (effect.depth + depth_step).min(100)
+                };
+            }
+        }
+        effect
+    }
+}
+
+pub(super) fn effect_buttons<'a>(
+    ids: [&'static str; 3],
+    kind: &'static str,
+    effect: Option<FxPreset>,
+    update: impl Fn(&mut PreviewDeck, EffectField) + Copy + 'static,
+    cx: &'a Context<PreviewDeck>,
+) -> impl Iterator<Item = Stateful<Div>> + 'a {
+    use EffectField::{Beats, Depth, Kind};
+    [
+        Some((Kind, SharedString::from(kind))),
+        effect.map(|effect| (Beats, format!("{} beat", effect.division.label()).into())),
+        effect.map(|effect| (Depth, format!("{}%", effect.depth).into())),
+    ]
+    .into_iter()
+    .zip(ids)
+    .filter_map(move |(control, id)| {
+        let (field, label) = control?;
+        Some(
+            fx_button(id, label).on_click(cx.listener(move |deck, _, _, cx| {
+                update(deck, field);
+                cx.notify();
+            })),
+        )
+    })
 }
 
 #[cfg(test)]
