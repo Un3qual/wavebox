@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
@@ -376,7 +376,7 @@ fn read_inventory(
     let tracks = library.tracks(None)?;
     check_track_files(&tracks, contents)?;
     let playlists = playlist_paths(library.playlists()?)?;
-    let playlist_ids: BTreeSet<_> = playlists.iter().map(|(id, _)| *id).collect();
+    let mut memberships = library.playlist_memberships(None)?;
     // OneLibrary inventories count associations with an existing track and leaf playlist.
     let modern_tracks: Option<BTreeSet<i64>> =
         (format == UsbLibraryFormat::OneLibrary).then(|| {
@@ -385,27 +385,25 @@ fn read_inventory(
                 .filter_map(|track| track.id.as_deref()?.parse().ok())
                 .collect()
         });
-    let mut counts = BTreeMap::new();
-    for (playlist, track) in library.entries(None)? {
-        if let Some(ids) = &modern_tracks {
-            if !playlist_ids.contains(&playlist) || !ids.contains(&track) {
-                continue;
-            }
-        } else if !playlist_ids.contains(&playlist) {
-            return Err("USB playlist entries have an invalid playlist".into());
-        }
-        *counts.entry(playlist).or_insert(0) += 1;
+    let playlists = playlists
+        .into_iter()
+        .map(|(node, path)| UsbPlaylistInventory {
+            path,
+            track_count: memberships
+                .remove(&node.id)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|track| modern_tracks.as_ref().is_none_or(|ids| ids.contains(track)))
+                .count(),
+        })
+        .collect();
+    if format == UsbLibraryFormat::DeviceLibrary && !memberships.is_empty() {
+        return Err("USB playlist entries have an invalid playlist".into());
     }
     Ok(UsbLibraryInventory {
         format,
         track_count: tracks.len(),
-        playlists: playlists
-            .into_iter()
-            .map(|(id, path)| UsbPlaylistInventory {
-                path,
-                track_count: counts.get(&id).copied().unwrap_or_default(),
-            })
-            .collect(),
+        playlists,
     })
 }
 

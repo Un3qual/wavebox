@@ -12,8 +12,8 @@ use diesel::{SqliteConnection, prelude::*};
 use rbox::Track;
 
 use super::reader::{
-    LibraryReader, ONE_LIBRARY_DATABASE, check_one_library_sidecars, database_path, playlist_paths,
-    with_library,
+    LibraryReader, ONE_LIBRARY_DATABASE, PlaylistNode, check_one_library_sidecars, database_path,
+    playlist_paths, with_library,
 };
 use crate::{
     catalog::{
@@ -52,12 +52,20 @@ pub struct UsbPlaylistChoice {
     pub id: i64,
     pub comparison: UsbPlaylistComparison,
     source: usize,
+    node: PlaylistNode,
+    track_ids: Option<Arc<[i64]>>,
     audio_paths: Option<Arc<[Option<PathBuf>]>>,
 }
 
 impl UsbPlaylistChoice {
     pub(crate) fn audio_paths(&self) -> &[Option<PathBuf>] {
         self.audio_paths.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn same_database_playlist(&self, other: &Self) -> bool {
+        self.node.same_metadata(&other.node)
+            && self.track_ids.is_some()
+            && self.track_ids == other.track_ids
     }
 }
 
@@ -269,31 +277,39 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
     let mut choices = Vec::new();
     let mut titles = HashMap::new();
     for (format, snapshot) in sources {
-        let (paths, mut contents) = snapshot.read_library(format, |mut database| {
+        let (paths, tracks, mut memberships) = snapshot.read_library(format, |mut database| {
             let nodes = database.playlists()?;
-            let contents = if dual_format {
-                playlist_contents(
-                    &root,
-                    database.tracks(None)?,
-                    database.entries(None)?,
-                    &mut titles,
-                )
+            let (tracks, memberships) = if dual_format {
+                (database.tracks(None)?, database.playlist_memberships(None)?)
             } else {
-                HashMap::new()
+                Default::default()
             };
-            Ok((playlist_paths(nodes)?, contents))
+            Ok((playlist_paths(nodes)?, tracks, memberships))
         })?;
+        let audio_by_id = playlist_audio(&root, tracks, &mut titles);
         snapshot.verify(&root)?;
         let source = databases.len();
         databases.push(snapshot);
-        choices.extend(paths.into_iter().map(|(id, path)| UsbPlaylistChoice {
-            format,
-            path,
-            id,
-            comparison: UsbPlaylistComparison::SingleFormat,
-            source,
-            audio_paths: contents.remove(&id).map(Arc::from),
-        }));
+        for (node, path) in paths {
+            let id = node.id;
+            let track_ids = memberships.remove(&id).unwrap_or_default();
+            let audio_paths = dual_format.then(|| {
+                track_ids
+                    .iter()
+                    .map(|id| audio_by_id.get(id).cloned().flatten())
+                    .collect()
+            });
+            choices.push(UsbPlaylistChoice {
+                format,
+                path,
+                id,
+                comparison: UsbPlaylistComparison::SingleFormat,
+                source,
+                node,
+                track_ids: dual_format.then(|| track_ids.into()),
+                audio_paths,
+            });
+        }
     }
     if dual_format {
         compare_playlists(&mut choices);
@@ -306,13 +322,12 @@ pub fn browse_usb_playlists(root: &Path) -> Result<UsbPlaylists> {
     })
 }
 
-fn playlist_contents(
+fn playlist_audio(
     root: &Path,
     tracks: Vec<Track>,
-    entries: Vec<(i64, i64)>,
     titles: &mut HashMap<PathBuf, String>,
-) -> HashMap<i64, Vec<Option<PathBuf>>> {
-    let tracks: HashMap<_, _> = tracks
+) -> HashMap<i64, Option<PathBuf>> {
+    tracks
         .into_iter()
         .filter_map(|track| {
             let id = track.id.as_deref()?.parse::<i64>().ok()?;
@@ -322,15 +337,7 @@ fn playlist_contents(
             }
             Some((id, audio))
         })
-        .collect();
-    let mut contents = HashMap::<_, Vec<_>>::new();
-    for (playlist, track) in entries {
-        contents
-            .entry(playlist)
-            .or_default()
-            .push(tracks.get(&track).cloned().flatten());
-    }
-    contents
+        .collect()
 }
 
 fn compare_playlists(choices: &mut [UsbPlaylistChoice]) {
@@ -460,13 +467,15 @@ fn append_library_review(
     let (playlists, tracks, modern_cues) = snapshot.read_library(format, |mut database| {
         let mut playlists = Vec::with_capacity(choices.len());
         for choice in choices {
-            playlists.push(
+            let entries = if let Some(ids) = choice.track_ids.as_deref() {
+                ids.to_vec()
+            } else {
                 database
-                    .entries(Some(choice.id))?
-                    .into_iter()
-                    .map(|(_, content)| content)
-                    .collect(),
-            );
+                    .playlist_memberships(Some(choice.id))?
+                    .remove(&choice.id)
+                    .unwrap_or_default()
+            };
+            playlists.push(entries);
         }
         let ids = unique_ids(&playlists);
         Ok((

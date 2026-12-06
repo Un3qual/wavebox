@@ -10,8 +10,8 @@ use std::{
 use diesel::{RunQueryDsl, sql_query};
 use rbox::{DeviceLibrary, OneLibrary, core::enums::HistoryType, db::ConnectionOptions};
 use wavebox::{
-    UsbLibraryFormat, add_local_audio, browse_usb_playlists, catalog_playlist_tracks,
-    catalog_track_preparation, create_native_playlist, import_usb_device,
+    UsbLibraryFormat, add_local_audio, append_catalog_tracks, browse_usb_playlists,
+    catalog_playlist_tracks, catalog_track_preparation, create_native_playlist, import_usb_device,
     inspect_usb_device_format, preview_catalog_sync, preview_usb_duplicate_cleanup,
     sync_catalog_playlist,
 };
@@ -139,6 +139,40 @@ fn duplicate_cleanup_leaves_different_track_orders_for_reconciliation() -> Resul
     assert_eq!(review.unresolved(), &[vec!["Set".to_owned()]]);
     assert_eq!(review.apply()?, 0);
     assert_eq!(fs::read(legacy)?, original_legacy);
+    Ok(())
+}
+
+#[test]
+fn duplicate_cleanup_requires_identical_content_ids_even_for_shared_audio() -> Result<()> {
+    let fixture = Fixture::new()?;
+    let first = catalog_playlist_tracks(&fixture.catalog, fixture.playlist)?[0].id;
+    append_catalog_tracks(&fixture.catalog, fixture.playlist, &[first])?;
+    sync_catalog_playlist(preview_catalog_sync(
+        &fixture.catalog,
+        fixture.playlist,
+        &fixture.usb,
+        false,
+    )?)?;
+    let database = OneLibrary::from_path(fixture.database())?;
+    let original = database.get_playlists()?.remove(0);
+    let duplicate = database.create_playlist("Set", None, None)?;
+    for entry in database
+        .get_playlist_contents(original.id)?
+        .into_iter()
+        .rev()
+    {
+        database.create_playlist_content(duplicate.id, entry.id, None)?;
+    }
+    drop(database);
+
+    let error = preview_usb_duplicate_cleanup(&fixture.usb)
+        .err()
+        .ok_or("expected duplicate cleanup to reject a different content ID order")?;
+    assert!(
+        error
+            .to_string()
+            .contains("copies have different playlist data")
+    );
     Ok(())
 }
 

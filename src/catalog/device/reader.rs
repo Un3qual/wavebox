@@ -126,9 +126,12 @@ impl LibraryReader<'_> {
         })
     }
 
-    /// Read (playlist ID, track ID) occurrences in playback order.
-    pub(crate) fn entries(&mut self, playlist: Option<i64>) -> Result<Vec<(i64, i64)>> {
-        Ok(match self {
+    /// Read raw track IDs in playback order, retaining every occurrence.
+    pub(crate) fn playlist_memberships(
+        &mut self,
+        playlist: Option<i64>,
+    ) -> Result<HashMap<i64, Vec<i64>>> {
+        let entries: Vec<(i64, i64)> = match self {
             Self::Device(library) => {
                 let entries = match playlist {
                     Some(id) => library.get_playlist_entries(id)?,
@@ -158,7 +161,12 @@ impl LibraryReader<'_> {
                 }
                 query.load(*connection)?
             }
-        })
+        };
+        let mut memberships = HashMap::<_, Vec<_>>::new();
+        for (playlist, track) in entries {
+            memberships.entry(playlist).or_default().push(track);
+        }
+        Ok(memberships)
     }
 
     pub(super) fn histories(&mut self) -> Result<Vec<(i64, String, Vec<i64>)>> {
@@ -250,6 +258,7 @@ impl LibraryReader<'_> {
     }
 }
 
+#[derive(Clone, Debug)]
 pub(crate) struct PlaylistNode {
     pub(crate) id: i64,
     parent: i64,
@@ -297,7 +306,7 @@ impl From<Playlist> for PlaylistNode {
 
 pub(crate) fn playlist_paths(
     nodes: impl IntoIterator<Item = PlaylistNode>,
-) -> Result<Vec<(i64, Vec<String>)>> {
+) -> Result<Vec<(PlaylistNode, Vec<String>)>> {
     let mut by_id = BTreeMap::new();
     for node in nodes {
         if node.id == 0 || by_id.insert(node.id, node).is_some() {
@@ -322,7 +331,7 @@ pub(crate) fn playlist_paths(
         }
         if !node.is_folder() {
             path.reverse();
-            playlists.push((id, path));
+            playlists.push((node.clone(), path));
         }
     }
     playlists.sort_by(|a, b| a.1.cmp(&b.1));

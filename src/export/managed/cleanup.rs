@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     UsbLibraryFormat, UsbPlaylists, browse_usb_playlists,
-    catalog::usb_reader::{DEVICE_DATABASE as LEGACY, database_path, with_library},
+    catalog::usb_reader::DEVICE_DATABASE as LEGACY,
 };
 
 use super::{
@@ -138,7 +138,7 @@ pub fn preview_usb_duplicate_cleanup(root: &Path) -> Result<UsbDuplicateCleanup>
             return Err("The library formats use different USB directories".into());
         }
     }
-    let (groups, unresolved) = duplicates(&browse);
+    let (groups, unresolved, mismatch) = duplicates(&browse);
     let modern = removal_ids(&groups, UsbLibraryFormat::OneLibrary);
     let target =
         SyncTarget::inspect_with_cleanup(&browse.root, layout.unwrap_or(false), &modern, false)?;
@@ -152,7 +152,9 @@ pub fn preview_usb_duplicate_cleanup(root: &Path) -> Result<UsbDuplicateCleanup>
     }) {
         return Err("USB playlists changed during duplicate review".into());
     }
-    verify_pairs(&groups, &browse)?;
+    if let Some(format) = mismatch {
+        return Err(format!("{} copies have different playlist data", format.label()).into());
+    }
     target.verify_player_snapshot()?;
     Ok(UsbDuplicateCleanup {
         target,
@@ -161,7 +163,13 @@ pub fn preview_usb_duplicate_cleanup(root: &Path) -> Result<UsbDuplicateCleanup>
     })
 }
 
-fn duplicates(browse: &UsbPlaylists) -> (Vec<UsbDuplicatePlaylist>, Vec<Vec<String>>) {
+fn duplicates(
+    browse: &UsbPlaylists,
+) -> (
+    Vec<UsbDuplicatePlaylist>,
+    Vec<Vec<String>>,
+    Option<UsbLibraryFormat>,
+) {
     let mut by_path = BTreeMap::<_, [_; 2]>::new();
     for choice in browse.playlists() {
         let index = usize::from(choice.format == UsbLibraryFormat::OneLibrary);
@@ -172,6 +180,7 @@ fn duplicates(browse: &UsbPlaylists) -> (Vec<UsbDuplicatePlaylist>, Vec<Vec<Stri
     }
     let mut groups = Vec::new();
     let mut unresolved = Vec::new();
+    let mut mismatches = [None; 2];
     for (path, formats) in by_path {
         if formats.iter().all(|copies| copies.len() <= 1) {
             continue;
@@ -190,8 +199,15 @@ fn duplicates(browse: &UsbPlaylists) -> (Vec<UsbDuplicatePlaylist>, Vec<Vec<Stri
         }
         let formats = formats
             .into_iter()
-            .map(|mut copies| {
+            .enumerate()
+            .map(|(index, mut copies)| {
                 copies.sort_by_key(|choice| choice.id);
+                if copies[1..]
+                    .iter()
+                    .any(|copy| !copies[0].same_database_playlist(copy))
+                {
+                    mismatches[index] = Some(copies[0].format);
+                }
                 UsbDuplicateFormat {
                     format: copies[0].format,
                     keep: copies[0].id,
@@ -205,7 +221,7 @@ fn duplicates(browse: &UsbPlaylists) -> (Vec<UsbDuplicatePlaylist>, Vec<Vec<Stri
             formats,
         });
     }
-    (groups, unresolved)
+    (groups, unresolved, mismatches.into_iter().flatten().next())
 }
 
 fn removal_ids(groups: &[UsbDuplicatePlaylist], format: UsbLibraryFormat) -> Vec<i64> {
@@ -215,54 +231,6 @@ fn removal_ids(groups: &[UsbDuplicatePlaylist], format: UsbLibraryFormat) -> Vec
         .filter(|plan| plan.format == format)
         .flat_map(|plan| plan.remove.iter().copied())
         .collect()
-}
-
-fn verify_pairs(groups: &[UsbDuplicatePlaylist], browse: &UsbPlaylists) -> Result<()> {
-    if groups.is_empty() {
-        return Ok(());
-    }
-    for format in [
-        UsbLibraryFormat::DeviceLibrary,
-        UsbLibraryFormat::OneLibrary,
-    ] {
-        let (path, digest) = browse
-            .fingerprints()
-            .find(|(path, _)| path.ends_with(database_path(format)))
-            .ok_or("Missing USB playlist fingerprint")?;
-        with_library(path, format, digest, |mut library| {
-            let nodes: BTreeMap<_, _> = library
-                .playlists()?
-                .into_iter()
-                .map(|node| (node.id, node))
-                .collect();
-            for plan in groups
-                .iter()
-                .flat_map(|group| &group.formats)
-                .filter(|plan| plan.format == format)
-            {
-                let keep = nodes.get(&plan.keep).ok_or("Missing USB playlist")?;
-                let keep_entries = library.entries(Some(keep.id))?;
-                for id in &plan.remove {
-                    let other = nodes.get(id).ok_or("Missing USB playlist copy")?;
-                    if !keep.same_metadata(other)
-                        || !library
-                            .entries(Some(*id))?
-                            .into_iter()
-                            .map(|(_, track)| track)
-                            .eq(keep_entries.iter().map(|&(_, track)| track))
-                    {
-                        return Err(format!(
-                            "{} copies have different playlist data",
-                            format.label()
-                        )
-                        .into());
-                    }
-                }
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
 }
 
 fn remove_legacy(
