@@ -10,17 +10,16 @@ use std::{
     time::Duration,
 };
 
-use rodio::{
-    ChannelCount, Decoder, Player, SampleRate, Source, buffer::SamplesBuffer,
-    queue::SourcesQueueOutput,
-};
+use rodio::{ChannelCount, Decoder, Player, SampleRate, Source, buffer::SamplesBuffer};
 
 use crate::{
     CensorEffect, CensorRegion,
     catalog::sampler::{PlaybackMode, SampleRegion},
 };
 
-use super::{AudioOutput, AudioResult, LoopFrames, PreviewAudio, censor::CensorFrames};
+use super::{
+    AudioOutput, AudioResult, FixedSource, LoopFrames, PreviewAudio, censor::CensorFrames,
+};
 
 const MAX_SECONDS: u32 = 10;
 const MAX_SAMPLES: usize = 1_000_000;
@@ -226,14 +225,7 @@ pub(in crate::desktop) fn play(
     mode: PlaybackMode,
 ) -> AudioResult<Player> {
     if mode == PlaybackMode::Loop {
-        play_source(
-            LoopSource {
-                start: clip.clone(),
-                current: clip.clone(),
-            },
-            output,
-            level,
-        )
+        play_source(loop_source(clip), output, level)
     } else {
         play_source(clip.clone(), output, level)
     }
@@ -246,12 +238,9 @@ pub(in crate::desktop) fn play_synced_loop(
     speed: f32,
     delay: Duration,
 ) -> AudioResult<(Player, LoopTempo)> {
-    let source = LoopSource {
-        start: clip.clone(),
-        current: clip.clone(),
-    };
     let tempo = LoopTempo(Arc::new(AtomicU32::new(speed.to_bits())));
-    let source = SyncedLoop::new(source, tempo.clone(), speed).delay(delay);
+    let source = SyncedLoop::new(loop_source(clip), tempo.clone(), speed);
+    let source = FixedSource::new(source, clip.channels(), clip.sample_rate()).delay(delay);
     let voice = play_source(source, output, level)?;
     Ok((voice, tempo))
 }
@@ -268,7 +257,7 @@ impl LoopTempo {
 }
 
 struct SyncedLoop {
-    source: LoopSource,
+    source: FixedSource<LoopSamples>,
     tempo: LoopTempo,
     speed: f32,
     ramp_step: f32,
@@ -278,7 +267,7 @@ struct SyncedLoop {
 }
 
 impl SyncedLoop {
-    fn new(mut source: LoopSource, tempo: LoopTempo, speed: f32) -> Self {
+    fn new(mut source: FixedSource<LoopSamples>, tempo: LoopTempo, speed: f32) -> Self {
         let channels = usize::from(source.channels().get());
         let frames = std::array::from_fn(|_| source.by_ref().take(channels).collect());
         Self {
@@ -320,31 +309,21 @@ impl Iterator for SyncedLoop {
     }
 }
 
-impl Source for SyncedLoop {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.source.channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.source.sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 // SamplesBuffer clones share the decoded samples, including at the loop boundary.
-struct LoopSource {
+struct LoopSamples {
     start: SamplesBuffer,
     current: SamplesBuffer,
 }
 
-impl Iterator for LoopSource {
+fn loop_source(clip: &SamplesBuffer) -> FixedSource<LoopSamples> {
+    let samples = LoopSamples {
+        start: clip.clone(),
+        current: clip.clone(),
+    };
+    FixedSource::new(samples, clip.channels(), clip.sample_rate())
+}
+
+impl Iterator for LoopSamples {
     type Item = f32;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -355,73 +334,18 @@ impl Iterator for LoopSource {
     }
 }
 
-impl Source for LoopSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.start.channels()
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.start.sample_rate()
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 pub(in crate::desktop) fn play_source(
     clip: impl Source + Send + 'static,
     output: &mut AudioOutput,
     level: f32,
 ) -> AudioResult<Player> {
     let (voice, queue) = Player::new();
-    let source = SampleVoice {
-        queue,
-        rate: clip.sample_rate(),
-        channels: clip.channels(),
-    };
+    // Each voice queues one clip, whose format is stable across queue boundaries.
+    let source = FixedSource::new(queue, clip.channels(), clip.sample_rate());
     voice.set_volume(level);
     voice.append(clip);
     output.sampler_mixer()?.add(source);
     Ok(voice)
-}
-
-struct SampleVoice {
-    queue: SourcesQueueOutput,
-    rate: SampleRate,
-    channels: ChannelCount,
-}
-
-impl Iterator for SampleVoice {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        self.queue.next()
-    }
-}
-
-impl Source for SampleVoice {
-    fn current_span_len(&self) -> Option<usize> {
-        // Each voice queues one clip of fixed format. The queue's initial fallback
-        // span would otherwise restart the mixer's resampler during the clip.
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.channels
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
 }
 
 #[cfg(test)]
@@ -666,20 +590,18 @@ mod tests {
 
     #[test]
     fn a_resampled_loop_keeps_its_phase_past_the_start_of_the_player_queue() {
-        use rodio::source::UniformSourceIterator;
+        use rodio::conversions::SampleRateConverter;
 
         let clip = SamplesBuffer::new(nz!(2), nz!(8_000), [0.5, -0.5, 0.25, -0.25]);
         let rate = nz!(11_025);
         let (mixer, mix, _) = metered_mixer(nz!(2), rate, Default::default());
         let mut output = AudioOutput::with_test_mixer(mixer);
         let _voice = play(&clip, &mut output, 1.0, PlaybackMode::Loop).unwrap();
-        let expected = UniformSourceIterator::new(
-            LoopSource {
-                start: clip.clone(),
-                current: clip,
-            },
-            nz!(2),
+        let expected = SampleRateConverter::new(
+            loop_source(&clip).samples,
+            clip.sample_rate(),
             rate,
+            clip.channels(),
         );
         for (i, (mixed, expected)) in mix.zip(expected).take(2_048).enumerate() {
             assert_eq!(mixed, expected, "sample {i}");

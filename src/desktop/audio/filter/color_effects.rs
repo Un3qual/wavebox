@@ -1,5 +1,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use super::super::delay::DelayLine;
+
 const SEED_STEP: u32 = 0x9e37_79b9;
 static NEXT_NOISE_SEED: AtomicU32 = AtomicU32::new(0x891a_24b7);
 
@@ -26,12 +28,9 @@ impl NoiseChannel {
 pub(in crate::desktop::audio) struct ExtraColor {
     noise: Vec<NoiseChannel>,
     noise_coefficient: f32,
-    dub_line: Vec<f32>,
+    dub_line: DelayLine,
     dub_low: Vec<f32>,
     dub_coefficients: [f32; 2],
-    dub_tap: usize,
-    dub_write: usize,
-    dub_valid: usize,
     positions: [f32; 2],
     targets: [f32; 2],
     ramp_step: f32,
@@ -53,12 +52,9 @@ impl ExtraColor {
         Self {
             noise,
             noise_coefficient: coefficient(950.0),
-            dub_line: vec![0.0; tap * channels],
+            dub_line: DelayLine::new(tap, channels),
             dub_low: vec![0.0; channels],
             dub_coefficients: [coefficient(900.0), coefficient(4_200.0)],
-            dub_tap: tap,
-            dub_write: 0,
-            dub_valid: 0,
             positions,
             targets: positions,
             ramp_step: (rate as f32 * 0.02).max(1.0).recip(),
@@ -75,7 +71,7 @@ impl ExtraColor {
             *position += (target - *position).clamp(-self.ramp_step, self.ramp_step);
         }
         if previous_dub != 0.0 && self.positions[1] == 0.0 {
-            self.dub_valid = 0;
+            self.dub_line.clear();
             self.dub_low.fill(0.0);
         }
     }
@@ -89,23 +85,14 @@ impl ExtraColor {
         if dub == 0.0 {
             return dry;
         }
-        let channels = self.dub_low.len();
-        let index = self.dub_write * channels + channel;
-        let delayed = if self.dub_valid == self.dub_tap {
-            self.dub_line[index]
-        } else {
-            0.0
-        };
+        let delayed = self.dub_line.read(channel, self.dub_line.capacity());
         let low = &mut self.dub_low[channel];
         *low += (delayed - *low) * self.dub_coefficients[usize::from(dub > 0.0)];
         let wet = *low;
         let amount = dub.abs();
         let feedback = 0.22 + 0.28 * amount;
-        self.dub_line[index] = dry * (1.0 - feedback) + wet * feedback;
-        if channel + 1 == channels {
-            self.dub_write = (self.dub_write + 1) % self.dub_tap;
-            self.dub_valid = (self.dub_valid + 1).min(self.dub_tap);
-        }
+        self.dub_line
+            .push(channel, dry * (1.0 - feedback) + wet * feedback);
         dry + (wet - dry) * (0.65 * amount)
     }
 }

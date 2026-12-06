@@ -1,4 +1,7 @@
-use super::echo::{EffectKind, EffectTempo, FxFrame, FxTiming};
+use super::{
+    delay::DelayLine,
+    echo::{EffectKind, EffectTempo, FxFrame, FxTiming},
+};
 
 pub(super) struct BeatEffects {
     rate: f64,
@@ -9,11 +12,7 @@ pub(super) struct BeatEffects {
     phaser_coefficient: f32,
     phaser_states: Vec<[f32; 4]>,
     delay: f64,
-    delay_line: Vec<f32>,
-    delay_capacity: usize,
-    delay_write: usize,
-    delay_valid: usize,
-    channels: usize,
+    history: DelayLine,
     initialized: bool,
 }
 
@@ -29,11 +28,7 @@ impl BeatEffects {
             phaser_coefficient: 0.0,
             phaser_states: vec![[0.0; 4]; channels],
             delay: 1.0,
-            delay_line: vec![0.0; delay_capacity * channels],
-            delay_capacity,
-            delay_write: 0,
-            delay_valid: 0,
-            channels,
+            history: DelayLine::new(delay_capacity, channels),
             initialized: false,
         }
     }
@@ -80,7 +75,7 @@ impl BeatEffects {
             self.phaser_mix = phaser_mix;
         }
         if self.flanger_mix == 0.0 {
-            self.delay_valid = 0;
+            self.history.clear();
         }
         if previous_phaser_mix != 0.0 && self.phaser_mix == 0.0 {
             self.phaser_states.fill([0.0; 4]);
@@ -103,23 +98,11 @@ impl BeatEffects {
         }
         let lower = self.delay.floor() as usize;
         let fraction = (self.delay - lower as f64) as f32;
-        let front = self.delayed(channel, lower);
-        let back = self.delayed(channel, lower + 1);
+        let front = self.history.read(channel, lower);
+        let back = self.history.read(channel, lower + 1);
         let wet = front + (back - front) * fraction;
-        self.delay_line[self.delay_write * self.channels + channel] = dry;
-        if channel + 1 == self.channels {
-            self.delay_write = (self.delay_write + 1) % self.delay_capacity;
-            self.delay_valid = (self.delay_valid + 1).min(self.delay_capacity - 1);
-        }
+        self.history.push(channel, dry);
         dry * (1.0 - self.flanger_mix) + wet * self.flanger_mix
-    }
-
-    fn delayed(&self, channel: usize, delay: usize) -> f32 {
-        if delay > self.delay_valid {
-            return 0.0;
-        }
-        let frame = (self.delay_write + self.delay_capacity - delay) % self.delay_capacity;
-        self.delay_line[frame * self.channels + channel]
     }
 }
 

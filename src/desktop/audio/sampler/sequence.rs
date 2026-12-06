@@ -1,24 +1,21 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
 };
 
-use rodio::{
-    ChannelCount, SampleRate, Source, buffer::SamplesBuffer, nz, source::UniformSourceIterator,
-};
+use rodio::{ChannelCount, SampleRate, buffer::SamplesBuffer, nz, source::UniformSourceIterator};
 
 use crate::catalog::sampler::{MAX_STEPS, PAD_COUNT, Pattern};
 
-use super::MAX_SECONDS;
+use super::{FixedSource, MAX_SECONDS};
 
 const RATE: SampleRate = nz!(48_000);
 const CHANNELS: ChannelCount = nz!(2);
 const SAMPLES_PER_MINUTE: u32 = RATE.get() * 60;
 
-pub(in crate::desktop) struct PatternSource {
+pub(in crate::desktop) type PatternSource = FixedSource<PatternSamples>;
+
+pub(in crate::desktop) struct PatternSamples {
     clips: [Option<Box<[f32]>>; PAD_COUNT],
     cursors: [usize; PAD_COUNT],
     performance: Arc<PatternPlayback>,
@@ -88,7 +85,7 @@ impl PatternSource {
             })
         });
         let step_rate = u32::from(pattern.tempo) * 4;
-        Ok(Self {
+        let samples = PatternSamples {
             clips,
             cursors: [usize::MAX; PAD_COUNT],
             performance: Arc::new(PatternPlayback::new(pattern, gains)),
@@ -100,15 +97,16 @@ impl PatternSource {
             clock: step_rate / 2,
             step_rate,
             right: false,
-        })
+        };
+        Ok(Self::new(samples, CHANNELS, RATE))
     }
 
     pub(in crate::desktop) fn controls(&self) -> Arc<PatternPlayback> {
-        self.performance.clone()
+        self.samples.performance.clone()
     }
 }
 
-impl Iterator for PatternSource {
+impl Iterator for PatternSamples {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
@@ -150,24 +148,6 @@ impl Iterator for PatternSource {
         }
         self.right = !self.right;
         Some(sum)
-    }
-}
-
-impl Source for PatternSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        CHANNELS
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        RATE
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
     }
 }
 

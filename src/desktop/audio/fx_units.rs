@@ -1,16 +1,15 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicU32, AtomicU64, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, AtomicU64, Ordering},
 };
 
-use rodio::{ChannelCount, SampleRate, Source};
+use rodio::Source;
 use serde::{Deserialize, Serialize};
 
 use super::{
+    FixedSource,
     beat_effects::BeatEffects,
+    delay::DelayLine,
     echo::{
         Echo, EchoDivision, EchoRelease, EffectControl, EffectKind, EffectTempo, FxFrame, FxPreset,
         FxTiming,
@@ -432,10 +431,7 @@ impl FxChain {
 const MAX_BRAKE_SECONDS: f64 = 4.0;
 
 struct VinylBrake {
-    buffer: Vec<f32>,
-    channels: usize,
-    capacity: usize,
-    write: usize,
+    history: DelayLine,
     elapsed: usize,
     duration: usize,
     mix: f32,
@@ -449,10 +445,7 @@ impl VinylBrake {
     fn new(rate: u32, channels: usize) -> Self {
         let capacity = (f64::from(rate) * MAX_BRAKE_SECONDS / 2.0).ceil() as usize + 2;
         Self {
-            buffer: vec![0.0; capacity * channels],
-            channels,
-            capacity,
-            write: 0,
+            history: DelayLine::new(capacity, channels),
             elapsed: 0,
             duration: 1,
             mix: 0.0,
@@ -491,18 +484,15 @@ impl VinylBrake {
             return dry;
         }
         let vinyl = if self.gain > 0.0 {
-            self.buffer[self.write * self.channels + channel] = dry;
-            let frame = (self.write + self.capacity - self.delay) % self.capacity;
-            let previous = (frame + self.capacity - 1) % self.capacity;
-            let front = self.buffer[frame * self.channels + channel];
-            let back = self.buffer[previous * self.channels + channel];
+            *self.history.current(channel) = dry;
+            let front = self.history.read_wrapped(channel, self.delay);
+            let back = self.history.read_wrapped(channel, self.delay + 1);
             (front + (back - front) * self.fraction) * self.gain
         } else {
             0.0
         };
-        if channel + 1 == self.channels && self.elapsed < self.duration {
+        if self.elapsed < self.duration && self.history.advance(channel) {
             self.elapsed += 1;
-            self.write = (self.write + 1) % self.capacity;
         }
         dry * (1.0 - self.mix) + vinyl * self.mix
     }
@@ -536,45 +526,14 @@ impl RackStream {
         self.channel = (self.channel + 1) % self.channels;
         sample
     }
-}
 
-pub(super) struct RackSource<S> {
-    source: S,
-    stream: RackStream,
-}
-
-impl<S: Source> RackSource<S> {
-    pub fn new(source: S, effects: Arc<EffectControl>) -> Self {
-        let stream = RackStream::new(
-            effects,
-            source.sample_rate().get(),
-            usize::from(source.channels().get()),
-        );
-        Self { source, stream }
-    }
-}
-
-impl<S: Source> Iterator for RackSource<S> {
-    type Item = f32;
-
-    fn next(&mut self) -> Option<f32> {
+    pub fn source(mut source: impl Source, effects: Arc<EffectControl>) -> impl Source {
+        let channels = source.channels();
+        let rate = source.sample_rate();
+        let mut stream = Self::new(effects, rate.get(), usize::from(channels.get()));
         // Keep the bus alive so any echo or reverb tail reaches the master.
-        Some(self.stream.sample(self.source.next().unwrap_or(0.0)))
-    }
-}
-
-impl<S: Source> Source for RackSource<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> ChannelCount {
-        self.source.channels()
-    }
-    fn sample_rate(&self) -> SampleRate {
-        self.source.sample_rate()
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        None
+        let samples = std::iter::from_fn(move || Some(stream.sample(source.next().unwrap_or(0.0))));
+        FixedSource::new(samples, channels, rate)
     }
 }
 

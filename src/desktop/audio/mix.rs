@@ -1,16 +1,13 @@
-use std::{
-    sync::{Arc, mpsc::SyncSender},
-    time::Duration,
-};
+use std::sync::{Arc, mpsc::SyncSender};
 
 use rodio::{
-    ChannelCount, SampleRate, Source,
+    ChannelCount, SampleRate,
     mixer::{Mixer, MixerSource, mixer},
     nz,
 };
 
 use super::{
-    AudioResult, MixOutput,
+    AudioResult, FixedSource, MixOutput,
     echo::EffectControl,
     fx_units::RackStream,
     headphones::{DeckOutput, HeadphoneMix},
@@ -21,7 +18,6 @@ use super::{
 pub(super) struct OutputMix {
     inputs: Inputs,
     channels: ChannelCount,
-    rate: SampleRate,
     channel: usize,
 }
 
@@ -57,13 +53,16 @@ struct Headphones {
 }
 
 impl OutputMix {
-    fn new(inputs: Inputs, channels: ChannelCount, rate: SampleRate) -> Self {
-        Self {
-            inputs,
+    fn source(inputs: Inputs, channels: ChannelCount, rate: SampleRate) -> FixedSource<Self> {
+        FixedSource::new(
+            Self {
+                inputs,
+                channels,
+                channel: 0,
+            },
             channels,
             rate,
-            channel: 0,
-        }
+        )
     }
 
     pub(super) fn internal(
@@ -72,7 +71,12 @@ impl OutputMix {
         peak: Arc<Peak>,
         effects: Option<Arc<EffectControl>>,
         headphones: Option<Arc<HeadphoneMix>>,
-    ) -> AudioResult<(Mixer, Option<DeckOutput>, Self, SyncSender<Capture>)> {
+    ) -> AudioResult<(
+        Mixer,
+        Option<DeckOutput>,
+        FixedSource<Self>,
+        SyncSender<Capture>,
+    )> {
         if headphones.is_some() && channels.get() < 4 {
             return Err(
                 "This device has no usable output configuration with four or more channels".into(),
@@ -109,7 +113,7 @@ impl OutputMix {
         Ok((
             mixer_handle,
             deck_output,
-            Self::new(Inputs::Internal(master, headphones), channels, rate),
+            Self::source(Inputs::Internal(master, headphones), channels, rate),
             port,
         ))
     }
@@ -118,7 +122,7 @@ impl OutputMix {
         deck_count: usize,
         channels: ChannelCount,
         rate: SampleRate,
-    ) -> AudioResult<(MixOutput, Self)> {
+    ) -> AudioResult<(MixOutput, FixedSource<Self>)> {
         if usize::from(channels.get()) < deck_count * 2 {
             return Err(format!(
                 "External mixer routing requires {} output channels",
@@ -129,7 +133,7 @@ impl OutputMix {
         let (mixers, decks) = (0..deck_count).map(|_| mixer(nz!(2), rate)).unzip();
         Ok((
             MixOutput::External(mixers),
-            Self::new(Inputs::External(decks), channels, rate),
+            Self::source(Inputs::External(decks), channels, rate),
         ))
     }
 }
@@ -169,30 +173,12 @@ impl Iterator for OutputMix {
     }
 }
 
-impl Source for OutputMix {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        self.channels
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 #[cfg(test)]
 pub(super) fn metered_mixer(
     channels: ChannelCount,
     rate: SampleRate,
     peak: Arc<Peak>,
-) -> (Mixer, OutputMix, SyncSender<Capture>) {
+) -> (Mixer, FixedSource<OutputMix>, SyncSender<Capture>) {
     let (master, _, source, port) = OutputMix::internal(channels, rate, peak, None, None).unwrap();
     (master, source, port)
 }

@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{TrackPreparation, desktop::beatgrid::bpm_at};
 
+use super::delay::DelayLine;
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(in crate::desktop) enum EchoDivision {
@@ -396,11 +398,8 @@ impl EchoOut {
 
 pub(super) struct Echo {
     rate: u32,
-    channels: usize,
-    buffer: Vec<f32>,
-    capacity: usize,
-    write: usize,
-    valid: usize,
+    stereo: bool,
+    history: DelayLine,
     until_update: u8,
     mix: f32,
     target_mix: f32,
@@ -422,11 +421,8 @@ impl Echo {
         let capacity = (rate as usize * MAX_DELAY_SECONDS).min(MAX_BUFFER_SAMPLES / channels) + 1;
         Self {
             rate,
-            channels,
-            buffer: vec![0.0; capacity * channels],
-            capacity,
-            write: 0,
-            valid: 0,
+            stereo: channels == 2,
+            history: DelayLine::new(capacity, channels),
             until_update: 0,
             mix: 0.0,
             target_mix: 0.0,
@@ -456,7 +452,7 @@ impl Echo {
             self.out = None;
         }
         self.target_ping_pong = if !echo_out
-            && self.channels == 2
+            && self.stereo
             && active.is_some_and(|effect| effect.kind == EffectKind::PingPong)
         {
             1.0
@@ -476,7 +472,7 @@ impl Echo {
         if let Some(release) = release {
             let bpm = timing.release_bpm(rate, tempo);
             let tap = (60.0 * release.division.beats() * rate / bpm).round() as usize;
-            let tap = tap.clamp(1, self.capacity - 1);
+            let tap = tap.clamp(1, self.history.capacity() - 1);
             self.out = Some(EchoOut {
                 tap,
                 elapsed: 0,
@@ -493,7 +489,7 @@ impl Echo {
         };
         let delay = timing.bpm(rate, tempo).and_then(|bpm| {
             let frames = (60.0 * rate * active.division.beats() / bpm).round();
-            (1.0..self.capacity as f64)
+            (1.0..self.history.capacity() as f64)
                 .contains(&frames)
                 .then_some(frames as usize)
         });
@@ -540,8 +536,7 @@ impl Echo {
             self.initialized = true;
         }
         if self.mix == 0.0 {
-            // Samples written before bypass are no longer readable. No buffer clear is needed.
-            self.valid = 0;
+            self.history.clear();
             self.tap = 0;
             self.transition = 1.0;
         } else if self.tap == 0 {
@@ -564,18 +559,10 @@ impl Echo {
         self.until_update = 0;
     }
 
-    fn read(&self, channel: usize, delay: usize) -> f32 {
-        if delay > self.valid {
-            return 0.0;
-        }
-        let frame = (self.write + self.capacity - delay) % self.capacity;
-        self.buffer[frame * self.channels + channel]
-    }
-
     fn delayed(&self, channel: usize) -> f32 {
-        let current = self.read(channel, self.tap);
+        let current = self.history.read(channel, self.tap);
         if self.transition < 1.0 {
-            let previous = self.read(channel, self.previous_tap);
+            let previous = self.history.read(channel, self.previous_tap);
             previous + (current - previous) * self.transition
         } else {
             current
@@ -592,7 +579,6 @@ impl Echo {
         } else {
             dry
         };
-        let index = self.write * self.channels + channel;
         if self.ping_pong != 0.0 {
             let opposite = self.delayed(1 - channel);
             delayed += (opposite - delayed) * self.ping_pong;
@@ -602,15 +588,11 @@ impl Echo {
             if channel == 0 {
                 input *= 1.0 - self.ping_pong * 0.5;
             } else {
-                self.buffer[index - 1] += input * self.ping_pong * 0.5;
+                *self.history.current(0) += input * self.ping_pong * 0.5;
                 input *= 1.0 - self.ping_pong;
             }
         }
-        self.buffer[index] = input + delayed * FEEDBACK;
-        if channel + 1 == self.channels {
-            self.write = (self.write + 1) % self.capacity;
-            self.valid = (self.valid + 1).min(self.capacity - 1);
-        }
+        self.history.push(channel, input + delayed * FEEDBACK);
         dry * self.dry_gain + delayed * self.mix
     }
 }

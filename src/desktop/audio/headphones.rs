@@ -1,9 +1,6 @@
-use std::{
-    sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
-    },
-    time::Duration,
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use rodio::{
@@ -12,6 +9,8 @@ use rodio::{
     mixer::Mixer,
     nz,
 };
+
+use super::FixedSource;
 
 const STEREO: ChannelCount = nz!(2);
 const FOUR_CHANNELS: ChannelCount = nz!(4);
@@ -78,27 +77,31 @@ impl DeckCue {
     }
 }
 
-pub(super) struct DeckSource<S: Source> {
+struct DeckSource<S: Source> {
     source: ChannelCountConverter<SampleRateConverter<S>>,
-    rate: SampleRate,
     route: Arc<DeckCue>,
     frame: [f32; 4],
     channel: usize,
 }
 
-impl<S: Source> DeckSource<S> {
-    pub fn new(source: S, rate: SampleRate, route: Arc<DeckCue>) -> Self {
-        let channels = source.channels();
-        let input_rate = source.sample_rate();
-        let resampled = SampleRateConverter::new(source, input_rate, rate, channels);
-        Self {
+pub(super) fn deck_source(
+    source: impl Source,
+    rate: SampleRate,
+    route: Arc<DeckCue>,
+) -> impl Source {
+    let channels = source.channels();
+    let input_rate = source.sample_rate();
+    let resampled = SampleRateConverter::new(source, input_rate, rate, channels);
+    FixedSource::new(
+        DeckSource {
             source: ChannelCountConverter::new(resampled, channels, STEREO),
-            rate,
             route,
             frame: [0.0; 4],
             channel: 0,
-        }
-    }
+        },
+        FOUR_CHANNELS,
+        rate,
+    )
 }
 
 impl<S: Source> Iterator for DeckSource<S> {
@@ -115,24 +118,6 @@ impl<S: Source> Iterator for DeckSource<S> {
         let sample = self.frame[self.channel];
         self.channel = (self.channel + 1) % self.frame.len();
         Some(sample)
-    }
-}
-
-impl<S: Source> Source for DeckSource<S> {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-
-    fn channels(&self) -> ChannelCount {
-        FOUR_CHANNELS
-    }
-
-    fn sample_rate(&self) -> SampleRate {
-        self.rate
-    }
-
-    fn total_duration(&self) -> Option<Duration> {
-        None
     }
 }
 
@@ -165,8 +150,8 @@ mod tests {
         b.set_gain(0.25);
         let a_source = SamplesBuffer::new(nz!(2), rate, [0.5, -0.25].repeat(4));
         let b_source = SamplesBuffer::new(nz!(2), rate, [-0.125, 0.5].repeat(4));
-        decks.mixer.add(DeckSource::new(a_source, rate, a.clone()));
-        decks.mixer.add(DeckSource::new(b_source, rate, b));
+        decks.mixer.add(deck_source(a_source, rate, a.clone()));
+        decks.mixer.add(deck_source(b_source, rate, b));
         master.add(SamplesBuffer::new(nz!(2), rate, [0.125, 0.25].repeat(4)));
         let mut expected_recording = Vec::new();
         for (gain, selected, blend, expected) in [
@@ -203,7 +188,7 @@ mod tests {
         decks
             .unwrap()
             .mixer
-            .add(DeckSource::new(clip, device_rate, cue));
+            .add(deck_source(clip, device_rate, cue));
         for _ in 0..1_024 {
             let [left, right, cue_left, cue_right] =
                 std::array::from_fn(|_| routed.next().unwrap());

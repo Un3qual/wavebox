@@ -2,6 +2,7 @@ mod auto_gain;
 mod beat_effects;
 mod beat_sync;
 mod censor;
+mod delay;
 mod device;
 mod echo;
 mod eq;
@@ -34,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-use rodio::{Decoder, Source, cpal::BufferSize, mixer::Mixer, nz};
+use rodio::{ChannelCount, Decoder, SampleRate, Source, cpal::BufferSize, mixer::Mixer, nz};
 
 #[cfg(not(target_os = "macos"))]
 use rodio::stream::{DeviceSinkBuilder, MixerDeviceSink};
@@ -57,10 +58,10 @@ pub(super) use echo::{EchoDivision, EffectKind, FxPreset};
 pub(super) use eq::EqBand;
 use eq::{DeckProcessor, DeckTone};
 pub(super) use filter::ColorKind;
-use fx_units::{EchoTail, RackSource};
+use fx_units::{EchoTail, RackStream};
 pub(super) use fx_units::{RackControl, ReleaseFx, ReleaseId, ReleaseKind, ReleaseMode};
 pub(super) use headphones::HeadphoneMix;
-use headphones::{DeckCue, DeckOutput, DeckSource};
+use headphones::{DeckCue, DeckOutput, deck_source};
 pub(super) use input::{InputDevice, RecordingStream, scan_inputs};
 use key_lock::{KeyLock, StretchInput, StretchRead};
 #[cfg(target_os = "macos")]
@@ -72,6 +73,49 @@ use mix::OutputMix;
 use mix::metered_mixer;
 
 type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
+
+// Keep Rodio's resampler on the same span for these fixed-format streams.
+pub(super) struct FixedSource<I> {
+    samples: I,
+    channels: ChannelCount,
+    rate: SampleRate,
+}
+
+impl<I: Iterator<Item = f32>> FixedSource<I> {
+    fn new(samples: I, channels: ChannelCount, rate: SampleRate) -> Self {
+        Self {
+            samples,
+            channels,
+            rate,
+        }
+    }
+}
+
+impl<I: Iterator<Item = f32>> Iterator for FixedSource<I> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.samples.next()
+    }
+}
+
+impl<I: Iterator<Item = f32>> Source for FixedSource<I> {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
 
 pub(super) const MAX_KEY_SHIFT: i8 = 6;
 
@@ -1021,21 +1065,6 @@ impl Drop for PlaybackSource {
     }
 }
 
-impl Source for PlaybackSource {
-    fn current_span_len(&self) -> Option<usize> {
-        None
-    }
-    fn channels(&self) -> rodio::ChannelCount {
-        self.channels
-    }
-    fn sample_rate(&self) -> NonZeroU32 {
-        self.rate
-    }
-    fn total_duration(&self) -> Option<Duration> {
-        None
-    }
-}
-
 pub(super) fn frame_at(fraction: f32, frames: usize) -> usize {
     (fraction.clamp(0.0, 1.0) * frames as f32).round() as usize
 }
@@ -1327,7 +1356,7 @@ impl AudioOutput {
         &self,
         channels: rodio::ChannelCount,
         rate: rodio::SampleRate,
-    ) -> AudioResult<(MixOutput, OutputMix)> {
+    ) -> AudioResult<(MixOutput, FixedSource<OutputMix>)> {
         let route = self.route();
         if let Some(deck_count) = route.external_decks() {
             return OutputMix::external(deck_count, channels, rate);
@@ -1341,7 +1370,7 @@ impl AudioOutput {
             headphones,
         )?;
         let (sampler, samples) = rodio::mixer::mixer(nz!(2), rate);
-        master.add(RackSource::new(samples, self.sampler_fx.clone()));
+        master.add(RackStream::source(samples, self.sampler_fx.clone()));
         let recording = Some((rate.get(), port));
         Ok((
             MixOutput::Internal {
@@ -2329,13 +2358,12 @@ impl Transport {
                 usize::from(audio.channels.get()),
             )
         });
+        let playback = FixedSource::new(playback, audio.channels, audio.sample_rate);
         self.uses_master_fader = matches!(&output, TransportOutput::Master(_));
         match output {
             TransportOutput::Headphones(output, cue) => {
                 cue.set_gain(self.volume);
-                output
-                    .mixer
-                    .add(DeckSource::new(playback, output.rate, cue));
+                output.mixer.add(deck_source(playback, output.rate, cue));
             }
             TransportOutput::Master(mixer) | TransportOutput::External(mixer) => {
                 if self.uses_master_fader {
@@ -3454,12 +3482,16 @@ mod tests {
             nz!(2),
             nz!(8_000),
         );
-        let (reference_mixer, mut reference) = rodio::mixer::mixer(nz!(2), rate);
-        reference_mixer.add(audio.source(0, None, Arc::new(PlaybackControl::new(0, 1.0))));
+        let reference = rodio::conversions::SampleRateConverter::new(
+            audio.source(0, None, Arc::new(PlaybackControl::new(0, 1.0))),
+            audio.sample_rate,
+            rate,
+            audio.channels,
+        );
         let (mixer, samples) = rodio::mixer::mixer(nz!(2), rate);
         let mut deck = Transport::default();
         deck.start_source(&mixer, &audio);
-        assert!(samples.take(1_500).eq(reference.by_ref().take(1_500)));
+        assert!(samples.take(1_500).eq(reference.take(1_500)));
     }
 
     #[test]
