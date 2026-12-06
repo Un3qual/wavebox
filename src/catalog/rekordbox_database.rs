@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -8,16 +8,13 @@ use diesel::{
     Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
     sql_types::{BigInt, Integer, Nullable, Text},
 };
-use rbox::{
-    db::{ConnectionOptions, connection::OpenMode},
-    masterdb,
-};
+use rbox::masterdb;
 use url::Url;
 
 use super::{
     CueColor, GridAnchor, HOT_CUE_COUNT, ImportWarning, ImportedTrack, MarkKind, PositionMark,
     Result, SmartPlaylistRules, TrackColor,
-    device::read_fingerprint,
+    database_snapshot::{read_only_options, with_database_copy},
     invalid,
     metadata::table_exists,
     migration::{
@@ -117,31 +114,27 @@ pub(super) fn read_database(path: &Path) -> Result<CollectionImport> {
     {
         return backup::read_backup(source);
     }
-    check_sidecars(&source)?;
-    let fingerprint = read_fingerprint(&source)?;
-    let scratch = tempfile::tempdir()?;
-    let copy = scratch.path().join("master.db");
-    fs::copy(&source, &copy)?;
-    check_sidecars(&source)?;
-    if read_fingerprint(&copy)? != fingerprint {
-        return Err(invalid(
-            "The Rekordbox database changed during import. Close Rekordbox and try again.",
-        )
-        .into());
-    }
-    let database_dir = source
-        .parent()
-        .ok_or_else(|| invalid("Missing Rekordbox database directory"))?;
-    let analysis_root = database_dir
-        .join("share/PIONEER/USBANLZ")
-        .canonicalize()
-        .ok()
-        .filter(|directory| directory.starts_with(database_dir) && directory.is_dir());
-    read_database_copy(source, &copy, |path| {
-        Ok(analysis_root
-            .as_deref()
-            .and_then(|root| local_grid(root, path)))
-    })
+    with_database_copy(
+        &source,
+        None,
+        "The Rekordbox database has a SQLite journal or WAL sidecar. Close Rekordbox or select an unpacked backup.",
+        "The Rekordbox database changed during import. Close Rekordbox and try again.",
+        |copy| {
+            let database_dir = source
+                .parent()
+                .ok_or("Missing Rekordbox database directory")?;
+            let analysis_root = database_dir
+                .join("share/PIONEER/USBANLZ")
+                .canonicalize()
+                .ok()
+                .filter(|directory| directory.starts_with(database_dir) && directory.is_dir());
+            read_database_copy(source.clone(), copy, |path| {
+                Ok(analysis_root
+                    .as_deref()
+                    .and_then(|root| local_grid(root, path)))
+            })
+        },
+    )
 }
 
 fn local_grid(root: &Path, path: &str) -> Option<GridAnchor> {
@@ -166,12 +159,7 @@ fn read_database_copy(
     copy: &Path,
     read_grid: impl FnMut(&str) -> Result<Option<GridAnchor>>,
 ) -> Result<CollectionImport> {
-    // SQLite can create sidecars even on a read-only connection. Only open the private copy.
-    let options = ConnectionOptions {
-        open_mode: OpenMode::ReadOnly,
-        ..Default::default()
-    };
-    let mut connection = masterdb::establish_connection(copy, &options)?;
+    let mut connection = masterdb::establish_connection(copy, &read_only_options())?;
     connection.transaction(|connection| read_snapshot(source, connection, read_grid))
 }
 
@@ -199,19 +187,6 @@ fn find_database(path: &Path) -> Result<PathBuf> {
         }
     }
     found.ok_or_else(|| invalid("No master.db was found in this unpacked backup folder").into())
-}
-
-fn check_sidecars(path: &Path) -> Result<()> {
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let mut sidecar = path.as_os_str().to_os_string();
-        sidecar.push(suffix);
-        match fs::symlink_metadata(sidecar) {
-            Ok(_) => return Err(invalid("The Rekordbox database has a SQLite journal or WAL sidecar. Close Rekordbox or select an unpacked backup.").into()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Ok(())
 }
 
 fn read_snapshot(

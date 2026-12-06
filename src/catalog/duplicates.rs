@@ -13,7 +13,7 @@ use diesel::{
 use super::{
     CatalogTrack, MarkKind, PositionMark, PreparationEdit, Result, TrackMetadataEdit,
     TrackPreparation,
-    device::read_fingerprint,
+    database_snapshot::read_fingerprint,
     invalid,
     metadata::{load_metadata_edit, save_metadata_edit_in},
     my_tags::carry_my_tags,

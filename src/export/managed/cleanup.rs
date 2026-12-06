@@ -176,13 +176,13 @@ fn duplicates(browse: &UsbPlaylists) -> (Vec<UsbDuplicatePlaylist>, Vec<Vec<Stri
         if formats.iter().all(|copies| copies.len() <= 1) {
             continue;
         }
-        let reference = browse.audio_paths(formats.iter().flatten().next().unwrap());
+        let reference = formats.iter().flatten().next().unwrap().audio_paths();
         if reference.iter().any(Option::is_none)
             || formats.iter().any(|copies| {
                 copies.is_empty()
                     || copies
                         .iter()
-                        .any(|choice| browse.audio_paths(choice) != reference)
+                        .any(|choice| choice.audio_paths() != reference)
             })
         {
             unresolved.push(path.clone());

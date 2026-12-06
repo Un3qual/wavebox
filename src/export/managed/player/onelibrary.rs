@@ -28,8 +28,7 @@ impl Baseline {
         expected: &[u8; 32],
         keep_player_edits: bool,
     ) -> std::result::Result<Self, Box<dyn Error>> {
-        with_one_library(&root.join(DATABASE), expected, |library| {
-            let connection = &mut library.connection;
+        with_one_library(&root.join(DATABASE), expected, |connection| {
             if keep_player_edits {
                 validate_player_rows(connection)?;
             } else if has_player_rows(connection)? {
@@ -51,8 +50,7 @@ impl Baseline {
         expected: &[u8; 32],
         removed: &[i64],
     ) -> std::result::Result<bool, Box<dyn Error>> {
-        with_one_library(&root.join(DATABASE), expected, |library| {
-            let connection = &mut library.connection;
+        with_one_library(&root.join(DATABASE), expected, |connection| {
             if schema_digest(connection)? != self.schema {
                 return Err("OneLibrary schema changed".into());
             }

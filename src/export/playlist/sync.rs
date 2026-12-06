@@ -423,7 +423,7 @@ fn playlist_changes(
                     invalid("The managed USB libraries disagree on playlist contents").into(),
                 );
             }
-            before.insert(choice.path.as_slice(), previous.audio_paths(choice));
+            before.insert(choice.path.as_slice(), choice.audio_paths());
         }
         if before.len() * 2 != previous.playlists().len() {
             return Err(invalid("The managed USB libraries disagree on playlist names").into());

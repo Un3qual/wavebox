@@ -5,6 +5,7 @@ mod backup;
 pub(crate) mod crossfader;
 mod cue_bank;
 mod cue_color;
+mod database_snapshot;
 mod device;
 mod duplicates;
 mod export_snapshot;

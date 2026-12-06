@@ -96,9 +96,7 @@ fn plan_playlists(
     {
         let key = path_key(&choice.path);
         let versions = seen_versions.entry(key.clone()).or_default();
-        let entries = browse.contents[choice.source]
-            .get(&choice.id)
-            .map_or(&[][..], Vec::as_slice);
+        let entries = choice.audio_paths();
         if entries.iter().all(Option::is_some) && versions.contains(&entries) {
             continue;
         }

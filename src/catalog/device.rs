@@ -1,22 +1,12 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet, btree_map::Entry},
-    fs::{self, File},
-    io,
+    fs, io,
     path::{Component, Path, PathBuf},
 };
 
-use diesel::{
-    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
-    sql_types::{BigInt, Nullable, Text},
-};
-use rbox::{
-    Track,
-    anlz::{Anlz, CueType},
-};
-use sha2::{Digest, Sha256};
-
 use super::{
     CueColor, HOT_CUE_COUNT, MarkKind, PositionMark, PreparationEdit, Result, TrackPreparation,
+    database_snapshot::read_fingerprint,
     invalid,
     preparation::{read_preparation, save_preparation_in},
     sqlite::{
@@ -24,19 +14,27 @@ use super::{
         replace_playlist_entries, update_catalog,
     },
 };
+use diesel::{
+    Connection, OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
+    sql_types::{BigInt, Text},
+};
+use rbox::{
+    Track,
+    anlz::{Anlz, CueType},
+};
 
 use crate::UsbLibraryFormat;
 
 mod playlists;
 pub(crate) mod reader;
-use playlists::{DatabaseSnapshot, read_one_library_player_edits};
+use playlists::DatabaseSnapshot;
 pub use playlists::{
     UsbPlaylistChoice, UsbPlaylistComparison, UsbPlaylistEntry, UsbPlaylistLink, UsbPlaylistReview,
     UsbPlaylists, browse_usb_playlists, import_usb_playlist, import_usb_playlist_with_audio,
     preview_reconciled_usb_adoption, preview_usb_folder, preview_usb_playlist,
     preview_usb_reconciliation,
 };
-use reader::{LibraryReader, database_path};
+use reader::database_path;
 
 #[derive(Debug)]
 pub struct DeviceHistoryReview {
@@ -160,8 +158,8 @@ pub struct DeviceImportReport {
 struct CatalogMedia {
     #[diesel(sql_type = BigInt)]
     id: i64,
-    #[diesel(sql_type = Nullable<Text>)]
-    local_path: Option<String>,
+    #[diesel(sql_type = Text)]
+    local_path: String,
 }
 
 #[derive(Default)]
@@ -187,8 +185,7 @@ impl MediaMatcher {
             )
             .load::<CatalogMedia>(connection)?
             {
-                if let Some(path) = &media.local_path
-                    && let Ok(metadata) = fs::metadata(path)
+                if let Ok(metadata) = fs::metadata(&media.local_path)
                     && metadata.is_file()
                 {
                     matcher
@@ -202,7 +199,7 @@ impl MediaMatcher {
         Ok(matcher)
     }
 
-    fn find(&mut self, audio: PathBuf) -> MediaMatch {
+    fn find(&mut self, audio: &Path) -> MediaMatch {
         let Ok(metadata) = audio.metadata() else {
             return MediaMatch::Unreadable;
         };
@@ -211,8 +208,8 @@ impl MediaMatcher {
         }
         let Some(digest) = *self
             .device_hashes
-            .entry(audio.clone())
-            .or_insert_with(|| read_fingerprint(&audio).ok())
+            .entry(audio.to_owned())
+            .or_insert_with(|| read_fingerprint(audio).ok())
         else {
             return MediaMatch::Unreadable;
         };
@@ -224,11 +221,10 @@ impl MediaMatcher {
             return MediaMatch::Unlinked;
         };
         let mut matching = candidates.iter().filter(|candidate| {
-            let path = candidate.local_path.as_deref().unwrap_or_default();
             *self
                 .local_hashes
-                .entry(path.to_owned())
-                .or_insert_with(|| read_fingerprint(Path::new(path)).ok())
+                .entry(candidate.local_path.clone())
+                .or_insert_with(|| read_fingerprint(Path::new(&candidate.local_path)).ok())
                 == Some(digest)
         });
         match (matching.next(), matching.next()) {
@@ -255,14 +251,16 @@ fn track_title(track: &rbox::Track) -> String {
         })
 }
 
-fn rooted_file(root: &Path, path: &Path, library: &str, audio: bool) -> io::Result<PathBuf> {
+fn rooted_file(root: &Path, path: &Path, library: Option<&str>) -> io::Result<PathBuf> {
     let mut components = path.components().peekable();
     if components.peek() == Some(&Component::RootDir) {
         components.next();
     }
-    let first = match components.next() {
-        Some(Component::Normal(name)) if audio && name == "Contents" => "Contents",
-        Some(Component::Normal(name)) if !audio && (name == "PIONEER" || name == ".PIONEER") => {
+    let first = match (library, components.next()) {
+        (None, Some(Component::Normal(name))) if name == "Contents" => "Contents",
+        (Some(library), Some(Component::Normal(name)))
+            if name == "PIONEER" || name == ".PIONEER" =>
+        {
             library
         }
         _ => {
@@ -285,35 +283,6 @@ fn rooted_file(root: &Path, path: &Path, library: &str, audio: bool) -> io::Resu
         ));
     }
     Ok(file)
-}
-
-pub(super) fn read_fingerprint(path: &Path) -> io::Result<[u8; 32]> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(invalid("Expected a regular file"));
-    }
-    let mut file = File::open(path)?;
-    let before = file.metadata()?;
-    if !before.is_file() {
-        return Err(invalid("Expected a regular file"));
-    }
-    let mut digest = Sha256::new();
-    let count = io::copy(&mut file, &mut digest)?;
-    let after = fs::metadata(path)?;
-    if !after.is_file()
-        || count != before.len()
-        || before.len() != after.len()
-        || before.modified()? != after.modified()?
-        || same_file::Handle::from_file(file)? != same_file::Handle::from_path(path)?
-    {
-        return Err(invalid("File changed while checking its contents"));
-    }
-    Ok(digest.finalize().into())
-}
-
-struct PlayerEdits {
-    tracks: Vec<Track>,
-    marks: HashMap<i64, Vec<PositionMark>>,
-    histories: Vec<(i64, String, Vec<i64>)>,
 }
 
 /// Read USB history and cues. A dual-format USB opens Device Library first.
@@ -340,16 +309,13 @@ pub fn inspect_usb_device_format(
     let (library, path) = find_usb_library_file(&root, filename)?
         .ok_or_else(|| invalid(format!("No {} at this USB root", format.label())))?;
     let snapshot = DatabaseSnapshot::read(&root, library, path)?;
-    let generation = &snapshot.generation;
-    let history_source = match (format, generation) {
-        (UsbLibraryFormat::DeviceLibrary, Some(generation)) => {
-            format!("wavebox-usb-generation:{generation}")
-        }
-        (UsbLibraryFormat::DeviceLibrary, None) => format!("wavebox-usb:{}", root.display()),
-        (UsbLibraryFormat::OneLibrary, Some(generation)) => {
-            format!("wavebox-onelibrary-generation:{generation}")
-        }
-        (UsbLibraryFormat::OneLibrary, None) => format!("wavebox-onelibrary:{}", root.display()),
+    let prefix = match format {
+        UsbLibraryFormat::DeviceLibrary => "wavebox-usb",
+        UsbLibraryFormat::OneLibrary => "wavebox-onelibrary",
+    };
+    let history_source = match &snapshot.generation {
+        Some(generation) => format!("{prefix}-generation:{generation}"),
+        None => format!("{prefix}:{}", root.display()),
     };
     let alternate = match format {
         UsbLibraryFormat::DeviceLibrary => UsbLibraryFormat::OneLibrary,
@@ -359,31 +325,12 @@ pub fn inspect_usb_device_format(
         .ok()
         .flatten()
         .map(|_| alternate);
-    let PlayerEdits {
-        tracks,
-        marks,
-        histories,
-    } = snapshot.read_library(format, |database| match database {
-        LibraryReader::Device(database) => {
-            let mut histories = Vec::new();
-            for history in database.get_histories()? {
-                histories.push((
-                    history.id,
-                    history.name,
-                    database
-                        .get_history_entries(history.id)?
-                        .into_iter()
-                        .map(|entry| entry.content_id)
-                        .collect(),
-                ));
-            }
-            Ok(PlayerEdits {
-                tracks: database.get_tracks()?,
-                marks: HashMap::new(),
-                histories,
-            })
-        }
-        LibraryReader::OneLibrary(database) => read_one_library_player_edits(database),
+    let (histories, marks, tracks) = snapshot.read_library(format, |mut database| {
+        Ok((
+            database.histories()?,
+            database.marks(None)?,
+            database.tracks(None)?,
+        ))
     })?;
     let mut review = DeviceReview {
         root,
@@ -407,12 +354,11 @@ pub fn inspect_usb_device_format(
             continue;
         };
         let title = track_title(&track);
-        let local = match rooted_file(&review.root, &track.path, library, true)
-            .map(|audio| matcher.find(audio))
-        {
-            Ok(MediaMatch::Exact(media, _)) => Some(media),
-            _ => None,
-        };
+        let local =
+            match rooted_file(&review.root, &track.path, None).map(|audio| matcher.find(&audio)) {
+                Ok(MediaMatch::Exact(media, _)) => Some(media),
+                _ => None,
+            };
         track_data.insert(
             device_id,
             (title.clone(), local.as_ref().map(|local| local.id)),
@@ -471,7 +417,7 @@ fn find_usb_library_file(root: &Path, relative: &str) -> Result<Option<(&'static
     let mut library = None;
     for name in ["PIONEER", ".PIONEER"] {
         let path = PathBuf::from(name).join(relative);
-        match rooted_file(root, &path, name, false) {
+        match rooted_file(root, &path, Some(name)) {
             Ok(path) if library.is_none() => library = Some((name, path)),
             Ok(_) => {
                 return Err(
@@ -511,16 +457,18 @@ impl<'a> CueReview<'a> {
 
     fn read(&mut self, id: i64, track: &Track) -> Vec<PositionMark> {
         let mut modern = self.modern.remove(&id).unwrap_or_default();
-        modern.retain(|mark| {
+        let within_duration = |mark: &PositionMark| {
             track.length.is_none_or(|seconds| {
                 mark.end_us.unwrap_or(mark.start_us) as f64 <= (seconds + 1.0) * 1_000_000.0
             })
-        });
+        };
+        modern.retain(within_duration);
         let Some(path) = &track.analysis_data_path else {
             return modern;
         };
-        match read_device_marks(self.root, path, self.layout, track.length) {
-            Ok(legacy) => {
+        match read_device_marks(self.root, path, self.layout) {
+            Ok(mut legacy) => {
+                legacy.retain(within_duration);
                 for mark in &mut modern {
                     if let Some(other) = legacy.iter().find(|other| same_mark(mark, other)) {
                         mark.color = mark.color.or(other.color);
@@ -587,31 +535,21 @@ impl<'a> CueReview<'a> {
     }
 }
 
-fn read_device_marks(
-    root: &Path,
-    path: &Path,
-    library: &str,
-    length: Option<f64>,
-) -> Result<Vec<PositionMark>> {
-    let main = rooted_file(root, path, library, false)?;
-    let mut main = Anlz::load(main)?;
-    let extended = rooted_file(root, &path.with_extension("EXT"), library, false)
+fn read_device_marks(root: &Path, path: &Path, library: &str) -> Result<Vec<PositionMark>> {
+    let mut main = Anlz::load(rooted_file(root, path, Some(library))?)?;
+    let mut extended = rooted_file(root, &path.with_extension("EXT"), Some(library))
         .ok()
         .and_then(|filename| Anlz::load(filename).ok());
-    let mut ext = extended;
     let mut output = Vec::new();
     for hot in [false, true] {
         // Device Library players write the standard cues. Use extended metadata
         // when it describes the same region, or when only extended cues exist.
-        let extras = if let Some(ext) = ext.as_mut() {
-            extended_marks(ext, hot).unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let extras = if extras.is_empty() {
-            extended_marks(&mut main, hot)?
-        } else {
-            extras
+        let extras = extended
+            .as_mut()
+            .and_then(|file| extended_marks(file, hot).ok());
+        let extras = match extras {
+            Some(extras) if !extras.is_empty() => extras,
+            _ => extended_marks(&mut main, hot)?,
         };
         let legacy = if hot {
             main.get_hot_cues()?
@@ -639,11 +577,6 @@ fn read_device_marks(
             output.extend(extras);
         }
     }
-    output.retain(|mark| {
-        length.is_none_or(|seconds| {
-            mark.end_us.unwrap_or(mark.start_us) as f64 <= (seconds + 1.0) * 1_000_000.0
-        })
-    });
     Ok(output)
 }
 
@@ -727,21 +660,11 @@ fn compare_marks(
     let mut additions = Vec::new();
     let mut conflicts = Vec::new();
     for mark in incoming {
-        if current
-            .iter()
-            .chain(&additions)
-            .chain(&conflicts)
-            .any(|other| same_mark(other, &mark))
-        {
+        let mut existing = current.iter().chain(&additions).chain(&conflicts);
+        if existing.clone().any(|other| same_mark(other, &mark)) {
             continue;
         }
-        if mark.slot.is_some()
-            && current
-                .iter()
-                .chain(&additions)
-                .chain(&conflicts)
-                .any(|other| other.slot == mark.slot)
-        {
+        if mark.slot.is_some() && existing.any(|other| other.slot == mark.slot) {
             conflicts.push(mark);
         } else {
             additions.push(mark);
@@ -794,10 +717,12 @@ pub fn import_usb_device(
 
 impl CatalogMedia {
     fn still_points_to_same_track(&self, connection: &mut SqliteConnection) -> Result<bool> {
-        let row = sql_query("SELECT id, local_path FROM catalog_track_rows WHERE id = ?")
-            .bind::<BigInt, _>(self.id)
-            .get_result::<CatalogMedia>(connection)
-            .optional()?;
+        let row = sql_query(
+            "SELECT id, local_path FROM catalog_track_rows WHERE id = ? AND local_path IS NOT NULL",
+        )
+        .bind::<BigInt, _>(self.id)
+        .get_result::<CatalogMedia>(connection)
+        .optional()?;
         Ok(row.is_some_and(|row| row.local_path == self.local_path))
     }
 }
@@ -1437,7 +1362,7 @@ mod tests {
         let mut files = Vec::new();
         for (name, track) in [("First.wav", other), ("Second.wav", intro)] {
             let file = temporary.path().join(name);
-            fs::copy(rooted_file(&usb, &track.path, ".PIONEER", true)?, &file)?;
+            fs::copy(rooted_file(&usb, &track.path, None)?, &file)?;
             files.push(file);
         }
         add_local_audio(&catalog, local, &files)?;
@@ -1521,10 +1446,7 @@ mod tests {
             title == "Intro" && marks.iter().any(|mark| mark.kind == MarkKind::Loop)
         }));
         let original_file = temp.path().join("Intro.wav");
-        fs::copy(
-            rooted_file(&device, &track.path, ".PIONEER", true)?,
-            &original_file,
-        )?;
+        fs::copy(rooted_file(&device, &track.path, None)?, &original_file)?;
         let playlist = create_native_playlist(&catalog, "Home")?;
         add_local_audio(&catalog, playlist, &[original_file])?;
         let local = catalog_playlist_tracks(&catalog, playlist)?[0].id;
@@ -1572,15 +1494,7 @@ mod tests {
         let root = temporary.path().canonicalize()?;
         fs::create_dir(root.join("Contents"))?;
         fs::write(root.join("outside.wav"), b"test")?;
-        assert!(
-            rooted_file(
-                &root,
-                Path::new("/Contents/../outside.wav"),
-                "PIONEER",
-                true
-            )
-            .is_err()
-        );
+        assert!(rooted_file(&root, Path::new("/Contents/../outside.wav"), None).is_err());
         Ok(())
     }
 }

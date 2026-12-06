@@ -1,21 +1,25 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs, io,
-    path::{Path, PathBuf},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    io,
+    path::Path,
 };
 
 use diesel::{SqliteConnection, prelude::*};
 use rbox::{
-    DeviceLibrary, OneLibrary, Track,
-    core::enums::PlaylistType,
-    db::{ConnectionOptions, Model, OpenMode},
+    DeviceLibrary, Track,
+    core::enums::{HistoryType, PlaylistType},
+    db::{Model, ModelRelations},
     devlib::models::DevPlaylist,
-    onelib::{models::Playlist, schema::playlist_content},
+    onelib::{
+        models::{Content, Cue, History, HistoryContent, Playlist},
+        schema::{cue, playlist_content},
+    },
 };
 
 use crate::UsbLibraryFormat;
 
-use super::{Result, invalid, read_fingerprint};
+use super::{HOT_CUE_COUNT, MarkKind, PositionMark, Result};
+use crate::catalog::database_snapshot::{check_sidecars, read_only_options, with_database_copy};
 
 pub(crate) const DEVICE_DATABASE: &str = "rekordbox/export.pdb";
 pub(crate) const EXTENDED_DATABASE: &str = "rekordbox/exportExt.pdb";
@@ -28,78 +32,37 @@ pub(crate) fn database_path(format: UsbLibraryFormat) -> &'static str {
     }
 }
 
-pub(crate) struct OneLibraryReader {
-    copy: PathBuf,
-    pub(crate) connection: SqliteConnection,
-}
-
-impl OneLibraryReader {
-    fn open(copy: PathBuf) -> Result<Self> {
-        let connection = rbox::onelib::establish_connection(&copy, &read_only_options())?;
-        Ok(Self { copy, connection })
-    }
-
-    pub(crate) fn tracks(&self, ids: Option<&[i64]>) -> Result<Vec<Track>> {
-        let library = OneLibrary::from_path_with_open_options(&self.copy, &read_only_options())?;
-        Ok(match ids {
-            Some(ids) => library.get_tracks_by_ids(ids)?,
-            None => library.get_tracks()?,
-        })
-    }
-}
-
-fn read_only_options() -> ConnectionOptions {
-    ConnectionOptions {
-        open_mode: OpenMode::ReadOnly,
-        ..ConnectionOptions::default()
-    }
-}
+const SIDECAR_ERROR: &str = "Safely eject the USB from Rekordbox before reading OneLibrary";
 
 pub(crate) fn check_one_library_sidecars(source: &Path) -> io::Result<()> {
-    let name = source
-        .file_name()
-        .ok_or_else(|| invalid("Missing OneLibrary filename"))?;
-    for suffix in ["-journal", "-wal", "-shm"] {
-        let mut sibling = name.to_os_string();
-        sibling.push(suffix);
-        match source.with_file_name(sibling).symlink_metadata() {
-            Ok(_) => {
-                return Err(invalid(
-                    "Safely eject the USB from Rekordbox before reading OneLibrary",
-                ));
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
+    check_sidecars(source, SIDECAR_ERROR)
 }
 
 /// Open SQLCipher read-only on a local copy of the exact reviewed database.
 pub(crate) fn with_one_library<T>(
     source: &Path,
     expected: &[u8; 32],
-    operation: impl FnOnce(&mut OneLibraryReader) -> Result<T>,
+    operation: impl FnOnce(&mut SqliteConnection) -> Result<T>,
 ) -> Result<T> {
-    check_one_library_sidecars(source)?;
-    if !source.symlink_metadata()?.is_file() {
-        return Err(invalid("Expected a regular OneLibrary file").into());
-    }
-    let scratch = tempfile::tempdir()?;
-    let copy = scratch.path().join("exportLibrary.db");
-    fs::copy(source, &copy)?;
-    check_one_library_sidecars(source)?;
-    if &read_fingerprint(&copy)? != expected {
-        return Err(invalid("OneLibrary changed while copying. Browse the USB again.").into());
-    }
-    let result = operation(&mut OneLibraryReader::open(copy)?)?;
+    let result = with_database_copy(
+        source,
+        Some(*expected),
+        SIDECAR_ERROR,
+        "OneLibrary changed while copying. Browse the USB again.",
+        |copy| {
+            operation(&mut rbox::onelib::establish_connection(
+                copy,
+                &read_only_options(),
+            )?)
+        },
+    )?;
     check_one_library_sidecars(source)?;
     Ok(result)
 }
 
 pub(crate) enum LibraryReader<'a> {
     Device(&'a mut DeviceLibrary),
-    OneLibrary(&'a mut OneLibraryReader),
+    OneLibrary(&'a mut SqliteConnection),
 }
 
 /// Use the caller's USB snapshot. DeviceSQL checks its source file while reading;
@@ -122,13 +85,31 @@ pub(crate) fn with_library<T>(
 
 impl LibraryReader<'_> {
     pub(crate) fn tracks(&mut self, ids: Option<&[i64]>) -> Result<Vec<Track>> {
-        Ok(match self {
-            Self::Device(library) => match ids {
+        match self {
+            Self::Device(library) => Ok(match ids {
                 Some(ids) => library.get_tracks_by_ids(ids)?,
                 None => library.get_tracks()?,
-            },
-            Self::OneLibrary(library) => library.tracks(ids)?,
-        })
+            }),
+            Self::OneLibrary(connection) => {
+                let tracks = if let Some(ids) = ids {
+                    let mut ids = ids.to_vec();
+                    ids.sort_unstable();
+                    ids.dedup();
+                    let mut rows = Vec::new();
+                    for chunk in ids.chunks(500) {
+                        rows.extend(Content::by_ids(connection, chunk)?);
+                    }
+                    rows.sort_unstable_by_key(|row| row.id);
+                    Content::resolve_many(connection, rows)?
+                } else {
+                    Content::all_with_relations(connection)?
+                };
+                tracks
+                    .into_iter()
+                    .map(|row| Ok(Track::try_from(row)?))
+                    .collect()
+            }
+        }
     }
 
     pub(crate) fn playlists(&mut self) -> Result<Vec<PlaylistNode>> {
@@ -138,7 +119,7 @@ impl LibraryReader<'_> {
                 .into_iter()
                 .map(PlaylistNode::from)
                 .collect(),
-            Self::OneLibrary(library) => Playlist::all(&mut library.connection)?
+            Self::OneLibrary(connection) => Playlist::all(connection)?
                 .into_iter()
                 .map(PlaylistNode::from)
                 .collect(),
@@ -163,7 +144,7 @@ impl LibraryReader<'_> {
                     .map(|entry| (entry.playlist_id, entry.content_id))
                     .collect()
             }
-            Self::OneLibrary(library) => {
+            Self::OneLibrary(connection) => {
                 let mut query = playlist_content::table
                     .select((playlist_content::playlist_id, playlist_content::content_id))
                     .order((
@@ -175,9 +156,97 @@ impl LibraryReader<'_> {
                 if let Some(id) = playlist {
                     query = query.filter(playlist_content::playlist_id.eq(id));
                 }
-                query.load(&mut library.connection)?
+                query.load(*connection)?
             }
         })
+    }
+
+    pub(super) fn histories(&mut self) -> Result<Vec<(i64, String, Vec<i64>)>> {
+        match self {
+            Self::Device(library) => library
+                .get_histories()?
+                .into_iter()
+                .map(|history| {
+                    let entries = library.get_history_entries(history.id)?;
+                    Ok((
+                        history.id,
+                        history.name,
+                        entries.into_iter().map(|entry| entry.content_id).collect(),
+                    ))
+                })
+                .collect(),
+            Self::OneLibrary(connection) => History::all(connection)?
+                .into_iter()
+                .filter(|history| history.attribute != HistoryType::Folder)
+                .map(|history| {
+                    let entries = HistoryContent::by_history_id(connection, history.id)?;
+                    Ok((
+                        history.id,
+                        history.name,
+                        entries.into_iter().map(|entry| entry.content_id).collect(),
+                    ))
+                })
+                .collect(),
+        }
+    }
+
+    pub(super) fn marks(&mut self, ids: Option<&[i64]>) -> Result<HashMap<i64, Vec<PositionMark>>> {
+        let Self::OneLibrary(connection) = self else {
+            return Ok(HashMap::new());
+        };
+        let cues = if let Some(ids) = ids {
+            let mut cues = Vec::new();
+            for ids in ids.chunks(500) {
+                cues.extend(
+                    Cue::query()
+                        .filter(cue::content_id.eq_any(ids))
+                        .load::<Cue>(*connection)?,
+                );
+            }
+            cues
+        } else {
+            Cue::all(connection)?
+        };
+        let mut grouped = HashMap::<_, Vec<_>>::new();
+        for cue in cues {
+            let Some(start_us) = cue.in_usec.filter(|&start| start >= 0) else {
+                continue;
+            };
+            let Some(kind) = cue
+                .kind
+                .filter(|&kind| (0..=HOT_CUE_COUNT as i32).contains(&kind))
+            else {
+                continue;
+            };
+            let slot = (kind != 0).then_some(i64::from(kind) - 1);
+            let end_us = cue.out_usec.filter(|&end| end > start_us);
+            let color = if slot.is_none() {
+                cue.color_table_index
+                    .and_then(|index| u8::try_from(index).ok())
+                    .and_then(crate::CueColor::from_memory_index)
+            } else {
+                None
+            };
+            grouped
+                .entry(cue.content_id)
+                .or_default()
+                .push(PositionMark {
+                    name: cue.cue_comment.unwrap_or_default(),
+                    kind: if end_us.is_some() {
+                        MarkKind::Loop
+                    } else {
+                        MarkKind::Cue
+                    },
+                    slot,
+                    start_us,
+                    end_us,
+                    color,
+                });
+        }
+        for marks in grouped.values_mut() {
+            marks.sort_by_key(|mark| (mark.slot, mark.start_us, mark.end_us));
+        }
+        Ok(grouped)
     }
 }
 

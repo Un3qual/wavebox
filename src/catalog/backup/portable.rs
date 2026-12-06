@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use super::copy_catalog;
 use crate::catalog::{
-    Result, catalog_tracks, device::read_fingerprint, invalid, sqlite::update_catalog,
+    Result, catalog_tracks, database_snapshot::read_fingerprint, invalid, sqlite::update_catalog,
 };
 
 const CATALOG: &str = "Catalog.sqlite";
