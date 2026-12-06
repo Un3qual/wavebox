@@ -2,7 +2,7 @@ use std::{collections::BTreeSet, path::Path};
 
 use diesel::{
     OptionalExtension, QueryableByName, RunQueryDsl, SqliteConnection, sql_query,
-    sql_types::{BigInt, Integer, Nullable, Text},
+    sql_types::{BigInt, Bool, Integer, Nullable, Text},
 };
 
 use super::{
@@ -169,91 +169,63 @@ pub(super) fn load_metadata_edit(
     })
 }
 
-pub(super) enum SourceTrack<'a> {
-    Index {
-        source: i64,
-        key: &'a str,
-        location: &'a str,
-        local_path: Option<&'a str>,
-        refresh: bool,
-    },
-    #[cfg(feature = "desktop")]
-    Reload { id: i64, path: &'a str },
+pub(super) fn index_source_track(
+    connection: &mut SqliteConnection,
+    source: i64,
+    [key, location]: [&str; 2],
+    local_path: Option<&str>,
+    [title, artist, album, genre, comment]: [Option<&str>; 5],
+    rating: Option<u8>,
+    refresh: bool,
+) -> Result<i64> {
+    let id = sql_query(
+        "INSERT INTO tracks (title, artist, album, source_id, external_key, location, local_path)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (source_id, external_key) DO UPDATE SET
+           title = excluded.title, artist = excluded.artist, album = excluded.album,
+           local_path = CASE WHEN tracks.location = excluded.location
+                        THEN coalesce(tracks.local_path, excluded.local_path)
+                        ELSE excluded.local_path END,
+           location = excluded.location
+         WHERE ? RETURNING id",
+    )
+    .bind::<Nullable<Text>, _>(title)
+    .bind::<Nullable<Text>, _>(artist)
+    .bind::<Nullable<Text>, _>(album)
+    .bind::<BigInt, _>(source)
+    .bind::<Text, _>(key)
+    .bind::<Text, _>(location)
+    .bind::<Nullable<Text>, _>(local_path)
+    .bind::<Bool, _>(refresh)
+    .get_result::<Id>(connection)
+    .optional()?
+    .ok_or_else(|| invalid("This audio location is already indexed"))?
+    .id;
+    write_source_metadata(connection, id, genre, comment, Some(rating))?;
+    Ok(id)
 }
 
 pub(super) fn write_source_metadata(
     connection: &mut SqliteConnection,
-    target: SourceTrack<'_>,
-    [title, artist, album, genre, comment]: [Option<&str>; 5],
-    rating: Option<u8>,
-) -> Result<i64> {
-    let (id, keep_rating) = match target {
-        SourceTrack::Index {
-            source,
-            key,
-            location,
-            local_path,
-            refresh,
-        } => {
-            let mut query = sql_query(
-                "INSERT INTO tracks (title, artist, album, source_id, external_key, location, local_path)
-                 VALUES (?, ?, ?, ?, ?, ?, ?)",
-            ).into_boxed();
-            if refresh {
-                query = query.sql(
-                    " ON CONFLICT (source_id, external_key) DO UPDATE SET
-                    title = excluded.title, artist = excluded.artist, album = excluded.album,
-                    local_path = CASE WHEN tracks.location = excluded.location
-                                 THEN coalesce(tracks.local_path, excluded.local_path)
-                                 ELSE excluded.local_path END,
-                    location = excluded.location",
-                );
-            }
-            let id = query
-                .sql(" RETURNING id")
-                .bind::<Nullable<Text>, _>(title)
-                .bind::<Nullable<Text>, _>(artist)
-                .bind::<Nullable<Text>, _>(album)
-                .bind::<BigInt, _>(source)
-                .bind::<Text, _>(key)
-                .bind::<Text, _>(location)
-                .bind::<Nullable<Text>, _>(local_path)
-                .get_result::<Id>(connection)?
-                .id;
-            (id, false)
-        }
-        #[cfg(feature = "desktop")]
-        SourceTrack::Reload { id, path } => {
-            ensure_active_track(connection, id)?;
-            sql_query(
-                "UPDATE tracks SET title = ?, artist = ?, album = ?
-                       WHERE id = ? AND local_path = ? RETURNING id",
-            )
-            .bind::<Nullable<Text>, _>(title)
-            .bind::<Nullable<Text>, _>(artist)
-            .bind::<Nullable<Text>, _>(album)
-            .bind::<BigInt, _>(id)
-            .bind::<Text, _>(path)
-            .get_result::<Id>(connection)
-            .optional()?
-            .ok_or_else(|| invalid("Track location changed before tags were reloaded"))?;
-            (id, true)
-        }
-    };
+    id: i64,
+    genre: Option<&str>,
+    comment: Option<&str>,
+    rating: Option<Option<u8>>,
+) -> Result<()> {
     sql_query(
         "INSERT INTO track_source_metadata (track_id, genre, comment, rating)
          VALUES (?, ?, ?, ?)
          ON CONFLICT (track_id) DO UPDATE SET
            genre = excluded.genre, comment = excluded.comment,
-           rating = CASE WHEN ? THEN track_source_metadata.rating ELSE excluded.rating END",
+           rating = CASE WHEN ? THEN excluded.rating ELSE track_source_metadata.rating END",
     )
     .bind::<BigInt, _>(id)
     .bind::<Nullable<Text>, _>(genre)
     .bind::<Nullable<Text>, _>(comment)
-    .bind::<Nullable<Integer>, _>(rating.map(i32::from))
-    .bind::<diesel::sql_types::Bool, _>(keep_rating)
+    .bind::<Nullable<Integer>, _>(rating.flatten().map(i32::from))
+    .bind::<Bool, _>(rating.is_some())
     .execute(connection)?;
-    Ok(id)
+    Ok(())
 }
 
 pub(super) fn table_exists(connection: &mut SqliteConnection, name: &str) -> Result<bool> {

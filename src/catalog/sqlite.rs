@@ -16,7 +16,7 @@ use super::{
     ImportedTrack, PlaylistImport, Result, SmartPlaylistRules,
     duplicates::check_duplicate_source,
     invalid,
-    metadata::{SourceTrack, write_source_metadata},
+    metadata::index_source_track,
     my_tags::MyTagNames,
     preparation::save_source_cue_colors,
     smart::{parse_rules, read_rules},
@@ -141,22 +141,16 @@ pub struct CatalogPlaylist {
 pub(crate) struct CatalogNavigation {
     pub folders: Vec<Vec<String>>,
     pub playlists: Vec<CatalogPlaylist>,
-    pub rows: Result<Option<CatalogPageRows>>,
+    pub rows: Result<Option<PlaylistRows>>,
 }
 
 #[cfg(feature = "desktop")]
-#[derive(Clone, Copy)]
 pub(crate) enum CatalogPage {
-    AllTracks,
+    Initial,
     Playlist(i64),
 }
 
-#[cfg(feature = "desktop")]
-pub(crate) struct CatalogPageRows {
-    pub page: CatalogPage,
-    pub tracks: Vec<CatalogTrack>,
-    pub rules: Option<SmartPlaylistRules>,
-}
+type PlaylistRows = (Vec<CatalogTrack>, Option<SmartPlaylistRules>);
 
 #[cfg(feature = "desktop")]
 pub(crate) fn catalog_navigation(
@@ -166,19 +160,13 @@ pub(crate) fn catalog_navigation(
     open_read_only(path)?.transaction(|connection| {
         let folders = super::native::native_folders_in(connection)?;
         let playlists = catalog_playlists_in(connection)?;
-        let rows = select(&playlists).and_then(|page| {
-            page.map(|page| {
-                let (tracks, rules) = match page {
-                    CatalogPage::Playlist(id) => playlist_candidates_in(connection, id)?,
-                    CatalogPage::AllTracks => (catalog_tracks_in(connection)?, None),
-                };
-                Ok(CatalogPageRows {
-                    page,
-                    tracks,
-                    rules,
-                })
-            })
-            .transpose()
+        let rows = select(&playlists).and_then(|page| match page {
+            Some(CatalogPage::Playlist(id)) => playlist_candidates_in(connection, id).map(Some),
+            Some(CatalogPage::Initial) => match playlists.first() {
+                Some(playlist) => playlist_candidates_in(connection, playlist.id).map(Some),
+                None => catalog_tracks_in(connection).map(|tracks| Some((tracks, None))),
+            },
+            None => Ok(None),
         });
         Ok(CatalogNavigation {
             folders,
@@ -313,18 +301,12 @@ pub(super) fn playlist_tracks_in(
 }
 
 #[cfg(feature = "desktop")]
-pub(crate) fn catalog_playlist_candidates(
-    path: &Path,
-    id: i64,
-) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
+pub(crate) fn catalog_playlist_candidates(path: &Path, id: i64) -> Result<PlaylistRows> {
     let mut connection = open_read_only(path)?;
     connection.transaction(|connection| playlist_candidates_in(connection, id))
 }
 
-fn playlist_candidates_in(
-    connection: &mut SqliteConnection,
-    id: i64,
-) -> Result<(Vec<CatalogTrack>, Option<SmartPlaylistRules>)> {
+fn playlist_candidates_in(connection: &mut SqliteConnection, id: i64) -> Result<PlaylistRows> {
     let rules = read_rules(connection, id)?;
     let entries_id = if rules.is_some() {
         super::smart::imported_rules_scope(connection, id)?
@@ -548,15 +530,11 @@ pub(super) fn refresh_track(
     let local_path = track.local_path.as_deref().and_then(Path::to_str);
     let canonical =
         check_duplicate_source(connection, source_id, key, &track.location, local_path)?;
-    let track_id = write_source_metadata(
+    let track_id = index_source_track(
         connection,
-        SourceTrack::Index {
-            source: source_id,
-            key,
-            location: &track.location,
-            local_path,
-            refresh: true,
-        },
+        source_id,
+        [key, &track.location],
+        local_path,
         [
             track.title.as_deref(),
             track.artist.as_deref(),
@@ -565,6 +543,7 @@ pub(super) fn refresh_track(
             track.comment.as_deref(),
         ],
         track.rating,
+        true,
     )?;
     super::track_color::refresh_track_color(connection, track_id, track.color)?;
     if let Some(bpm) = track.average_bpm {

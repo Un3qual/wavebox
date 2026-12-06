@@ -810,10 +810,10 @@ impl PreviewDeck {
                             let label =
                                 deck.select_playlist(change.active, change.folder, keep_workspace);
                             deck.refresh_split_browser(cx);
-                            if let Some(rows) = rows {
+                            if let Some((tracks, rules)) = rows {
                                 deck.replace_tracks(
                                     label,
-                                    super::BrowseRows::catalog(rows.tracks, rows.rules),
+                                    super::BrowseRows::catalog(tracks, rules),
                                     cx,
                                 );
                                 if !change.select.is_empty() {

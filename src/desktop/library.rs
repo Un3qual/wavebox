@@ -371,15 +371,7 @@ impl PreviewDeck {
         let catalog = self.library.path.clone();
         self.library_work(
             "Reading library…",
-            move || {
-                catalog_navigation(&catalog, |playlists| {
-                    Ok(Some(
-                        playlists.first().map_or(CatalogPage::AllTracks, |entry| {
-                            CatalogPage::Playlist(entry.id)
-                        }),
-                    ))
-                })
-            },
+            move || catalog_navigation(&catalog, |_| Ok(Some(CatalogPage::Initial))),
             |deck, result, cx| {
                 let rows = result.and_then(|navigation| {
                     deck.library.organizer.folders = navigation.folders;
@@ -387,12 +379,14 @@ impl PreviewDeck {
                     navigation.rows
                 });
                 match rows {
-                    Ok(Some(rows)) => deck.show_track_source(
-                        match rows.page {
-                            CatalogPage::AllTracks => TrackSource::AllTracks,
-                            CatalogPage::Playlist(id) => TrackSource::Playlist(id),
-                        },
-                        BrowseRows::catalog(rows.tracks, rows.rules),
+                    Ok(Some((tracks, rules))) => deck.show_track_source(
+                        deck.library
+                            .playlists
+                            .first()
+                            .map_or(TrackSource::AllTracks, |playlist| {
+                                TrackSource::Playlist(playlist.id)
+                            }),
+                        BrowseRows::catalog(tracks, rules),
                         cx,
                     ),
                     Ok(None) => deck.library.message = None,

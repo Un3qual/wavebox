@@ -22,7 +22,7 @@ use super::{
     Result,
     duplicates::{lookup_merged_local_path, resolve_duplicate_id},
     invalid,
-    metadata::{SourceTrack, write_source_metadata},
+    metadata::index_source_track,
     sqlite::{
         CatalogPlaylist, Id, insert_playlist_entry, open_read_only, replace_playlist_entries,
         update_catalog, write_catalog,
@@ -428,17 +428,14 @@ impl LocalTrack {
         {
             return Ok(track.id);
         }
-        write_source_metadata(
+        index_source_track(
             connection,
-            SourceTrack::Index {
-                source,
-                key: self.location.as_str(),
-                location: self.location.as_str(),
-                local_path: Some(path),
-                refresh: false,
-            },
+            source,
+            [self.location.as_str(); 2],
+            Some(path),
             self.tags.fields(),
             None,
+            false,
         )
     }
 }
@@ -486,12 +483,22 @@ pub(crate) fn reload_file_tags(catalog: &Path, id: i64) -> Result<()> {
     let audio = LocalTrack::probe(PathBuf::from(&path))
         .ok_or_else(|| invalid("Could not read tags from the track's audio file"))?;
     update_catalog(catalog, |connection| {
-        write_source_metadata(
-            connection,
-            SourceTrack::Reload { id, path: &path },
-            audio.tags.fields(),
-            None,
-        )?;
+        use diesel::sql_types::Nullable;
+        super::duplicates::ensure_active_track(connection, id)?;
+        let [title, artist, album, genre, comment] = audio.tags.fields();
+        let updated = sql_query(
+            "UPDATE tracks SET title = ?, artist = ?, album = ? WHERE id = ? AND local_path = ?",
+        )
+        .bind::<Nullable<Text>, _>(title)
+        .bind::<Nullable<Text>, _>(artist)
+        .bind::<Nullable<Text>, _>(album)
+        .bind::<BigInt, _>(id)
+        .bind::<Text, _>(&path)
+        .execute(connection)?;
+        if updated == 0 {
+            return Err(invalid("Track location changed before tags were reloaded").into());
+        }
+        super::metadata::write_source_metadata(connection, id, genre, comment, None)?;
         sql_query(
             "UPDATE track_metadata_edits SET title = NULL, artist = NULL, album = NULL,
                    genre = NULL, comment = NULL WHERE track_id = ?",
